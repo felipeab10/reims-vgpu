@@ -980,6 +980,17 @@ fn preflight_on(
             need(&vm.path(&q.opencore), "the OpenCore image")?;
             need(&vm.path(&q.firmware_code), "the firmware")?;
             need(&vm.path(&q.firmware_vars), "the firmware variables")?;
+            for disk in &c.additional_disks {
+                let path = vm.path(&disk.path);
+                need(&path, &format!("additional disk {}", disk.order))?;
+                if !path.is_file() {
+                    bail!(
+                        "additional disk {} is not a regular image file: {}",
+                        disk.order,
+                        path.display()
+                    );
+                }
+            }
             if let Some(i) = q.installer.as_ref().map(|i| vm.path(i))
                 && !i.exists()
             {
@@ -989,6 +1000,26 @@ fn preflight_on(
                     i.display(),
                     c.name
                 );
+            }
+            let mut images = std::collections::BTreeSet::new();
+            let reserved_images = std::iter::once(vm.disk())
+                .chain([
+                    vm.path(&q.opencore),
+                    vm.path(&q.firmware_code),
+                    vm.path(&q.firmware_vars),
+                ])
+                .chain(q.installer.iter().map(|p| vm.path(p)));
+            for path in
+                reserved_images.chain(c.additional_disks.iter().map(|disk| vm.path(&disk.path)))
+            {
+                let resolved = std::fs::canonicalize(&path)
+                    .with_context(|| format!("resolve disk image {}", path.display()))?;
+                if !images.insert(resolved) {
+                    bail!(
+                        "disk images must name different files; {} aliases another image",
+                        path.display()
+                    );
+                }
             }
         }
         Profile::VmappleArm64 => {
@@ -2352,14 +2383,26 @@ pub fn now_stamp(fmt: &str) -> String {
     crate::os::now_stamp(fmt)
 }
 
-/// Another VM that runs on `vm`'s disk, which both use in place. QEMU on Linux would refuse the
-/// second's start on its lock of the image; on macOS QEMU locks no image, and both would write
-/// the disk. An error where that can't be told ([`other_using`]).
+/// Another VM that runs on any writable image `vm` uses in place, which both use in place. QEMU
+/// on Linux would refuse the second's start on its lock of the image; on macOS QEMU locks no
+/// image, and both would write the disk. An error where that can't be told ([`other_using`]).
 fn running_on_disk(vm: &Vm) -> Result<Option<String>> {
     let whether = format!("another VM runs on {}'s disk", vm.name());
-    let disk = real(&vm.disk());
+    let ours: std::collections::BTreeSet<PathBuf> = std::iter::once(vm.disk())
+        .chain(vm.config.additional_disks.iter().map(|d| vm.path(&d.path)))
+        .map(|p| real(&p))
+        .collect();
     other_using(Some(&vm.dir), &whether, |other| {
-        real(&other.disk()) == disk && pid(other).is_some()
+        pid(other).is_some()
+            && std::iter::once(other.disk())
+                .chain(
+                    other
+                        .config
+                        .additional_disks
+                        .iter()
+                        .map(|d| other.path(&d.path)),
+                )
+                .any(|p| ours.contains(&real(&p)))
     })
 }
 
@@ -2370,7 +2413,7 @@ fn refuse_shared_files(vm: &Vm) -> Result<()> {
     let (name, disk) = (vm.name(), crate::paths::tilde(&vm.disk()));
     if let Some(other) = running_on_disk(vm)? {
         bail!(
-            "{other} is running on {name}'s disk, {disk}: stop it first. Two VMs on one disk \
+            "{other} is running on a disk {name} also uses: stop it first. Two VMs on one disk \
              corrupt it"
         );
     }
@@ -2528,8 +2571,6 @@ pub fn other_suspended(
         Some(why) => bail!("can't tell whether {whether}: {why}"),
         None => Ok(None),
     }
-}
-
 /// Readies the VM's directory for a run of QEMU: its logs rotated, and the QMP socket's
 /// directory made, its path refused where it is too long for a socket
 /// ([`crate::vm::check_socket_path`]). Returns the socket.
@@ -7231,13 +7272,15 @@ mod tests {
     #[test]
     fn a_vm_does_not_start_on_a_disk_another_runs_on() {
         let env = crate::testenv::Env::new("start-shared");
-        let disk = env.root.join("disk.img");
-        std::fs::write(&disk, "").unwrap();
+        let shared = env.root.join("shared.img");
+        std::fs::write(&shared, "").unwrap();
         let mut reg = crate::vm::Registry::default();
         let mut vms = Vec::new();
         for name in ["a", "b"] {
             let dir = env.root.join(name);
             std::fs::create_dir_all(&dir).unwrap();
+            let system_disk = env.root.join(format!("{name}-system.img"));
+            std::fs::write(&system_disk, "").unwrap();
             let config = format!(
                 r#"
                 name = "{name}"
@@ -7245,12 +7288,20 @@ mod tests {
                 cpus = 2
                 memory_mib = 4096
                 disk = "{}"
+
+                [[additional_disks]]
+                path = "{}"
+                format = "raw"
+                controller = "nvme"
+                order = 0
+
                 [q35]
                 opencore = "opencore.qcow2"
                 firmware_code = "OVMF_CODE.fd"
                 firmware_vars = "OVMF_VARS.fd"
                 "#,
-                crate::testenv::toml_path(&disk)
+                system_disk.display(),
+                shared.display()
             );
             std::fs::write(dir.join(crate::vm::CONFIG_FILE), config).unwrap();
             reg.add(name, &dir).unwrap();
@@ -7269,7 +7320,7 @@ mod tests {
         let _ = qemu.kill();
         let _ = qemu.wait();
         let e = format!("{:#}", r.unwrap_err());
-        assert!(e.starts_with("a is running on b's disk"), "{e}");
+        assert!(e.starts_with("a is running on a disk b also uses"), "{e}");
     }
 
     /// A start whose VM is stopped before its QEMU runs ends there, whatever else it would have
