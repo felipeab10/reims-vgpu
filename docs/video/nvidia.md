@@ -16,9 +16,9 @@ driver 13.4, on CachyOS) unless they say otherwise.
 |---|---|
 | Loading the driver's libraries, and the function tables | `src/nvidia/dl.rs` |
 | The CUDA driver API: a GPU, its primary context, copies | `src/nvidia/cuda.rs`, `src/nvidia/cuda/ffi.rs` |
-| NVDEC's binding: caps, decoder, pictures, mapping, status, reconfiguration | `src/nvidia/nvdec.rs`, `src/nvidia/nvdec/ffi.rs` |
+| NVDEC's binding: caps, decoder, pictures, mapping, status, reconfiguration | `src/nvidia/nvdec.rs`, `src/nvidia/nvdec/ffi.rs`, `src/nvidia/nvdec/ffi/vp9.rs` |
 | An NVDEC decoder and its pictures: surfaces, stand-ins, the copy out | `src/nvidia/nvdec/decoder.rs` |
-| The codec module's accelerators on NVDEC, one a codec | `src/nvidia/nvdec/h264.rs`, `hevc.rs` |
+| The codec module's accelerators on NVDEC, one a codec | `src/nvidia/nvdec/h264.rs`, `hevc.rs`, and AV1's, for VideoToolbox's decoders alone ([devices.md](devices.md), "AV1 on arm64 guests"), `av1.rs` with its binding `src/nvidia/nvdec/ffi/av1.rs`, and VP9's, likewise, `vp9.rs` |
 | The decoder of whole Annex B access units, which the reims-graphics device's video drives | `src/nvidia/annex_b.rs` |
 | The failures NVDEC reports, which fail the pictures after them | `src/nvidia/decode.rs` |
 | Zero copy: guest memory registered with CUDA ("Zero copy") | `src/nvidia/zero_copy.rs` |
@@ -89,11 +89,17 @@ NVIDIA parser is used: the codec module parses every stream, as for VA-API.
 |---|---|---|---|
 | H.264 | 4:2:0 8-bit | 48x64 to 8192x8192 | NV12 |
 | HEVC | 4:2:0 8, 10, 12-bit | 144x144 to 8192x8192 | NV12; P016 above 8 |
+| HEVC | 4:2:2 8, 10, 12-bit | 144x144 to 8192x8192 | NV16; P216 above 8, each alone |
 
-Each has 2 decode engines. NVDEC also lists H.264 at 10 bits and 4:2:2,
-and HEVC 4:2:2 and 4:4:4, which the device's caps do not offer; HEVC
-4:4:4 at 8 bits is decoded for VideoToolbox's paravirtual decoders
-([devices.md](devices.md)).
+The 4:2:2 row is `nvidia-probe`'s of 2026-11-27 (615.71.09, potluck job
+m3-max-77563), 262,144 macroblocks. Each has 2 decode engines. NVDEC also
+lists H.264 at 10 bits and 4:2:2, and HEVC 4:4:4, which the device's caps
+do not offer; HEVC's range extensions are decoded for VideoToolbox's
+paravirtual decoders ([devices.md](devices.md)). A
+paravirtual session of a stream outside the sizes of its codec, chroma
+format and depth is refused at its start, and the guest decodes it in
+software ([devices.md](devices.md), "A stream outside the host decoder's
+sizes").
 
 The RTX 3090 (620.70.06, `nvidia-probe`, 2026-11-22) answers HEVC 4:4:4 at
 8 bits from 144x144 to 8192x8192, 262,144 macroblocks, into `Yuv444`
@@ -203,23 +209,30 @@ the model.
   picture's decode (`cuvidGetDecodeStatus`) is read at its copy, and a
   failed one is bad data (`Error::DecodeFailed`). NVDEC reports a slice
   cut short failed (status 9, `cuvidDecodeStatus_Error_Concealed`). The
-  failure is noted (`Failures`, `src/nvidia/decode.rs`), and the decoder's next
-  decode sets the codec module's damaged state, so that each picture after
-  it is refused until an I picture (H.264) or an IRAP picture (HEVC). An
-  H.264 picture of a decoder that copies failed pictures (above) is copied
-  instead, its status kept (`AnnexBPicture::copied_failed`), and noted as no
-  failure. A
+  failure is noted (`Failures`, `src/nvidia/decode.rs`). In an HEVC stream
+  the decoder's next decode sets the codec module's damaged state, so that
+  each picture after it is refused until an IRAP picture; an H.264 stream's
+  pictures after it decode on from it, as after any picture that does not
+  decode (the codec module's H.264 decoder). A picture of a decoder that
+  copies failed pictures (above) is copied instead, its status kept
+  (`AnnexBPicture::copied_failed`), and noted as no failure. A
   picture whose copy is never made has its status read by no one: an HEVC
   picture with `pic_output_flag` 0, for one ([bugs.md](bugs.md), B41).
 - **H.264.** Slices as Annex B, each after a three-byte start code, with
   `pSliceDataOffsets`; the scaling lists in raster order; the DPB by
   surface index with `FrameIdx` and both fields' order counts.
-- **HEVC 4:4:4** (the range extensions' 4:4:4 at 8 bits, the codec module's
-  one stream of theirs) decodes at `cudaVideoChromaFormat_444` into
-  `cudaVideoSurfaceFormat_YUV444`, three planes, luma, Cb and Cr, each the
-  picture's size, the second after the luma's rows rounded up to even, as
-  the 4:2:0 chroma lies, and the third as far after the second
-  (`Mapped::of`). The range extensions' fields of `CUVIDHEVCPICPARAMS` take
+- **HEVC's range extensions** (the codec module's streams of theirs at
+  4:2:0, 4:2:2 and 4:4:4, 8, 10 and 12 bits) decode at their chroma format
+  and depth: 4:2:0 into NV12 at 8 bits and P016 deeper, as Main 10's, the 12
+  bits at the top of each sample; 4:2:2 at `cudaVideoChromaFormat_422` into
+  `cudaVideoSurfaceFormat_NV16` at 8 bits and `P216` deeper, laid out as
+  NV12 and P016 with the chroma as tall as the luma, its rows from the
+  crop's first (`Mapped::of`); 4:4:4 at `cudaVideoChromaFormat_444` into
+  `cudaVideoSurfaceFormat_YUV444` at 8 bits and `YUV444_16Bit` deeper,
+  three planes, luma, Cb and Cr, each the picture's size, the second after
+  the luma's rows rounded up to even, as the 4:2:0 chroma lies, and the
+  third as far after the second (`Mapped::of`). The range extensions'
+  fields of `CUVIDHEVCPICPARAMS` take
   the SPS's and PPS's range extensions, the chroma QP offset lists'
   entries among them. A picture of three planes reads back with three
   copies (`AnnexBPicture::read_back`), and is written within the GPU into
@@ -228,6 +241,17 @@ the model.
   it. VideoToolbox's paravirtual decoders write it so into a scratch of the
   runtime device's, whose kernel then writes the guest's surface's two
   planes (reims-vgpu's `graphics::nvidia` and `graphics::gather`).
+- **VP9**, for VideoToolbox's paravirtual decoders alone (`src/nvidia/nvdec/vp9.rs`):
+  `CUVIDVP9PICPARAMS` from the codec module's uncompressed header and slots, as ffmpeg's
+  `nvdec_vp9.c` fills it: the last, golden and altref frames by surface index (255 in an intra
+  frame), their slots in `activeRefIdx` and their sign biases from `refFrameSignBias[1]`, the
+  filter in libvpx's numbering, the loop filter's deltas as `int`s in its `unsigned int`s, each
+  segment's features as coded with the skip feature's data 0, and `frameTagSize` and
+  `offsetToDctParts` the two headers' sizes. The frame goes whole, where it lies in the sample,
+  as one slice at its start; NVDEC reads its compressed header and tiles. Profile 0 decodes into
+  NV12 and profile 2 at 10 bits into P016, on a decoder made at the frame's size
+  (`cudaVideoCodec_VP9`, 10); the caps' entry lists each profile where NVDEC answers VP9 at its
+  depth.
 - **HEVC.** The references by surface index with their order counts and
   long-term flags; `RefPicSetStCurrBefore`, `StCurrAfter` and `LtCurr` as
   indices into them, in the order 8.3.2 derives them, which the codec
@@ -235,6 +259,29 @@ the model.
   scaling lists in coding (diagonal) order, as dynlink_cuviddec.h says
   ("scaling lists (diag order)"), 32x32's from `matrixId` 0 and 3;
   `NumDeltaPocsOfRefRpsIdx` from the slice header's own predicted set.
+
+- **AV1**, for VideoToolbox's paravirtual decoders alone ([devices.md](devices.md), "AV1 on
+  arm64 guests"): `CUVIDAV1PICPARAMS` from the codec module's sequence and frame headers
+  (`src/nvidia/nvdec/av1.rs`), ffmpeg's `nvdec_av1.c` the model. A frame's tile data goes in
+  one call, each tile's start and end in `pSliceDataOffsets`. The references go by surface:
+  `ref_frame_map` and each `ref_frame[i].index` name the surface of the slot they name, 0xff
+  for an empty one, for every frame, as ffmpeg fills them; `primary_ref_frame` names the
+  surface of the primary reference's slot, not the slot's number. With the slot's number there,
+  and `ref_frame[]` left zero on key frames, libnvcuvid faulted (SIGSEGV, and SIGBUS under gdb)
+  inside `cuvidDecodePicture` at the first frame (**measured** on the RTX 3090, driver
+  620.70.06, 2026-11-27, m3-max-77319 and m3-max-77356). A frame naming a slot that holds no
+  frame is refused before NVDEC sees it (`picture_parameters`). After the fix, every
+  `CUVIDPICPARAMS` of our superres stream equalled ffmpeg's byte for byte but for its two
+  pointers, call by call under gdb (m3-max-77392). NVDEC decodes into `decodePicIdx`, which
+  later frames predict from, and writes the frame with film grain into `CurrPicIdx`, which the
+  guest gets: its grain is the specification's, each frame of our grain stream equal to
+  libdav1d's (m3-max-77377). On the RTX 3090 (Ampere, driver 620.70.06), the caps answer AV1 at
+  4:2:0 from 128x128 up to 8192x8192, at 8 and 10 bits (m3-max-77421), and NVDEC decodes a superres stream's
+  inter frames wrongly: of our `aom-superres`, the key frame matched libdav1d's and each of the
+  5 inter frames differed, each with status 9 (`cuvidDecodeStatus_Error_Concealed`), and
+  ffmpeg's own NVDEC decode gave the same 5 wrong frames (**measured**, 2026-11-27,
+  m3-max-77377 and m3-max-77392; [bugs.md](bugs.md), U36). VideoToolbox's decoders copy no
+  failed picture, so each such frame fails to the guest as a decode error.
 
 ### Concealment
 
@@ -269,16 +316,32 @@ DPB names it follows NVIDIA's parser, measured on 2026-10-24:
 
 ### What it refuses
 
-- What the codec module refuses (interlaced H.264, HEVC's range
-  extensions but 4:4:4 at 8 bits: [vaapi.md](vaapi.md), "What it
-  refuses"), as unsupported.
-- An HEVC 4:4:4 stream, as unsupported, where the decoder's caller lands
-  4:2:0 pictures alone ("HEVC 4:4:4: its caller lands 4:2:0 pictures
-  alone"), as a host video session's decoders do; VideoToolbox's
-  paravirtual decoders land them (`AnnexBDecoder::lands_4_4_4`, below).
+- What the codec module refuses (interlaced H.264, and in HEVC's range
+  extensions monochrome, depths past 12 bits and the rest of
+  [vaapi.md](vaapi.md), "What it refuses"), as unsupported.
+- An HEVC range extensions stream, as unsupported, where the decoder's
+  caller lands Main and Main 10 pictures alone ("HEVC range extensions: its
+  caller lands Main and Main 10 pictures alone"), as a host video session's
+  decoders do; VideoToolbox's paravirtual decoders land them
+  (`AnnexBDecoder::lands_range_extensions`).
+- A stream of a chroma format and depth NVDEC's caps do not list, or not
+  into the output the decoder makes of it, as unsupported, at the
+  decoder's make: the RTX 3090 lists no HEVC 4:2:2 decode (`nvidia-probe`,
+  2026-11-22), and a VideoToolbox session of such a stream is refused at
+  its start ([devices.md](devices.md)).
 - A stream past NVDEC's sizes, as unsupported, or under them, as too small
   (`Error::TooSmall`). The device's caps give the guest NVDEC's own sizes
   ([bugs.md](bugs.md), D14).
+- A VP9 frame whose references lie in another decoder's surfaces, as a
+  picture's error: a decoder is made for each run of frames of one size,
+  and NVDEC names references by their surfaces, so a frame of another
+  size than the frames it predicts from (a resize between key frames,
+  which VP9 allows) does not decode, nor do the frames after it until an
+  intra frame fills the slots ([bugs.md](bugs.md), B96). VP9 past profile 0
+  and profile 2 at 10 bits, 4:2:0 (profiles 1 and 3, and 12 bits), as
+  unsupported, at the decoder's configure, before NVDEC sees a frame; the
+  arm's `dsta` refuses such a stream at its start
+  ([devices.md](devices.md), "VP9's profiles 1 and 3 on arm64 guests").
 - An HEVC picture with more than 8 pictures in one of its current
   reference sets, as unsupported: `CUVIDHEVCPICPARAMS` holds 8 a set
   (`current_set`, `src/nvidia/nvdec/hevc.rs`, "NVDEC takes 8"). The caps answer 8 current references
@@ -392,6 +455,11 @@ unmapped, freed or destroyed until it has.
   - `access_units_decode_in_place_and_land_by_the_gpu_as_they_read_back`
     (`src/nvidia/annex_b/tests.rs`): whole access units decoded in place, each
     picture written by the GPU equal to its read back;
+  - `libvpx_streams_decode_to_libvpx_frames` and
+    `a_stream_that_starts_after_its_key_frame_decodes_from_the_key_frame`
+    (`src/nvidia/annex_b/vp9_tests.rs`): the codec module's two libvpx
+    streams, every frame equal to vpxdec's MD5, each frame sent in place,
+    the hidden ones too (an RTX 3090, potluck job m3-max-77353, 2026-11-27);
   - `what_each_lock_returns` and
     `a_lock_past_its_deadline_stalls_the_session_until_nvenc_is_done`
     (`src/nvidia/nvenc/encoder.rs`): NVENC's locks ([bugs.md](bugs.md), U19).

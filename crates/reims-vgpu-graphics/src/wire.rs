@@ -929,6 +929,9 @@ pub const RGFX_CMD_DISPLAY_BOUNDS: u32 = 9;
 /// Command `CURSOR_COLOR` ([`RgfxCursorColor`]), where the guest took
 /// [`RGFX_FEATURE_CURSOR_COLOR`]: not answered.
 pub const RGFX_CMD_CURSOR_COLOR: u32 = 10;
+/// Command `SCROLL_DEVICES` ([`RgfxScrollDevices`]), where the guest took
+/// [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
+pub const RGFX_CMD_SCROLL_DEVICES: u32 = 11;
 /// Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 pub const RGFX_EVT_COMPLETE: u32 = 0x100;
 /// Event `DISPLAYS` ([`RgfxDisplays`]): `GET_DISPLAYS`'s answer, with its `seqno`.
@@ -945,6 +948,10 @@ pub const RGFX_EVT_POINTER_OVER: u32 = 0x104;
 /// [`RGFX_FEATURE_POINTER_MOTION`]: the host's pointing device moved, turned its wheel or pressed
 /// or let go of a button, and the guest's relative pointing device does the same.
 pub const RGFX_EVT_POINTER_MOTION: u32 = 0x105;
+/// Event `SCROLL` ([`RgfxScroll`]), sent only to a guest whose devices since its last start
+/// ([`RGFX_CMD_SCROLL_DEVICES`]) take it: the host's wheel or trackpad scrolled, and the guest's
+/// own devices scroll as far.
+pub const RGFX_EVT_SCROLL: u32 = 0x106;
 
 /// `COMPLETE`'s status: the command was done.
 pub const RGFX_STATUS_OK: u32 = 0;
@@ -2154,6 +2161,59 @@ pub struct RgfxPointerMotion {
     pub buttons: u32,
 }
 
+/// `SCROLL_DEVICES`: the guest's own devices that scroll, `devices` (`RGFX_SCROLL_DEVICE_*`
+/// bits), which its driver sends once they are up after each start. Where they take a wheel's
+/// notches ([`RGFX_SCROLL_DEVICE_WHEEL`]), the scrolling of the device's windows goes to them as
+/// [`RGFX_EVT_SCROLL`] and no longer to the host's own pointing device (QEMU's USB tablet, which
+/// has no sideways wheel), until the next reset or a `SCROLL_DEVICES` of none
+/// (docs/graphics-kext/design.md, "Scrolling"). The x86-64 kext sends it once its mouse
+/// ([`RGFX_FEATURE_POINTER_MOTION`]) is up; the arm64e kext, whose tablet scrolls smoothly and
+/// sideways, sends none.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxScrollDevices {
+    /// [`RGFX_CMD_SCROLL_DEVICES`].
+    pub header: RgfxMsgHeader,
+    /// The devices: `RGFX_SCROLL_DEVICE_*` bits.
+    pub devices: u32,
+    /// 0.
+    pub reserved_14: u32,
+}
+
+/// [`RgfxScrollDevices`]'s `devices`: the guest's mouse takes wheel notches, up and sideways
+/// ([`RgfxScroll`]'s `notches_up` and `notches_right`).
+pub const RGFX_SCROLL_DEVICE_WHEEL: u32 = 1 << 0;
+/// [`RgfxScrollDevices`]'s `devices`, beside [`RGFX_SCROLL_DEVICE_WHEEL`]: a precise device of
+/// the guest's takes a trackpad's distance ([`RgfxScroll`]'s `fine_up` and `fine_right`).
+pub const RGFX_SCROLL_DEVICE_PRECISE: u32 = 1 << 1;
+
+/// `SCROLL`: the host's wheel turned `notches_up` notches up (away from the person) and
+/// `notches_right` to the right, or its precise device (a trackpad) scrolled `fine_up` up and
+/// `fine_right` right, in 1/256 of the host's point; each in the device's own direction, whatever
+/// the host's scrolling setting, so the guest's applies. A host that reports lines and not points
+/// (SDL's, on Linux and Windows) gives 10 points a line. A precise device's distance goes only to
+/// a guest whose devices take it ([`RGFX_SCROLL_DEVICE_PRECISE`]), and to another as the notches
+/// in it, one per 10 points counted on; a wheel's notches go as notches. Scrolling that finds the
+/// ring held or full is added to the next `SCROLL`.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxScroll {
+    /// [`RGFX_EVT_SCROLL`], `seqno` 0.
+    pub header: RgfxMsgHeader,
+    /// Wheel notches, above 0 up.
+    pub notches_up: i32,
+    /// Wheel notches, above 0 right.
+    pub notches_right: i32,
+    /// The precise distance up, in 1/256 point.
+    pub fine_up: i32,
+    /// The precise distance right, in 1/256 point.
+    pub fine_right: i32,
+}
+
 /// [`RgfxPointerOver`]'s `buttons`: the left button held.
 pub const RGFX_POINTER_BUTTON_LEFT: u32 = 1 << 0;
 /// [`RgfxPointerOver`]'s `buttons`: the right button held.
@@ -2218,6 +2278,9 @@ const _: () = {
     assert!(size_of::<RgfxPointerMotion>() == 32);
     assert!(offset_of!(RgfxPointerMotion, wheel) == 24);
     assert!(offset_of!(RgfxPointerMotion, buttons) == 28);
+    assert!(size_of::<RgfxScrollDevices>() == 24);
+    assert!(size_of::<RgfxScroll>() == 32);
+    assert!(offset_of!(RgfxScroll, fine_up) == 24);
     assert!(size_of::<RgfxDisplayBounds>() == 40);
     assert!(RGFX_CONTROL_RING_DATA_SIZE.is_power_of_two());
     assert!(
@@ -4958,6 +5021,9 @@ pub const RGFX_VIDEO_CAPS_CODECS: usize = 16;
 pub const RGFX_VIDEO_CODEC_H264: u32 = 1;
 /// [`RgfxVideoCodecCaps::codec`] and [`RgfxVideoSessionCreate::codec`]: HEVC.
 pub const RGFX_VIDEO_CODEC_HEVC: u32 = 2;
+/// [`RgfxVideoCodecCaps::codec`]: VP9, which an arm64 guest's VideoToolbox decodes through its
+/// paravirtual decoders (`RGFX_FEATURE_VT_MESSAGES`); no session of the device takes it.
+pub const RGFX_VIDEO_CODEC_VP9: u32 = 3;
 
 /// [`RgfxVideoCodecCaps::direction`] and [`RgfxVideoSessionCreate::direction`]: decode.
 pub const RGFX_VIDEO_DECODE: u32 = 1;
@@ -4977,6 +5043,11 @@ pub const RGFX_VIDEO_H264_HIGH: u32 = 1 << 2;
 pub const RGFX_VIDEO_HEVC_MAIN: u32 = 1 << 0;
 /// [`RgfxVideoCodecCaps::profiles`] of HEVC: Main 10 (2).
 pub const RGFX_VIDEO_HEVC_MAIN_10: u32 = 1 << 1;
+
+/// [`RgfxVideoCodecCaps::profiles`] of VP9: profile 0, 4:2:0 at 8 bits.
+pub const RGFX_VIDEO_VP9_PROFILE_0: u32 = 1 << 0;
+/// [`RgfxVideoCodecCaps::profiles`] of VP9: profile 2 at 10 bits, 4:2:0.
+pub const RGFX_VIDEO_VP9_PROFILE_2: u32 = 1 << 1;
 
 /// [`RgfxVideoCodecCaps::formats`]: 8-bit 4:2:0 in two planes, NV12 (`'420v'`, `'420f'`).
 pub const RGFX_VIDEO_FORMAT_NV12: u32 = 1 << 0;
@@ -5002,7 +5073,8 @@ pub struct RgfxVideoCodecCaps {
     /// The profiles taken, `RGFX_VIDEO_<codec>_*` bits.
     pub profiles: u32,
     /// The highest level taken, as the codec numbers it (H.264's `level_idc`, 52 for 5.2; HEVC's
-    /// `general_level_idc`, 153 for 5.1).
+    /// `general_level_idc`, 153 for 5.1; VP9's ten times the level, as `vpcC` numbers it, 62 for
+    /// 6.2).
     pub max_level: u32,
     /// The smallest coded picture: width, height.
     pub min_size: [u32; 2],
@@ -5058,11 +5130,17 @@ pub struct RgfxVideoEncodeCaps {
     /// The most consecutive B pictures an encode takes
     /// ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
     pub max_b_frames: u32,
-    /// Zero: reserved for intra refresh and the like.
+    /// `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`]. Zero from a host older
+    /// than these.
     pub flags: u32,
     /// Zero.
     pub reserved_0c: u32,
 }
+
+/// [`RgfxVideoEncodeCaps::flags`]: the host codes a frame in place of a session's last one
+/// ([`RGFX_VIDEO_ENCODE_IN_PLACE`](crate::ops::video::RGFX_VIDEO_ENCODE_IN_PLACE)), a session of
+/// no B pictures.
+pub const RGFX_VIDEO_ENCODE_CAP_IN_PLACE: u32 = 1 << 0;
 
 /// What the host's hardware takes of one decode codec beside its [`RgfxVideoCodecCaps`], by the
 /// same index ([`RgfxVideoCaps::decode`]): the bounds of a picture the host refuses, which the
@@ -5865,7 +5943,8 @@ const _: () = {
     assert!(size_of::<RgfxMeshPipelineReflection>() == 24);
     // Each exact size above is a multiple of 8, as a ring message must be.
     // The stage-3 opcodes do not collide with the stage-2 ones or each other.
-    assert!(RGFX_CMD_QUEUE_CREATE > RGFX_EVT_POINTER_MOTION);
+    assert!(RGFX_CMD_QUEUE_CREATE > RGFX_EVT_SCROLL);
+    assert!(RGFX_EVT_SCROLL > RGFX_EVT_POINTER_MOTION);
     assert!(RGFX_EVT_POINTER_MOTION > RGFX_EVT_POINTER_OVER);
     assert!(RGFX_CMD_COMMAND_BUFFER > RGFX_CMD_FENCE_CREATE);
     assert!(RGFX_EVT_CB_COMPLETE > RGFX_CMD_COMMAND_BUFFER_IN_REGION);

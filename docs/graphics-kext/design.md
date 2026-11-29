@@ -119,22 +119,26 @@ Stages:
      libraries' staging chunks lie in the device's region (BAR 2) instead.
      Where the device offers no pool, Shared buffers and heaps lie in the
      region or in the process's own pages ("The Shared pool").
-   - Under KVM that needs Linux 6.13 or later. Before 6.13, KVM maps a page
+   - A Linux host needs Linux 7.2 or later, under any accelerator: before
+     7.2 a udmabuf over large pages is malformed, and an AMD GPU's import of
+     the guest's RAM is bound to the wrong pages ([qemu.md](../qemu.md),
+     "Linux hosts: guest RAM's pages and the kernel's release"). reims-ctl
+     refuses a start on an older kernel (`MIN_LINUX` in
+     `crates/reims-ctl/src/runtime.rs`), and QEMU's device its realize. The
+     floor holds KVM's own for this memory too: before 6.13, KVM maps a page
      of a driver's mapping only where it can take a reference on the page,
-     and the drivers on TTM (amdgpu among them) allocate higher-order pages
-     whose tail pages have none, so the guest's first write to them stops
-     its vCPU ("kvm run failed Bad address"; read from Linux 6.12's
-     `hva_to_pfn_remapped` and `ttm_pool_alloc_page`). reims-ctl refuses a
-     start on an older kernel (`MIN_KVM_KERNEL` in
-     `crates/reims-ctl/src/runtime.rs`).
+     which the tail pages of the higher-order pages that the drivers on TTM
+     (amdgpu among them) allocate lack, so the guest's first write to them
+     stops its vCPU ("kvm run failed Bad address"; read from Linux 6.12's
+     `hva_to_pfn_remapped` and `ttm_pool_alloc_page`).
    - Real discrete Macs keep Shared in system memory, so this is Metal's
      discrete model.
    - IOSurfaces are the one place the host reaches guest RAM: where the
      device has `RGFX_FEATURE_SURFACE_PAGES`, the host maps a surface's own
      guest pages for its GPU in place (Decided 14, "Today"), from the guest
      RAM's map QEMU gives it.
-   - VRAM mapped into the guest was considered and dropped. It needed kernel
-     6.13 or later and resizable BAR, and was good for guest writes only:
+   - VRAM mapped into the guest was considered and dropped. It needed
+     resizable BAR, and was good for guest writes only:
      measured on amdgpu, CPU reads from VRAM run at 15 MiB/s with memcpy,
      against about 10 GiB/s for writes. It returns only if a measured frame
      shows the GPU's reads of Shared memory across PCIe costing.
@@ -1562,10 +1566,10 @@ Stages:
       VideoToolbox ranks the encoder by, as an AMD Mac's (`VTRating` 350,
       `VTQualityRating` 50 on a Radeon Pro 5300M's, macOS 26.7.1): AppleGVA's
       `h264.gva` is listed as hardware, and a session requiring hardware is
-      made and encodes on the host's encoder. It lists no HEVC encode, on a
-      host that encodes HEVC too, so VideoToolbox lists no `hevc.gva` and a
-      session requiring hardware fails −12908, as on a Mac without an HEVC
-      encoder (**measured**, macOS 26.7.2 guest, Iris Xe host, 2026-11-16).
+      made and encodes on the host's encoder. It encodes HEVC Main and Main
+      10 where the caps list an HEVC encoder of both with a constant QP,
+      through the HEVC encoder plug-in's Intel route ("HEVC encode takes the
+      plug-in's Intel route", below).
     - **Routing:** AppleGVA hands a session to the AMD driver only on the
       Macs without an Intel GPU, or where `com.apple.AppleGVA`'s
       `gvaForceAMDKE` is set; elsewhere, an iMac20,1 among them, it looks for
@@ -1665,6 +1669,166 @@ Stages:
       frame toward the session's average bitrate (**measured**, macOS 26.7.2
       guest, Iris Xe host, 2026-11-16). AppleGVA schedules a frame
       only once it has the last one's status, so one frame is in flight.
+    - **HEVC encode takes the plug-in's Intel route.** AppleGVA's HEVC
+      encoder plug-in (`hevc.gva`) drives no AMD driver. On an x86-64 Mac it
+      finds its GPU encoder by name: the last service named
+      `IntelAccelerator` whose `IOGVACodec` names an Intel generation, with
+      `IOGVAHEVCEncode` and `IOVARendererID` on it; VideoToolbox lists that
+      encoder with the capabilities its `IOGVAHEVCEncodeCapabilities`
+      carries. With no such service, a session requiring hardware failed
+      −12903, one naming our GPU too (**measured**, macOS 26.7.2 guest, RX
+      7900 XTX host, m3-max-77226). So where the caps list an HEVC encoder
+      of Main from NV12 and Main 10 from P010 with a constant QP among its
+      rate controls, which codes a frame in place of the last
+      (`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`, below; `rgfxHevcEncode`), the
+      accelerator, once registered,
+      attaches a plain `IOService` named `IntelAccelerator` as its child
+      (`publishHevcEncoder`, `guest/kext/src/RgfxAccelerator.cpp`):
+      `IOGVACodec` "Gen9", `IOGVAHEVCEncode` "2", our `IOVARendererID`, and
+      Main and Main 10, up to the encoder's level, rated as the H.264
+      encoder. It carries no `IODVDBundleName`, which AppleGVA's own loader
+      looks for, and no Metal device or framebuffer hangs off it.
+      - **Both profiles, or no nub.** The plug-in names two profiles, Main
+        and Main 10, and reads four source formats, `420v`, `420f`, `x420`
+        and `xf20` (macOS 26.7.1's plug-in). VideoToolbox
+        hands it a session of a profile the nub does not list: a Main 10
+        session on a nub of Main alone was made on `hevc.gva`, and its first
+        frame came to the driver with a 10-bit source (Iris Xe and Radeon
+        780M hosts, m3-max-77365 and m3-max-77368). The driver's create sees
+        only the session's size, so it cannot refuse such a session, and the
+        nub stands only where the host encodes both profiles. A host of Main
+        alone gets none, and VideoToolbox encodes HEVC in software, as
+        before.
+      - **The driver path is a link to the bundle.** The plug-in loads the
+        driver the generation names, `AppleIntelSKLGraphicsVADriver.bundle`,
+        from `/Library/GPUBundles` before `/System/Library/Extensions`, and
+        macOS ships none in `/Library/GPUBundles`. RgfxGate's install pass
+        keeps the driver's executable path there a hard link to the
+        bundle's executable at every boot, made again whenever the
+        executable is a new file, as each install writes it
+        (`guest/rgfxgate/src/rgfx_alias.h`, tested on real files by
+        `tests/alias_test.cpp`; x86-64 only). One inode, so the link
+        carries the executable's signature and rootless tag, and dyld maps
+        one image whichever path a process loads it by.
+      - **The commands.** The plug-in calls the bundle's entry points as its
+        Intel driver: one encode command a frame (function 0x20, sub-ID
+        0x1000) whose parameters name the source IOSurface (`+0x10`), the
+        NAL unit type the plug-in chose for the picture (`+0x33c`) and the
+        slice QP its rate control chose (`+0x3d8`), beside its own VPS,
+        SPS, PPS and slice headers, which are for a driver that codes under
+        them. The driver sends `RGFX_OP_VIDEO_ENCODE_H265` at that QP as a
+        constant QP, an IRAP type (BLA, IDR, CRA) forcing a keyframe, Main
+        from a `420v` or `420f` source and Main 10 of P010 from an `x420` or
+        `xf20` one; the host codes under its own parameter sets. Once the command is done,
+        the driver writes the access unit at the start of the plug-in's
+        bitstream buffer (pool 0), each VCL NAL unit, VPS, SPS and PPS after
+        a 4-byte start code and the other NAL units left out, and its length
+        as the words at `+0x3a0` (0) and `+0x3a8`; the plug-in makes the
+        session's format description from that VPS, SPS and PPS, and each
+        sample from the slice segments. A failed frame publishes a length of
+        0 and fails the context's next schedule, as H.264's does.
+      - **A frame coded again is coded in place.** Where a frame's access
+        unit comes out over the session's data rate limit
+        (`kVTCompressionPropertyKey_DataRateLimits`), the plug-in codes the
+        same frame again at a QP 3 higher, twice at most, and drops the
+        first; nothing of the limit reaches the driver. Sent as a new frame,
+        the retry was coded on the host after the dropped one and predicted
+        from it: at a limit of 1 Mbit a second at 1080p, each session's 5
+        retries, all of P pictures, left gaps in the stream's order counts,
+        and VideoToolbox decoded 134 and 149 of 300 frames back, failing the
+        rest −17694 (**measured**, Main and Main 10, RX 7900 XTX host,
+        m3-max-77530; H.264's encoder made no retry there, and its 300
+        frames decoded). The command carries no frame counter, so the driver
+        takes a command of a P picture whose order count (the whole
+        PicOrderCntVal, `+0x4`, not the slice header's least significant
+        bits) and source surface are the last frame's as the retry
+        (`hevcCodesAgain`), and sends it with `RGFX_VIDEO_ENCODE_IN_PLACE`
+        and the last frame's index; the host codes it from the references
+        the last one was coded from, with its order count
+        ([video/devices.md](../video/devices.md), "An encode"). A keyframe
+        is never sent in place: the host codes each as an IDR picture, whose
+        order count, 0, a new keyframe from the last one's surface shares,
+        and a keyframe coded again is sent as a new IDR picture, which the
+        stream decodes as well, the host's rate control counting one
+        picture more. A frame after one the host failed is never coded in
+        place. The host's sessions for the plug-in have no
+        B pictures (the driver sends none), and a host refuses a frame in
+        place in a session of B pictures, failing it. The nub stands only
+        where the host codes in place: an NVENC host whose driver refuses
+        it gets none (`checked_in_place`). Sent in place, at the same limit
+        the plug-in coded 2 to 30 frames of a session again: no gap in the
+        order counts, all 300 frames decoded back, and the most bytes in a
+        second 1.7% to 3.0% over the limit (**measured**, Main and Main 10,
+        m3-max-77611 RX 7900 XTX, m3-max-77609 RTX 3090, m3-max-77627 Iris
+        Xe; [video/bugs.md](../video/bugs.md) B100).
+      - **What the driver does not take.** The plug-in writes a QP for each
+        32×32 CTU before each frame (pool 27, one 32-bit value a CTU, within
+        a few steps of the frame's QP); the host codes the frame's QP
+        alone. The frame statistics record the plug-in hands the driver
+        (`+0x3b8`) is not supplied: it stays as the plug-in zeroes it. Of
+        its values, the plug-in's rate control reads one, a measure of the
+        picture's complexity per 16×16 block, which neither VA-API nor NVENC
+        reports; with none, it chooses each QP from the bits the frames
+        before came to, and lands a session's average bit rate within 6% of
+        the one asked on two of the three GPUs below. The record's per-CTU
+        statistics steer only the QP map, which the host does not take.
+      - The route is macOS 26.7.1's plug-in's, booted on 26.7.2. On an Iris
+        Xe host (m3-max-77329), a session requiring hardware was made on
+        `hevc.gva`, and its 10 frames at 1080p were coded on iHD, with the
+        keyframes where the session asked for them.
+      - **What a session gets** (**measured**, macOS 26.7.2 guest, 1080p,
+        300 frames at 8 Mbit/s, each decoded back by VideoToolbox and
+        compared with its source; the host's own encoder, ffmpeg's NVENC at
+        P4 or its VA-API encoder as it comes, on the same frames at the
+        guest's bit rate):
+
+        | GPU | Main: bit rate, luma | Main 10: bit rate, luma | host's own luma, Main / Main 10 |
+        |---|---|---|---|
+        | RX 7900 XTX (m3-max-77475) | 105.1%, 45.02 dB | 104.8%, 45.17 dB | 45.19 / 45.63 dB |
+        | Iris Xe (m3-max-77476) | 103.5%, 48.04 dB | 98.1%, 48.86 dB | 47.92 / 49.35 dB |
+        | RTX 3090 (m3-max-77477) | 100.7%, 44.81 dB | 106.1%, 45.06 dB | 45.76 / 46.60 dB |
+
+        NVENC's own Main 10 encode of the same frames at 8 Mbit/s came to
+        104.6% (the 3090's 106.1% is [video/bugs.md](../video/bugs.md)
+        B97). Main 10 sessions whose frames came from the session's pool
+        taken once and kept, or from the app's own 8-bit buffers, decoded
+        back as the pool's did (30 frames, as ffmpeg decodes them: 45.09 dB
+        of luma on the XTX, 48.97 on the Iris Xe, 45.03 on the 3090). A
+        session of a size the host does not encode, 64×64 or 128×96, was
+        made on the guest's software encoder (`hevc.vcp`), as before. With
+        frames coded in place (m3-max-77615, m3-max-77613, m3-max-77614),
+        the same sessions' streams came out byte for byte the same on the
+        XTX and the 3090, and on the Iris Xe but for 205 bytes of one.
+      - **A keyframe every frame comes to 4 to 5 times the asked rate, as
+        on a real Intel Mac** (**measured**, `MaxKeyFrameInterval` 1, 1080p,
+        30 distinct frames from one reused source buffer at 8 Mbit/s). The
+        plug-in lowers its QP frame after frame, its slices' QPs falling
+        from 20 to 13, so each frame comes out larger than the one before:
+        411.5% of the asked on the Iris Xe (m3-max-77627), 427.8% on the RTX
+        3090 (m3-max-77609) and 496.8% on the RX 7900 XTX (m3-max-77611),
+        every frame decoding back. A real Intel Mac's `hevc.gva` (a 2019
+        MacBook Pro, macOS 26.7.1) came to 571.8% in the same test, with the
+        same QPs frame for frame (m3-max-77635). The host's own encoders,
+        given the same frames with a keyframe every frame, came to 99.6% to
+        122.3%.
+      - **VideoToolbox replaces a session's pixel buffer pool.** On
+        `hevc.gva`, the pool `VTCompressionSessionGetPixelBufferPool`
+        answered before the encoder started is replaced when it starts: at
+        the third frame of a Main 10 session, by another pool of `420v`, on
+        a real Intel Mac (macOS 26.7.1, m3-max-77481) as on ours
+        (m3-max-77475), and at the first frame of a Main session on ours.
+        An app that keeps the first pool without retaining it reads freed
+        memory from then on; one that takes the pool again for each frame,
+        or retains it, does not.
+      - **Speed** (**measured**, Iris Xe, m3-max-77497, the host's whole
+        machine): at 1080p, 94 to 118 frames a second, where the guest's
+        software encoder made 3.2 to 3.3; at 8192×4320, 10.3 and 10.8, where
+        software made 0.5 (B98). Per 8K frame, of 93 to 97 ms, the host's GPU
+        wrote the encoder's input in 12.4 to 12.7 ms and the app copied into
+        its buffers in 8.5 to 10.9 ms; the rest is the host's encode and the
+        guest's round trip. Those 30 8K frames at 60 Mbit/s came to 118% of
+        the rate asked and 44.87 dB of luma, where software's came to 91%
+        and 48.12 dB (B99).
     - **The HEVC output surface is named in the parameters, not on the
       command.** An H.264 decode arrives as a pipeline whose transfer command
       carries the output surface; an HEVC decode is a bare decode command with
@@ -1847,7 +2011,14 @@ Stages:
     - **The answers are the host's arms'.** `decs` lists one decoder for
       each codec the caps decode, `dcap` its profiles and level from the
       caps' entry; a codec the host lacks is not listed, so VideoToolbox
-      decodes it in software as on a Mac without it. A create of a listed
+      decodes it in software as on a Mac without it. AV1 is listed with no
+      entry in the caps, which carry what an x86-64 guest's AppleGVA reads,
+      and AppleGVA decodes no AV1: where the arm's own query lists AV1's
+      Main profile, `decs` lists `av01`, `dcap` profile 0 at level 19 (6.3,
+      the top level an M3's own AV1 decoder lists), and a stream of another
+      profile is refused at its session's start, as no output format holds
+      its frames whole ([devices.md](../video/devices.md), "AV1 on arm64
+      guests"). A create of a listed
       decoder starts a decoder session (`reims_vgpu_video::paravirt`'s
       `decoder`), whose pictures the host's video arm decodes and lands in
       the surface the guest lent for each (`crates/reims-vgpu/src/graphics/vt.rs`;
@@ -1865,27 +2036,49 @@ Stages:
       session's `dsta` on one is refused with
       `kVTVideoDecoderUnsupportedDataFormatErr`: the arms decode 4:2:0
       pictures, of 8 bits, or 10 in HEVC, in the profiles and tools the
-      codec's `check_supported` takes, and NVDEC and VA-API also HEVC's
-      4:4:4 at 8 bits (the range extensions' Main 4:4:4 streams) where
-      NVDEC's caps answer HEVC 4:4:4 at that depth and the stream's size,
-      or the VA driver lists a Main 4:4:4 decoder of 4:4:4 render targets
-      and XYUV surfaces at that size (iHD's), each picture landing in the
-      4:4:4 format its `TDrs` names ('444v', '444f'), its Cb and Cr
-      interleaved from NVDEC's three planes by the runtime device's GPU
-      where CUDA imports the device's exportable buffers, else by the CPU,
-      and from VA-API's XYUV samples by the runtime device's GPU where the
-      display's import check passed XYUV, else by the CPU
-      (`graphics::nvidia`'s, `graphics::gather`'s, `graphics::vaapi`'s and
-      `graphics::vaapi::xyuv`'s module docs). A
-      stream the codec refuses (4:2:2, monochrome, a HEIC image's alpha
-      item, a 4:4:4 stream past 8 bits), or one the arm declines (4:4:4 on
-      a VA driver without that decoder, radeonsi's, and on an NVIDIA GPU
-      whose caps lack it: the arm's `guest_declines`), is then refused at
+      codec's `check_supported` takes, at the coded sizes the arm's own
+      query of its decoder lists (NVDEC's caps of the codec at the
+      stream's chroma format and depth; the VA driver's decoder of the
+      stream's profile, from its surfaces' least size up to the least of
+      its config's and its surfaces' largest;
+      [devices.md](../video/devices.md), "A stream outside the host
+      decoder's sizes"), and NVDEC and VA-API also HEVC's
+      range extensions, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits,
+      where the arm's own query lists a decoder of the stream: NVDEC's caps
+      for its chroma format, depth and size, or the VA
+      driver's decoder of the stream's range extensions profile with the
+      render targets and surfaces it needs at that size (iHD's). Each
+      picture lands in the format the guest's own software decoder gives
+      the stream, which `TDrs` names (`PixelFormat::of`: '420v', 'x420' and
+      'tv20' at 8, 10 and 12 bits of 4:2:0, '422v', 'x422' and 'tv22' of
+      4:2:2, '444v', 'x444' and 'tv44' of 4:4:4, and their full-range
+      forms): NVDEC's 4:2:0 and 4:2:2 (NV16, P216) and VA-API's P012 by a
+      copy, as Main 10's;
+      NVDEC's three 4:4:4 planes interleaved by the runtime device's GPU at
+      8 bits where CUDA imports the device's exportable buffers, else by
+      the CPU; VA-API's XYUV split by the runtime device's GPU where the
+      display's import check passed XYUV, else by the CPU, and its other
+      packed surfaces (YUY2, Y210, Y212, Y410, Y412) split by the CPU,
+      each picture the CPU converts counted
+      (`video-pictures-cpu-converted`; `graphics::nvidia`'s,
+      `graphics::gather`'s, `graphics::vaapi`'s and
+      `graphics::vaapi::xyuv`'s module docs, and
+      [devices.md](../video/devices.md), "HEVC's range extensions on arm64
+      guests"). A
+      stream the codec refuses (monochrome, a HEIC image's alpha item, a
+      depth past 12 bits, screen content coding), or one the arm declines
+      (a stream of a coded size outside its decoder's, as HEVC under
+      NVDEC's 144x144; a range extensions stream on a VA driver without
+      its decoder, radeonsi's, or on an NVIDIA GPU whose caps lack it,
+      as the RTX 3090's lack HEVC 4:2:2: the arm's `guest_declines`), is
+      then
+      refused at
       the session's start, not at
       each tile or frame, and every tile a session takes lands in the
       format its `TDrs` names. The refusal's warning names the stream and
       why: the codec's refusal or the arm's decline, its codec, its
-      profile (HEVC's `general_profile_idc`, H.264's `profile_idc`), its
+      profile (HEVC's `general_profile_idc`, H.264's `profile_idc`, AV1's
+      `seq_profile`), its
       `chroma_format_idc`, its luma and chroma bit depths and its coded
       size, written for the first stream of each codec, profile, chroma
       format and depths in a boot, and counted for the rest. On arm64 macOS 26.6.2 under TCG on a 780M host
@@ -1917,6 +2110,36 @@ Stages:
       refusal in its reply's `,err`, as for a codec the host lacks.
       A host with no arm offers no caps and the kext publishes no service:
       the guest's VideoToolbox is then not a guest's.
+    - **VP9 is this route's alone.** Its caps entry is codec 3
+      (`RGFX_VIDEO_CODEC_VP9`), with `RGFX_VIDEO_VP9_PROFILE_0` (4:2:0 at 8
+      bits) and `RGFX_VIDEO_VP9_PROFILE_2` (4:2:0 at 10) as the arm decodes
+      them, and its level as `vpcC` numbers it, ten times VP9's: 62, level
+      6.2, the top one, as the arms answer no level. Apple numbers its own
+      levels so: the M3's AV1 decoder answers `VTMaxDecodeLevel` 63 for
+      level 6.3, and lists no capabilities of VP9's, whose decoder is
+      supplemental (read from AppleAVD's registry on the M3, macOS 27.0.1,
+      potluck job m3-max-77311). The x86-64 kexts read no entry past
+      HEVC's, so an older guest skips it and a newer one on an older host
+      finds none, and the device makes no session of codec 3. `decs` lists
+      VP9's decoder as `reims-vgpu-video.videodecoder.vp9`, `dcap` its two
+      profiles as 0 and 2; `encs` lists no VP9 encoder. A session's samples
+      come one container sample a `dfrm`, a superframe whole, hidden altref
+      frames inside it (measured: libvpx's streams on arm64 macOS 26.6.2
+      under TCG on an RX 7900 XTX host, 2026-11-27, potluck job
+      m3-max-77263), and `dsta` carries the stream's `vpcC`. The host splits
+      each superframe by its index and decodes every frame, after checking
+      each size against the bytes it holds (`reims_vgpu_video::codec::vp9`).
+      `dsta` refuses with `kVTVideoDecoderUnsupportedDataFormatErr` a
+      stream the arm declines (a profile, chroma format, depth or size its
+      driver lacks) and one of 4:4:0 or VP9's RGB colour space, and arm64
+      macOS then has no VP9 decoder for it (devices.md, "Which hardware").
+      The guest's VideoToolbox, on macOS 14.6.1 as on 26.6.2, lists the
+      decoder once a process registers VP9, and hands it every VP9 stream,
+      though `dcap` names profiles 0 and 2 alone (measured under TCG,
+      2026-11-27, potluck jobs m3-max-77373 and m3-max-77382). So a host
+      whose driver decodes profiles 1 and 3, or 12 bits, takes them with
+      no change to the wire (devices.md, "VP9's profiles 1 and 3 on arm64
+      guests").
     - **The host offers `VT_MESSAGES` where its arm lands decodes in the
       guest's surfaces**: on VA-API and on NVDEC, each where it decodes
       H.264 or HEVC. The arm64e kext publishes the service on macOS 14
@@ -3296,6 +3519,7 @@ named.
 | 8 | `SET_DISPLAY_POWER` | display u32, on u32; 0 turns the display's panel off (`DISPLAY_POWER`) | `COMPLETE` |
 | 9 | `DISPLAY_BOUNDS` | display u32, min_x i32, min_y i32, max_x i32, max_y i32, a reserved u32: the display's rectangle in the guest's desktop, in points (`DISPLAY_BOUNDS`) | none |
 | 10 | `CURSOR_COLOR` | display u32, on u32, then the source's curves (red, green, blue: form u32 and seven f32 parameters each), the source's matrix to XYZ and the matrix from XYZ to the blend space (nine f32 each, row by row), and the blend space's curves (`CURSOR_COLOR`) | none |
+| 11 | `SCROLL_DEVICES` | devices u32 (`RGFX_SCROLL_DEVICE_WHEEL` 1, `_PRECISE` 2), a reserved u32: the guest's own devices that scroll, after each start ("Scrolling") | none |
 
 Scanout pixels are 32-bit BGRA8 (`kIO32BGRAPixelFormat`), the one format in
 stage 2.
@@ -3310,6 +3534,7 @@ stage 2.
 | 0x103 | `VBLANK` | display u32, count u64, host time in ns u64 |
 | 0x104 | `POINTER_OVER` | display u32, x i32, y i32, buttons u32 (`RGFX_POINTER_BUTTON_*`); only to a guest that took `POINTER_OVER` |
 | 0x105 | `POINTER_MOTION` | dx i32, dy i32 (right, down), wheel i32 (notches up), buttons u32 (`RGFX_POINTER_BUTTON_*`, held after it); only to a guest that took `POINTER_MOTION` |
+| 0x106 | `SCROLL` | notches_up i32, notches_right i32, fine_up i32, fine_right i32 (1/256 point); only to a guest whose `SCROLL_DEVICES` named its wheel ("Scrolling") |
 
 **Display.** The modes offered are the host window's size, its width rounded
 down to a multiple of 16 pixels and its height to even, and its screen's
@@ -4388,21 +4613,35 @@ tablet. So the guest gets a mouse of its own, whose motion has no edge:
   buttons owed after it, so a press or a release is never merged into a move;
   past 64 owed, the last takes the new buttons. A reset forgets the hidden
   cursor and the owed motion.
-- **The window.** Captured, once the guest's cursor has stayed hidden for 50
-  ms (`reims_vgpu_window::game::SETTLE_NS`: past WindowServer's dozen hides
-  and shows as it starts, and the hide and show of the cursor crossing
-  displays, which the device counts from a second after its `POINTER_OVER`), the window's next move locks the host's pointer where it is and
+- **The window.** Captured, a hide's first move goes to the tablet, as while
+  the guest shows its cursor. Once the guest's cursor has stayed hidden for
+  50 ms past that move (`reims_vgpu_window::game::SETTLE_NS`), the window's
+  next move locks the host's pointer where it is and
   hands its motion to the guest's mouse in the device's own counts,
   unaccelerated, so the guest accelerates it once, as its mouse settings say:
   SDL's relative mode with `SDL_MOUSE_RELATIVE_SYSTEM_SCALE` 0 on Linux, and
   on macOS `CGAssociateMouseAndMouseCursorPosition(false)` with the events'
-  `kCGEventUnacceleratedPointerMovementX` and `Y`. Buttons pressed meanwhile
+  `kCGEventUnacceleratedPointerMovementX` and `Y`. A hide that outlives a move
+  is a game's: macOS hides the cursor while text is typed until the mouse
+  moves, and shows it at that move (about 1 ms after the move that reached
+  the guest: lane ptrswitch, potluck job m3-max-75911, x86-64 26.7.2), so
+  typing never drives the guest's mouse and no move after it is lost; a show,
+  or a hide that reads shorter than at its first move, starts the count over,
+  and so does a change of capture. The settle is also past WindowServer's
+  dozen hides and shows as it starts, and the hide and show of the cursor
+  crossing displays, which the device counts from a second after its
+  `POINTER_OVER`. Buttons pressed meanwhile
   and a mouse wheel's notches go to the guest's mouse too. At the guest's next
-  show of its cursor (the game's menu, or a move after typing hid it, where
-  the guest shows the cursor where its mouse moved it), the pointer is the
+  show of its cursor (the game's menu), the pointer is the
   tablet's again, the host's pointer let go over the guest's cursor where it
   shows on the window's display, else where it was held; releasing capture,
-  losing the keyboard and closing let it go where it was held. A button comes
+  losing the keyboard and closing let it go where it was held. The release
+  chord (and macOS's Release Input) also leaves the rest of that hide to the
+  tablet, captured again or not, until the guest shows its cursor: the way out
+  of a hide that is not a game's, as macOS keeps one while the guest's screen
+  is recorded or shared (lane ptrswitch, potluck job m3-max-75965: the
+  framebuffer saw one `setCursorState(x, y, false)` and no call while the
+  pointer moved, as in a game's hide). A button comes
   up by the route it went down by, the tablet or the guest's mouse, so one
   held across either switch never stays down. On a device of several
   displays, a pointer gone past a shared edge ("A drag across displays")
@@ -4414,6 +4653,70 @@ tablet. So the guest gets a mouse of its own, whose motion has no edge:
   event, its hidden cursor drives nothing, and the window's pointer is the
   tablet's only, as before. A kext that does not know the event passes over
   it (`handleEvent`'s default).
+
+## Scrolling
+
+QEMU's USB tablet, an x86-64 guest's pointer, has a vertical wheel and no
+sideways one: a sideways scroll of the host's never reached the guest. An
+x86-64 guest's scrolling goes to its own mouse ("A pointer for games")
+instead:
+- **The guest.** The x86-64 kext's mouse has AC Pan (consumer page 0x0C,
+  usage 0x238) after its wheel, both 8-bit relative, which IOHIDEventDriver
+  makes the scroll event's sideways axis (IOHIDFamily's
+  `IOHIDEventDriver::handleScrollReport`). A notch either way is the tablet's
+  notch field by field: line delta 1, point delta 1, not continuous, and the
+  same acceleration, since the mouse declares the tablet's resolution, none
+  (9 notches an inch, `HIDScrollResolution`), and notches 16 ms apart scroll
+  as far through both, 585 points for ten (measured, lane scrollhid, potluck
+  job m3-max-75987, x86-64 26.7.2). Once its mouse is up, after each start,
+  the kext sends `SCROLL_DEVICES` (11) naming it (`RGFX_SCROLL_DEVICE_WHEEL`),
+  and hands each `SCROLL` (0x106, `RgfxScroll`) to it as reports of at most
+  127 notches each way, with the buttons its last `POINTER_MOTION` left
+  held. The arm64e kext sends none: vmapple's tablet scrolls smoothly and
+  sideways.
+- **The guest's precise scroller.** Beside the mouse the x86-64 kext starts
+  "Reims vGPU Scroller" (product 0x5248): the mouse's descriptor and
+  reports, with a physical range of -1 to 1 on its wheel and pan against
+  their logical -127 to 127, which `IOHIDEventService::determineResolution`
+  reads as 127 counts a unit. macOS marks its events continuous and precise,
+  in points, as a touchpad's. Its acceleration is off
+  (`HIDSupportsScrollAcceleration` false on the device, which IOHIDInterface
+  and the event service copy down and the scroll filter reads), and then a
+  count scrolls 10 points however fast counts come: 120 counts made 1200
+  points slow (100 ms apart), fast (8 ms) and in lumps (4 every 16 ms), on
+  both axes, at 127 and at 90 counts a unit, on 26.7.2 and 11.7.11
+  (measured, potluck jobs m3-max-75987 and m3-max-75994). Apple's driver
+  passes each count whole (`getValue() << 16`) and reads no resolution
+  multiplier, so no descriptor makes a count worth less: precise scrolling
+  moves in steps of 10 points. With the acceleration on, neither a flat
+  `HIDScrollAccelerationTable` nor one linear `HIDScrollAccelCurves` curve
+  scrolled as far a count at every speed: the table up to 6.3 times as far
+  fast as slow, the curve 25% further in lumps (job m3-max-76084). With the
+  scroller up, `SCROLL_DEVICES` names it too (`RGFX_SCROLL_DEVICE_PRECISE`),
+  and each `SCROLL`'s distance goes to it as counts, one per 10 points
+  (`kRgfxScrollerFinePerCount`), the rest carried on and started afresh
+  where the scrolling turns back, at most 8 x 127 a `SCROLL`.
+- **The device.** From a guest's `SCROLL_DEVICES` to its next reset, a
+  window's scroll (`PointerLink::scroll`) is owed as a `SCROLL` and posted
+  after the owed motion, joined into the owed one while the ring is held or
+  full, field by field, saturating. A precise device's distance goes where
+  the guest names a precise device (`RGFX_SCROLL_DEVICE_PRECISE`), and
+  otherwise as the notches in it, one per 10 points each way
+  (`FINE_PER_NOTCH`, a line of SDL's, so a touchpad on Linux and Windows
+  turns the guest's wheel a notch a line, as SDL counts the tablet's), the
+  rest counted on and counted afresh where the scrolling turns back.
+- **The window.** Where the guest's devices take scrolling
+  (`PointerMotion::scrolled`), every scroll over the image goes to them, and
+  the host's `wheel` and `scroll` callbacks hear none of it: a wheel's whole
+  notches, and a precise device's distance (SDL's events in parts of a line,
+  at 10 points a line, on Linux and Windows; AppKit's precise events,
+  momentum included, in points). The
+  pointer's position still goes by the tablet, before the scroll, by another
+  path: a scroll that follows a move within a tablet's poll may land where
+  the cursor was.
+- **Compatibility.** A guest that does not send `SCROLL_DEVICES` (the arm64e
+  kext, a kext built before it, the option ROM, Ambrosia's module) is sent no
+  `SCROLL`, and its scrolling reaches the tablet as before.
 
 ## Stage 3 wire protocol: the Metal-call stream
 
@@ -4934,8 +5237,10 @@ the host's import, and the kext's block table holds one entry per slab:
   one made with bytes, and none for one over the app's own memory, which its
   program wrote ("Managed storage", below).
 - A buffer up to 1 MiB shares a slab of its class, the slabs growing from
-  128 KiB to 2 MiB; a larger one takes a slab of its own, which is cached for
-  reuse at offset 0 once freed (a sixteenth of the region at most, 2 s idle).
+  128 KiB to 2 MiB, and a class left with no slab, none holding a buffer and
+  none kept, starts again at 128 KiB; a larger one takes a slab of its own,
+  which is cached for reuse at offset 0 once freed (a sixteenth of the region
+  at most, 2 s idle).
 - A class keeps two empty slabs, each for 2 s at most, so a process at rest
   holds only the slabs its buffers lie in. A slab let go destroys its heap,
   then frees its block on the background thread, so no buffer's free waits
@@ -4948,9 +5253,11 @@ the host's import, and the kext's block table holds one entry per slab:
   made one Shared Placement `HEAP_OVER_POOL`, its buffers placed in it as in
   a region slab's heap. A class's slabs grow to 16 MiB and hold buffers of up
   to 4 MiB, as chunked slabs do, and a larger buffer takes a block of its own
-  of its length rounded up to 64 KiB, with its heap, up to 4 GiB. No slab of
-  the pool is kept once empty, a class's or a large buffer's: it goes with
-  its last buffer, its heap's destroy and then its block's give. No slab
+  of its length rounded up to 64 KiB, with its heap, up to 4 GiB. The pool's
+  slabs are kept once empty as the region's are: two empty slabs a class, and
+  large buffers' own slabs cached up to a sixteenth of the guest's RAM, each
+  for 2 s at most; a slab let go goes with its heap's destroy and then its
+  block's give. No slab
   falls back to the region: where the kext refuses a take (the pool full, or
   no GPU address left) for the slab and for slabs half as large down to the
   buffer's size, the buffer is nil, as Metal's `newBufferWithLength:` is
@@ -5146,8 +5453,9 @@ reads it once.
   finds no address left there is refused, as one that finds no room. A guest
   that did not take the bit reads 0 there and picks its heaps' addresses
   itself, as before.
-- **A give.** When the slab's last buffer goes, the bundle destroys its heap
-  and gives the block back (selector 17, `PoolGive`); every call into the
+- **A give.** When a slab goes (2 s after its last buffer at most, "Empty
+  slabs kept", below), the bundle destroys its heap and gives the block back
+  (selector 17, `PoolGive`); every call into the
   kext first posts the destroys the control ring holds, so the heap's
   destroy goes first. The kext takes the block's mapping out of the process,
   then posts `POOL_GIVE`, after every message the process posted before. The
@@ -5168,14 +5476,29 @@ reads it once.
   none, which fails its command buffer as out of memory. The rings, command buffers' bodies,
   surface copy blocks, the scanout and the cursor stay in the region, and
   the ICB slots where they were (the kext's chunks, else the region).
-- **No empty slab kept.** On the Radeon 780M host (an x86-64 macOS guest's
-  boot to its desktop, a window dragged for 31 s, and a GPU benchmark's run,
-  counted by the bundle's slab churn lines), the empty slabs a class kept
-  were taken from again 5 times before the desktop and never in the drag or
-  the benchmark, and no large buffer took a cached slab: keeping them would
-  have saved no take there. The bundle's churn line carries the pool's takes
-  too: blocks taken and given back, takes refused, and how long the takes
-  waited for the host.
+- **Empty slabs kept.** A class keeps two empty slabs of the pool, and
+  large buffers' own slabs are cached, as the region's are ("Shared and
+  Managed buffers lie in slabs", above), each for 2 s at most, the cache up
+  to a sixteenth of the guest's RAM (the kext reads the pool's length,
+  `POOL_LENGTH`, and tells the bundle nothing of it). A kept or cached block
+  is its process's alone for those 2 s: a take that finds no block lets go of
+  its own process's kept and cached slabs and asks again (above, "Where no
+  source has memory for a new slab"),
+  never another's, so where the pool is full (its range holds as many bytes
+  as the host GPU's memory heaps, docs/qemu.md "The guest's Shared pool", and
+  the host's memory backs it) another process's take may be refused for up
+  to 2 s where it would have found a block. Without them, a process that makes a
+  buffer and frees it again and again in an otherwise empty class takes a
+  block, makes a heap over it and gives the block back for each buffer, and
+  as each new slab doubles its class's next one, the block is 16 MiB for a
+  buffer of a page, which the host zeroes as it gives it: the slab churn
+  lines of an x86-64 guest on a Windows host counted one process making and
+  letting go about 17 such slabs a second, none taken from again. On the
+  Radeon 780M host (an x86-64 macOS guest's boot to its desktop, a window
+  dragged for 31 s, and a GPU benchmark's run) the kept slabs were taken from
+  again 5 times before the desktop and never in the drag or the benchmark.
+  The bundle's churn line carries the pool's takes too: blocks taken and
+  given back, takes refused, and how long the takes waited for the host.
 
 **Private blocks.** Where the guest took `PRIVATE_BLOCKS` (feature bit 60),
 a context's Private objects lie in blocks of GPU addresses the host gives the
@@ -5522,8 +5845,13 @@ guest keeps it only as the fallback, counted by why.
   of each, with all of them and the growths on a line beside the dormancy
   line ("every surface cached").
 - **The bundle.** A view not in place is still a copy, made as before, never
-  nil: counted by why (alignment, unsupported, refused by the kext, no room in
-  the kext) in the minute's surface copies line, which is logged at the
+  nil: counted by why (`RgfxSurfaceCopyReason`) in the minute's surface copies
+  line. The reasons are alignment; unsupported, where the device uses no
+  surface in place; refused by the kext; no room in the kext; asked uncached
+  where every surface is cached, the kext's `uncacheable`; and refused by the
+  device, which refused the surface's pages. The kext answers the last three
+  alike, and the bundle tells them apart by the ask and by the device's
+  `SURFACE_PAGES` and `SURFACE_CACHE_EVERY`. The line is logged at the
   default level where a copy was made in that minute, and the first of each
   reason logged at the default level with the surface's format and shape
   (`rgfxIOSurfaceSetCacheEvery`). A plane goes in place where its offset and
@@ -6260,6 +6588,66 @@ committed in. The bundle names the order instead, as it posts each buffer:
 - So each buffer named was posted before the post that names it read the
   slots: the buffers' waits run from later posts to earlier ones, and cannot
   meet in a cycle.
+- A buffer named that the host has not walked yet holds back the buffer that
+  names it until it is committed. The host takes each queue's ring on a thread
+  of its own, so it may take a buffer before one it names on another queue is
+  walked. Waiting on the GPU alone, the naming buffer could wait for itself:
+  the named buffer's begin may fill a device cache the naming buffer uses (a
+  decode's output, for the CPU's newer generation); the fill waits for the end
+  of each buffer that used the cache before, the naming buffer among them where
+  it was begun and finished first; the naming buffer waits on the GPU for the
+  named buffer's signal, which comes with that buffer's commit after its walk;
+  and the walk's decode waits on the CPU for the fill. Seen on the Windows host,
+  where a guest's video decodes stopped there. So the naming buffer's
+  begin waits, on its queue's thread, until the named buffer is committed,
+  before any of its uses counts among a cache's users and before it takes its
+  ticket in the commit order ("Commit order", below); then it waits on the GPU
+  as any other buffer. Only a queue the host holds, whose ring has published
+  the seqno named, is waited for so. Past 2 s the wait is named in the log, with
+  the buffer it waits for and how far the host took and committed that queue.
+- That wait, too, runs from a later post to an earlier one, and every other
+  wait of a begin, a walk or a commit is for a buffer posted or begun before
+  the one that waits. A buffer waiting at its begin is not begun, and a
+  doorbell's thread never answers it, as the buffer it names has not finished,
+  so it holds no ticket; it keeps its queue's claim on its ring, so no later
+  buffer of its queue is taken or answered meanwhile. No wait is for it.
+- A buffer that comes after a decode whose picture the host lands by work of
+  its own (VA-API, NVDEC, and on Windows a draw over Direct3D 11 textures) is
+  held at its begin until the picture's planes are said written. That work
+  writes the planes off the platform's queues, and the platform's reads see it
+  only in command buffers committed after the landing says it done (the
+  acquire, `SurfaceMemory`'s `external_writes_done`, recorded ahead of every
+  command buffer committed after it). A GPU wait for the decode's end does not
+  keep that: the reader would be committed first, and read the planes as they
+  were before (seen on the Windows host: a reader taken after the decode's
+  buffer and committed before its acquire read the surface's earlier picture
+  through a plain shape). The key is the decode's buffer, named in the
+  reader's `SURFACE_ORDER` (which names surfaces, whatever shape of one the
+  reader binds), or kept by the host for a block the reader uses as a decode
+  completed ahead of its end (above), which is how a reader ordered by the
+  decode's early `CB_COMPLETE` alone comes after it. The begin waits, on its
+  queue's thread, until that buffer is committed, where its ring has published
+  it, and then until the session signals the decode's value, which the host's
+  landing gives once the planes are said written, or once the picture ended
+  without landing. So the reader's `CB_SUBMITTED`, its ticket and its commit
+  come after the acquire. Nothing times the hold out: it ends with the
+  session's signal, the end of either queue, or a reset. The decode's buffer
+  was posted before the reader, and the landing waits only for the hardware,
+  the session's earlier pictures and the decode's own fill, made while the
+  reader was not begun, so the hold ends. A doorbell's thread answers no buffer
+  that uses the block of a decode completed ahead of its end, so a held buffer
+  holds no ticket. A buffer of the decode's own queue is not held: its ring
+  orders it behind the decode's buffer, which the platform holds on the host
+  until the session's value (below). Counted on the order's summary line, with
+  how many waited for a landing, the longest, and the buffers named that their
+  rings had not published, which nothing holds; past 2 s a hold is named in
+  the log with what it waits for.
+- Names written wrong (a process that writes the slots itself, naming a buffer
+  not yet posted) can name each other across two queues, of any processes, both
+  published before either begins. Their two queues' threads, and their
+  doorbells' answers, then hold until either queue is destroyed or its
+  process's context closes, or the device resets, which ends both waits.
+  Nothing else of the host is held.
 - The host keeps each queue's surface timeline, a shared event. A buffer that
   holds `SURFACE_ORDER` signals its queue's to its seqno as it ends, and waits
   first, on the GPU, for each named queue's to reach the seqno named, except
@@ -6279,7 +6667,8 @@ committed in. The bundle names the order instead, as it posts each buffer:
   names its writes to the kext at its `CB_SCHEDULED`, which the host posts once
   its platform has scheduled it, past its waits. A read posted meanwhile names
   none of it and waits for none of it, and nor does a CPU lock.
-- The wait is an order on the GPU and nothing more, as a Mac's is: a Mac answers
+- The wait for a buffer the host has walked is an order on the GPU and nothing
+  more (but for a decode's planes, above), as a Mac's is: a Mac answers
   a command buffer it runs after another queue's or process's pending access to
   a surface submitted and scheduled within a millisecond of its commit (the 630,
   and the M3 in a run's first round, within 1 to 5 ms), and completes it after

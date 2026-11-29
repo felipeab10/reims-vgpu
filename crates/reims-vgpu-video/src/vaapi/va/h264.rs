@@ -10,11 +10,11 @@ use super::frame::Frame;
 use super::surface::{Rect, Surface, SurfaceFormat, SurfacePool, end_context};
 use super::target::TargetFor;
 use super::wait::{self, Deadline};
-use crate::codec::PictureRole;
 use crate::codec::h264::{
     self, Accelerator, Decoder, NalFormat, Output, OutputOrder, PictureParams, ReferenceFrame,
     SliceParams, slice::SliceType, sps::Sps,
 };
+use crate::codec::{PictureRole, PictureStart};
 
 /// The most macroblocks of an H.264 picture the decoder takes: iHD and
 /// radeonsi answer 4096x4096 as their largest H.264 decode, yet decode
@@ -96,6 +96,12 @@ impl H264Decoder {
             .collect())
     }
 
+    /// The picture the last access unit started, whether it decoded or not
+    /// (see [`crate::codec::h264::Decoder::last_picture`]).
+    pub fn last_picture(&self) -> Option<PictureStart> {
+        self.inner.last_picture()
+    }
+
     /// Emits the frames still waiting for display order. References are
     /// kept, so decoding can go on.
     pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
@@ -131,6 +137,9 @@ impl H264Decoder {
         session.context.as_ref().map(|context| context.id)
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 // Decoders and frames move between threads, and frames are read back from
 // any: libva is thread-safe (va.h, "Multithreading Guide"), and each
@@ -207,11 +216,12 @@ impl VaH264 {
     }
 }
 
-/// The VA profiles that decode `sps`'s stream, most constrained first:
-/// Baseline streams (with FMO refused and redundant slices dropped) are
-/// Constrained Baseline's subset of Main.
-fn profile_candidates(sps: &Sps) -> &'static [Profile] {
-    match sps.profile_idc {
+/// The VA profiles that decode a stream of `profile_idc`, most constrained
+/// first, of which the decoder decodes on the first the driver lists with
+/// 4:2:0 render targets: Baseline streams (with FMO refused and redundant
+/// slices dropped) are Constrained Baseline's subset of Main.
+pub fn decoder_profiles(profile_idc: u8) -> &'static [Profile] {
+    match profile_idc {
         66 => &[
             Profile::H264_CONSTRAINED_BASELINE,
             Profile::H264_MAIN,
@@ -234,7 +244,7 @@ fn select_profile(display: &Display, sps: &Sps) -> Result<Profile, Error> {
              {H264_MAX_MACROBLOCKS} the drivers decode"
         )));
     }
-    for &profile in profile_candidates(sps) {
+    for &profile in decoder_profiles(sps.profile_idc) {
         if !display.supports(profile, Entrypoint::VLD) {
             continue;
         }
@@ -262,7 +272,7 @@ fn select_profile(display: &Display, sps: &Sps) -> Result<Profile, Error> {
     Err(Error::Unsupported(format!(
         "H.264 profile_idc {} (no VA profile of {:?})",
         sps.profile_idc,
-        profile_candidates(sps)
+        decoder_profiles(sps.profile_idc)
             .iter()
             .filter_map(|p| p.name())
             .collect::<Vec<_>>()

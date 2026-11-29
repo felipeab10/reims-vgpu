@@ -45,8 +45,9 @@ use std::sync::Arc;
 
 use reims_vgpu_graphics::ops::video::{
     RGFX_OP_VIDEO_DECODE_H264, RGFX_OP_VIDEO_DECODE_H265, RGFX_OP_VIDEO_ENCODE_H264,
-    RGFX_OP_VIDEO_ENCODE_H265, RGFX_VIDEO_ENCODE_FORCE_KEYFRAME, RgfxVideoEncodeResult,
-    RgfxVideoEncodeSettings, RgfxVideoOpDecodeH264, RgfxVideoOpDecodeH265, RgfxVideoOpEncode,
+    RGFX_OP_VIDEO_ENCODE_H265, RGFX_VIDEO_ENCODE_FORCE_KEYFRAME, RGFX_VIDEO_ENCODE_IN_PLACE,
+    RgfxVideoEncodeResult, RgfxVideoEncodeSettings, RgfxVideoOpDecodeH264, RgfxVideoOpDecodeH265,
+    RgfxVideoOpEncode,
 };
 use reims_vgpu_graphics::wire::{
     RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_DECODE, RgfxSurfaceFacts,
@@ -61,7 +62,6 @@ use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryIdenti
 use reims_vgpu_video::core::device_memory::{DmaBufError, SurfaceDmaBuf};
 use reims_vgpu_video::core::surfaces::{SurfaceError, SurfaceLayout};
 use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, SourceFrame, Stream};
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
@@ -77,6 +77,7 @@ use reims_vgpu_vulkan::core::raise::RaiseResult;
 use reims_vgpu_vulkan::core::sync::Mutex;
 use zerocopy::FromBytes;
 
+use super::surface_order::{DecodeLanding, Landing};
 use super::worker::Worker;
 use super::{Entry, GraphicsDecoder, ObjHandle, bad_reference, op_fault};
 
@@ -118,6 +119,12 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
     fn guest_decoder(&self, _codec: u32) -> Option<Box<dyn GuestDecoder<P>>> {
         None
     }
+    /// What the arm decodes of AV1 for VideoToolbox's decoders, which [`Self::guest_decoder`]
+    /// answers a decoder of as `HOST_VIDEO_CODEC_AV1` (`super::super::av1`); `None`, the
+    /// default, where it decodes none.
+    fn guest_av1(&self) -> Option<super::super::av1::GuestAv1> {
+        None
+    }
     /// Whether [`Self::guest_decoder`] answers a decoder of each codec [`Self::caps`] decodes.
     fn guest_decodes(&self) -> bool {
         false
@@ -125,10 +132,15 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
     /// Why a decoder of `codec` from [`Self::guest_decoder`] decodes none of `stream`'s pictures,
     /// a stream the codec crate's decoder takes, for VideoToolbox's session of it to be refused
     /// at its start (`reims_vgpu_video::paravirt::Backend::declines`); `None` where it decodes
-    /// them. The default takes 4:2:0 streams alone, which every arm's caps answer for.
+    /// them. The default takes 4:2:0 streams of Main and Main 10 alone, which every arm's caps
+    /// answer for.
     fn guest_declines(&self, _codec: u32, stream: &Stream) -> Option<String> {
-        (stream.chroma_format_idc != 1)
-            .then(|| "the host's video decodes 4:2:0 pictures alone".to_owned())
+        if stream.chroma_format_idc != 1 {
+            Some("the host's video decodes 4:2:0 pictures alone".to_owned())
+        } else {
+            (stream.range_extensions)
+                .then(|| "the host's video decodes no range extensions pictures".to_owned())
+        }
     }
     /// The encoders VideoToolbox's paravirtual encoder list names, whose source frames come in
     /// surfaces the guest lends ([`GuestEncoder`]): one for each codec the arm encodes so; none
@@ -730,6 +742,9 @@ pub struct VideoEncode<'a, P: Platform> {
     pub frame_index: u64,
     /// Whether the frame must be a keyframe.
     pub force_keyframe: bool,
+    /// Whether the frame is coded in place of the session's last one
+    /// (`RGFX_VIDEO_ENCODE_IN_PLACE`).
+    pub in_place: bool,
     /// The settings from this frame on, where they changed since the session's last encode.
     pub settings: Option<RgfxVideoEncodeSettings>,
 }
@@ -884,15 +899,18 @@ fn encode_codec(tag: u16) -> Option<u32> {
 
 /// Decodes one video-encoder op: `tag` its op, `payload` its body (the bytes after its
 /// [`RgfxOpHeader`](reims_vgpu_graphics::ops::RgfxOpHeader)), on `session`, and has `cb`'s later work
-/// wait for it, and its completion read whether its picture landed, from `landings`. `Ok(false)`
-/// for a tag the host does not know.
+/// wait for it, and its completion read whether its picture landed, from `landings`; a decode on
+/// a session whose picture lands by the host's own work goes in `decodes`, what the buffers of
+/// other queues that come after the command buffer are held for until the session signals its
+/// value (`super::surface_order`, "A buffer named after a decode whose planes are not yet said
+/// written"). `Ok(false)` for a tag the host does not know.
 pub(super) fn decode_op<P: Platform>(
     tag: u16,
     payload: &[u8],
     objs: &GraphicsDecoder<P>,
     session: &Arc<dyn GraphicsVideoSession<P>>,
     cb: &P::CommandBuffer,
-    landings: &mut Vec<Arc<Landed>>,
+    (landings, decodes): (&mut Vec<Arc<Landed>>, &mut Vec<Arc<dyn Landing>>),
 ) -> RaiseResult<bool> {
     if let Some(codec) = encode_codec(tag) {
         encode_op(tag, codec, payload, objs, session, cb)?;
@@ -936,6 +954,17 @@ pub(super) fn decode_op<P: Platform>(
         (objs.surface_caches).decoded(device.as_ref(), block, !done.skipped)?;
     }
     cb.encode_wait(Some(session.event()), done.value)?;
+    // Its picture lands by the host's own work where the session tells whether it landed: its
+    // event, which the host signals, reaches the value once the landing is over
+    // (`super::super::video_host`).
+    if done.landed.is_some()
+        && let EventRef::Shared(event) = session.event()
+    {
+        decodes.push(Arc::new(DecodeLanding::<P> {
+            event: event.clone_ref(),
+            value: done.value,
+        }));
+    }
     landings.extend(done.landed);
     Ok(true)
 }
@@ -1064,6 +1093,7 @@ fn encode_op<P: Platform>(
         result_offset: m.result_offset,
         frame_index: m.frame_index,
         force_keyframe: m.flags & RGFX_VIDEO_ENCODE_FORCE_KEYFRAME != 0,
+        in_place: m.flags & RGFX_VIDEO_ENCODE_IN_PLACE != 0,
         settings,
     };
     // After the buffers of other queues its command buffer runs after: the writes of the
@@ -1268,7 +1298,8 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// as the platform sees its command buffer complete, which it does on every path, failed
     /// where the GPU faulted or its device was lost. A reset of the device ends the wait, as it
     /// ends every wait of the decoder's ([`super::commit_order::Cancel`]), and the op faults. A
-    /// wait past [`CACHE_WAIT_LOGGED`] is named in the log, and again once it ends.
+    /// wait past [`CACHE_WAIT_LOGGED`] is named in the log, with what it waits on
+    /// ([`super::surface_cache::Caches::waits_named`]), and again once it ends.
     fn wait_for_cache(&self, tag: u16, block: u64) -> RaiseResult<()> {
         use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
 
@@ -1288,7 +1319,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                 log::warn!(
                     target: "reims_vgpu::graphics",
                     "video op {tag:#06x}: the host's work on its surface's device cache at \
-                     {block:#x} has not finished after {CACHE_WAIT_LOGGED:?}; it waits on"
+                     {block:#x} has not finished after {CACHE_WAIT_LOGGED:?}; it waits on {}",
+                    self.surface_caches.waits_named(block)
                 );
             }
             false

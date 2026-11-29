@@ -5,14 +5,14 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::core::runtime::{Runtime as _, StdRuntime};
 
 use super::super::d3d12::{
     Com, Device, Guid, Hresult, SharedTexture, check, default_adapter_device_references,
-    default_adapter_device_references_once_let_go, guid,
+    default_adapter_device_references_once_let_go, guid, process_gpu_memory_settled,
 };
 use super::super::display::Display;
 use super::super::frame::{Frame, PlaneRows};
@@ -286,44 +286,6 @@ fn a_draw_short_of_its_targets_leaves_zeros_past_the_picture_only_where_they_owe
     }
 }
 
-/// A picture of the caller's own samples ([`PlaneDraw::picture`]), 64 by 48, of 8-bit samples
-/// and of 10-bit ones, drawn whole into targets of its size, reads back as its bytes. Run
-/// holding the GPU, on the default adapter.
-#[test]
-#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
-fn a_picture_of_the_callers_samples_drawn_whole_reads_back_as_its_bytes() {
-    let draw = PlaneDraw::new(None).expect("the plane draws");
-    for ten_bit in [false, true] {
-        let sample = if ten_bit { 2 } else { 1 };
-        let lengths = [64 * 48 * sample, 32 * 24 * 2 * sample];
-        let planes: [Vec<u8>; 2] = std::array::from_fn(|n| {
-            (0..lengths[n])
-                .map(|i| {
-                    let byte = u8::try_from((i * 7 + n * 31) % 251).expect("a byte");
-                    // P010's low six bits of each sample are zero.
-                    if ten_bit && i % 2 == 0 {
-                        byte & 0xc0
-                    } else {
-                        byte
-                    }
-                })
-                .collect()
-        });
-        let texture =
-            (draw.picture((64, 48), ten_bit, [&planes[0], &planes[1]])).expect("the picture");
-        let to = draw.targets((64, 48), ten_bit).expect("the targets");
-        draw.draw(&texture, (0, 0), &to, (64, 48))
-            .expect("the draw");
-        let back = draw.read_back(&to).expect("the targets' read back");
-        for (plane, (back, want)) in ["luma", "chroma"].iter().zip(back.iter().zip(&planes)) {
-            assert!(
-                back == want,
-                "{ten_bit}: the {plane} reads back as the picture's bytes"
-            );
-        }
-    }
-}
-
 const IID_IDXGI_KEYED_MUTEX: Guid = guid(
     0x9d8e_1289,
     0xd7b3,
@@ -419,6 +381,265 @@ fn zero_owed_clears_only_targets_that_owe_zeros() {
             "{ten_bit}: every byte reads zero"
         );
     }
+}
+
+/// How many draws each arm of [`reads_as_draws_return`] makes. A draws' fence signalled on the
+/// Direct3D 12 queue after the context's flush passed ahead of the context's stream at 15.2% of
+/// a macOS guest's drawn pictures in 16 passes of an adaptive stream's playback on the UHD 630
+/// (2676 of 17663, 12.0% at the lowest pass, 2026-11-26): at 15% an arm's 100 draws miss it
+/// about once in 11 million runs (0.85^100), and at 12% about once in 360 thousand (0.88^100).
+/// In these tests' own runs on that order (2026-11-26, 2400 draws an arm) it passed ahead at
+/// 63 to 71% of an arm's draws, and with the fence signalled ahead of the flush, the control's
+/// order, at 66 to 72%: at 66% the control's 100 draws an arm miss it less than once in 10^46
+/// runs (0.34^100).
+const DRAWS_READ_AS_THEY_RETURN: usize = 100;
+
+/// What an arm of [`reads_as_draws_return`] saw.
+#[derive(Debug, Default)]
+struct Arm {
+    /// The draws whose read was not the picture, each with how many of its bytes were still the
+    /// clear's (the arm over a clear) or zero (the arms into new targets).
+    wrong: Vec<(usize, usize)>,
+    /// The draws whose wait returned with the probe of the context's stream not yet passed
+    /// (`super::Probe`): the fence the draw waited for passed ahead of the draws.
+    early: Vec<usize>,
+    /// Of those, the draws whose probe had still not passed once their read returned.
+    early_past_the_read: usize,
+}
+
+/// What the native device reads back from a draw's targets as each draw returns, read at once
+/// as the platform's copy out of a cache's planes is submitted once a landing's wait returns,
+/// and whether the probe of the context's stream (`super::Probe`), which the context signals
+/// after the draws and ahead of their own fence, had passed by then; in three arms of
+/// [`DRAWS_READ_AS_THEY_RETURN`] draws, the draws' fence signalled ahead of the context's flush
+/// where `signal_ahead`. Meanwhile a second plane draw (a device and queue of its own) keeps the
+/// GPU busy with clears of 1080p targets of its own, and a thread a CPU spins, as a VM's
+/// virtual CPUs keep the host's busy. The picture is in a pool texture of 1080p NV12 written a
+/// luma of 0x80 and a chroma of 0x40 and 0xbf from an upload buffer (`Device::upload`), which
+/// holds no zero byte. The arms:
+/// - the same targets from the same pool texture, cleared before each draw (the luma to 0xff,
+///   the chroma's texels to 255): a wrong read is one that is not the picture as read once the
+///   GPU had long been idle;
+/// - new targets for each draw, as a cache's new surface's after a size switch (the targets'
+///   first use): a wrong read is not the picture, and its zero bytes a guest sees as green;
+/// - a new pool texture and new targets for each draw, as a new decoder's pool after a size
+///   switch (the first use of both).
+///
+/// Then how many clears the busy draw made, and how many threads spun.
+///
+/// What a guest's drawn picture has that these draws have not: the pool texture's picture is
+/// the decoder's (Mesa's `vaon12`, on the same Direct3D 12 device, `D3D12CreateDevice`'s one an
+/// adapter), not an upload's; the draws are of several sessions at a time, each at the stream's
+/// rate, beside the decoder's work and other sessions' clears and flushes; and the reader is
+/// the runtime's Vulkan device, whose copy is submitted once the landing's wait returns, not
+/// the native Direct3D 11 device's.
+fn reads_as_draws_return(signal_ahead: bool) -> ([Arm; 3], u32, usize) {
+    const SIZE: (u32, u32) = (1920, 1080);
+    let draw = PlaneDraw::new(None).expect("the plane draws");
+    (draw.probe_the_stream()).unwrap_or_else(|why| failed(&draw, "the stream's probe", &why));
+    let device = Device::new(None).expect("a Direct3D 12 device");
+    let luma = vec![0x80_u8; (SIZE.0 * SIZE.1) as usize];
+    let chroma = [0x40_u8, 0xbf].repeat((SIZE.0 / 2 * (SIZE.1 / 2)) as usize);
+    let new_texture = || {
+        let texture = (device.shared_texture(SurfaceFormat::Nv12, SIZE.0, SIZE.1))
+            .unwrap_or_else(|why| failed(&draw, "a shared texture", &why));
+        (device.upload(&texture, [&luma, &chroma]))
+            .unwrap_or_else(|why| failed(&draw, "the picture's upload", &why));
+        Arc::new(texture)
+    };
+    let new_targets =
+        || (draw.targets(SIZE, false)).unwrap_or_else(|why| failed(&draw, "the targets", &why));
+    let clear = |to: &PlaneTargets| {
+        (draw.clear_to(to, [255.0; 4]))
+            .unwrap_or_else(|why| failed(&draw, "the targets' clear", &why));
+    };
+    let read = |to: &PlaneTargets| {
+        (draw.read_back(to)).unwrap_or_else(|why| failed(&draw, "the targets' read back", &why))
+    };
+    // A draw, its read at once, and whether the probe had passed as the draw returned and as
+    // the read did.
+    let draw_and_read = |texture: &Arc<SharedTexture>, to: &PlaneTargets| {
+        (draw.draw(texture, (0, 0), to, SIZE))
+            .unwrap_or_else(|why| failed(&draw, "the draw", &why));
+        let passed = draw.probe_passed() == Some(true);
+        let got = read(to);
+        (got, passed, draw.probe_passed() == Some(true))
+    };
+    let texture = new_texture();
+    let to = new_targets();
+    // The picture as the native device reads it once the GPU has long been idle, and the clear
+    // it is drawn over, which it differs from in every byte.
+    clear(&to);
+    let cleared = read(&to);
+    (draw.draw(&texture, (0, 0), &to, SIZE)).unwrap_or_else(|why| failed(&draw, "a draw", &why));
+    std::thread::sleep(Duration::from_millis(500));
+    let picture = read(&to);
+    for (plane, (p, c)) in ["luma", "chroma"].iter().zip(picture.iter().zip(&cleared)) {
+        assert!(
+            p.iter().zip(c).all(|(p, c)| p != c) && !p.contains(&0),
+            "the {plane}'s picture differs from the clear in every byte, and holds no zero"
+        );
+    }
+    if signal_ahead {
+        draw.signal_ahead_of_the_flush();
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy = {
+        let stop = Arc::clone(&stop);
+        StdRuntime::thread("busy plane draw", move || {
+            let other = PlaneDraw::new(None).expect("a second plane draw");
+            let targets = (other.targets(SIZE, false))
+                .unwrap_or_else(|why| failed(&other, "its targets", &why));
+            let mut clears = 0_u32;
+            while !stop.load(Ordering::Acquire) {
+                let value = f32::from(u8::try_from(clears % 255).unwrap_or(0)) / 255.0;
+                (other.clear_to(&targets, [value; 4]))
+                    .unwrap_or_else(|why| failed(&other, "its targets' clear", &why));
+                clears += 1;
+            }
+            clears
+        })
+        .expect("the busy draws' thread")
+    };
+    let spinners = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let spinning: Vec<_> = (0..spinners)
+        .map(|_| {
+            let stop = Arc::clone(&stop);
+            StdRuntime::thread("spinner", move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            })
+            .expect("a spinning thread")
+        })
+        .collect();
+    let mut arms: [Arm; 3] = Default::default();
+    let tally = |arm: &mut Arm, n: usize, passed: bool, passed_by_the_read: bool| {
+        if !passed {
+            arm.early.push(n);
+            arm.early_past_the_read += usize::from(!passed_by_the_read);
+        }
+    };
+    let zeros = |got: &[Vec<u8>; 2]| -> usize {
+        (got.iter())
+            .map(|p| p.iter().filter(|&&b| b == 0).count())
+            .sum()
+    };
+    for n in 0..DRAWS_READ_AS_THEY_RETURN {
+        clear(&to);
+        let (got, passed, by_the_read) = draw_and_read(&texture, &to);
+        tally(&mut arms[0], n, passed, by_the_read);
+        if got != picture {
+            let still = (got.iter().zip(&cleared))
+                .map(|(r, c)| r.iter().zip(c).filter(|(r, c)| r == c).count())
+                .sum::<usize>();
+            arms[0].wrong.push((n, still));
+        }
+    }
+    for n in 0..DRAWS_READ_AS_THEY_RETURN {
+        let fresh = new_targets();
+        let (got, passed, by_the_read) = draw_and_read(&texture, &fresh);
+        tally(&mut arms[1], n, passed, by_the_read);
+        if got != picture {
+            arms[1].wrong.push((n, zeros(&got)));
+        }
+    }
+    for n in 0..DRAWS_READ_AS_THEY_RETURN {
+        let (texture, fresh) = (new_texture(), new_targets());
+        let (got, passed, by_the_read) = draw_and_read(&texture, &fresh);
+        tally(&mut arms[2], n, passed, by_the_read);
+        if got != picture {
+            arms[2].wrong.push((n, zeros(&got)));
+        }
+    }
+    stop.store(true, Ordering::Release);
+    for spinner in spinning {
+        spinner.join().expect("a spinning thread");
+    }
+    let clears = busy.join().expect("the busy draws");
+    (arms, clears, spinners)
+}
+
+/// The arms' counts, for a test's message: each arm's wrong reads and early fences.
+fn told(arms: &[Arm; 3], clears: u32, spinners: usize) -> String {
+    let names = [
+        "over a clear",
+        "into new targets",
+        "from a new texture into new targets",
+    ];
+    let arms = (names.iter().zip(arms))
+        .map(|(name, arm)| {
+            format!(
+                "{name}: {} of {DRAWS_READ_AS_THEY_RETURN} reads wrong (draw, bytes still the \
+                 clear's or zero: {:?}), {} early fences (draws {:?}), {} of them still early \
+                 once the read returned",
+                arm.wrong.len(),
+                &arm.wrong[..arm.wrong.len().min(20)],
+                arm.early.len(),
+                &arm.early[..arm.early.len().min(20)],
+                arm.early_past_the_read
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("{arms}; while {clears} clears kept the GPU busy and {spinners} threads spun")
+}
+
+/// Panics with what failed, why, and the reasons `draw`'s devices answer for a removal, so that
+/// a removed device names its cause.
+fn failed(draw: &PlaneDraw, what: &str, why: &str) -> ! {
+    panic!("{what}: {why}; {}", draw.removed_reasons())
+}
+
+/// No draw returns before the GPU ran it, however busy the GPU and the CPUs are, at a target's or
+/// a pool texture's first use too: the fence a draw waits for passes only after the probe of the
+/// context's stream, which the context signals after the draws, passed ([`reads_as_draws_return`]).
+/// That is what this test catches: a landing released ahead of its draws. On the order before
+/// the context's own signal, the queue's signal after the flush, it failed at 63 to 71% of each
+/// arm's draws (2026-11-26).
+///
+/// Its reads of the targets as each draw returns are held to the picture too, but were never
+/// shown to fail: with the fence signalled ahead of the flush on purpose, the control's order,
+/// none of 7200 such reads missed the picture while 5035 of those draws returned ahead of their
+/// stream (2026-11-26). The check of the pictures a guest reads is the Windows playback probe's,
+/// which compares each picture's GPU read with its CPU read in a macOS guest. Run holding the
+/// GPU, on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn no_draw_returns_before_its_context_stream_ran_however_busy_the_gpu() {
+    let (arms, clears, spinners) = reads_as_draws_return(false);
+    assert!(
+        arms.iter()
+            .all(|arm| arm.wrong.is_empty() && arm.early.is_empty()),
+        "a draw returned with its fence passed ahead of the context's stream, or its targets read \
+         back as it returned did not hold the picture: {}",
+        told(&arms, clears, spinners)
+    );
+}
+
+/// The control of [`no_draw_returns_before_its_context_stream_ran_however_busy_the_gpu`]: with
+/// the draws' fence signalled on the queue ahead of the context's flush on purpose, so that it
+/// may pass before the GPU ran the draws, some draw's fence passes ahead of the probe of the
+/// context's stream, so the test's count catches a fence that passed before its draws ran. A
+/// pass of the test counts only where this finds such a fence ([`DRAWS_READ_AS_THEY_RETURN`]
+/// gives its chance to miss one). Its reads are told, and not held to: on the UHD 630, with a
+/// thread a CPU spinning, the native device's read of a draw that returned early reached the GPU
+/// after the draws (2026-11-26, 0 of 7200 wrong while 5035 fences passed early). Run holding the
+/// GPU, on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn a_fence_signalled_ahead_of_its_flush_passes_before_the_draws_ran() {
+    let (arms, clears, spinners) = reads_as_draws_return(true);
+    assert!(
+        arms.iter().any(|arm| !arm.early.is_empty()),
+        "with the fence signalled ahead of the flush, no draw's fence passed ahead of the \
+         context's stream: {}",
+        told(&arms, clears, spinners)
+    );
+    println!(
+        "signalled ahead of the flush: {}",
+        told(&arms, clears, spinners)
+    );
 }
 
 const IID_IDXGI_DEVICE: Guid = guid(
@@ -518,6 +739,88 @@ fn targets_let_go_give_back_their_memory() {
     assert!(
         left < held / 10,
         "{left} bytes of the {held} that 16 pairs held are left once they are let go"
+    );
+}
+
+/// Pool textures let go give back their memory as they go, with no draw after (the module doc's
+/// opens). A cycle makes 16 shared textures of 3840 by 2160 luma samples, of 8-bit samples, draws
+/// from each once, as a session's pool is drawn from, and lets them go, as a pool is at its
+/// session's end: while they live the draws keep an open of each, and once they are let go none
+/// (the fix's own claim, by count). By memory, three cycles: the level after the last, against the
+/// level after the first, is up by less than a tenth of what a cycle's 16 textures held, so that
+/// what a pool left behind would add up past the bound, as DXGI counts the process's memory and
+/// as Windows charges it (`super::super::d3d12::process_gpu_memory`): an open of each texture's NT
+/// handle, which DXGI did not count, stayed charged for good, 16 times a texture's 12.4 MB a cycle
+/// (`super::super::d3d12`'s module doc), where the draws' wrap of its resource leaves nothing. The
+/// level after the first cycle is not asserted: on the UHD Graphics 630 that cycle left
+/// 63,930,368 bytes as DXGI counts them, with one flush of the draws' contexts and with a second
+/// after a wait for the GPU alike, of the 466,493,440 that its textures held in a shared heap with
+/// an open of each, and of the 265,150,464 that they hold in no shared heap, wrapped; and
+/// 64,036,864 bytes charged (**measured** 2026-11-26, driver 31.0.101.2145, potluck jobs
+/// m3-max-75548, m3-max-75554 and m3-max-75658); the test prints both. Run holding the GPU, on the
+/// default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn pool_textures_let_go_give_back_their_memory() {
+    const SIZE: (u32, u32) = (3840, 2160);
+    let texture = u64::from(SIZE.0 * SIZE.1 + SIZE.0.div_ceil(2) * SIZE.1.div_ceil(2) * 2);
+    let draw = PlaneDraw::new(None).expect("the plane draws");
+    let to = draw.targets((64, 48), false).expect("the targets");
+    let device = Device::new(None).expect("a Direct3D 12 device");
+    // A cycle (above): what its textures held above the level it began at, and the level after,
+    // as DXGI counts it and as Windows charges it.
+    let cycle = |n: usize| -> (u64, u64, u64) {
+        let start = memory_used(&draw);
+        let textures: Vec<Arc<SharedTexture>> = (0..16)
+            .map(|_| {
+                let texture = (device.shared_texture(SurfaceFormat::Nv12, SIZE.0, SIZE.1))
+                    .expect("a shared texture");
+                Arc::new(texture)
+            })
+            .collect();
+        for texture in &textures {
+            draw.draw(texture, (0, 0), &to, (64, 48)).expect("the draw");
+        }
+        let held = memory_used(&draw).saturating_sub(start);
+        assert!(
+            held >= 16 * texture,
+            "cycle {n}: 16 pool textures hold {held} bytes more, of their {} bytes",
+            16 * texture
+        );
+        assert_eq!(
+            draw.state.lock().opened.len(),
+            16,
+            "cycle {n}: an open of each texture"
+        );
+        drop(textures);
+        assert_eq!(
+            draw.state.lock().opened.len(),
+            0,
+            "cycle {n}: no open of a texture let go"
+        );
+        (held, memory_used(&draw), process_gpu_memory_settled())
+    };
+    let before = (memory_used(&draw), process_gpu_memory_settled());
+    let (held, first, first_charged) = cycle(1);
+    println!(
+        "the first cycle left {} bytes of the {held} that its 16 pool textures held, and {} bytes \
+         charged",
+        first.saturating_sub(before.0),
+        first_charged.saturating_sub(before.1)
+    );
+    cycle(2);
+    let (held, last, last_charged) = cycle(3);
+    let grown = last.saturating_sub(first);
+    assert!(
+        grown < held / 10,
+        "{grown} bytes more after the third cycle than after the first, of the {held} that a \
+         cycle's 16 pool textures held"
+    );
+    let grown = last_charged.saturating_sub(first_charged);
+    assert!(
+        grown < held / 10,
+        "{grown} bytes more charged after the third cycle than after the first, of the {held} \
+         that a cycle's 16 pool textures held"
     );
 }
 

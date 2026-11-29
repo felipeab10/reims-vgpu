@@ -731,7 +731,7 @@ void test_upload_chunks_of_the_pool_alone()
 	RgfxRegion region(mem.data(), mem.size());
 	TestPoolKext kext;
 	kext.refuse = true;
-	RgfxPoolSlabSource pool(region, fx.ser, kext.calls(), false, true);
+	RgfxPoolSlabSource pool(region, fx.ser, kext.calls(), 1ull << 30, false, true);
 	RgfxSlabs slabs(pool);
 	CHECK(!slabs.inRegion());
 	auto nothingPosted = [&]() {
@@ -756,8 +756,8 @@ void test_upload_chunks_of_the_pool_alone()
 		CHECK(placed.heap_obj_id == heap.obj_id && placed.length == chunk.size);
 		CHECK(placed.obj_id == ((RgfxBuffer *)chunk.buffer).rgfxObjId && nothingPosted());
 		chunk = {};
-	} // the chunk's buffer goes, and its block with it
-	CHECK(kext.blocks.empty());
+	} // the chunk's buffer goes; its slab, kept once empty, goes with the slabs' reclaim
+	CHECK(kext.blocks.size() == 1 && slabs.reclaim() && kext.blocks.empty());
 
 	// Over the region's slabs: the region's.
 	RgfxRegionSlabSource source(region, fx.ser);
@@ -1769,6 +1769,37 @@ static void checkDies(const char *name, const char *words)
 		std::fprintf(stderr, "--dies %s ended with status %d:\n%s\n", name, status, err.c_str());
 	CHECK(aborted);
 	CHECK(err.find(words) != std::string::npos);
+}
+
+// A line of the bundle's (rgfxLogLine) goes to the unified log alone: run again with --log-line,
+// this binary logs one with its stderr a pipe, where NSLog would write, and writes nothing there.
+// So a command-line program whose stderr joins its output prints none of the bundle's lines, as
+// on a Mac. A death's words (rgfxLogDeathLine) still reach stderr: the death checks read them.
+static void test_log_lines_stay_off_stderr()
+{
+	int fds[2];
+	CHECK(pipe(fds) == 0);
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_adddup2(&fa, fds[1], 2);
+	posix_spawn_file_actions_addclose(&fa, fds[0]);
+	char *args[] = {const_cast<char *>(g_self), const_cast<char *>("--log-line"), nullptr};
+	pid_t pid = 0;
+	CHECK(posix_spawn(&pid, g_self, &fa, nullptr, args, *_NSGetEnviron()) == 0);
+	posix_spawn_file_actions_destroy(&fa);
+	close(fds[1]);
+	std::string err;
+	char chunk[512];
+	ssize_t n;
+	while ((n = read(fds[0], chunk, sizeof chunk)) > 0)
+		err.append(chunk, static_cast<size_t>(n));
+	close(fds[0]);
+	int status = 0;
+	CHECK(waitpid(pid, &status, 0) == pid);
+	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+	if (err.find("RGFX:") != std::string::npos)
+		std::fprintf(stderr, "--log-line wrote on its stderr:\n%s\n", err.c_str());
+	CHECK(err.find("RGFX:") == std::string::npos);
 }
 
 // A .metallib of one function, `rgfx_exported`, of the TYPE a dynamic library's exported function
@@ -4058,7 +4089,7 @@ void test_shared_heaps_of_the_pool_on_an_apple_gpu()
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x20000, 0xee);
 	RgfxRegion region(mem.data(), mem.size());
 	TestPoolKext kext;
-	RgfxPoolSlabSource pool(region, ser, kext.calls(), false, true);
+	RgfxPoolSlabSource pool(region, ser, kext.calls(), 1ull << 30, false, true);
 	auto make = [&](uint64_t size, id device) {
 		MTLHeapDescriptor *d = [MTLHeapDescriptor new];
 		d.size = size;
@@ -21434,8 +21465,8 @@ void test_iosurface_keep()
 }
 
 // A surface whose ask in place the device or the kext refuses gets a copy in its shared block,
-// counted by why; where the device caches every surface in place (SURFACE_CACHE_EVERY) the copy
-// is the fallback, still made and counted.
+// counted by why, each reason by its name; where the device caches every surface in place
+// (SURFACE_CACHE_EVERY) the copy is the fallback, still made and counted.
 void test_iosurface_in_place_fallback()
 {
 	Fixture fx;
@@ -21487,22 +21518,32 @@ void test_iosurface_in_place_fallback()
 	};
 	int asked = 0, copies = 0;
 	// Where the device caches every surface the kext gives in place, a refused ask is still a
-	// copy, counted by its reason: never nil.
+	// copy, counted by its reason: never nil. The kext answers unsupported for three: where the
+	// device uses no surface in place (no SURFACE_PAGES), where an ask with no device cache meets a
+	// device that caches every surface (`uncacheable`), and where the device refused the
+	// surface's pages; each is counted by its name.
 	struct Case {
 		bool cacheEvery;
+		bool pagesTaken;
+		bool uncached; // made under RgfxAskUncachedScope
 		RgfxRegion::PagesAnswer answer;
 		RgfxSurfaceCopyReason reason;
 	};
 	for (const Case &c : {
-	         Case{false, RgfxRegion::kPagesUnsupported, kRgfxSurfaceCopiedUnsupported},
-	         Case{false, RgfxRegion::kPagesRefused, kRgfxSurfaceCopiedRefused},
-	         Case{true, RgfxRegion::kPagesUnsupported, kRgfxSurfaceCopiedUnsupported},
-	         Case{true, RgfxRegion::kPagesRefused, kRgfxSurfaceCopiedRefused},
-	         Case{true, RgfxRegion::kPagesNoRoom, kRgfxSurfaceCopiedNoRoom},
+	         Case{false, false, false, RgfxRegion::kPagesUnsupported,
+	              kRgfxSurfaceCopiedUnsupported},
+	         Case{false, true, false, RgfxRegion::kPagesUnsupported, kRgfxSurfaceCopiedHost},
+	         Case{false, true, true, RgfxRegion::kPagesUnsupported, kRgfxSurfaceCopiedHost},
+	         Case{false, true, false, RgfxRegion::kPagesRefused, kRgfxSurfaceCopiedRefused},
+	         Case{true, true, false, RgfxRegion::kPagesUnsupported, kRgfxSurfaceCopiedHost},
+	         Case{true, true, true, RgfxRegion::kPagesUnsupported, kRgfxSurfaceCopiedUncached},
+	         Case{true, true, false, RgfxRegion::kPagesRefused, kRgfxSurfaceCopiedRefused},
+	         Case{true, true, false, RgfxRegion::kPagesNoRoom, kRgfxSurfaceCopiedNoRoom},
 	     }) {
 		const RgfxRegion::PagesAnswer answer = c.answer;
 		src.answer = answer;
 		rgfxIOSurfaceSetCacheEvery(c.cacheEvery);
+		rgfxIOSurfaceSetPagesTaken(c.pagesTaken);
 		uint64_t before[kRgfxSurfaceCopyReasons];
 		for (uint32_t k = 0; k < kRgfxSurfaceCopyReasons; k++)
 			before[k] = rgfxIOSurfaceCopiedViews(static_cast<RgfxSurfaceCopyReason>(k));
@@ -21527,12 +21568,21 @@ void test_iosurface_in_place_fallback()
 			                                                       width:16
 			                                                      height:16
 			                                                   mipmapped:NO];
-			RgfxIOSurfaceTexture *t = [RgfxIOSurfaceTexture textureWithDescriptor:td
-			                                                            iosurface:s
-			                                                                plane:0
-			                                                               region:&region
-			                                                               device:nil
-			                                                           serializer:&fx.ser];
+			auto make = [&] {
+				return [RgfxIOSurfaceTexture textureWithDescriptor:td
+				                                         iosurface:s
+				                                             plane:0
+				                                            region:&region
+				                                            device:nil
+				                                        serializer:&fx.ser];
+			};
+			RgfxIOSurfaceTexture *t = nil;
+			if (c.uncached) {
+				RgfxAskUncachedScope ask;
+				t = make();
+			} else {
+				t = make();
+			}
 			CHECK(t != nil && src.asked == ++asked && src.copies == ++copies &&
 			      blocks.allocated.empty());
 			auto create =
@@ -21556,6 +21606,7 @@ void test_iosurface_in_place_fallback()
 		CFRelease(s);
 	}
 	rgfxIOSurfaceSetCacheEvery(false);
+	rgfxIOSurfaceSetPagesTaken(false);
 	rgfxIOSurfaceKeepFlush(); // nothing kept outlives the test's region
 }
 
@@ -22461,7 +22512,7 @@ void test_iosurface_nil_is_logged()
 	CHECK(has(line, "IOSurface " + std::to_string(IOSurfaceGetID(s)) + " 'RGhA' 6094x1566") &&
 	      has(line, "0 planes; plane 0: 1566 rows of " +
 	                    std::to_string(IOSurfaceGetBytesPerRow(s)) + " bytes") &&
-	      has(line, "not in place (the device uses no surface in place, or refused its pages)") &&
+	      has(line, "not in place (the device uses no surface in place)") &&
 	      has(line, "no shared copy block of " + std::to_string(size) + " bytes") &&
 	      has(line, "(1048576 bytes free)"));
 	@autoreleasepool {
@@ -22653,6 +22704,8 @@ int rgfxProtocolFairShareCase(const char *name);
 void rgfxArchiveTests();
 void rgfxResourceTests();
 void rgfxQueueTests(const char *self);
+void rgfxQueueLockTests(const char *self);
+int rgfxQueueLockCase(const char *name);
 int rgfxQueueDiesCase(const char *name);
 void rgfxResidencyTests(const char *self);
 int rgfxResidencyDiesCase(const char *name);
@@ -22719,8 +22772,20 @@ int main(int argc, char **argv)
 	g_self = argv[0];
 	if (argc == 3 && std::strcmp(argv[1], "--dies") == 0)
 		return dies_case(argv[2]);
+	if (argc == 2 && std::strcmp(argv[1], "--log-line") == 0) {
+		rgfxLogLine(@"RGFX: a line of the unified log alone");
+		return 0;
+	}
 	if (argc == 3 && std::strcmp(argv[1], "--queue-dies") == 0)
 		return rgfxQueueDiesCase(argv[2]);
+	if (argc == 3 && std::strcmp(argv[1], "--queue-lock") == 0)
+		return rgfxQueueLockCase(argv[2]);
+	// The app-lock tests alone (tests/queue_tests.mm), which `make test` runs among the rest.
+	if (argc == 2 && std::strcmp(argv[1], "--app-locks") == 0) {
+		rgfxQueueLockTests(argv[0]);
+		std::printf("shell_tests --app-locks: OK (%d checks)\n", g_checks.load());
+		return 0;
+	}
 	if (argc == 3 && std::strcmp(argv[1], "--residency-dies") == 0)
 		return rgfxResidencyDiesCase(argv[2]);
 	if (argc == 3 && std::strcmp(argv[1], "--protocol-fair-share") == 0)
@@ -22931,6 +22996,7 @@ int main(int argc, char **argv)
 		test_no_copy_shadows_lie_in_slabs();
 		test_binds_note_shadow_writes();
 		test_block_call();
+		test_log_lines_stay_off_stderr();
 		rgfxProtocolTests(argv[0]); // tests/protocol_tests.mm
 		rgfxArchiveTests();  // tests/archive_tests.mm
 		rgfxResourceTests(); // tests/resource_tests.mm

@@ -5,8 +5,9 @@
 //! - **Counts by code** ([`count_kind`], [`count_kind_by`], [`count_made`]): kinds the library
 //!   counts outside rt's own metrics, each under a code of its own, which the counts line
 //!   carries ([`degradation_counts`], [`write_counts`]): `reims-vgpu: degradation counts: <code>
-//!   <n>, ...`, written at a device's reset and at the process's exit
-//!   ([`crate::exit_gate`]). It is the line a boot's degradations are read from
+//!   <n>, ...`, written at a device's reset, at the process's exit ([`crate::exit_gate`]) and
+//!   when the host asks (`reims-vgpu`'s `GraphicsDevice::write_counts`, the C API's
+//!   `rvg_write_counts`). It is the line a boot's degradations are read from
 //!   (docs/conventions.md). A kind's line is its caller's to log, once per kind.
 //! - **Out of host memory** (`out_of_host_memory`, on Linux and Windows): a map, a file or
 //!   memory the host refused for want of mappings, files, memory or commit charge where Metal's
@@ -167,7 +168,8 @@ pub fn out_of_host_memory_count() -> u64 {
 /// and as its VA-API video on the rt platform on Windows lands a picture by the CPU's copy, the
 /// GPU's copy declined (`rt-video-gpu-copy-declined`), and draws a picture into a cache's planes
 /// over Direct3D 11 textures there (`video-pictures-drawn`, and their crops' KiB,
-/// `video-drawn-kib`), and as such a cache's surface uses a spare made ahead
+/// `video-drawn-kib`) or fails to, the CPU's copy landing it instead (`video-pictures-undrawn`),
+/// and as such a cache's surface uses a spare made ahead
 /// (`video-drawn-spares-used`) or makes its own (`video-drawn-spares-missed`), waits for the
 /// spare being made for it (`video-drawn-spares-waited`, its nanoseconds waited,
 /// `video-drawn-spares-wait-ns`, and the longest wait, `video-drawn-spares-wait-max-ns`), with
@@ -176,7 +178,9 @@ pub fn out_of_host_memory_count() -> u64 {
 /// output's device caches from a scratch the driver's video processing wrote
 /// (`video-pictures-gpu-copied`, and their crops' KiB, `video-gpu-copied-kib`), and as its
 /// NVDEC video on Linux writes a VideoToolbox decoder's 4:4:4 picture into its surface's two
-/// planes on the GPU (`video-pictures-gpu-gathered`), and as its video session's picture does not land after its command buffer
+/// planes on the GPU (`video-pictures-gpu-gathered`), and as its video on Linux writes such a
+/// decoder's picture into its surface's two planes on the CPU from a host surface of another
+/// layout (`video-pictures-cpu-converted`), and as its video session's picture does not land after its command buffer
 /// completed at its decode, the session's next decode failing in its stead
 /// (`video-landing-failure-carried`); the rt platform's surfaces over Direct3D 11 textures on
 /// Windows, made (`rt-d3d11-surfaces`) and refused (`rt-refused-d3d11-surface`); and the objects
@@ -379,11 +383,11 @@ static COUNTS_WRITTEN: crate::core::sync::Mutex<String> =
 /// and where they changed since this last wrote them: `reims-vgpu: degradation counts: <code>
 /// <n>, …` ([`counts_line`]), the line the codes of a boot's degradations are read from; and the
 /// log's count of the lines it wrote at debug after their kind's first
-/// ([`crate::core::logging::write_repeats`]). A device's reset and the process's exit write them
-/// (`reims-vgpu`'s reset, [`crate::exit_gate`]). The rt platform's over-copy amounts, its
-/// command buffers held for room, its cache writes, its translations, its compute dispatches and
-/// its gauges at their highest are folded into the counts first
-/// (`rt_platform::device::fold_metrics`).
+/// ([`crate::core::logging::write_repeats`]). A device's reset, the process's exit and a host's ask
+/// write them, on any thread (`reims-vgpu`'s reset and `GraphicsDevice::write_counts`,
+/// [`crate::exit_gate`]). The rt platform's over-copy amounts, its command buffers held for room,
+/// its cache writes, its translations, its compute dispatches and its gauges at their highest are
+/// folded into the counts first (`rt_platform::device::fold_metrics`).
 pub fn write_counts() {
     crate::core::logging::write_repeats();
     {

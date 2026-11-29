@@ -258,6 +258,12 @@ pub(crate) fn metrics(shell: &Shell) -> Option<((f64, f64), f64)> {
         .then_some(((size.width, size.height), scale))
 }
 
+/// The pixels a host point of the screen the window is on, which its guest is told: its backing
+/// scale, `density` ([`metrics`]), as AppKit's sizes are points.
+pub(crate) fn screen_scale(_shell: &Shell, density: f64) -> f64 {
+    density
+}
+
 /// The room the window keeps clear around the image: a borderless window's screen's safe area.
 pub(crate) fn insets(shell: &Shell) -> Insets {
     if !shell.os.borderless {
@@ -285,6 +291,15 @@ pub(crate) fn screens_changed(shell: &mut Shell) {
     if let Some(screen) = screen {
         appkit::fill(&shell.os.ns_window, &screen);
     }
+}
+
+/// The window was laid out again: nothing more, as its question is a sheet ([`ask`]).
+pub(crate) fn laid_out(_shell: &mut Shell) {}
+
+/// Whether a question is open in the window, over which the host's arrow shows: none, as its
+/// question is a sheet ([`ask`]).
+pub(crate) fn asks(_shell: &Shell) -> bool {
+    false
 }
 
 /// SDL's input events are not taken: AppKit's events are, before the application dispatches

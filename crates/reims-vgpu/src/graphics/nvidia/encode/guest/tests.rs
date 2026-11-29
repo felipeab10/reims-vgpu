@@ -27,6 +27,7 @@ fn support(profile: EncodeProfile, max_width: u32, max_height: u32) -> EncodePro
         constant_bit_rate: true,
         variable_bit_rate: true,
         max_references: 7,
+        in_place: false,
     }
 }
 
@@ -534,6 +535,7 @@ fn a_guest_encoders_frames_code_alike_from_the_cpu_and_the_gpu_and_decode_back()
                     match encoder.codec {
                         Codec::H264 => AnnexBCodec::H264,
                         Codec::Hevc => AnnexBCodec::Hevc,
+                        Codec::Av1 | Codec::Vp9 => unreachable!("no arm encodes AV1 or VP9"),
                     },
                     &runtime,
                 );

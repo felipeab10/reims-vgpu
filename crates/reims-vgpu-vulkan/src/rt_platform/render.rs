@@ -45,14 +45,22 @@
 //!   refusal (`Gap::StorageElement`), encoding nothing, counted (`rt-refused-gap`), as the
 //!   compute encoder's dispatch is: Metal writes such a texture there, and Vulkan would drop the
 //!   writes.
-//! - **Nothing to record**: `useHeaps:` in each form (rt's pass orders every earlier command before
-//!   it and itself before every later one, and every resource is resident); the store action
-//!   options (the one option is custom sample positions, which rt's pass keeps none of:
-//!   `super::descriptor`); the object, mesh and tile functions' buffers, textures, samplers and
-//!   threadgroup memory, and the tile threadgroup memory length (rt makes no state with such
-//!   functions); and, each at Metal's default, a resolve texture of nil, a line width of 1,
-//!   primitive restart enabled, the viewport transform enabled, one vertex amplification view and
-//!   a tessellation factor scale of 1.
+//! - **`useHeaps:`** in each form is rt's `use_heap` of each heap it names but nil, as the compute
+//!   encoder's is (`super::compute`): the command buffer keeps the heap's block until it retires,
+//!   and rt records nothing and reads no stages (rt's pass orders every earlier command before it
+//!   and itself before every later one, and every resource is resident). On a device whose Shared
+//!   memory type is not host-coherent, rt flushes the Shared memory of every heap a command buffer
+//!   uses before its submission, and flushes then invalidates it before the host can see the
+//!   command buffer's progress (rt's README, "Shared memory's coherence"), so the host's writes to
+//!   the heap's resources reach a draw that reaches them only through an argument buffer or a
+//!   resource ID, and the draw's writes reach the host: rt flushes only what the consumer
+//!   declares. On a device whose Shared type is host-coherent rt makes neither call.
+//! - **Nothing to record**: the store action options (the one option is custom sample positions,
+//!   which rt's pass keeps none of: `super::descriptor`); the object, mesh and tile functions'
+//!   buffers, textures, samplers and threadgroup memory, and the tile threadgroup memory length
+//!   (rt makes no state with such functions); and, each at Metal's default, a resolve texture of
+//!   nil, a line width of 1, primitive restart enabled, the viewport transform enabled, one vertex
+//!   amplification view and a tessellation factor scale of 1.
 //! - **The visibility result mode** is rt's: `Boolean` and `Counting` count the encoder's later
 //!   draws, to the next mode set, and rt's pass writes the count at the mode's offset of its
 //!   visibility result buffer as it ends; `Disabled`, at any offset, ends the count. Metal's
@@ -88,7 +96,13 @@
 //! A command rt refuses encodes nothing, counted under the refusal's kind; in a list, the entries
 //! before the refused one are bound. The first line of each kind of rt's refusals of a draw of
 //! primitives or patches, and of an unbuilt one, names the vertex and fragment functions of the
-//! pipeline state set (`super::unbuilt::naming_functions`).
+//! pipeline state set (`super::unbuilt::naming_functions`). The first line of each of rt's draw
+//! gaps names the draw's primitive type and the state's rasterization fields; a state of other
+//! formats than its pass's (`Draw-AttachmentFormats`), the state's colour, depth and stencil
+//! formats and raster sample count beside the pass's attachments' formats and sample counts; and a
+//! viewport rt refused (`Draw-Viewport`), its six values ([`DrawDetail`]).
+
+use std::cell::RefCell;
 
 use metal2vulkan::metal::{
     CullMode, DepthClipMode, IndexType, PrimitiveType, TriangleFillMode, Winding,
@@ -99,15 +113,15 @@ use crate::core::platform::render::{RenderCmd, RenderEncoder};
 use crate::core::platform::types::{MtlScissorRect, MtlViewport};
 use crate::core::platform::{Handle, ObjId};
 use crate::core::raise::{OnFault, RaiseResult};
-use crate::core::sync::Mutex;
+use crate::core::sync::ReentrantMutex;
 
 use super::blit::{Stop, report};
 use super::command::{Kept, OpenMark};
 use super::compute::{declared, resource_usage, slots, small};
 use super::copied::Used;
-use super::diag::{self, Bound, Target, Use};
+use super::diag::{self, Bound, Point, Target, Use};
 use super::fault::{EncoderKind, EncoderNames, Naming};
-use super::render_pipeline::{Raster, RtRenderPipeline};
+use super::render_pipeline::{Formats, Raster, RtRenderPipeline};
 use super::texture::RtTexture;
 use super::unbuilt::{Unbuilt, naming_functions, refuse};
 use super::{RtBuffer, RtObj, RtPlatform};
@@ -117,15 +131,22 @@ const WIDE: Stop = Stop::Metal("a count, a base or an index past 32 bits");
 
 /// `id<MTLRenderCommandEncoder>` on metal2vulkan-runtime.
 pub struct RtRenderEncoder {
-    /// rt's encoder and what the encoder set.
-    open: Mutex<Open>,
+    /// rt's encoder and what the encoder set. Each command takes the lock; a run of commands one
+    /// thread sends ([`RenderEncoder::encoding`]) takes it once for the run, and its commands take
+    /// it again on the thread that holds it, with no atomic operation. A command another thread
+    /// sends meanwhile waits for the run to end.
+    open: ReentrantMutex<RefCell<Open>>,
     /// Its command buffer's mark of it open, until it ends.
     mark: OpenMark,
     /// What its command buffer keeps until it completes.
     kept: Kept,
     /// Its pass's targets, for the boot diagnostics (`diag::attachment_read`,
-    /// `diag::fetched_attachment`).
+    /// `diag::fetched_attachment`) and the first line of rt's refusals of a draw of a state of
+    /// other formats ([`FormatsDetail`]).
     targets: Vec<Target>,
+    /// Its pass's `defaultRasterSampleCount`, the samples of a pass with no attachment, for that
+    /// line.
+    default_samples: u32,
 }
 
 /// An encoder's rt encoder, until `endEncoding` ends it, and its pipeline state.
@@ -153,27 +174,43 @@ struct Seen {
 
 impl RtRenderEncoder {
     /// The encoder over rt's `encoder`, open as `mark` marks it, its pipeline states kept in
-    /// `kept`, of a pass of `targets`.
+    /// `kept`, of a pass of `targets` and of `default_samples`, its `defaultRasterSampleCount`,
+    /// naming its operands where `operands` (`super::fault`'s `Operands`).
     pub fn new(
         encoder: rt::RenderCommandEncoder,
         mark: OpenMark,
         kept: Kept,
         targets: Vec<Target>,
+        operands: bool,
+        default_samples: u32,
     ) -> RtRenderEncoder {
         let names = EncoderNames {
-            attachments: targets.iter().map(|t| (t.point, t.id)).collect(),
-            ..EncoderNames::new(EncoderKind::Render)
+            attachments: targets.iter().map(|t| (t.point, t.name)).collect(),
+            ..EncoderNames::new(EncoderKind::Render).naming_operands(operands)
         };
         RtRenderEncoder {
-            open: Mutex::new(Open {
+            open: ReentrantMutex::new(RefCell::new(Open {
                 rt: Some(encoder),
                 pipeline: None,
                 seen: Seen::default(),
                 naming: Naming::new(kept.encoded(), names),
-            }),
+            })),
             mark,
             kept,
             targets,
+            default_samples,
+        }
+    }
+
+    /// What a draw of the state `seen` set asked of the pass's attachments, for the first line of
+    /// rt's refusal of it as a state of other formats ([`FormatsDetail`]).
+    fn formats(&self, seen: &Seen) -> FormatsDetail {
+        FormatsDetail {
+            state: seen.state.as_ref().map(|state| state.formats()),
+            pass: (self.targets.iter())
+                .map(|t| (t.point, t.format, t.samples))
+                .collect(),
+            default_samples: self.default_samples,
         }
     }
 
@@ -399,9 +436,12 @@ impl RtRenderEncoder {
                     }
                 }
             }
+            RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
+                for heap in heaps.iter().flatten() {
+                    e.use_heap(heap.block_id())?;
+                }
+            }
             RenderCmd::EndEncoding
-            | RenderCmd::UseHeaps { .. }
-            | RenderCmd::UseHeapsStages { .. }
             | RenderCmd::SetColorStoreActionOptions { .. }
             | RenderCmd::SetDepthStoreActionOptions { .. }
             | RenderCmd::SetStencilStoreActionOptions { .. }
@@ -502,7 +542,7 @@ impl RtRenderEncoder {
                 e.set_render_pipeline_state(state.rt())?;
                 let id = state.id();
                 if *pipeline != Some(id) {
-                    self.kept.keep(id, Box::new(state.clone_ref()));
+                    self.kept.keep(id, || Box::new(state.clone_ref()));
                     *pipeline = Some(id);
                     seen.state = Some(state.clone_ref());
                 }
@@ -712,17 +752,24 @@ fn execution(cmd: &RenderCmd<'_, RtPlatform>) -> Option<super::icb::ExecutionDet
 /// What a draw asked of rt, for the process's first line of each kind of rt's refusals of it
 /// (`super::unbuilt::refusal_detail`), as structure alone: its primitive type (Metal's number;
 /// none for a command other than a draw of one) and the rasterization fields of the pipeline
-/// state set (none before one is set). Whether the state's vertex function writes
-/// `[[point_size]]` is rt's to know (its translator's), which no call of rt's answers here, so the
-/// line says it is not known.
-struct DrawDetail {
+/// state set (none before one is set); for a refusal of the state's formats
+/// (`Draw-AttachmentFormats`), the state's attachment formats and raster sample count beside the
+/// pass's attachments' ([`FormatsDetail`]); and for a command that sets viewports (`Draw-Viewport`,
+/// `Draw-Viewports`), each viewport's six values ([`Viewports`]). Whether the state's vertex
+/// function writes `[[point_size]]` is rt's to know (its translator's), which no call of rt's
+/// answers here, so the line says it is not known.
+struct DrawDetail<'a> {
     /// The draw's primitive type.
     primitive: Option<u64>,
     /// The rasterization fields of the pipeline state set.
     raster: Option<Raster>,
+    /// The formats of the state set and of the pass, where rt refused the state's formats.
+    formats: Option<FormatsDetail>,
+    /// The viewports the command set, where it sets any.
+    viewports: Option<Viewports<'a>>,
 }
 
-impl std::fmt::Display for DrawDetail {
+impl std::fmt::Display for DrawDetail<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.primitive {
             Some(primitive) => write!(f, "a draw of primitive type {primitive}")?,
@@ -733,8 +780,102 @@ impl std::fmt::Display for DrawDetail {
                 f,
                 ", the pipeline state's {raster}, its vertex function's point size write not known \
                  here"
-            ),
-            None => f.write_str(", no pipeline state set"),
+            )?,
+            None => f.write_str(", no pipeline state set")?,
+        }
+        if let Some(formats) = &self.formats {
+            write!(f, "; {formats}")?;
+        }
+        if let Some(viewports) = &self.viewports {
+            write!(f, "; {viewports}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The formats a draw rt refused as a state of other formats than its pass's asked of it
+/// (`Draw-AttachmentFormats`, [`DrawDetail`]): the pipeline state's colour, depth and stencil
+/// formats and raster sample count, and the pass's attachments' formats and sample counts, or,
+/// for a pass with none, its `defaultRasterSampleCount`. rt compares the Vulkan formats it renders
+/// them in, and the sample counts.
+struct FormatsDetail {
+    /// The state's, none before a state is set.
+    state: Option<Formats>,
+    /// Each attachment of the pass: which it is, its texture's pixel format and sample count.
+    pass: Vec<(Point, rt::PixelFormat, u32)>,
+    /// The pass's `defaultRasterSampleCount`.
+    default_samples: u32,
+}
+
+impl std::fmt::Display for FormatsDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(state) = &self.state {
+            write!(f, "the pipeline state's attachments: {state}; ")?;
+        }
+        f.write_str("the pass's:")?;
+        if self.pass.is_empty() {
+            let samples = self.default_samples;
+            return write!(f, " no attachment, default raster sample count {samples}");
+        }
+        for (at, &(point, format, samples)) in self.pass.iter().enumerate() {
+            let comma = if at == 0 { "" } else { "," };
+            match point {
+                Point::Color(index) => write!(f, "{comma} colour {index}")?,
+                Point::Depth => write!(f, "{comma} depth")?,
+                Point::Stencil => write!(f, "{comma} stencil")?,
+            }
+            write!(f, " {format:?} of {samples} samples")?;
+        }
+        Ok(())
+    }
+}
+
+/// The viewports a command sets, for the first line of rt's refusals of one (`Draw-Viewport`,
+/// `Draw-Viewports`, [`DrawDetail`]).
+#[derive(Clone, Copy)]
+enum Viewports<'a> {
+    /// `setViewport:`'s.
+    One(MtlViewport),
+    /// `setViewports:count:`'s.
+    Many(&'a [MtlViewport]),
+}
+
+/// The most viewports a line names: Metal's 16. A command of more names those and how many more.
+const NAMED_VIEWPORTS: usize = 16;
+
+/// The viewports the command `cmd` sets; none for a command that sets none.
+fn set_viewports<'a>(cmd: &RenderCmd<'a, RtPlatform>) -> Option<Viewports<'a>> {
+    match *cmd {
+        RenderCmd::SetViewport { viewport } => Some(Viewports::One(viewport)),
+        RenderCmd::SetViewports { viewports } => Some(Viewports::Many(viewports)),
+        _ => None,
+    }
+}
+
+impl std::fmt::Display for Viewports<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let all = match self {
+            Viewports::One(viewport) => {
+                f.write_str("the viewport set:")?;
+                std::slice::from_ref(viewport)
+            }
+            Viewports::Many(viewports) => {
+                write!(f, "the {} viewports set:", viewports.len())?;
+                viewports
+            }
+        };
+        for (at, v) in all.iter().take(NAMED_VIEWPORTS).enumerate() {
+            let comma = if at == 0 { "" } else { "," };
+            write!(
+                f,
+                "{comma} [originX {:?}, originY {:?}, width {:?}, height {:?}, znear {:?}, zfar \
+                 {:?}]",
+                v.origin_x, v.origin_y, v.width, v.height, v.znear, v.zfar
+            )?;
+        }
+        match all.len().saturating_sub(NAMED_VIEWPORTS) {
+            0 => Ok(()),
+            more => write!(f, ", and {more} more"),
         }
     }
 }
@@ -899,26 +1040,41 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
 
 /// Notes in `names` what `cmd` names (`super::fault`'s docs, "The command buffers in flight"): the
 /// buffers it binds to a vertex or fragment slot or as the tessellation factor buffer, and the
-/// heaps and resources it declares, by their guest ids (rt keeps no mesh, object or tile buffers).
+/// heaps and resources it declares, by their names (rt keeps no mesh, object or tile buffers);
+/// and, where the encoder names its operands, in a command buffer of the host's own, the textures
+/// it binds to a vertex or fragment slot.
 fn note_names(names: &mut EncoderNames, cmd: &RenderCmd<'_, RtPlatform>) {
     match cmd {
         RenderCmd::SetFragmentBuffer { buffer, .. }
         | RenderCmd::SetVertexBuffer { buffer, .. }
         | RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
             if let Some(buffer) = buffer {
-                names.bound_buffers.add(buffer.named().id());
+                names.bound_buffers.add_named(buffer.named());
             }
         }
         RenderCmd::SetFragmentBuffers { buffers, .. }
         | RenderCmd::SetVertexBuffersAttributeStrides { buffers, .. }
         | RenderCmd::SetVertexBuffers { buffers, .. } => {
             for buffer in buffers.iter().flatten() {
-                names.bound_buffers.add(buffer.named().id());
+                names.bound_buffers.add_named(buffer.named());
+            }
+        }
+        RenderCmd::SetFragmentTexture { texture, .. } => {
+            if let (Some(operands), Some(texture)) = (&mut names.operands, texture) {
+                operands.reads.add_named(texture.named());
+            }
+        }
+        RenderCmd::SetFragmentTextures { textures, .. }
+        | RenderCmd::SetVertexTextures { textures, .. } => {
+            if let Some(operands) = &mut names.operands {
+                for texture in textures.iter().flatten() {
+                    operands.reads.add_named(texture.named());
+                }
             }
         }
         RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
             for heap in heaps.iter().flatten() {
-                names.heaps.add(heap.named().id());
+                names.heaps.add_named(heap.named());
             }
         }
         RenderCmd::UseResources { resources, .. }
@@ -941,7 +1097,9 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
             let primitive = drawn_primitive(&cmd);
             let execution = execution(&cmd);
             let draw = draws(&cmd);
-            let mut open = self.open.lock();
+            let viewports = set_viewports(&cmd);
+            let held = self.open.lock();
+            let mut open = held.borrow_mut();
             if let Some(names) = open.naming.names() {
                 note_names(names, &cmd);
             }
@@ -953,7 +1111,14 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
             if let Some(Stop::Rt(error @ rt::Error::Unsupported(rt::Gap::Draw { kind }))) = &stopped
             {
                 let raster = open.seen.state.as_ref().map(|state| state.raster());
-                let what = DrawDetail { primitive, raster };
+                let formats =
+                    (*kind == rt::DrawKind::AttachmentFormats).then(|| self.formats(&open.seen));
+                let what = DrawDetail {
+                    primitive,
+                    raster,
+                    formats,
+                    viewports,
+                };
                 naming_functions(functions.clone(), || {
                     super::unbuilt::refusal_detail(sel, error, Some(&what));
                 });
@@ -980,11 +1145,19 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
                 open.naming.end();
             }
             drop(open);
+            drop(held);
             naming_functions(functions, || report(sel, stopped));
             Ok(())
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
+    }
+
+    /// Holds the encoder for `run` ([`RtRenderEncoder`]'s `open`): the commands `run` sends take
+    /// its lock again on this thread, and another thread's wait for it to end.
+    fn encoding<T>(&self, run: impl FnOnce() -> T) -> T {
+        let _held = self.open.lock();
+        run()
     }
 
     /// 0, counted ([`Unbuilt::RenderPass`]): rt's pass has no tiles.
@@ -1017,7 +1190,7 @@ mod tests {
     use crate::core::platform::values::IcbDesc;
     use crate::core::platform::values::{
         AttributeDesc, BufferLayoutDesc, ColorAttachmentDesc, ColorAttachmentSet,
-        FullRenderPipelineDesc, PassSet, TextureDesc, VertexDesc,
+        FullRenderPipelineDesc, HeapDesc, OptionSet, PassSet, TextureDesc, VertexDesc,
     };
     use crate::rt_platform::unbuilt::RtRefusal;
     use crate::rt_platform::{
@@ -1076,14 +1249,9 @@ mod tests {
         assert_eq!(draw, Some(0));
         let what = DrawDetail {
             primitive: draw,
-            raster: Some(Raster {
-                enabled: true,
-                topology: metal2vulkan::metal::PrimitiveTopologyClass::Unspecified,
-                samples: 1,
-                alpha_to_coverage: false,
-                alpha_to_one: false,
-                open_gl_mode: true,
-            }),
+            raster: Some(raster()),
+            formats: None,
+            viewports: None,
         };
         assert_eq!(
             what.to_string(),
@@ -1094,11 +1262,130 @@ mod tests {
         let what = DrawDetail {
             primitive: drawn_primitive(&RenderCmd::<RtPlatform>::EndEncoding),
             raster: None,
+            formats: None,
+            viewports: set_viewports(&RenderCmd::<RtPlatform>::EndEncoding),
         };
         assert_eq!(
             what.to_string(),
             "a command other than a draw of a primitive type, no pipeline state set"
         );
+    }
+
+    /// The rasterization fields of a state of one sample, as a test's descriptor sets them.
+    fn raster() -> Raster {
+        Raster {
+            enabled: true,
+            topology: metal2vulkan::metal::PrimitiveTopologyClass::Unspecified,
+            samples: 1,
+            alpha_to_coverage: false,
+            alpha_to_one: false,
+            open_gl_mode: true,
+        }
+    }
+
+    /// A draw rt refused as a state of other formats than its pass's (`Draw-AttachmentFormats`)
+    /// names the state's colour, depth and stencil formats and raster sample count beside the
+    /// pass's attachments' formats and sample counts, or a pass of no attachment's default raster
+    /// sample count
+    #[test]
+    fn a_refused_draw_of_other_formats_names_the_state_s_formats_beside_the_pass_s() {
+        use rt::PixelFormat;
+        let mut colors = [None; 8];
+        colors[0] = Some(PixelFormat::BGRA8Unorm);
+        colors[2] = Some(PixelFormat::RGBA16Float);
+        let state = Formats {
+            colors,
+            depth: Some(PixelFormat::Depth32Float),
+            stencil: None,
+            samples: 4,
+        };
+        let what = DrawDetail {
+            primitive: Some(TRIANGLE),
+            raster: Some(raster()),
+            formats: Some(FormatsDetail {
+                state: Some(state),
+                pass: vec![
+                    (Point::Color(0), PixelFormat::BGRA8UnormSRGB, 1),
+                    (Point::Depth, PixelFormat::Depth32FloatStencil8, 1),
+                    (Point::Stencil, PixelFormat::Depth32FloatStencil8, 1),
+                ],
+                default_samples: 0,
+            }),
+            viewports: None,
+        };
+        assert_eq!(
+            what.to_string(),
+            "a draw of primitive type 3, the pipeline state's rasterization enabled true, input \
+             primitive topology Unspecified, raster sample count 1, alpha to coverage false, alpha \
+             to one false, OpenGL mode true, its vertex function's point size write not known \
+             here; the pipeline state's attachments: colour 0 BGRA8Unorm, colour 2 RGBA16Float, \
+             depth Depth32Float, stencil none, raster sample count 4; the pass's: colour 0 \
+             BGRA8UnormSRGB of 1 samples, depth Depth32FloatStencil8 of 1 samples, stencil \
+             Depth32FloatStencil8 of 1 samples"
+        );
+        let none = FormatsDetail {
+            state: Some(Formats {
+                colors: [None; 8],
+                depth: None,
+                stencil: None,
+                samples: 1,
+            }),
+            pass: Vec::new(),
+            default_samples: 4,
+        };
+        assert_eq!(
+            none.to_string(),
+            "the pipeline state's attachments: no colour, depth none, stencil none, raster sample \
+             count 1; the pass's: no attachment, default raster sample count 4"
+        );
+    }
+
+    /// A viewport rt refused (`Draw-Viewport`) is named by its six values, as the guest set them;
+    /// `setViewports:count:` names each, up to Metal's 16, and how many more
+    #[test]
+    fn a_refused_viewport_names_its_six_values() {
+        let mirrored = MtlViewport {
+            origin_x: 64.0,
+            origin_y: 0.5,
+            width: -64.0,
+            height: 32.0,
+            znear: 0.0,
+            zfar: 1.25,
+        };
+        let cmd = RenderCmd::<RtPlatform>::SetViewport { viewport: mirrored };
+        let what = DrawDetail {
+            primitive: drawn_primitive(&cmd),
+            raster: Some(raster()),
+            formats: None,
+            viewports: set_viewports(&cmd),
+        };
+        assert_eq!(
+            what.to_string(),
+            "a command other than a draw of a primitive type, the pipeline state's rasterization \
+             enabled true, input primitive topology Unspecified, raster sample count 1, alpha to \
+             coverage false, alpha to one false, OpenGL mode true, its vertex function's point \
+             size write not known here; the viewport set: [originX 64.0, originY 0.5, width \
+             -64.0, height 32.0, znear 0.0, zfar 1.25]"
+        );
+        let two = [MtlViewport::default(), mirrored];
+        let cmd = RenderCmd::<RtPlatform>::SetViewports { viewports: &two };
+        let named = set_viewports(&cmd).map(|v| v.to_string());
+        assert_eq!(
+            named.as_deref(),
+            Some(
+                "the 2 viewports set: [originX 0.0, originY 0.0, width 0.0, height 0.0, znear 0.0, \
+                 zfar 0.0], [originX 64.0, originY 0.5, width -64.0, height 32.0, znear 0.0, zfar \
+                 1.25]"
+            )
+        );
+        let many = [MtlViewport::default(); 18];
+        let named = Viewports::Many(&many).to_string();
+        assert!(
+            named.starts_with("the 18 viewports set: [originX 0.0"),
+            "{named}"
+        );
+        assert!(named.ends_with("zfar 0.0], and 2 more"), "{named}");
+        assert_eq!(named.matches("originX").count(), 16, "{named}");
     }
 
     /// A pass of `texture` as colour attachment 0, of `load_action` (cleared to opaque red) and a
@@ -1226,6 +1513,80 @@ mod tests {
     /// `words`' little-endian bytes.
     fn words(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+
+    /// A run of `encoding` holds the encoder: the run's own commands go through and draw, and a
+    /// command another thread sends meanwhile waits for the run to end, then goes through.
+    #[test]
+    fn an_encoding_run_holds_the_encoder_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = queue.command_buffer(on).expect("never a raise");
+        let made = made.expect("a command buffer");
+        let state = vdesc_state(&device, &function(&device, COLOR, "render_color"));
+        let buffer = triangle(&device);
+        let target = device.new_texture(
+            on,
+            &platform.texture_descriptor(&TextureDesc {
+                width: 4,
+                height: 4,
+                usage: 5,
+                ..TextureDesc::default()
+            }),
+        );
+        let target = target.expect("never a raise").expect("a render target");
+        let encoder = made
+            .render_encoder(on, &pass(&target, 2))
+            .expect("never a raise");
+        let encoder = encoder.expect("a render encoder");
+        let sent = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let other = encoder.encoding(|| {
+                let other = scope.spawn(|| {
+                    let rect = MtlScissorRect {
+                        x: 0,
+                        y: 0,
+                        width: 4,
+                        height: 4,
+                    };
+                    let answer = encoder.encode(on, RenderCmd::SetScissorRect { rect });
+                    sent.store(true, std::sync::atomic::Ordering::SeqCst);
+                    answer
+                });
+                let draw = [
+                    RenderCmd::SetRenderPipelineState {
+                        pipeline_state: Some(&state),
+                    },
+                    RenderCmd::SetVertexBuffer {
+                        buffer: Some(&buffer),
+                        offset: 0,
+                        index: 0,
+                    },
+                    RenderCmd::DrawPrimitives {
+                        primitive_type: TRIANGLE,
+                        vertex_start: 0,
+                        vertex_count: 3,
+                    },
+                ];
+                for cmd in draw {
+                    assert_eq!(encoder.encode(on, cmd), Ok(()));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!sent.load(std::sync::atomic::Ordering::SeqCst));
+                other
+            });
+            assert_eq!(other.join().expect("the other thread's command"), Ok(()));
+        });
+        assert!(sent.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(encoder.encode(on, RenderCmd::EndEncoding), Ok(()));
+        assert_eq!(made.commit(on), Ok(()));
+        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
+        let mut texels = [0u8; 64];
+        target.read_pixels(&mut texels, 16);
+        assert_eq!(texels, std::array::from_fn(|i| [0, 255, 0, 255][i % 4]));
     }
 
     /// Render encoders clear, load and store their pass's attachment, draw through a pipeline
@@ -1513,7 +1874,9 @@ mod tests {
 
     /// A declaration of no usage (`useResources:` of 0, in each form) declares nothing and is no
     /// refusal, as the compute encoder's (`super::compute`'s docs, "No usage"), where a usage
-    /// with a bit past sample is Metal's refusal, counted; the draw after either draws.
+    /// with a bit past sample is Metal's refusal, counted; the draw after either draws, as does
+    /// one after `useHeaps:` in each form, and the command buffer keeps a heap it uses until it
+    /// retires.
     #[test]
     fn a_declaration_of_no_usage_is_no_refusal_on_vulkan() {
         // `MTLRenderStageFragment`.
@@ -1573,6 +1936,80 @@ mod tests {
             assert_eq!(run(&made(), &pass(&target, 2), cmds), done, "{usage}");
             assert_eq!(counted(metal), before + 2 * refused, "{usage}");
             assert_eq!(texels(), green, "{usage}");
+        }
+        // `useHeaps:` in each form is rt's `use_heap` of each heap but nil, which records nothing:
+        // the draw after it draws, and nothing is refused.
+        let placed = || device.rt().counters().gauges().shared_placed_bytes;
+        let unheaped = placed();
+        let heap = device.new_heap(&HeapDesc {
+            size: 0x10000,
+            heap_type: 0,
+            options: vec![OptionSet::ResourceOptions(0)],
+            pinned_gpu_address: None,
+        });
+        let heap = heap.expect("never a raise").heap.expect("a heap");
+        // The Shared block the heap holds.
+        let len = placed() - unheaped;
+        assert!(len >= 0x10000, "the heap's block is {len} bytes");
+        let heaps = [Some(&heap), None];
+        let before = counted(metal);
+        let mut cmds = vec![
+            RenderCmd::UseHeaps { heaps: &heaps },
+            RenderCmd::UseHeapsStages {
+                heaps: &heaps,
+                stages: FRAGMENT,
+            },
+        ];
+        cmds.extend(bound(
+            &state,
+            &vertices,
+            RenderCmd::DrawPrimitives {
+                primitive_type: TRIANGLE,
+                vertex_start: 0,
+                vertex_count: 3,
+            },
+        ));
+        assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
+        assert_eq!(counted(metal), before);
+        assert_eq!(texels(), green);
+        // A command buffer that uses the heap keeps its block until it retires, whatever reaches
+        // the heap: held in flight behind a wait, it keeps the block once the heap is gone, and
+        // gives it back as it completes.
+        use crate::core::platform::event::{EventRef, SharedEvent as _};
+        use crate::core::platform::os::clock::Clock as _;
+        let shared = device.new_shared_event().expect("a shared event");
+        let held = made();
+        assert_eq!(held.encode_wait(Some(EventRef::Shared(&shared)), 1), Ok(()));
+        let encoder = held
+            .render_encoder(on, &pass(&target, 2))
+            .expect("never a raise");
+        let encoder = encoder.expect("a render encoder");
+        for cmd in [
+            RenderCmd::UseHeaps { heaps: &heaps },
+            RenderCmd::EndEncoding,
+        ] {
+            assert_eq!(encoder.encode(on, cmd), Ok(()));
+        }
+        drop(encoder);
+        assert_eq!(held.commit(on), Ok(()));
+        let with_heap = placed();
+        drop(heap);
+        assert_eq!(
+            placed(),
+            with_heap,
+            "the heap's block, kept by the command buffer in flight"
+        );
+        assert_eq!(shared.set_signaled_value(1), Ok(()));
+        assert_eq!(held.wait_until_completed(on), Ok(()));
+        let clock = crate::os::OsClock::new();
+        let start = clock.now_mono();
+        while placed() + len > with_heap {
+            let waited = clock.now_mono().saturating_duration_since(start);
+            assert!(
+                waited.as_secs() < 10,
+                "the heap's block given back at the end"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -1949,14 +2386,64 @@ mod tests {
         ]
     }
 
+    /// Whether the device stores a kernel's write at a slot of the test's 8-bit sRGB texture of
+    /// pixel format `format` through its UNORM twin, by its own Vulkan answers (`None` for a
+    /// format of no twin): where the twin's optimal tiling holds the storage image and its writes
+    /// without a format, the texture "takes the storage usage for those views
+    /// (`VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`), where the device's image format query makes that
+    /// image with every usage, flag and sample count it makes the plain one with" (rt's README,
+    /// Textures). Its plain usage: the transfers, sampling, and the colour attachment rt gives a
+    /// one-sample colour texture for resolves.
+    fn twin_stores(device: &RtObj<RtDevice>, format: u64) -> Option<bool> {
+        use ash::vk::{
+            self, FormatFeatureFlags2 as F, ImageCreateFlags as C, ImageUsageFlags as U,
+        };
+        let (srgb, unorm) = match format {
+            71 => (vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM),
+            81 => (vk::Format::B8G8R8A8_SRGB, vk::Format::B8G8R8A8_UNORM),
+            _ => return None,
+        };
+        let raw = device.rt().raw();
+        let (instance, physical) = (raw.instance, raw.physical_device);
+        let mut features = vk::FormatProperties3::default();
+        let mut asked = vk::FormatProperties2::default().push_next(&mut features);
+        // SAFETY: the instance and physical device are rt's, read only, while `device` lives;
+        // rt's instance is at Vulkan 1.3, where both structures are core.
+        unsafe { instance.get_physical_device_format_properties2(physical, unorm, &mut asked) };
+        let stored = (features.optimal_tiling_features)
+            .contains(F::STORAGE_IMAGE | F::STORAGE_WRITE_WITHOUT_FORMAT);
+        let formats = [srgb, unorm];
+        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+        let usage =
+            U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::COLOR_ATTACHMENT | U::STORAGE;
+        let info = vk::PhysicalDeviceImageFormatInfo2::default()
+            .format(srgb)
+            .ty(vk::ImageType::TYPE_2D)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage)
+            .flags(C::MUTABLE_FORMAT | C::EXTENDED_USAGE)
+            .push_next(&mut list);
+        let mut properties = vk::ImageFormatProperties2::default();
+        // SAFETY: as above.
+        let made = unsafe {
+            instance.get_physical_device_image_format_properties2(physical, &info, &mut properties)
+        };
+        Some(stored && made.is_ok())
+    }
+
     /// A render encoder's `useResources:` reaches rt: once it declares a write of a texture with
     /// no storage element, a draw whose fragment function writes a texture beyond its slots
     /// (through an argument buffer) is rt's refusal, which draws nothing and is counted under
     /// `rt-refused-gap`, as the compute encoder's dispatch of a kernel that writes the same
-    /// texture at a slot is, and exactly where that dispatch is. The same draw before the
-    /// declaration, after a declaration for reading alone, and after a declared write of a
-    /// texture with a storage element draws, and so does a draw of a function that reaches no
-    /// texture beyond its slots after the declared write.
+    /// texture at a slot is, wherever that dispatch is, and also for an 8-bit sRGB texture,
+    /// whose write beyond the slots has no storage element on any device. A kernel's write of
+    /// that texture at a slot is stored through its UNORM twin exactly where the device's own
+    /// answers say so ([`twin_stores`]), and is rt's refusal, counted, elsewhere: a driver that
+    /// makes no such extended image for an 8-bit sRGB texture made for shader writes leaves it
+    /// no storage element (rt's known gaps of textures; Intel's Windows driver on the UHD 630
+    /// answers no). The same draw before the declaration, after a declaration for reading
+    /// alone, and after a declared write of a texture with a storage element draws, and so does
+    /// a draw of a function that reaches no texture beyond its slots after the declared write.
     #[test]
     fn a_draw_after_a_declared_write_of_a_texture_with_no_storage_element_is_refused_on_vulkan() {
         // `MTLResourceUsageRead`, `MTLResourceUsageWrite` and `MTLRenderStageFragment`.
@@ -2068,6 +2555,19 @@ mod tests {
                 ..TextureDesc::default()
             });
             let unstored = stores_none(&candidate);
+            // `RGBA8Unorm_sRGB` and `BGRA8Unorm_sRGB`: stored at a slot through the UNORM twin
+            // exactly where the device's answers say so, and no storage element beyond the
+            // slots.
+            let twin = twin_stores(&device, format);
+            let srgb8 = twin.is_some();
+            if let Some(stored) = twin {
+                eprintln!("{format}: the device stores a slot's write through its twin: {stored}");
+                assert_eq!(
+                    !unstored, stored,
+                    "{format}: whether a slot's write is stored"
+                );
+            }
+            let declared_refused = unstored || srgb8;
             let declared = [Some(ResourceRef::Texture(&candidate))];
 
             // A declared write, then the draw: rt's gap where the texture has no storage
@@ -2088,8 +2588,12 @@ mod tests {
             ];
             cmds.extend(drawn(&writing, &vertices, &argument));
             assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
-            assert_eq!(counted(gap), before + u64::from(unstored), "{format}");
-            let (drawn_texels, written_texel) = match unstored {
+            assert_eq!(
+                counted(gap),
+                before + u64::from(declared_refused),
+                "{format}"
+            );
+            let (drawn_texels, written_texel) = match declared_refused {
                 true => (red, [0; 4]),
                 false => (green, magenta),
             };
@@ -2140,7 +2644,11 @@ mod tests {
                 vertex_count: 3,
             });
             assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
-            assert_eq!(counted(gap), before + u64::from(unstored), "{format}");
+            assert_eq!(
+                counted(gap),
+                before + u64::from(declared_refused),
+                "{format}"
+            );
             assert_eq!(drawn_into(), green, "{format}");
             assert_eq!(texel(&written), magenta, "{format}");
 
@@ -2155,7 +2663,7 @@ mod tests {
             assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
             assert_eq!(counted(gap), before, "{format}");
             assert_eq!(drawn_into(), green, "{format}");
-            if unstored {
+            if declared_refused {
                 refused.push(format);
             }
         }

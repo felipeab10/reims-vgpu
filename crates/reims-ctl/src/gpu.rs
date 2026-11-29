@@ -40,7 +40,8 @@
 //! manifest, and QEMU's run limited to it found both too. Why is not confirmed; a loader that
 //! ignores `VK_DRIVER_FILES` in an elevated process would do it. The library reads
 //! `MESA_VK_DEVICE_SELECT` itself (reims-vgpu-vulkan's `device_choice`), so IDs name the pick
-//! wherever the loader runs.
+//! wherever the loader runs. A VM an older reims-ctl gave a GPU so, under a manifest whose probe
+//! now goes past it, is named by that GPU's IDs once ([`crate::migrate`], migration 6).
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -66,6 +67,16 @@ pub struct GpuInfo {
     /// manifest is not known to be this GPU's (the module doc): only its IDs name it.
     #[serde(default)]
     pub past_manifest: bool,
+    /// The driver's version as Vulkan gives it (`VkPhysicalDeviceProperties::driverVersion`),
+    /// raw: how it encodes a version is each vendor's own.
+    #[serde(default)]
+    pub driver_version: u32,
+    /// The driver's own name and version text (`VkPhysicalDeviceDriverProperties`'
+    /// `driverName` and `driverInfo`), where it says (Vulkan 1.2): empty where it does not.
+    #[serde(default)]
+    pub driver_name: String,
+    #[serde(default)]
+    pub driver_info: String,
 }
 
 impl GpuInfo {
@@ -153,6 +164,12 @@ pub fn icd_files() -> Vec<PathBuf> {
 
 /// The host's GPUs, each with the driver manifest that reaches it.
 pub fn list() -> Vec<GpuInfo> {
+    from_probes(probes())
+}
+
+/// What each driver's manifest's probe found, in the loader's order of manifests: the GPUs, each
+/// with that manifest as its [`GpuInfo::driver_file`].
+pub fn probes() -> Vec<Vec<GpuInfo>> {
     if !cfg!(any(target_os = "linux", windows)) {
         return Vec::new();
     }
@@ -166,21 +183,26 @@ pub fn list() -> Vec<GpuInfo> {
             std::thread::spawn(move || probe(&exe, &file))
         })
         .collect();
-    let probes = handles.into_iter().filter_map(|h| h.join().ok()).collect();
-    from_probes(probes)
+    handles.into_iter().filter_map(|h| h.join().ok()).collect()
+}
+
+/// Whether `probe`, what one manifest's probe found, holds GPUs of several drivers (by
+/// `driverID`, else by vendor), so it went past its manifest (the module doc).
+pub fn went_past(probe: &[GpuInfo]) -> bool {
+    let driver = |g: &GpuInfo| match g.driver_id {
+        0 => (0, g.vendor_id),
+        id => (id, 0),
+    };
+    probe.iter().any(|g| driver(g) != driver(&probe[0]))
 }
 
 /// The host's GPUs from each manifest's probe, in the loader's order of manifests: a probe that
 /// found several drivers' GPUs marked [`GpuInfo::past_manifest`], and each GPU listed once,
 /// discrete before integrated.
-fn from_probes(probes: Vec<Vec<GpuInfo>>) -> Vec<GpuInfo> {
-    let driver = |g: &GpuInfo| match g.driver_id {
-        0 => (0, g.vendor_id),
-        id => (id, 0),
-    };
+pub fn from_probes(probes: Vec<Vec<GpuInfo>>) -> Vec<GpuInfo> {
     let mut found: Vec<GpuInfo> = Vec::new();
     for mut probe in probes {
-        let past = probe.iter().any(|g| driver(g) != driver(&probe[0]));
+        let past = went_past(&probe);
         for g in &mut probe {
             g.past_manifest = past;
         }
@@ -307,13 +329,19 @@ pub fn probe_main() -> i32 {
                 };
                 // VkPhysicalDeviceDriverProperties is Vulkan 1.2's.
                 let v = p.api_version;
-                let driver_id = if vk::api_version_major(v) > 1 || vk::api_version_minor(v) >= 2 {
+                let text = |c: &std::ffi::CStr| c.to_string_lossy().into_owned();
+                let says_driver = vk::api_version_major(v) > 1 || vk::api_version_minor(v) >= 2;
+                let (driver_id, driver_name, driver_info) = if says_driver {
                     let mut driver = vk::PhysicalDeviceDriverProperties::default();
                     let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
                     instance.get_physical_device_properties2(pd, &mut p2);
-                    driver.driver_id.as_raw() as u32
+                    (
+                        driver.driver_id.as_raw() as u32,
+                        driver.driver_name_as_c_str().map(text).unwrap_or_default(),
+                        driver.driver_info_as_c_str().map(text).unwrap_or_default(),
+                    )
                 } else {
-                    0
+                    (0, String::new(), String::new())
                 };
                 let info = GpuInfo {
                     name,
@@ -325,6 +353,9 @@ pub fn probe_main() -> i32 {
                     shares_ids: false,
                     driver_id,
                     past_manifest: false,
+                    driver_version: p.driver_version,
+                    driver_name,
+                    driver_info,
                 };
                 println!("{}", serde_json::to_string(&info).unwrap());
             }
@@ -354,6 +385,9 @@ mod tests {
             shares_ids: false,
             driver_id: 0,
             past_manifest: false,
+            driver_version: 0,
+            driver_name: String::new(),
+            driver_info: String::new(),
         }
     }
 

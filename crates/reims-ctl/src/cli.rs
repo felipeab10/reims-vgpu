@@ -149,6 +149,7 @@ pub enum Cmd {
         serial: bool,
     },
     /// Zip a VM's logs, settings and the host's details into Downloads, for a bug report
+    #[command(after_help = report_help())]
     Report { name: String },
     /// Update reims-ctl and its QEMU from the checkout it was installed from
     #[command(after_help = update_help())]
@@ -194,6 +195,21 @@ first.
 
 Ctrl-] disconnects; the VM keeps running. Alt+key is Cmd+key. The Cmd, Opt, Ctrl and Shift \
 buttons on the top row hold that key for the next key or click.";
+
+/// What `reims-ctl report --help` ends with: what the zip holds.
+fn report_help() -> String {
+    format!(
+        "The zip holds system.txt, what this host is and the warnings the VM gets; \
+         vulkaninfo.txt, all vulkaninfo says about this host's Vulkan drivers and GPUs, below a \
+         line that says how it ended: its exit status, that it was stopped after {} s, or that \
+         vulkaninfo isn't installed (on Linux and on a Mac, the vulkan-tools package has it); \
+         vm.toml, the VM's settings; launch.sh, the QEMU command reims-ctl runs; state.txt, \
+         whether the VM runs and, if it does, whether its GPU wrote what it counted so far into \
+         qemu.log for the report; and logs/, the end of each of its logs, where qemu.log says \
+         which commits of reims-vgpu and metal2vulkan the VM's GPU ran on.",
+        logs::VULKANINFO_LIMIT.as_secs()
+    )
+}
 
 /// What `reims-ctl update --help` ends with: when it builds, then [`UPDATE_MIGRATIONS`].
 fn update_help() -> String {
@@ -634,7 +650,7 @@ pub fn main(cli: Cli) -> Result<i32> {
             {
                 eprintln!("warning: {w}");
             }
-            let started = runtime::start(&vm, host)?;
+            let started = runtime::start(&vm, host, &mut |p| println!("{name}: {p}"))?;
             if let Some(n) = &started.note {
                 eprintln!("warning: {n}");
             }
@@ -964,7 +980,7 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
         for w in runtime::prepare(&mut vm, &mut |p| println!("{name}: {p}")) {
             eprintln!("warning: {w}");
         }
-        let started = runtime::start(&vm, host)?;
+        let started = runtime::start(&vm, host, &mut |p| println!("{name}: {p}"))?;
         if let Some(n) = &started.note {
             eprintln!("warning: {n}");
         }
@@ -1757,12 +1773,22 @@ fn usb_line(
 }
 
 fn doctor(host: Host) -> Result<i32> {
+    doctor_on(host, &runtime::host_kernel, &mut |l| println!("{l}"))
+}
+
+/// [`doctor`], with the running kernel's version read by `kernel` and each line given to `out`.
+fn doctor_on(
+    host: Host,
+    kernel: &dyn Fn() -> Option<(u32, u32)>,
+    out: &mut dyn FnMut(String),
+) -> Result<i32> {
     let mut bad = 0;
     let mut line = |ok: bool, what: &str, detail: String| {
         if !ok {
             bad += 1;
         }
-        println!("{} {what}: {detail}", if ok { "ok  " } else { "FAIL" });
+        let mark = if ok { "ok  " } else { "FAIL" };
+        out(format!("{mark} {what}: {detail}"));
     };
     let profile = host.default_profile();
     line(
@@ -1874,12 +1900,12 @@ fn doctor(host: Host) -> Result<i32> {
             ),
         ),
     }
-    // KVM and the library's needs, for the x86-64 VMs Linux runs; KVM alone for the arm64 VMs
-    // arm64 Linux runs.
+    // The kernel a VM on reims-vgpu's GPU needs, under any accelerator; then KVM and the
+    // library's needs, for the x86-64 VMs Linux runs; KVM alone for the arm64 VMs arm64 Linux
+    // runs.
     let vms = registered_vms();
     if host.os == crate::host::Os::Linux
-        && profile.accel(host) == "kvm"
-        && let Some(v) = runtime::host_kernel()
+        && let Some(v) = kernel()
     {
         let problem = runtime::kernel_problem(v);
         line(
@@ -2158,6 +2184,32 @@ fn plural(n: usize, what: &str) -> String {
 mod tests {
     use super::*;
     use crate::testenv::Env;
+
+    /// doctor's kernel line fails on Linux 7.1, naming the 7.2 a VM on reims-vgpu's GPU needs,
+    /// and is ok on 7.3: on arm64 Linux, where doctor probes no GPU.
+    #[test]
+    fn doctor_fails_linux_7_1_on_its_kernel_line() {
+        let _env = Env::new("doctor-kernel");
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::Aarch64,
+        };
+        let kernel_line = |v: (u32, u32)| {
+            let mut lines = Vec::new();
+            doctor_on(host, &move || Some(v), &mut |l| lines.push(l)).unwrap();
+            lines.into_iter().find(|l| l.contains(" kernel: "))
+        };
+        let old = kernel_line((7, 1)).unwrap_or_default();
+        assert!(
+            old.starts_with("FAIL kernel: this host runs Linux 7.1,"),
+            "{old}"
+        );
+        assert!(old.contains("Linux 7.2 or later"), "{old}");
+        assert_eq!(
+            kernel_line((7, 3)).as_deref(),
+            Some("ok   kernel: Linux 7.3")
+        );
+    }
 
     /// `create --help`'s examples head the x86-64 guest's by the host's own system where it
     /// makes that guest, Windows on Windows, and by the hosts that do elsewhere; on Windows their

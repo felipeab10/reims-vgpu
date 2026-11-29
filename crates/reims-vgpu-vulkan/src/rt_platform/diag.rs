@@ -1322,12 +1322,15 @@ pub struct Target {
     pub slice: u32,
     /// Its texture's `MTLTextureType`.
     pub texture_type: u32,
+    /// Its texture's pixel format.
+    pub format: rt::PixelFormat,
     /// Its texture's sample count.
     pub samples: u32,
     /// Its texture's index, 0 for one with none: rt reads a fetched attachment through it.
     pub index: u32,
-    /// Its texture's guest object id, 0 for none (`super::fault`'s `Named`).
-    pub id: u64,
+    /// Its texture's name on a lost device's lines: its guest object id and its role
+    /// (`super::fault`'s `Named`).
+    pub name: super::fault::Name,
     /// Its texture.
     pub made: Arc<Made>,
 }
@@ -3247,9 +3250,10 @@ mod tests {
             level: 0,
             slice: 0,
             texture_type: 2,
+            format: rt::PixelFormat::BGRA8Unorm,
             samples: 1,
             index,
-            id: 0,
+            name: super::super::fault::Name::default(),
             made: Arc::clone(made),
         };
         let render_only = Made::new(Call::Plain, &shape(0x4));

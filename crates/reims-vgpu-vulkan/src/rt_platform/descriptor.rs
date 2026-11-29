@@ -6,28 +6,36 @@
 //!   rt's descriptor. Metal also ends the process at a `setPixelFormat:` of a format it makes no
 //!   texture of. The rt platform keeps any value, so it is the texture's creation that refuses it.
 //! - **The render pass descriptor** keeps what rt's pass has a field of, as it is set
-//!   ([`PassFields`]), from Metal's defaults: each attachment's texture, held as Metal's
-//!   descriptor retains it, its level and slice, its load and store actions as Metal's raw values,
-//!   which its reads answer, and its clear value; its resolve texture, held so too, its resolve
-//!   level, slice and depth plane, and a depth or stencil attachment's resolve filter as Metal's
-//!   raw value, by which rt's pass resolves where a store action resolves (rt's docs); the render
-//!   target's width and height; the render target array length, by which rt's pass renders, at 2
-//!   or more, that many slices of each attachment and resolve texture from its own slice, loading,
-//!   storing and resolving each (rt's docs); the default raster sample count, at which rt's pass
-//!   with no attachment renders, refused at 0, Metal's default, as Metal refuses it (rt's docs);
-//!   the visibility result buffer, held as Metal's descriptor retains it; and the
+//!   ([`PassFields`]), from Metal's defaults: each attachment's texture, held as Metal's descriptor
+//!   retains it, its level, slice and depth plane, its load and store actions as Metal's raw
+//!   values, which its reads answer, and its clear value; its resolve texture, held so too, its
+//!   resolve level, slice and depth plane, and a depth or stencil attachment's resolve filter as
+//!   Metal's raw value, by which rt's pass resolves where a store action resolves (rt's docs); the
+//!   render target's width and height; the render target array length, by which rt's pass renders,
+//!   at 2 or more, that many slices of each attachment and resolve texture from its own slice,
+//!   loading, storing and resolving each (rt's docs); the default raster sample count, at which
+//!   rt's pass with no attachment renders, refused at 0, Metal's default, as Metal refuses it (rt's
+//!   docs); the visibility result buffer, held as Metal's descriptor retains it; and the
 //!   `visibilityResultType`. rt's command buffer keeps that buffer until it retires, and rt's pass
 //!   writes the result of each `Boolean` or `Counting` mode its encoder sets at the mode's offset,
 //!   every other byte staying as it was; in a pass of `Accumulate` such a mode is rt's gap at the
-//!   encoder (`super::render`). A render encoder's creation turns them into rt's
-//!   descriptor ([`PassFields::rt_pass`]): an action, resolve filter or visibility result type
-//!   Metal has none of, or a level, slice or plane past 32 bits, is Metal's refusal there, as
-//!   Metal asserts at the encoder's creation; a width or height past 32 bits renders the attachments' area, as Metal's
-//!   does; and an array length past 32 bits is past every device's layers, which rt refuses as it
-//!   refuses any other past them, as it refuses an attachment with fewer slices from its own than
-//!   the length. A colour attachment past the eighth raises at its subscript, as Metal's does.
-//!   - **Kept nowhere, changing nothing rt renders**: a depth plane (rt renders into no 3D
-//!     texture); store action options (rt builds none); and `defaultColorSampleCount` (SPI).
+//!   encoder (`super::render`). A render encoder's creation turns them into rt's descriptor
+//!   ([`PassFields::rt_pass`]): an action, resolve filter or visibility result type Metal has none
+//!   of, or a level, slice or resolve plane past 32 bits, is Metal's refusal there, as Metal
+//!   asserts at the encoder's creation; a width or height past 32 bits renders the attachments'
+//!   area, as Metal's does; and an array length past 32 bits is past every device's layers, which
+//!   rt refuses as it refuses any other past them, as it refuses an attachment with fewer slices
+//!   from its own than the length. A colour attachment past the eighth raises at its subscript, as
+//!   Metal's does.
+//!   - **A colour attachment's depth plane** is rt's colour attachment's: rt's pass renders into
+//!     that depth plane of a 3D texture's level, the level's other planes keeping their texels, and
+//!     reads it of no other texture type, as Metal with its validation layer off ignores it there
+//!     (rt's docs). A plane past 32 bits is `u32::MAX`, past every 3D texture's depth, which rt
+//!     refuses as it refuses any plane past the level's depth. A depth or stencil attachment's
+//!     plane is kept and goes to no rt attachment: rt's depth and stencil attachments take no
+//!     plane, and a 3D texture as one is rt's gap.
+//!   - **Kept nowhere, changing nothing rt renders**: store action options (rt builds none); and
+//!     `defaultColorSampleCount` (SPI).
 //!   - **Unbuilt** ([`Unbuilt::RenderPass`]), counted at a set of other than Metal's default, and
 //!     kept nowhere, so the pass renders without them: an imageblock sample length, a threadgroup
 //!     memory length, a tile width or height, and sample positions. rt's pass renders its samples
@@ -332,8 +340,9 @@ impl Attachment {
     /// rt's texture, level, slice, depth plane, actions and resolve of it, which `what` names;
     /// `Err` names a level, slice or resolve plane past 32 bits, or an action Metal has none of. A
     /// depth plane past 32 bits is `u32::MAX`: Metal ignores the plane of a texture not 3D, and
-    /// one past a 3D texture's depth rt refuses as it refuses any plane past it.
-    fn rt(&self, what: &str) -> Result<RtAttachment, String> {
+    /// one past a 3D texture's depth rt refuses as it refuses any plane past it. `what` is
+    /// written only into an `Err`.
+    fn rt(&self, what: &dyn std::fmt::Display) -> Result<RtAttachment, String> {
         let word =
             |name: &str, raw: u64| u32::try_from(raw).map_err(|_| format!("{what}'s {name} {raw}"));
         let load = match self.load_action {
@@ -439,7 +448,7 @@ impl PassFields {
 
     /// rt's descriptor of what is set (the module's docs). `Err` names the first value Metal
     /// takes no pass of: an action, resolve filter or visibility result type Metal has none of, or
-    /// a level, slice or plane past 32 bits.
+    /// a level, slice or resolve plane past 32 bits.
     pub fn rt_pass(&self) -> Result<rt::RenderPassDescriptor, String> {
         let pass = self.lock();
         let mut out = rt::RenderPassDescriptor::default();
@@ -447,7 +456,7 @@ impl PassFields {
             .zip(&pass.colors)
             .zip(&pass.clear_colors);
         for (index, ((out, a), c)) in colors.enumerate() {
-            let a = a.rt(&format!("colour attachment {index}"))?;
+            let a = a.rt(&format_args!("colour attachment {index}"))?;
             *out = rt::RenderPassColorAttachmentDescriptor {
                 texture: a.texture,
                 level: a.level,
@@ -463,7 +472,7 @@ impl PassFields {
             };
         }
         let what = "the depth attachment";
-        let a = pass.depth.rt(what)?;
+        let a = pass.depth.rt(&what)?;
         out.depth_attachment = rt::RenderPassDepthAttachmentDescriptor {
             texture: a.texture,
             level: a.level,
@@ -483,7 +492,7 @@ impl PassFields {
             },
         };
         let what = "the stencil attachment";
-        let a = pass.stencil.rt(what)?;
+        let a = pass.stencil.rt(&what)?;
         out.stencil_attachment = rt::RenderPassStencilAttachmentDescriptor {
             texture: a.texture,
             level: a.level,
@@ -520,9 +529,10 @@ impl PassFields {
         Ok(out)
     }
 
-    /// The pass's targets, for the boot diagnostics (`super::diag`): each attachment of a texture,
-    /// with its level and slice, but one whose level or slice is past 32 bits, which rt's pass
-    /// takes none of.
+    /// The pass's targets, for the boot diagnostics (`super::diag`) and the first line of rt's
+    /// refusals of a draw into the pass of a state of other formats (`super::render`): each
+    /// attachment of a texture, with its level and slice, but one whose level or slice is past 32
+    /// bits, which rt's pass takes none of.
     pub fn targets(&self) -> Vec<Target> {
         let pass = self.lock();
         let one = |point: Point, a: &Attachment| {
@@ -533,9 +543,10 @@ impl PassFields {
                 level: u32::try_from(a.level).ok()?,
                 slice: u32::try_from(a.slice).ok()?,
                 texture_type: d.texture_type.as_raw(),
+                format: d.pixel_format,
                 samples: d.sample_count,
                 index: texture.rt().gpu_resource_id().index,
-                id: texture.named().id(),
+                name: texture.named().name(),
                 made: std::sync::Arc::clone(texture.made()),
             })
         };

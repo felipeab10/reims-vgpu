@@ -171,7 +171,7 @@ use super::shares::FanOut;
 use super::split::{Estimate, PACE_WAIT_MOST, Parts, Progress, QueueRate, SplitHold};
 use super::surface_cache::shapes::ShapeRef;
 use super::surface_cache::{Reach, Uses};
-use super::surface_order::{AheadEntry, Marks, Signalled};
+use super::surface_order::{AheadEntry, BEGIN_WAIT_LOGGED, Marks, Signalled};
 use super::tables::{FOUND_A_HOLD, QueueCounts};
 use super::{
     DecodeError, Decoders, Drain, FinishedSink, GraphicsDecoder, ObjHandle, ScheduledSink,
@@ -193,6 +193,10 @@ const NAMES_AT_ONCE: usize = 128;
 /// again at each draw, and the read of a long one stops here.
 const NAMES_READ: usize = 1024;
 
+/// How many of the last names it read, each once, [`GraphicsDecoder::find_named`] keeps so as not
+/// to look at one again: a draw names the pipeline and buffers the draw before it named.
+const NAMES_RECENT: usize = 8;
+
 /// `MTLRenderStageFragment`: a render encoder's update of the writers' fence covers its fragment
 /// stage and every stage before it, its render targets' writes among them.
 const RENDER_STAGE_FRAGMENT: u64 = 0x2;
@@ -209,6 +213,9 @@ struct EventOps {
     /// Whether each of its decodes' pictures landed: the buffer completes failed where one did
     /// not ([`video::Landed`]).
     landings: Vec<Arc<video::Landed>>,
+    /// Its decodes whose pictures land by the host's own work, kept in its queue's marks from its
+    /// walk until their sessions signal them ([`super::surface_order::Marks::landing`]).
+    decodes: Vec<Arc<dyn super::surface_order::Landing>>,
 }
 
 /// A buffer's [`Signals`], made at its first signal of a shared event and held for its completion
@@ -640,6 +647,11 @@ impl Askable {
 /// Vulkan platform's, wait while a queue holds 64, and a buffer leaves the count as its completion
 /// handler ends, which may come before the platform lets its place go.
 const TAKE_IN_FLIGHT_MAX: usize = 48;
+
+/// How long each slice of a begin's hold for a decode's planes lasts
+/// ([`GraphicsDecoder::hold_for_decodes`]), between its looks at whether the queue waited for or
+/// its own has ended, or the device resets; the session's signal ends a slice at once.
+const LANDING_WAIT_SLICE_MS: u64 = 10;
 
 /// A command buffer's place in its queue's count of the host's command buffers made on the queue
 /// and not completed, which it leaves when dropped: with its completion handler, once that has run
@@ -1486,7 +1498,9 @@ impl<P: Platform> Decoders<P> {
     /// asked before it that it follows, [`super::surface_cache::Caches::waits_for_nothing`]), it
     /// uses no block whose `SURFACE_PAGES` the surface worker is still carrying out
     /// ([`super::worker::Unsettled`]), which its begin waits for, waits for no buffer of another
-    /// queue ([`super::surface_order`]), names in its `COMMIT_ORDER` only buffers begun
+    /// queue ([`super::surface_order`]) and uses no block of a decode completed ahead of its end,
+    /// whose planes its begin may be held for ([`GraphicsDecoder::hold_for_decodes`]), names in
+    /// its `COMMIT_ORDER` only buffers begun
     /// ([`super::commit_order`]), no buffer before it holds its queue, its queue holds fewer than
     /// [`TAKE_IN_FLIGHT_MAX`] command buffers made and not completed and no answered buffer not yet
     /// begun, and each lock it takes is free, each tried. Its turn in its queue's lane and its
@@ -1520,6 +1534,7 @@ impl<P: Platform> Decoders<P> {
             || context_of(m.queue_obj_id) != context
             || shared.surface_caches.waits_for_nothing(glance.uses()) != Some(true)
             || shared.unsettled.try_any(glance.used_blocks()) != Some(false)
+            || shared.completed_ahead.try_none_of(glance.used_blocks()) != Some(true)
         {
             return false;
         }
@@ -1913,10 +1928,198 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.turn.get_mut().take()
     }
 
+    /// Waits, with no lock held, until each buffer of another queue that `order`, the
+    /// `SURFACE_ORDER` of the buffer `m`, names and the host has not walked yet is committed, or
+    /// its queue or `m`'s ends, or the device resets
+    /// ([`super::surface_order::SurfaceOrder::unwalked`]; the module doc of `surface_order`, "A
+    /// buffer named before the host walks it"): counted, with the longest. A wait past
+    /// [`BEGIN_WAIT_LOGGED`] is named in the log with what it waits for, and again as it ends.
+    fn wait_for_unwalked(&self, m: &RgfxCommandBuffer, order: &[RgfxSurfaceOrderWait]) {
+        let (queue, seqno) = (m.queue_obj_id, m.header.seqno);
+        let unwalked = (self.shared.surface_order.lock()).unwalked(queue, order.iter().copied());
+        if unwalked.is_empty() {
+            return;
+        }
+        let after: Vec<(Arc<Marks>, u64)> = (unwalked.iter())
+            .map(|(_, marks, s)| (Arc::clone(marks), *s))
+            .collect();
+        let own = self.queue_counts(queue).map(|c| Arc::clone(&c.order));
+        let clock = self.shared.platform.clock();
+        let start = clock.now_mono();
+        let mut named = false;
+        let mut slept = |_: usize| {
+            if named || clock.now_mono().saturating_duration_since(start) < BEGIN_WAIT_LOGGED {
+                return;
+            }
+            named = true;
+            let waits: Vec<String> = (unwalked.iter())
+                .filter(|(_, marks, s)| !marks.commit.reached(*s, Until::Committed))
+                .map(|(q, marks, s)| {
+                    let (taken, committed, _) = marks.progress();
+                    format!(
+                        "queue {q:#x}'s buffer {s} (the host took that queue's buffers through \
+                         {taken} and committed them through {committed})"
+                    )
+                })
+                .collect();
+            log::warn!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} has waited \
+                 {BEGIN_WAIT_LOGGED:?} at its begin for {}, which its SURFACE_ORDER names and \
+                 the host has not committed; it waits on",
+                waits.join(", ")
+            );
+        };
+        let cancel = &self.shared.commit_cancel;
+        let until = (Until::Committed, "surface-order-begin");
+        let waited =
+            super::commit_order::wait_telling(&after, own.as_deref(), cancel, until, &mut slept);
+        let took = clock.now_mono().saturating_duration_since(start);
+        if waited.slept {
+            self.shared.surface_order.lock().begin_waited(took);
+        }
+        if named {
+            log::info!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} began after {took:?}{}",
+                if waited.cut_short {
+                    ", its wait ended by a queue's end or the device's reset"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
+    /// Holds the command buffer `m`, whose stream is `take`, at its begin until the decodes it
+    /// comes after whose pictures land by the host's own work have their pictures' planes said
+    /// written: the buffers of other queues its `SURFACE_ORDER` names, and the decodes completed
+    /// ahead of their ends whose outputs it uses ([`super::surface_order::SurfaceOrder::after_decodes`];
+    /// the module doc of `surface_order`, "A buffer named after a decode whose planes are not yet
+    /// said written"). With no lock held, on its queue's thread: first until each such buffer
+    /// its ring published is committed, so its walk has kept its decodes
+    /// ([`super::surface_order::Marks::landing`]); then until each decode kept of it has its value
+    /// signalled by its session; or until the queue waited for or `m`'s ends, or the device
+    /// resets. Nothing times it out. Counted where it waited, with the longest; a hold past
+    /// [`BEGIN_WAIT_LOGGED`] is named in the log with what it waits for, and again as it ends.
+    fn hold_for_decodes(&self, m: &RgfxCommandBuffer, take: &Take) {
+        let (queue, seqno) = (m.queue_obj_id, m.header.seqno);
+        let blocks = take.uses.iter().map(|u| u.block_offset);
+        let ahead = self.shared.completed_ahead.decodes_for(queue, blocks);
+        let named = take.order.iter().flatten().copied();
+        let after = (self.shared.surface_order.lock()).after_decodes(queue, named.chain(ahead));
+        if after.is_empty() {
+            return;
+        }
+        let own = self.queue_counts(queue).map(|c| Arc::clone(&c.order));
+        let cancel = &self.shared.commit_cancel;
+        let begun = cancel.now();
+        let clock = self.shared.platform.clock();
+        let start = clock.now_mono();
+        // What it waits for, named once past `BEGIN_WAIT_LOGGED`.
+        let mut named_in_log = false;
+        let mut tell = |_: usize| {
+            if named_in_log || clock.now_mono().saturating_duration_since(start) < BEGIN_WAIT_LOGGED
+            {
+                return;
+            }
+            named_in_log = true;
+            let waits: Vec<String> = (after.iter())
+                .filter_map(|(q, marks, s, _)| {
+                    if !marks.commit.committed_through(*s) {
+                        let (taken, committed, _) = marks.progress();
+                        return Some(format!(
+                            "queue {q:#x}'s buffer {s}, not yet committed (the host took that \
+                             queue's buffers through {taken} and committed them through \
+                             {committed})"
+                        ));
+                    }
+                    let values: Vec<String> = (marks.landings_at(*s).iter())
+                        .map(|l| l.value().to_string())
+                        .collect();
+                    (!values.is_empty()).then(|| {
+                        format!(
+                            "queue {q:#x}'s buffer {s}'s decodes, whose sessions have not \
+                             signalled {} (their pictures' planes not yet said written)",
+                            values.join(", ")
+                        )
+                    })
+                })
+                .collect();
+            log::warn!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} has been held {BEGIN_WAIT_LOGGED:?} \
+                 at its begin for {}, which it comes after; it waits on",
+                waits.join("; ")
+            );
+        };
+        // First, each buffer its ring published that is not yet committed: its walk keeps its
+        // decodes before its commit raises its queue's mark.
+        let uncommitted: Vec<(Arc<Marks>, u64)> = (after.iter())
+            .filter(|(_, marks, s, published)| *published && !marks.commit.committed_through(*s))
+            .map(|(_, marks, s, _)| (Arc::clone(marks), *s))
+            .collect();
+        let until = (Until::Committed, "surface-order-decode");
+        let waited = super::commit_order::wait_telling(
+            &uncommitted,
+            own.as_deref(),
+            cancel,
+            until,
+            &mut tell,
+        );
+        let (mut slept, mut cut) = (waited.slept, waited.cut_short);
+        // Then each decode kept of those committed whose value has not come.
+        let mut planes = false;
+        let ended = |marks: &Marks| {
+            marks.commit.has_ended()
+                || own.as_ref().is_some_and(|own| own.commit.has_ended())
+                || cancel.cut_since(begun)
+        };
+        'decodes: for (_, marks, s, _) in &after {
+            if cut || !marks.commit.committed_through(*s) {
+                continue;
+            }
+            for landing in marks.landings_at(*s) {
+                if landing.over() {
+                    continue;
+                }
+                (planes, slept) = (true, true);
+                let began = reims_vgpu_vulkan::core::long_waits::begin();
+                while !landing.wait(LANDING_WAIT_SLICE_MS) {
+                    if ended(marks) {
+                        cut = true;
+                        break;
+                    }
+                    tell(0);
+                }
+                began.end("surface-order-planes");
+                if cut {
+                    break 'decodes;
+                }
+            }
+        }
+        let took = clock.now_mono().saturating_duration_since(start);
+        if slept {
+            (self.shared.surface_order.lock()).landing_held(took, planes);
+        }
+        if named_in_log {
+            log::info!(
+                target: "reims_vgpu::graphics",
+                "surface order: queue {queue:#x}'s buffer {seqno} began after {took:?}{}",
+                if cut {
+                    ", its hold ended by a queue's end or the device's reset"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
     /// Begins the `COMMAND_BUFFER` `message`, whose completion handler will hold `drain`: opens a
     /// command buffer on the named queue, readies the device caches its `SURFACE_USE` ops use
     /// (filling each that holds an older generation), has it wait on the GPU for the buffers of
-    /// other queues its `SURFACE_ORDER` names that have not finished, and makes its
+    /// other queues its `SURFACE_ORDER` names that have not finished, once those the host had
+    /// not walked are committed ([`Self::wait_for_unwalked`]), and makes its
     /// `CB_SUBMITTED` and, where it waits for an event or a deferred copy of a cache, its hold of
     /// its queue ([`Begun`]); where it gets its records at its take, they are posted before its
     /// fills, its ticket in the commit order issued first
@@ -1935,6 +2138,24 @@ impl<P: Platform> GraphicsDecoder<P> {
         // ([`GraphicsDecoder::refill_managed`]).
         if let Some((m, _, _)) = &parsed {
             self.refill_managed(device, context_of(m.queue_obj_id));
+        }
+        // The buffers of other queues its `SURFACE_ORDER` names that the host has not walked yet
+        // are committed before it begins, before its uses count among a device cache's users and
+        // before it takes its ticket ([`Self::wait_for_unwalked`]).
+        if let Some((m, _, take)) = &parsed
+            && let Some(order) = take.order.as_deref()
+        {
+            self.wait_for_unwalked(m, order);
+        }
+        // Then the decodes it comes after whose pictures land by the host's own work: until their
+        // planes are said written, so it is committed after the platform's acquire of what the
+        // landing wrote ([`Self::hold_for_decodes`]). Not where an answer on a doorbell's thread
+        // took its ticket already, which answers no buffer such a decode holds.
+        if let Some((m, _, take)) = &parsed
+            && self.mark.get().is_none()
+            && (take.order.is_some() || !take.uses.is_empty())
+        {
+            self.hold_for_decodes(m, take);
         }
         // The buffers of its process's other queues it is committed after, as its `COMMIT_ORDER`
         // names them ([`super::commit_order`]).
@@ -2046,12 +2267,25 @@ impl<P: Platform> GraphicsDecoder<P> {
             }
         };
         let answer = early.then_some(&mut answer as &mut dyn FnMut());
+        // The fills its uses ask are its, which a fill behind a buffer ordered after it finds
+        // ([`super::surface_cache::CacheCounts::behind_later`]).
+        let asker = super::surface_cache::Asker {
+            queue: m.queue_obj_id,
+            marks: Arc::clone(&counts.order),
+            seqno: m.header.seqno,
+        };
         let super::surface_cache::Begin {
             waits: fill_waits,
             follows,
             out_of_memory,
-            uses,
-        } = (self.surface_caches).before_answering(device, &cb, &take.uses, &reach, answer)?;
+            mut uses,
+        } = (self.surface_caches).before_answering(
+            device,
+            &cb,
+            &take.uses,
+            (&reach, Some(&asker)),
+            answer,
+        )?;
         // The buffers of other queues it runs after, on the GPU, kept for the work the host starts
         // off it (`surface_order`): those its op names, and the decodes completed ahead of their
         // ends whose outputs it uses, which the guest's slots no longer name.
@@ -2076,6 +2310,15 @@ impl<P: Platform> GraphicsDecoder<P> {
             Vec::new()
         };
         let waits_for_order = !order_waits.is_empty();
+        // What its end waits for on the GPU, for a later fill of a cache it uses
+        // ([`super::surface_cache::Uses::waits_on`]).
+        if let Some(uses) = uses.as_mut() {
+            uses.waits_on(
+                order_waits
+                    .iter()
+                    .map(super::surface_order::OrderWait::held),
+            );
+        }
         *self.order_waits.borrow_mut() = order_waits;
         // Those GPU waits hold back none of its records, nor its queue ([`Line`]), and nor do the
         // fills of caches made at its begin: only an event's wait, or a deferred copy's, does.
@@ -2242,6 +2485,13 @@ impl<P: Platform> GraphicsDecoder<P> {
             )?,
             None => self.walk_ops(ops, &mut cb, &mut events, &mut split)?,
         };
+        // Its decodes that land by the host's own work, kept from now, before its commit raises
+        // its queue's mark, for the buffers of other queues that come after it
+        // ([`super::surface_order`], "A buffer named after a decode whose planes are not yet said
+        // written"), its walk faulted or not: a decode handed over lands all the same.
+        for landing in events.decodes.drain(..) {
+            marks.landing(seqno, landing);
+        }
         if let Err(e) = walked {
             return Ok(Err(e));
         }
@@ -3602,7 +3852,8 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// ([`View::find_all`]). The walk then answers them from the view's names, as it would have
     /// found them as it reached them, and takes no lock of the table's for them between the
     /// commands it encodes. A name the view found already is not looked for again, so a draw's
-    /// names, which the draws after it name again, are looked for once.
+    /// names, which the draws after it name again, are looked for once; one among the last
+    /// [`NAMES_RECENT`] it read is not looked at again.
     ///
     /// [`View::find_all`]: super::tables::View::find_all
     fn find_named(&self, ops: &[u8]) {
@@ -3615,9 +3866,15 @@ impl<P: Platform> GraphicsDecoder<P> {
         };
         let mut ids = [0u64; FOUND_A_HOLD];
         let (mut n, mut looked, mut read) = (0, 0, 0);
+        let (mut recent, mut kept) = ([0u64; NAMES_RECENT], 0);
         each_named(ops, |id| {
             read += 1;
-            if self.owned(id) && !view.found(id) {
+            let again = recent[..kept.min(NAMES_RECENT)].contains(&id);
+            if !again {
+                recent[kept % NAMES_RECENT] = id;
+                kept += 1;
+            }
+            if !again && self.owned(id) && !view.found(id) {
                 ids[n] = id;
                 n += 1;
                 looked += 1;
@@ -3781,7 +4038,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                     let Some(OpenEncoder::Video(session)) = encoder.as_ref() else {
                         return Err(no_encoder(tag, "video"));
                     };
-                    let landings = &mut events.landings;
+                    let landings = (&mut events.landings, &mut events.decodes);
                     match video::decode_op(tag, body, self, session.session(), cb, landings) {
                         Ok(true) => {}
                         Ok(false) => return Err(unknown_op(tag)),
@@ -5178,6 +5435,10 @@ mod tests {
         /// Each decode tells of itself done before it answers, as a session whose decode ended
         /// before its command buffer's commit does.
         decoded_at_once: std::sync::atomic::AtomicBool,
+        /// Each session's event, in the order the sessions were made: a test sets it to a
+        /// decode's value as the host's landing does once the picture's planes are said written
+        /// (`super::super::super::video_host`).
+        events: Mutex<Vec<<FakePlatform as Platform>::SharedEvent>>,
     }
 
     /// A fake host's video of H.264 and HEVC decode, recording into its [`VideoSeen`]; each of
@@ -5205,10 +5466,12 @@ mod tests {
             if !codecs.contains(&codec) || direction != RGFX_VIDEO_DECODE {
                 return None;
             }
+            let event = self.1.new_shared_event()?;
+            self.0.events.lock().push(event.clone_ref());
             Some(Arc::new(FakeSession {
                 codec,
                 seen: Arc::clone(&self.0),
-                event: self.1.new_shared_event()?,
+                event,
                 decodes: AtomicUsize::new(0),
             }))
         }
@@ -6178,10 +6441,13 @@ mod tests {
     }
 
     /// A buffer of another queue that uses a decode's output, begun after the decode's
-    /// completion went at its decode, which the guest's slots then name no more, waits on the GPU
-    /// for the decode's buffer's end as for a buffer it named: for the value of the decode's
-    /// queue's timeline the decode's buffer signals. Counted as a buffer held; one begun after
-    /// that end waits for nothing.
+    /// completion went at its decode, which the guest's slots then name no more, is held at its
+    /// begin until the decode's picture's planes are said written, which its session tells by
+    /// signalling the decode's value (here the test, as the host's landing does); a hold past
+    /// [`BEGIN_WAIT_LOGGED`] is named in the log, with what it waits for, and again as it ends.
+    /// It then waits on the GPU for the decode's buffer's end as for a buffer it named: for the
+    /// value of the decode's queue's timeline the decode's buffer signals. Counted as a buffer
+    /// held and as a begin held for a decode's planes; one begun after that end waits for nothing.
     #[test]
     fn a_reader_of_a_decode_completed_ahead_waits_on_the_gpu_for_its_end() {
         let (mut r, seen, records, _) = video_posting();
@@ -6197,13 +6463,35 @@ mod tests {
             .collect();
         Arc::clone(&seen.landings.lock()[0]).decoded();
         assert_eq!(posted(&records).len(), 1);
+        let planes = seen.events.lock()[0].clone_ref();
+        // Buffer 100's message ends, its commit noted, as its queue's thread notes it.
+        r.dec.end_message();
+        let message = reads_cached_video(200, 1);
+        let mut reader = r.dec.sender(None, super::super::Sinks::default());
+        let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
+        let mut logged = Vec::new();
         let mark = r.p.call_log().mark();
-        assert_eq!(
-            r.dec
-                .decode(&r.device, &reads_cached_video(200, 1))
-                .unwrap(),
-            Ok(())
-        );
+        std::thread::scope(|scope| {
+            let read = scope.spawn(|| reader.decode(&r.p.device(), &message).unwrap());
+            let holds = || {
+                (r.p.call_log().since(mark).iter())
+                    .any(|c| c.obj == planes.id() && c.sel == "waitUntilSignaledValue:timeoutMS:")
+            };
+            let held = crate::graphics::tests::eventually(|| read.is_finished() || holds());
+            assert!(
+                held && !read.is_finished(),
+                "the reader was begun before the decode's planes were said written"
+            );
+            r.p.virtual_clock()
+                .advance(BEGIN_WAIT_LOGGED + Duration::from_millis(20));
+            let named = crate::graphics::tests::eventually(|| {
+                logged.extend(logs.take());
+                (logged.iter()).any(|(_, _, line)| line.contains("has been held"))
+            });
+            assert!(named && !read.is_finished(), "held past 2 s");
+            planes.set_signaled_value(1).unwrap();
+            assert_eq!(read.join().unwrap(), Ok(()));
+        });
         let waits = |r: &super::super::surface_pages::tests::Rig, mark| {
             (event_calls(r, mark).into_iter())
                 .filter(|&(signals, ..)| !signals)
@@ -6216,7 +6504,30 @@ mod tests {
             signals.contains(&(true, event, value)),
             "the decode's buffer signals {event} to {value} at its end: {signals:?}"
         );
-        assert_eq!(r.dec.shared.surface_order.lock().counts().held, 1);
+        let order = r.dec.shared.surface_order.lock().counts();
+        assert_eq!(
+            (
+                order.held,
+                order.landing_holds,
+                order.landing_holds_for_planes
+            ),
+            (1, 1, 1)
+        );
+        logged.extend(logs.take());
+        let held = (logged.iter())
+            .position(|(level, _, line)| {
+                *level == log::Level::Warn
+                    && line.contains("queue 0x9's buffer 1 has been held 2s at its begin")
+                    && line.contains(
+                        "queue 0x1's buffer 1's decodes, whose sessions have not signalled 1",
+                    )
+            })
+            .unwrap_or_else(|| panic!("the hold past 2 s is named: {logged:?}"));
+        assert!(
+            (logged[held..].iter()).any(|(level, _, line)| *level == log::Level::Info
+                && line.contains("queue 0x9's buffer 1 began after")),
+            "its end is named: {logged:?}"
+        );
 
         r.p.world().complete_all(CompleteOn::Caller);
         let mark = r.p.call_log().mark();
@@ -6367,6 +6678,9 @@ mod tests {
         );
         Arc::clone(&seen.landings.lock()[0]).decoded();
         assert_eq!(posted(&records).len(), 1);
+        // Its picture's planes said written, as the host's landing signals them: the blit's
+        // begin, held until then, goes on.
+        seen.events.lock()[0].set_signaled_value(1).unwrap();
 
         let surface_use = RgfxOpSurfaceUse {
             block_offset: BLOCK,
@@ -6699,6 +7013,365 @@ mod tests {
         });
         decoders.reset_done();
         assert!(seen.decodes.lock().is_empty());
+        p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// [`cached_video`]'s rig with command queue 3 made too, and two buffers: queue 3's reader of
+    /// the block at seqno 1, which names in its `SURFACE_ORDER` queue 1's buffer at seqno 2; and
+    /// that buffer, a decode into the block at the CPU's generation 1, past the generation 0 queue
+    /// 1's buffer at seqno 1 fills the cache at ([`writes_cached_video`]). Where `published`, the
+    /// two queues' rings have published both buffers, as the host reads its rings; else the
+    /// order is given nothing of them to read, as the decoder's own tests give it.
+    fn named_ahead(
+        published: bool,
+    ) -> (
+        super::super::surface_pages::tests::Rig,
+        Arc<VideoSeen>,
+        [Vec<u8>; 2],
+    ) {
+        use super::super::surface_pages::tests::BLOCK;
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RGFX_SURFACE_USE_WRITES, RgfxOpSurfaceUse,
+            RgfxSurfaceOrderWait,
+        };
+
+        let (mut r, seen) = cached_video();
+        let queue = RgfxQueueCreate {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_QUEUE_CREATE,
+                size: size_of::<RgfxQueueCreate>() as u32,
+                seqno: 0,
+            },
+            obj_id: 3,
+            ..RgfxQueueCreate::default()
+        };
+        assert_eq!(r.dec.decode(&r.device, queue.as_bytes()).unwrap(), Ok(()));
+        if published {
+            r.dec.surface_order_queue_made(1, Arc::new(|| Some(2)));
+            r.dec.surface_order_queue_made(3, Arc::new(|| Some(1)));
+        }
+        let on = |queue_obj_id: u64, cb_obj_id: u64, seqno: u64, ops: &[u8]| {
+            let mut message = command_buffer_message(cb_obj_id, seqno, ops);
+            let (mut m, _) = RgfxCommandBuffer::read_from_prefix(&message).unwrap();
+            m.queue_obj_id = queue_obj_id;
+            message[..size_of::<RgfxCommandBuffer>()].copy_from_slice(m.as_bytes());
+            message
+        };
+        let surface_use = |cpu_gen: u64, flags: u32| {
+            let u = RgfxOpSurfaceUse {
+                block_offset: BLOCK,
+                cpu_gen,
+                flags,
+                reserved_14: 0,
+            };
+            op(RGFX_OP_SURFACE_USE, u.as_bytes())
+        };
+        // Queue 3's reader of the block, which names queue 1's buffer at seqno 2, the decode.
+        let named = RgfxSurfaceOrderWait {
+            queue_obj_id: 1,
+            seqno: 2,
+        };
+        let mut ops = op(RGFX_OP_SURFACE_ORDER, named.as_bytes());
+        ops.extend(surface_use(0, 0));
+        let reader = on(3, 300, 1, &ops);
+        // Queue 1's decode into the block at the CPU's generation 1, past the cache's 0.
+        let decode = RgfxVideoOpDecodeH264 {
+            bitstream_buffer_obj_id: 2,
+            bitstream_offset: 0,
+            bitstream_size: 100,
+            luma_texture_obj_id: 7,
+            chroma_texture_obj_id: 8,
+            ..RgfxVideoOpDecodeH264::default()
+        };
+        let mut ops = surface_use(1, RGFX_SURFACE_USE_WRITES);
+        let pass = RgfxOpVideoPass { session_obj_id: 40 };
+        ops.extend(op(RGFX_OP_ENCODER_BEGIN_VIDEO, pass.as_bytes()));
+        ops.extend(op(RGFX_OP_VIDEO_DECODE_H264, decode.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        let decoding = on(1, 101, 2, &ops);
+
+        (r, seen, [reader, decoding])
+    }
+
+    /// A buffer of another queue that names in its `SURFACE_ORDER` a decode its queue's thread has
+    /// not yet walked, and that uses the decode's output, is begun only once the decode is
+    /// committed, though its queue's thread took it first: so the decode's begin, which fills the
+    /// output's cache for the CPU's newer generation, finds it among no user of the cache, and its
+    /// fill waits on the GPU for none of its end. Begun first, the reader's end would be among the
+    /// fill's waits while the reader waits on the GPU for the decode's signal, which the decode's
+    /// commit carries after its walk, and the walk waits on the CPU for that fill: neither would
+    /// ever finish. The begin's wait is counted, and no fill behind a later buffer is. (The
+    /// reader is then held for the decode's picture's planes until they are said written,
+    /// [`a_reader_named_after_a_decode_is_committed_once_its_planes_are_said_written`].)
+    #[test]
+    fn a_buffer_naming_a_decode_not_yet_walked_begins_after_its_commit() {
+        use super::super::surface_pages::tests::BLOCK;
+
+        let (r, seen, [reader, decoding]) = named_ahead(true);
+        let p = Arc::clone(&r.p);
+        let device = p.device();
+        let marks = Arc::clone(&r.dec.queue_counts(1).expect("queue 1").order);
+        let mut first = r.dec.sender(None, super::super::Sinks::default());
+        let mut second = r.dec.sender(None, super::super::Sinks::default());
+        // Queue 1's first buffer fills the cache at generation 0, and is committed and done.
+        let message = writes_cached_video(100, 1, false);
+        let begun = first
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap();
+        let begun = begun.unwrap();
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        std::thread::scope(|scope| {
+            let device = &device;
+            // Queue 3's thread takes the reader first.
+            let taken_first = scope.spawn(|| {
+                let begun = (second.begin_taken(device, &reader, Some(3), false).unwrap())
+                    .expect("the reader is begun");
+                let done = (second.finish_command_buffer(device, &reader, begun)).unwrap();
+                second.end_message();
+                done
+            });
+            let waits = crate::graphics::tests::eventually(|| {
+                marks.commit.has_waiters() || taken_first.is_finished()
+            });
+            assert!(
+                waits && !taken_first.is_finished(),
+                "the reader was begun before the decode it names was committed"
+            );
+            let begun = (first
+                .begin_taken(device, &decoding, Some(1), false)
+                .unwrap())
+            .expect("the decode is begun");
+            let named = r.dec.caches().waits_named(BLOCK);
+            assert!(
+                named.contains("queue 0x1's end") && !named.contains("queue 0x3"),
+                "the decode's fill waits for the reader: {named}"
+            );
+            // The decode's begin filled the cache; done, its decode lands.
+            p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(
+                first
+                    .finish_command_buffer(device, &decoding, begun)
+                    .unwrap(),
+                Ok(())
+            );
+            first.end_message();
+            // Its picture's planes said written, as the host's landing signals them: the reader,
+            // held at its begin until then, goes on.
+            seen.events.lock()[0].set_signaled_value(1).unwrap();
+            assert_eq!(taken_first.join().unwrap(), Ok(()));
+        });
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(seen.decodes.lock().len(), 1, "the decode is handed over");
+        assert_eq!(r.dec.caches().counts().behind_later, 0);
+        let order = r.dec.shared.surface_order.lock().counts();
+        assert_eq!((order.begins_waited, order.ahead), (1, 0));
+    }
+
+    /// A fill that waits on the GPU, among the command buffers that used its cache, for one that
+    /// waits on the GPU for the buffer whose begin asked the fill is counted, and named in what a
+    /// video op's wait for it waits on ([`super::super::surface_cache::CacheCounts::behind_later`]):
+    /// here queue 3's reader, begun and finished before the decode it names, and the decode's
+    /// fill of its output, which its video op waits for on the CPU. The rings have published
+    /// nothing the order reads, so the reader's begin waits for nothing
+    /// ([`a_buffer_naming_a_decode_not_yet_walked_begins_after_its_commit`] is the host's order).
+    #[test]
+    fn a_fill_behind_a_buffer_ordered_after_its_asker_is_counted_and_named() {
+        use super::super::surface_pages::tests::BLOCK;
+
+        let (r, seen, [reader, decoding]) = named_ahead(false);
+        let p = Arc::clone(&r.p);
+        let device = p.device();
+        let mut first = r.dec.sender(None, super::super::Sinks::default());
+        let mut second = r.dec.sender(None, super::super::Sinks::default());
+        let message = writes_cached_video(100, 1, false);
+        let begun = first
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap();
+        let begun = begun.unwrap();
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        let begun = (second
+            .begin_taken(&device, &reader, Some(3), false)
+            .unwrap())
+        .expect("the reader is begun");
+        let done = second.finish_command_buffer(&device, &reader, begun);
+        assert_eq!(done.unwrap(), Ok(()));
+        second.end_message();
+        assert_eq!(r.dec.caches().counts().behind_later, 0);
+        let begun = (first
+            .begin_taken(&device, &decoding, Some(1), false)
+            .unwrap())
+        .expect("the decode is begun");
+        assert_eq!(r.dec.caches().counts().behind_later, 1, "the decode's fill");
+        let named = r.dec.caches().waits_named(BLOCK);
+        assert!(
+            named.contains("asked by queue 0x1's buffer 2")
+                && named.contains(
+                    "queue 0x3's end at 1 (its buffer at end 1 waits on the GPU for \
+                                   queue 0x1's buffer 2, which the host took through 1 and \
+                                   committed through 1, ordered after the buffer that asked the \
+                                   fill)"
+                ),
+            "{named}"
+        );
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &decoding, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(seen.decodes.lock().len(), 1, "the decode is handed over");
+        assert_eq!(r.dec.caches().counts().behind_later, 1);
+    }
+
+    /// Queue 3's reader of [`named_ahead`]'s block, at seqno 1, which names queue 1's decode at
+    /// seqno 2 in its `SURFACE_ORDER` and nothing else orders: it uses the block at the decode's
+    /// generation and copies the output's luma plane out through texture 7, a storage texture
+    /// over the plane (a plain shape of the cache's, not a plane shape), into buffer 2.
+    fn reads_a_plain_shape_after_the_decode() -> Vec<u8> {
+        use super::super::surface_pages::tests::BLOCK;
+        use reims_vgpu_graphics::ops::blit::{
+            RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, RgfxBlitOpCopyTextureToBuffer,
+        };
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RgfxOpSurfaceUse, RgfxSurfaceOrderWait,
+        };
+
+        let named = RgfxSurfaceOrderWait {
+            queue_obj_id: 1,
+            seqno: 2,
+        };
+        let surface_use = RgfxOpSurfaceUse {
+            block_offset: BLOCK,
+            cpu_gen: 1,
+            flags: 0,
+            reserved_14: 0,
+        };
+        let texels = RgfxBlitOpCopyTextureToBuffer {
+            source_texture_obj_id: 7,
+            destination_buffer_obj_id: 2,
+            source_size_width: 64,
+            source_size_height: 16,
+            source_size_depth: 1,
+            destination_bytes_per_row: 64,
+            destination_bytes_per_image: 64 * 16,
+            ..RgfxBlitOpCopyTextureToBuffer::default()
+        };
+        let mut ops = op(RGFX_OP_SURFACE_ORDER, named.as_bytes());
+        ops.extend(op(RGFX_OP_SURFACE_USE, surface_use.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_BEGIN_BLIT, &[]));
+        ops.extend(op(RGFX_OP_BLIT_COPY_TEXTURE_TO_BUFFER, texels.as_bytes()));
+        ops.extend(op(RGFX_OP_ENCODER_END, &[]));
+        on_queue(command_buffer_message(300, 1, &ops), 3)
+    }
+
+    /// A reader of another queue that names a decode in its `SURFACE_ORDER`, taken after the
+    /// decode's buffer was committed and before the decode's picture's planes are said written,
+    /// is committed only once they are: the platform's reads see what another API wrote only in
+    /// the command buffers committed after the write is said done (`SurfaceMemory`'s
+    /// `external_writes_done`, the acquire, rt's precondition), and the host's landing says so
+    /// before its session signals the decode's value, which here the test sets as it. Ordered
+    /// by its order wait alone, on the GPU, behind the decode's buffer's end, and committed
+    /// before the acquire, the reader would read the output's earlier picture through its plain
+    /// shape, as picture 423's reader did on the Windows host
+    #[test]
+    fn a_reader_named_after_a_decode_is_committed_once_its_planes_are_said_written() {
+        let (r, seen, [_, decoding]) = named_ahead(true);
+        let reader = reads_a_plain_shape_after_the_decode();
+        let p = Arc::clone(&r.p);
+        let device = p.device();
+        let mut first = r.dec.sender(None, super::super::Sinks::default());
+        let mut second = r.dec.sender(None, super::super::Sinks::default());
+        // Queue 1's first buffer fills the cache at generation 0, and is committed and done.
+        let message = writes_cached_video(100, 1, false);
+        let begun = first
+            .begin_taken(&device, &message, Some(1), false)
+            .unwrap();
+        let begun = begun.unwrap();
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &message, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        p.world().complete_all(CompleteOn::Caller);
+        // The decode is begun, its fill done, walked and committed: its session took the picture,
+        // whose planes are not yet said written.
+        let begun = (first
+            .begin_taken(&device, &decoding, Some(1), false)
+            .unwrap())
+        .expect("the decode is begun");
+        p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            first
+                .finish_command_buffer(&device, &decoding, begun)
+                .unwrap(),
+            Ok(())
+        );
+        first.end_message();
+        assert_eq!(seen.decodes.lock().len(), 1, "the decode is handed over");
+        let event = seen.events.lock()[0].clone_ref();
+        let mark = p.call_log().mark();
+        std::thread::scope(|scope| {
+            let device = &device;
+            let reading = (std::thread::Builder::new().name("queue-0x3".to_owned()))
+                .spawn_scoped(scope, || {
+                    let begun = (second.begin_taken(device, &reader, Some(3), false).unwrap())
+                        .expect("the reader is begun");
+                    let done = (second.finish_command_buffer(device, &reader, begun)).unwrap();
+                    second.end_message();
+                    done
+                })
+                .unwrap();
+            let waits = || {
+                (p.call_log().since(mark).iter())
+                    .any(|c| c.obj == event.id() && c.sel == "waitUntilSignaledValue:timeoutMS:")
+            };
+            let held = crate::graphics::tests::eventually(|| reading.is_finished() || waits());
+            assert!(
+                held && !reading.is_finished(),
+                "the reader was committed before the decode's planes were said written"
+            );
+            event.set_signaled_value(1).unwrap();
+            assert_eq!(reading.join().unwrap(), Ok(()));
+        });
+        let order = r.dec.shared.surface_order.lock().counts();
+        assert_eq!(
+            (
+                order.landing_holds,
+                order.landing_holds_for_planes,
+                order.unpublished
+            ),
+            (1, 1, 0)
+        );
+        let calls = p.call_log().since(mark);
+        let written = (calls.iter())
+            .position(|c| c.obj == event.id() && c.sel == "setSignaledValue:")
+            .expect("the planes are said written");
+        let committed = (calls.iter())
+            .position(|c| c.sel == "commit" && c.thread.as_deref() == Some("queue-0x3"))
+            .expect("the reader is committed");
+        assert!(
+            committed > written,
+            "the reader committed at {committed}, the planes said written at {written}"
+        );
         p.world().complete_all(CompleteOn::Caller);
     }
 

@@ -15,6 +15,11 @@
 
 #include <stdint.h>
 
+// The distance, in 1/256 point, of a notch counted in a precise device's scrolling for a guest
+// with no precise device of its own: 10 points, a line of a host that reports lines (SDL's), so
+// a touchpad there turns the guest's wheel a notch a line, as SDL counts the tablet's.
+#define FINE_PER_NOTCH (10 * 256)
+
 // `setRenderPipelineState:` ([`RgfxIcbObject`]).
 #define RGFX_ICB_OP_RENDER_PIPELINE 1
 
@@ -996,6 +1001,20 @@
 
 // [`RgfxVideoOpEncode::flags`]: the frame is a keyframe (an IDR picture, or HEVC's IRAP).
 #define RGFX_VIDEO_ENCODE_FORCE_KEYFRAME (1 << 0)
+
+// [`RgfxVideoOpEncode::flags`]: the frame is coded in place of the session's last one, which the
+// guest drops: from the references the last one was coded from, at the same place in the
+// stream, so that the stream holds this frame where the last one was and no picture predicts
+// from the dropped one. Its `frame_index` is the last one's. Taken from a host whose
+// [`RgfxVideoEncodeCaps::flags`](crate::wire::RgfxVideoEncodeCaps) has
+// [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`](crate::wire::RGFX_VIDEO_ENCODE_CAP_IN_PLACE) for the
+// codec. Where the host cannot, the encode fails ([`RGFX_VIDEO_ENCODE_FAILED`]), writes
+// nothing, and no later frame predicts from the dropped one: the session holds no last frame
+// to replace (none was coded since its settings made a new stream, or the last one failed),
+// codes B pictures, or holds a hard limit ([`RGFX_VIDEO_ENCODE_HARD_LIMIT`]) by coding frames
+// again itself; the `frame_index` is not the last one's; or the frame asks a keyframe in place
+// of one that is not.
+#define RGFX_VIDEO_ENCODE_IN_PLACE (1 << 1)
 
 // [`RgfxVideoEncodeSettings::rate_control`]: a constant QP a picture type (`qp_i`, `qp_p`,
 // `qp_b`).
@@ -2009,6 +2028,10 @@
 // [`RGFX_FEATURE_CURSOR_COLOR`]: not answered.
 #define RGFX_CMD_CURSOR_COLOR 10
 
+// Command `SCROLL_DEVICES` ([`RgfxScrollDevices`]), where the guest took
+// [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
+#define RGFX_CMD_SCROLL_DEVICES 11
+
 // Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 #define RGFX_EVT_COMPLETE 256
 
@@ -2030,6 +2053,11 @@
 // [`RGFX_FEATURE_POINTER_MOTION`]: the host's pointing device moved, turned its wheel or pressed
 // or let go of a button, and the guest's relative pointing device does the same.
 #define RGFX_EVT_POINTER_MOTION 261
+
+// Event `SCROLL` ([`RgfxScroll`]), sent only to a guest whose devices since its last start
+// ([`RGFX_CMD_SCROLL_DEVICES`]) take it: the host's wheel or trackpad scrolled, and the guest's
+// own devices scroll as far.
+#define RGFX_EVT_SCROLL 262
 
 // `COMPLETE`'s status: the command was done.
 #define RGFX_STATUS_OK 0
@@ -2886,6 +2914,14 @@
 // Where a `DISPLAYS` message's first display record starts: right after `count`.
 #define RGFX_DISPLAYS_ENTRIES_OFFSET 20
 
+// [`RgfxScrollDevices`]'s `devices`: the guest's mouse takes wheel notches, up and sideways
+// ([`RgfxScroll`]'s `notches_up` and `notches_right`).
+#define RGFX_SCROLL_DEVICE_WHEEL (1 << 0)
+
+// [`RgfxScrollDevices`]'s `devices`, beside [`RGFX_SCROLL_DEVICE_WHEEL`]: a precise device of
+// the guest's takes a trackpad's distance ([`RgfxScroll`]'s `fine_up` and `fine_right`).
+#define RGFX_SCROLL_DEVICE_PRECISE (1 << 1)
+
 // [`RgfxPointerOver`]'s `buttons`: the left button held.
 #define RGFX_POINTER_BUTTON_LEFT (1 << 0)
 
@@ -3359,6 +3395,10 @@
 // [`RgfxVideoCodecCaps::codec`] and [`RgfxVideoSessionCreate::codec`]: HEVC.
 #define RGFX_VIDEO_CODEC_HEVC 2
 
+// [`RgfxVideoCodecCaps::codec`]: VP9, which an arm64 guest's VideoToolbox decodes through its
+// paravirtual decoders (`RGFX_FEATURE_VT_MESSAGES`); no session of the device takes it.
+#define RGFX_VIDEO_CODEC_VP9 3
+
 // [`RgfxVideoCodecCaps::direction`] and [`RgfxVideoSessionCreate::direction`]: decode.
 #define RGFX_VIDEO_DECODE 1
 
@@ -3382,6 +3422,12 @@
 // [`RgfxVideoCodecCaps::profiles`] of HEVC: Main 10 (2).
 #define RGFX_VIDEO_HEVC_MAIN_10 (1 << 1)
 
+// [`RgfxVideoCodecCaps::profiles`] of VP9: profile 0, 4:2:0 at 8 bits.
+#define RGFX_VIDEO_VP9_PROFILE_0 (1 << 0)
+
+// [`RgfxVideoCodecCaps::profiles`] of VP9: profile 2 at 10 bits, 4:2:0.
+#define RGFX_VIDEO_VP9_PROFILE_2 (1 << 1)
+
 // [`RgfxVideoCodecCaps::formats`]: 8-bit 4:2:0 in two planes, NV12 (`'420v'`, `'420f'`).
 #define RGFX_VIDEO_FORMAT_NV12 (1 << 0)
 
@@ -3394,6 +3440,11 @@
 // reaches the pages only at a CPU lock of the surface, and the GPU's other uses of it read it
 // where it landed. Without it, a picture lands in the surface's pages.
 #define RGFX_VIDEO_CAPS_OUTPUT_CACHED (1 << 0)
+
+// [`RgfxVideoEncodeCaps::flags`]: the host codes a frame in place of a session's last one
+// ([`RGFX_VIDEO_ENCODE_IN_PLACE`](crate::ops::video::RGFX_VIDEO_ENCODE_IN_PLACE)), a session of
+// no B pictures.
+#define RGFX_VIDEO_ENCODE_CAP_IN_PLACE (1 << 0)
 
 // A pipeline reflection reply's status: the pipeline was created.
 #define RGFX_PIPELINE_OK 0
@@ -7979,6 +8030,44 @@ typedef struct {
   uint64_t height;
 } RgfxScissorRectElem;
 
+// `SCROLL`: the host's wheel turned `notches_up` notches up (away from the person) and
+// `notches_right` to the right, or its precise device (a trackpad) scrolled `fine_up` up and
+// `fine_right` right, in 1/256 of the host's point; each in the device's own direction, whatever
+// the host's scrolling setting, so the guest's applies. A host that reports lines and not points
+// (SDL's, on Linux and Windows) gives 10 points a line. A precise device's distance goes only to
+// a guest whose devices take it ([`RGFX_SCROLL_DEVICE_PRECISE`]), and to another as the notches
+// in it, one per 10 points counted on; a wheel's notches go as notches. Scrolling that finds the
+// ring held or full is added to the next `SCROLL`.
+typedef struct {
+  // [`RGFX_EVT_SCROLL`], `seqno` 0.
+  RgfxMsgHeader header;
+  // Wheel notches, above 0 up.
+  int32_t notches_up;
+  // Wheel notches, above 0 right.
+  int32_t notches_right;
+  // The precise distance up, in 1/256 point.
+  int32_t fine_up;
+  // The precise distance right, in 1/256 point.
+  int32_t fine_right;
+} RgfxScroll;
+
+// `SCROLL_DEVICES`: the guest's own devices that scroll, `devices` (`RGFX_SCROLL_DEVICE_*`
+// bits), which its driver sends once they are up after each start. Where they take a wheel's
+// notches ([`RGFX_SCROLL_DEVICE_WHEEL`]), the scrolling of the device's windows goes to them as
+// [`RGFX_EVT_SCROLL`] and no longer to the host's own pointing device (QEMU's USB tablet, which
+// has no sideways wheel), until the next reset or a `SCROLL_DEVICES` of none
+// (docs/graphics-kext/design.md, "Scrolling"). The x86-64 kext sends it once its mouse
+// ([`RGFX_FEATURE_POINTER_MOTION`]) is up; the arm64e kext, whose tablet scrolls smoothly and
+// sideways, sends none.
+typedef struct {
+  // [`RGFX_CMD_SCROLL_DEVICES`].
+  RgfxMsgHeader header;
+  // The devices: `RGFX_SCROLL_DEVICE_*` bits.
+  uint32_t devices;
+  // 0.
+  uint32_t reserved_14;
+} RgfxScrollDevices;
+
 // `SET_CURSOR`: the display's cursor is `height` rows of `width` premultiplied BGRA8 pixels,
 // `width * 4` bytes a row, from `offset` in the region, its hot spot at (`hot_x`, `hot_y`). A
 // `width` of 0 removes the image.
@@ -8484,7 +8573,8 @@ typedef struct {
   // The profiles taken, `RGFX_VIDEO_<codec>_*` bits.
   uint32_t profiles;
   // The highest level taken, as the codec numbers it (H.264's `level_idc`, 52 for 5.2; HEVC's
-  // `general_level_idc`, 153 for 5.1).
+  // `general_level_idc`, 153 for 5.1; VP9's ten times the level, as `vpcC` numbers it, 62 for
+  // 6.2).
   uint32_t max_level;
   // The smallest coded picture: width, height.
   uint32_t min_size[2];
@@ -8532,7 +8622,8 @@ typedef struct {
   // The most consecutive B pictures an encode takes
   // ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
   uint32_t max_b_frames;
-  // Zero: reserved for intra refresh and the like.
+  // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`]. Zero from a host older
+  // than these.
   uint32_t flags;
   // Zero.
   uint32_t reserved_0c;
@@ -8725,7 +8816,7 @@ typedef struct {
   // The frame's place in display order, from 0; the result says which frame its access unit
   // holds.
   uint64_t frame_index;
-  // `RGFX_VIDEO_ENCODE_*`: [`RGFX_VIDEO_ENCODE_FORCE_KEYFRAME`].
+  // `RGFX_VIDEO_ENCODE_*`: [`RGFX_VIDEO_ENCODE_FORCE_KEYFRAME`], [`RGFX_VIDEO_ENCODE_IN_PLACE`].
   uint32_t flags;
   // The bytes of [`RgfxVideoEncodeSettings`] after this body; 0 where they are unchanged.
   uint32_t settings_size;

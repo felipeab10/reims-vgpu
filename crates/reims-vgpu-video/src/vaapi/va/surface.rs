@@ -1,8 +1,10 @@
 //! Decode surfaces: a pool of surfaces of one format and size, lent out
 //! one at a time, and their readback into caller-provided planes. 8-bit
-//! 4:2:0 is NV12, 10-bit 4:2:0 is P010, and 8-bit 4:4:4 is XYUV, whose
-//! frames are split into two planes as they are read back
-//! ([`SurfaceReadBack::copy_4_4_4_to`]).
+//! 4:2:0 is NV12, 10-bit 4:2:0 is P010 and 12-bit P012, each of two planes
+//! read back as they are; the range extensions' 4:2:2 and 4:4:4 are packed
+//! in one plane (YUY2, Y210, Y212; XYUV, Y410, Y412), whose frames are split
+//! into two planes as they are read back
+//! ([`SurfaceReadBack::copy_packed_to`]).
 //!
 //! A pool makes a surface only when one is asked of it and none is free
 //! ([`SurfacePool::get`]), so it holds no more surfaces than were lent at
@@ -18,15 +20,16 @@
 //! ([`end_context`]), is kept until the GPU is done with every one of its
 //! surfaces.
 //!
-//! On Windows a pool's surfaces are Direct3D 12 textures of ours, made
-//! shared, that the driver imports by their NT handles
-//! (`shared_surfaces`, `super::d3d12`), so that another device can open
-//! what decodes into them; where the adapter's device makes no such texture
-//! or the driver imports none, they are the driver's own, as on Linux.
+//! On Windows a pool's surfaces are Direct3D 12 textures of ours that the
+//! driver takes as their resources (`shared_surfaces`, `super::d3d12`), so
+//! that the plane draws can read what decodes into them; where the adapter's
+//! device makes no such texture or the driver takes none, they are the
+//! driver's own, as on Linux.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::core::backend::Chroma;
 use crate::core::runtime::MonoTime;
 use crate::core::sync::{Mutex, MutexGuard};
 
@@ -55,7 +58,7 @@ mod shared;
 const MAX_SURFACES: usize = 48;
 
 /// What a pool's surfaces hold: 4:2:0 in two planes, luma then
-/// interleaved Cb/Cr, or 4:4:4 packed in one.
+/// interleaved Cb/Cr, or 4:2:2 or 4:4:4 packed in one (va_fourcc.h's layouts).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SurfaceFormat {
     /// 8-bit samples (`VA_FOURCC_NV12`).
@@ -63,10 +66,30 @@ pub(crate) enum SurfaceFormat {
     /// 10-bit samples in the top bits of little-endian 16-bit words
     /// (`VA_FOURCC_P010`).
     P010,
+    /// 12-bit samples in the top bits of little-endian 16-bit words, as P010
+    /// (`VA_FOURCC_P012`). HEVC Main 12's.
+    P012,
+    /// 8-bit 4:2:2 in one plane, four bytes for two pixels: Y0, Cb, Y1, Cr,
+    /// in that order in memory (`VA_FOURCC_YUY2`). HEVC Main 4:2:2 10's at 8
+    /// bits.
+    Yuy2,
+    /// 10-bit 4:2:2 as YUY2, each sample in the top bits of a little-endian
+    /// 16-bit word (`VA_FOURCC_Y210`). HEVC Main 4:2:2 10's.
+    Y210,
+    /// 12-bit 4:2:2 as Y210 (`VA_FOURCC_Y212`). HEVC Main 4:2:2 12's.
+    Y212,
     /// 8-bit 4:4:4 in one plane, four bytes a pixel: Cr, Cb, Y and one
     /// unused, in that order in memory (`VA_FOURCC_XYUV`, ffmpeg's `VUYX`).
     /// HEVC Main 4:4:4's.
     Xyuv,
+    /// 10-bit 4:4:4 in one plane, a little-endian 32-bit word a pixel: Cb in
+    /// its bits 0 to 9, Y in 10 to 19, Cr in 20 to 29, and 2 of alpha
+    /// (`VA_FOURCC_Y410`). HEVC Main 4:4:4 10's.
+    Y410,
+    /// 12-bit 4:4:4 in one plane, four little-endian 16-bit words a pixel,
+    /// each sample in their top bits: Cb, Y, Cr and alpha, in that order in
+    /// memory (`VA_FOURCC_Y412`). HEVC Main 4:4:4 12's.
+    Y412,
 }
 
 impl SurfaceFormat {
@@ -75,7 +98,13 @@ impl SurfaceFormat {
         match self {
             Self::Nv12 => ffi::VA_RT_FORMAT_YUV420,
             Self::P010 => ffi::VA_RT_FORMAT_YUV420_10,
+            Self::P012 => ffi::VA_RT_FORMAT_YUV420_12,
+            Self::Yuy2 => ffi::VA_RT_FORMAT_YUV422,
+            Self::Y210 => ffi::VA_RT_FORMAT_YUV422_10,
+            Self::Y212 => ffi::VA_RT_FORMAT_YUV422_12,
             Self::Xyuv => ffi::VA_RT_FORMAT_YUV444,
+            Self::Y410 => ffi::VA_RT_FORMAT_YUV444_10,
+            Self::Y412 => ffi::VA_RT_FORMAT_YUV444_12,
         }
     }
 
@@ -83,7 +112,13 @@ impl SurfaceFormat {
         match self {
             Self::Nv12 => ffi::VA_FOURCC_NV12,
             Self::P010 => ffi::VA_FOURCC_P010,
+            Self::P012 => ffi::VA_FOURCC_P012,
+            Self::Yuy2 => ffi::VA_FOURCC_YUY2,
+            Self::Y210 => ffi::VA_FOURCC_Y210,
+            Self::Y212 => ffi::VA_FOURCC_Y212,
             Self::Xyuv => ffi::VA_FOURCC_XYUV,
+            Self::Y410 => ffi::VA_FOURCC_Y410,
+            Self::Y412 => ffi::VA_FOURCC_Y412,
         }
     }
 
@@ -91,33 +126,52 @@ impl SurfaceFormat {
     pub(crate) fn bits_per_pixel(self) -> u32 {
         match self {
             Self::Nv12 => 12,
-            Self::P010 => 24,
-            Self::Xyuv => 32,
+            Self::P010 | Self::P012 => 24,
+            Self::Yuy2 => 16,
+            Self::Y210 | Self::Y212 | Self::Xyuv | Self::Y410 => 32,
+            Self::Y412 => 64,
         }
     }
 
-    /// The bytes one sample takes.
+    /// The bytes one sample takes as it is read back into two planes: one at 8 bits, two
+    /// deeper.
     pub(crate) fn bytes_per_sample(self) -> usize {
-        match self {
-            Self::Nv12 | Self::Xyuv => 1,
-            Self::P010 => 2,
-        }
+        if self.bit_depth() == 8 { 1 } else { 2 }
     }
 
-    /// The bytes a pixel takes in its first plane: a luma sample, or a packed pixel's four.
+    /// The bytes a pixel takes in its first plane: a luma sample, or a packed pixel's.
     pub(crate) fn first_plane_bytes_per_pixel(self) -> usize {
         match self {
             Self::Nv12 => 1,
-            Self::P010 => 2,
-            Self::Xyuv => 4,
+            Self::P010 | Self::P012 | Self::Yuy2 => 2,
+            Self::Y210 | Self::Y212 | Self::Xyuv | Self::Y410 => 4,
+            Self::Y412 => 8,
         }
     }
 
     /// Its planes: luma and chroma, or one of packed pixels.
     pub(crate) fn planes(self) -> u32 {
         match self {
-            Self::Nv12 | Self::P010 => 2,
-            Self::Xyuv => 1,
+            Self::Nv12 | Self::P010 | Self::P012 => 2,
+            Self::Yuy2 | Self::Y210 | Self::Y212 | Self::Xyuv | Self::Y410 | Self::Y412 => 1,
+        }
+    }
+
+    /// How its chroma is sampled.
+    pub(crate) fn chroma(self) -> Chroma {
+        match self {
+            Self::Nv12 | Self::P010 | Self::P012 => Chroma::Yuv420,
+            Self::Yuy2 | Self::Y210 | Self::Y212 => Chroma::Yuv422,
+            Self::Xyuv | Self::Y410 | Self::Y412 => Chroma::Yuv444,
+        }
+    }
+
+    /// The bits a sample holds.
+    pub(crate) fn bit_depth(self) -> u8 {
+        match self {
+            Self::Nv12 | Self::Yuy2 | Self::Xyuv => 8,
+            Self::P010 | Self::Y210 | Self::Y410 => 10,
+            Self::P012 | Self::Y212 | Self::Y412 => 12,
         }
     }
 
@@ -126,7 +180,13 @@ impl SurfaceFormat {
         match self {
             Self::Nv12 => "NV12",
             Self::P010 => "P010",
+            Self::P012 => "P012",
+            Self::Yuy2 => "YUY2",
+            Self::Y210 => "Y210",
+            Self::Y212 => "Y212",
             Self::Xyuv => "XYUV",
+            Self::Y410 => "Y410",
+            Self::Y412 => "Y412",
         }
     }
 }
@@ -454,12 +514,12 @@ fn create_surfaces(
     Ok(ids)
 }
 
-/// `count` surfaces of `pool`'s format and size, on Windows: each a shared
-/// texture of the display's Direct3D 12 device that the driver imports by its
-/// NT handle (`super::d3d12`), so that another device can read what decodes
-/// into it; or, where the device makes no such texture or the driver imports
-/// none, surfaces of the driver's own, as on Linux, with why at info once a
-/// process (`kind`).
+/// `count` surfaces of `pool`'s format and size, on Windows: each a texture
+/// of the display's Direct3D 12 device that the driver takes as its resource
+/// (`super::d3d12`), so that the plane draws can read what decodes into it;
+/// or, where the device makes no such texture or the driver takes none,
+/// surfaces of the driver's own, as on Linux, with why at info once a process
+/// (`kind`).
 #[cfg(windows)]
 fn shared_surfaces(pool: &PoolInner, count: usize) -> Result<Vec<ffi::VASurfaceID>, Error> {
     let display = &pool.display;
@@ -500,8 +560,39 @@ fn shared_surfaces(pool: &PoolInner, count: usize) -> Result<Vec<ffi::VASurfaceI
     Ok(made)
 }
 
-/// A surface of `format`, `width` by `height`, that the driver imports from
-/// `texture`'s NT handle (`VA_SURFACE_ATTRIB_MEM_TYPE_NTHANDLE`).
+/// Whether the driver takes a Direct3D 12 resource as the surface of an
+/// H.264 or HEVC decode (`VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE` among
+/// the memory types of H.264 High's or HEVC Main's decode surfaces), the one
+/// way a pool hands it a texture ([`import_texture`]): `Err` where a decode's
+/// surfaces list memory types without it, so that the display, and with it
+/// the hardware's decodes, are refused. A driver that decodes neither is
+/// refused by its caps, not here.
+#[cfg(windows)]
+pub(super) fn takes_resources(display: &Display) -> Result<(), Error> {
+    let mut without = None;
+    for profile in [Profile::H264_HIGH, Profile::HEVC_MAIN] {
+        let Ok(surfaces) = display.surface_capabilities(profile, Entrypoint::VLD) else {
+            continue;
+        };
+        let types = surfaces.memory_types.unwrap_or(0);
+        if types & ffi::VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE != 0 {
+            return Ok(());
+        }
+        without = Some(types);
+    }
+    match without {
+        Some(types) => Err(Error::Unsupported(format!(
+            "a Direct3D 12 resource as a decode's surface: its memory types are {types:#010x}, \
+             without VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// A surface of `format`, `width` by `height`, that the driver makes over
+/// `texture`'s resource (`VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE`), never
+/// by an NT handle, whose import adds a charge to the process's GPU memory
+/// counters that never comes down (`super::d3d12`).
 #[cfg(windows)]
 fn import_texture(
     display: &Display,
@@ -510,7 +601,7 @@ fn import_texture(
     height: u32,
     texture: &SharedTexture,
 ) -> Result<ffi::VASurfaceID, Error> {
-    let mut handles = [texture.raw_handle()];
+    let mut resources = [texture.raw_resource()];
     let mut attributes = [ffi::VASurfaceAttrib::zeroed(); 3];
     attributes[0].type_ = ffi::VASurfaceAttribPixelFormat;
     attributes[0].value.type_ = ffi::VAGenericValueTypeInteger;
@@ -518,10 +609,10 @@ fn import_texture(
     attributes[1].type_ = ffi::VASurfaceAttribMemoryType;
     attributes[1].value.type_ = ffi::VAGenericValueTypeInteger;
     attributes[1].value.value.i =
-        i32::from_ne_bytes(ffi::VA_SURFACE_ATTRIB_MEM_TYPE_NTHANDLE.to_ne_bytes());
+        i32::from_ne_bytes(ffi::VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE.to_ne_bytes());
     attributes[2].type_ = ffi::VASurfaceAttribExternalBufferDescriptor;
     attributes[2].value.type_ = ffi::VAGenericValueTypePointer;
-    attributes[2].value.value.p = handles.as_mut_ptr().cast();
+    attributes[2].value.value.p = resources.as_mut_ptr().cast();
     for attribute in &mut attributes {
         attribute.flags = ffi::VA_SURFACE_ATTRIB_SETTABLE;
     }
@@ -529,8 +620,9 @@ fn import_texture(
     check(
         "vaCreateSurfaces",
         // SAFETY: `id` holds one entry; the attributes are valid, the
-        // descriptor points at one NT handle, which the call reads and the
-        // texture keeps open.
+        // descriptor points at one resource of the adapter's Direct3D 12
+        // device, the driver's own (`super::d3d12`), which the texture keeps
+        // and the surface takes a reference of.
         display.call(|raw| unsafe {
             ffi::vaCreateSurfaces(
                 raw,
@@ -674,33 +766,41 @@ impl SurfaceReadBack<'_> {
         Ok(())
     }
 
-    /// Copies `rect` of an XYUV surface into two planes of 8-bit 4:4:4, as
-    /// CoreVideo's `444v` and ffmpeg's `nv24` lay them out: `y` with
-    /// `y_stride` bytes a row, and `cbcr`, each pixel's Cb then Cr, with
-    /// `cbcr_stride`; `rect.height` rows each. The CPU's copy alone: each
-    /// row is read whole with the way back's row copy, then split.
-    pub(crate) fn copy_4_4_4_to(
+    /// Copies `rect` of a packed surface into two planes, as CoreVideo's two-plane formats of
+    /// its chroma format and depth lay them out (`readback::split_packed`): `y` with `y_stride`
+    /// bytes a row, and `cbcr`, each pair's Cb then Cr, with `cbcr_stride`; `rect.height` rows
+    /// each. The CPU's copy alone: each row is read whole with the way back's row copy, then
+    /// split.
+    pub(crate) fn copy_packed_to(
         &self,
         rect: Rect,
         (y, y_stride): (&mut [u8], usize),
         (cbcr, cbcr_stride): (&mut [u8], usize),
     ) -> Result<(), Error> {
         let pool = &self.surface.pool;
-        if pool.format != SurfaceFormat::Xyuv {
+        if pool.format.planes() != 1 {
             return Err(Error::Unsupported(format!(
-                "reading a {} frame back as 4:4:4",
+                "reading a {} frame back as packed pixels",
                 pool.format.name()
             )));
         }
         let (width, rows) = (to_usize(rect.width), to_usize(rect.height));
+        let sample = pool.format.bytes_per_sample();
+        let pairs = readback::packed_pairs(pool.format, width);
         self.check_planes(
             rect,
-            (y.len(), y_stride, rows, width),
-            (cbcr.len(), cbcr_stride, rows, width.saturating_mul(2)),
+            (y.len(), y_stride, rows, width.saturating_mul(sample)),
+            (
+                cbcr.len(),
+                cbcr_stride,
+                rows,
+                pairs.saturating_mul(2 * sample),
+            ),
         )?;
         let started = pool.display.runtime().now();
-        readback::split_xyuv(
+        readback::split_packed(
             self.bytes(),
+            pool.format,
             self.read.planes[0],
             rect,
             [(y, y_stride), (cbcr, cbcr_stride)],
