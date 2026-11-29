@@ -95,8 +95,9 @@ use reims_vgpu_graphics::wire::{
     RGFX_RESOURCE_ID_CHUNK, RGFX_RESOURCE_ID_CHUNKS, RGFX_STATUS_INVALID_ARGUMENT,
     RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK, RGFX_STATUS_REFUSED, RGFX_VIDEO_CAPS_CODECS,
     RGFX_VIDEO_CAPS_OFFSET, RGFX_VIDEO_CAPS_OUTPUT_CACHED, RGFX_VIDEO_CAPS_VERSION,
-    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_DECODE, RGFX_VIDEO_H264_BASELINE,
-    RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10,
+    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
+    RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN,
+    RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2,
     RGFX_VT_STATUS_MALFORMED, RgfxBlockGrant, RgfxBlockRelease, RgfxBufferOverPages,
     RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted, RgfxColorEntry, RgfxDisplayColor,
     RgfxEventSignalled, RgfxFunctionPointerState, RgfxHeapOverPages, RgfxIcbState,
@@ -123,6 +124,7 @@ use reims_vgpu_vulkan::core::platform::values::TextureDesc;
 use reims_vgpu_vulkan::core::platform::{Handle, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult};
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::rt_platform::fault::Role;
 use reims_vgpu_window::{FrameSink, Window, WindowConfig, geometry};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -152,6 +154,7 @@ use crate::graphics::decode::{
     Then, compile_refusing, complete, make_library, refused_reply, refusing,
 };
 use crate::graphics::device_info::device_info;
+use crate::graphics::fault_walk::HostObject;
 use crate::graphics::present::{Drawing, LetGo, PresentAnswers, PresentQueue};
 use crate::graphics::read::DisplayRead;
 use crate::graphics::slow_answers::{
@@ -167,23 +170,17 @@ use crate::trail;
 use crate::window::WindowLink;
 
 mod answers;
+mod av1;
 mod color;
 mod compile;
 mod completion;
 mod create_waits;
 mod decode;
+#[cfg(any(target_os = "linux", windows))]
+mod decode_sizes;
 mod device_info;
 #[cfg(windows)]
 mod drawn;
-#[cfg(any(windows, test))]
-#[cfg_attr(
-    not(windows),
-    expect(
-        dead_code,
-        reason = "the check runs on Windows, and its tests on every host"
-    )
-)]
-mod drawn_check;
 mod fault_walk;
 #[cfg(any(target_os = "linux", test))]
 mod gather;
@@ -468,13 +465,11 @@ fn pool_host(config: &GraphicsConfig) -> Result<Option<(PoolConfig, PoolHost)>, 
 
 /// The range the device's pool takes of `room`, the addresses the host can give it, on a GPU
 /// whose memory heaps hold `heaps` bytes, every heap summed ([`PoolConfig::sized`]), logged once
-/// a device, with the room's size: with a warning where the GPU answers no heap, and so no pool,
-/// or where the room holds less than the heaps, and the range stops at the room's end.
+/// a device, with the room's size: with a warning where the room holds less than the heaps, and
+/// the range stops at the room's end. `None`, and no pool, where the GPU answers no heap, which
+/// the device's line of no pool says ([`no_pool`]).
 fn pool_range(room: PoolConfig, heaps: u64) -> Option<PoolConfig> {
-    let Some(range) = room.sized(heaps) else {
-        log::warn!("pool: the GPU answers no memory heap: the guest has no Shared pool");
-        return None;
-    };
+    let range = room.sized(heaps)?;
     if range.physical_length < heaps {
         log::warn!(
             "pool: the guest's {} MiB of addresses at {:#x} hold less than the GPU's {} MiB of \
@@ -493,6 +488,26 @@ fn pool_range(room: PoolConfig, heaps: u64) -> Option<PoolConfig> {
         heaps >> 20
     );
     Some(range)
+}
+
+/// Why the device offers the guest no Shared pool, of a device whose host gave it addresses for
+/// one (`given`, [`GraphicsConfig::pool`]), whose GPU's memory heaps took a range of them
+/// (`ranged`, [`pool_range`]) and which offers it (`offered`, `POOL`); `None` where it offers one.
+/// The device writes it once, at its start, at warn: without the pool it offers no `POOL`, and
+/// so no `SURFACE_CACHE_EVERY` ([`cache_every`]) and no `MANAGED_AT_COPY` ([`managed_at_copy`]).
+/// QEMU gives no addresses on a machine that is neither a PC machine (an x86 target whose PCI
+/// host answers `pci-hole64-end`) nor vmapple, on a vmapple machine whose room is 0, and on a PC
+/// machine where no whole GiB of addresses lies from the end of the PCI host's 64-bit window to
+/// the top quarter of the guest's physical addresses (under KVM and WHPX, to the host's at most)
+/// (`reims_graphics_pool_room` and `reims_graphics_pool_room_machine` in
+/// `hw/display/reims-graphics-pci.c`); a Windows host offers the pool to an x86-64 guest alone.
+fn no_pool(given: bool, ranged: bool, offered: bool) -> Option<&'static str> {
+    match (given, ranged, offered) {
+        (_, _, true) => None,
+        (false, _, false) => Some("the host gave the device no guest addresses for one"),
+        (true, false, false) => Some("the GPU answers no memory heap"),
+        (true, true, false) => Some("a Windows host offers one to an x86-64 guest alone"),
+    }
 }
 
 /// The reims-graphics device.
@@ -603,6 +618,17 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             let pool_ledger = (shared_pool.as_ref())
                 .filter(|_| !cfg!(windows) || config.guest_arch == GuestArch::X86_64)
                 .map(Pool::ledger);
+            // The one line of a device with no pool, whatever kept it from one.
+            if let Some(why) = no_pool(
+                config.pool.is_some(),
+                shared_pool.is_some(),
+                pool_ledger.is_some(),
+            ) {
+                log::warn!(
+                    "pool: the guest has no Shared pool: {why}; the device offers no POOL, \
+                     SURFACE_CACHE_EVERY or MANAGED_AT_COPY"
+                );
+            }
             // `Managed` resources are one copy where the platform answers that the GPU shares the
             // CPU's memory, else two, which hold Metal's contract on any GPU: the guest's device
             // answers `hasUnifiedMemory` alike, from the blob.
@@ -935,8 +961,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                         decoder.lent_views(),
                         gpu_device.clone_ref(),
                     );
+                    let mut decoders = vt_decoders(&caps);
+                    decoders.extend(video.guest_av1().map(|_| av1::vt_decoder()));
                     vt = paravirt::Host::with_backend(
-                        vt_decoders(&caps),
+                        decoders,
                         Arc::new(backend),
                         crate::video::runtime::PlatformRuntime::of(&platform),
                     );
@@ -1403,6 +1431,17 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             })
         })
     }
+
+    /// Writes the process's degradation counts on stderr now, as a device's reset and the
+    /// process's exit do (`reims_vgpu_vulkan::answer::write_counts`): the line of every kind
+    /// counted since the process began, where any was and where it changed since it was last
+    /// written, and the log's count of its repeated lines. What the C API's `rvg_write_counts`
+    /// does, for a host asked for them while its guest runs: QEMU's device's `x-write-counts`
+    /// property, which `reims-ctl report` sets before it zips QEMU's log. It waits for no thread
+    /// of the library's.
+    pub fn write_counts() {
+        entry::run(|_| reims_vgpu_vulkan::answer::write_counts());
+    }
 }
 
 /// The warning of a let-go that waited out its `bound` ([`GraphicsDevice::let_go_of_gpu`]), `held`
@@ -1676,6 +1715,8 @@ impl<P: Platform> ShownView<P> {
             return Some(view);
         }
         let view = no_catch(texture.new_texture_view(texture.pixel_format()))?;
+        // A lost device's lines name it so (`fault_walk::name_role`).
+        fault_walk::name_role::<P>(Role::DisplayView, HostObject::Texture(&view));
         // A draw on another thread that made one first keeps its own: this one goes.
         Some(self.0.get_or_init(|| view))
     }
@@ -1768,7 +1809,9 @@ impl<P: Platform> Presented<P> {
     /// `texture`, over a surface whose present was taken, held for the display from now, with
     /// `view`, the display's view of it ([`ShownView`]): the block at `span` it lies in is not
     /// given back until the display is done with it ([`DisplayHold`]). `queued`: every write of
-    /// the bytes it reads is the platform's work ([`DisplayHold`]'s `queued`).
+    /// the bytes it reads is the platform's work ([`DisplayHold`]'s `queued`). From now, a lost
+    /// device's lines name the texture as a presented surface's, beside its guest id
+    /// (`fault_walk::name_role`).
     fn hold(
         &self,
         texture: P::Texture,
@@ -1776,6 +1819,7 @@ impl<P: Platform> Presented<P> {
         span: Option<(u64, u64)>,
         queued: bool,
     ) -> ShownTexture<P> {
+        fault_walk::name_role::<P>(Role::Presented, HostObject::Texture(&texture));
         let hold = Arc::new(DisplayHold {
             span,
             answers: Mutex::default(),
@@ -3372,10 +3416,14 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             Ok(prepared) => prepared,
             Err(e) => {
                 let (ty, seqno, obj_id) = message_identity(message);
+                // The first of each why and kind of create at warn, and the rest counted under
+                // both, so the counts' line says which kinds were folded.
+                let made = pipeline_create_kind(ty);
+                let class = format!("{e:?} of a {made} create");
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:? = e;
-                    "a pipeline create (type {ty:#x}, seqno {seqno}, object {obj_id:#x}) was not \
-                     carried out: {e:?}"
+                    target: "reims_vgpu::graphics", kind:% = class;
+                    "a {made} pipeline create (type {ty:#x}, seqno {seqno}, object {obj_id:#x}) \
+                     was not carried out: {e:?}"
                 );
                 e.count();
                 // Refused at its op, and answered at once: its process waits for the reply.
@@ -4676,9 +4724,9 @@ fn vt_features(vt: &paravirt::Host) -> u64 {
 }
 
 /// The decoders VideoToolbox's paravirtual path lists ([`paravirt::Host`]): one for each decode
-/// entry of `caps` of H.264 or HEVC with a profile, its profiles as VideoToolbox numbers them
+/// entry of `caps` of H.264, HEVC or VP9 with a profile, its profiles as VideoToolbox numbers them
 /// (H.264's `profile_idc`; HEVC's `general_profile_idc`, Main Still Picture where Main is, whose
-/// decoder takes its streams) and its level the caps'.
+/// decoder takes its streams; VP9's profile, as `vpcC` numbers it) and its level the caps'.
 fn vt_decoders(caps: &RgfxVideoCaps) -> Vec<paravirt::Decoder> {
     let count = usize::try_from(caps.codec_count)
         .unwrap_or(usize::MAX)
@@ -4716,6 +4764,13 @@ fn vt_decoders(caps: &RgfxVideoCaps) -> Vec<paravirt::Decoder> {
                             (RGFX_VIDEO_HEVC_MAIN_10, 2),
                             (RGFX_VIDEO_HEVC_MAIN, 3),
                         ],
+                    ),
+                ),
+                RGFX_VIDEO_CODEC_VP9 => (
+                    paravirt::Codec::Vp9,
+                    numbered(
+                        c.profiles,
+                        &[(RGFX_VIDEO_VP9_PROFILE_0, 0), (RGFX_VIDEO_VP9_PROFILE_2, 2)],
                     ),
                 ),
                 _ => return None,
@@ -5515,6 +5570,16 @@ fn foreign_queue(poster: &CompletionPoster, message: &[u8]) -> bool {
             cb.header.r#type == RGFX_CMD_COMMAND_BUFFER && cb.queue_obj_id != queue
         }
         _ => false,
+    }
+}
+
+/// What a pipeline create of message type `ty`, one of the three ring 0 starts
+/// ([`GraphicsControl::start_pipeline`]), makes, as its refusal's log line names it.
+fn pipeline_create_kind(ty: u32) -> &'static str {
+    match ty {
+        RGFX_CMD_RENDER_PIPELINE_CREATE => "render",
+        RGFX_CMD_MESH_RENDER_PIPELINE_CREATE => "mesh render",
+        _ => "compute",
     }
 }
 

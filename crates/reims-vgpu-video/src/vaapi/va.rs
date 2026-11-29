@@ -12,6 +12,7 @@
 // descriptors, and what is left of it, unused there, is let be.
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
+mod av1;
 mod buffer;
 mod calls;
 mod caps;
@@ -52,10 +53,14 @@ mod target_check;
 pub(crate) mod target_probe;
 #[cfg(test)]
 mod teardown;
+mod vp9;
 mod vpp_ffi;
 mod wait;
 mod zero_copy;
 
+pub use av1::{
+    AV1_PROFILE0, Av1Decoder, decodes_ten_bit as av1_decodes_ten_bit, limits as av1_limits,
+};
 pub use caps::{
     Capabilities, ConfigCapabilities, Entrypoint, Fourcc, Profile, SurfaceCapabilities,
     proc_filter_name, rt_format_names,
@@ -71,11 +76,12 @@ pub use encoder::{
 };
 pub use export::{ExportedPlane, SurfaceExport};
 pub use frame::{Frame, FrameHold, GuestWrites, PlaneRows, ReadBack};
-pub use h264::{H264_MAX_MACROBLOCKS, H264Decoder};
-pub use hevc::HevcDecoder;
+pub use h264::{H264_MAX_MACROBLOCKS, H264Decoder, decoder_profiles as h264_decoder_profiles};
+pub use hevc::{HevcDecoder, main_decoder as hevc_main_decoder, range_extensions_decoder};
 pub use import_check::{ImportWrite, ImportWrites};
 pub use libva::LoadError;
 pub use readback::{ReadbackTimes, ReadbackWay, read_back_by};
 pub use target::{Target, TargetFor, TargetFormat, TargetPlane, TargetShape, TargetTiling};
 pub use target_check::{ALIGNMENT as TARGET_ALIGNMENT, TargetChecks, TargetCodec};
+pub use vp9::{Vp9Decoder, vp9_decoder};
 pub use zero_copy::PackedTarget;

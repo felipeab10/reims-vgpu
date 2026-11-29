@@ -24,14 +24,20 @@
 //! to zeros first where its picture is smaller than the planes (reims-vgpu-video's
 //! `PlaneTargets::owe_zeros`). Where no picture is drawn, they are cleared alone
 //! ([`DrawnPlanes::unwritten`]): a draw that fails, before the CPU's copy, and a command buffer
-//! whose decode answered nothing, at its finish. A fill of the shapes from the buffer since
+//! whose decode answered nothing, at its finish. Each such clear is waited for and then said
+//! written to the surface's memory (`ImportedSurfaceMemory::external_writes_done`), as a draw's
+//! writes are, before the CPU's copy or the command buffer's commit that follows it, so that the
+//! platform's later uses of the planes see the zeros. A fill of the shapes from the buffer since
 //! leaves them owing nothing ([`DrawnPlanes::filled`]). A picture smaller than the planes owes
 //! the zeros whatever the textures held, another picture's: its draw clears them first, so that
 //! no texel past it keeps what it held (`video_host`'s module docs, "A short picture").
 //!
 //! Each draw is counted by picture ([`DRAWN_CODE`]) and by the KiB of its planes' crop
 //! ([`DRAWN_KIB_CODE`]). A real Mac decodes straight into the surface the guest reads, so the
-//! draw is one GPU pass per picture that a Mac does not make.
+//! draw is one GPU pass per picture that a Mac does not make. Each picture not drawn, its draw
+//! failed, is counted too ([`UNDRAWN_CODE`]): a degradation, since the CPU's copy then lands it
+//! in the textures, read back and staged (`vaapi`'s third way), the first line of each kind of
+//! failure logged (`vaapi`'s `copied_because`).
 
 use std::sync::Arc;
 
@@ -47,6 +53,10 @@ pub(crate) const DRAWN_CODE: &str = "video-pictures-drawn";
 
 /// The code of the KiB of the planes' crops drawn (the module doc), counted per picture.
 pub(crate) const DRAWN_KIB_CODE: &str = "video-drawn-kib";
+
+/// The code of a picture not drawn into a cache's planes over Direct3D 11 textures, its draw
+/// failed, which the CPU's copy lands there instead (the module doc), counted per picture.
+pub(crate) const UNDRAWN_CODE: &str = "video-pictures-undrawn";
 
 /// The Direct3D 11 textures under a cache's planes, and the draws that write a picture into them.
 pub(crate) struct DrawnPlanes {
@@ -77,10 +87,15 @@ impl DrawnPlanes {
 
     /// Draws `frame`'s crop into the textures once its decode is done, telling `decoded` between
     /// the two (the module doc), over zeros where the crop is smaller than them, and counts it.
-    /// `Err` says why it was not drawn, the textures
-    /// cleared to the zeros they owe first ([`Self::unwritten`]); `decoded` is told only of a
-    /// decode that is done.
-    pub(crate) fn draw(&self, frame: &Frame, decoded: &mut dyn FnMut()) -> Result<(), String> {
+    /// `Err` says why it was not drawn, the textures cleared to the zeros they owe first and
+    /// said written to `memory`, the surface's ([`Self::not_drawn`]); `decoded` is told only of
+    /// a decode that is done.
+    pub(crate) fn draw(
+        &self,
+        frame: &Frame,
+        memory: &dyn ImportedSurfaceMemory,
+        decoded: &mut dyn FnMut(),
+    ) -> Result<(), String> {
         let drawn = frame
             .sync()
             .map_err(|error| error.to_string())
@@ -96,8 +111,7 @@ impl DrawnPlanes {
                     .draw(&texture, frame.crop_origin(), &self.targets, extent)
             });
         if let Err(why) = drawn {
-            self.unwritten();
-            return Err(why);
+            return Err(self.not_drawn(memory, why));
         }
         reims_vgpu_vulkan::answer::count_kind(DRAWN_CODE);
         reims_vgpu_vulkan::answer::count_kind_by(DRAWN_KIB_CODE, crop_bytes(frame) >> 10);
@@ -121,17 +135,42 @@ impl DrawnPlanes {
         self.targets.owes_zeros()
     }
 
+    /// A picture whose draw failed, `why`: the textures cleared to the zeros they owe and said
+    /// written to `memory` ([`Self::unwritten`]) before the CPU's copy lands the picture, and
+    /// the picture counted ([`UNDRAWN_CODE`]). Answers `why`.
+    fn not_drawn(&self, memory: &dyn ImportedSurfaceMemory, why: String) -> String {
+        self.unwritten(memory);
+        undrawn(why)
+    }
+
     /// Clears the textures to the zeros they owe, where no picture is drawn into them (the module
-    /// doc), and returns once the GPU did; nothing where they owe none. A failure is logged.
-    pub(crate) fn unwritten(&self) {
+    /// doc), and returns once the GPU did; nothing where they owe none. Then says them written to
+    /// `memory`, the surface's, so that the platform's later uses of the planes see what the
+    /// clear wrote. A failure of either is logged; a clear that failed is not said written.
+    pub(crate) fn unwritten(&self, memory: &dyn ImportedSurfaceMemory) {
         if let Err(why) = self.draw.zero_owed(&self.targets) {
             log::warn!(
                 target: "reims_vgpu::graphics", kind:% = why;
                 "a video cache's Direct3D 11 textures were not cleared to the zeros they owe: \
                  {why}"
             );
+            return;
+        }
+        if let Err(why) = memory.external_writes_done() {
+            log::warn!(
+                target: "reims_vgpu::graphics", kind:% = why;
+                "a video cache's Direct3D 11 textures, cleared to the zeros they owe, were not \
+                 said written to the platform: {why}"
+            );
         }
     }
+}
+
+/// A picture not drawn, `why`, counted by its code ([`UNDRAWN_CODE`]): the CPU's copy lands it
+/// (the module doc). Answers `why`.
+fn undrawn(why: String) -> String {
+    reims_vgpu_vulkan::answer::count_kind(UNDRAWN_CODE);
+    why
 }
 
 /// The bytes of `frame`'s crop in its two planes: the luma's samples and the chroma's pairs.
@@ -166,5 +205,64 @@ impl<P: Platform> DrawnTarget<P> {
             identity: self.identity.clone(),
             texture: self.texture.clone_ref(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A surface's memory: how many times its planes were said written.
+    #[derive(Default)]
+    struct Told(AtomicUsize);
+
+    impl ImportedSurfaceMemory for Told {
+        fn external_writes_done(&self) -> Result<(), String> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// A picture whose draw failed has the textures cleared to the zeros they owe, and then says
+    /// them written to the surface's memory, once, before the CPU's copy lands it (the module
+    /// doc); the picture is counted not drawn, and its draw's why is what the landing logs.
+    #[test]
+    #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+    fn a_picture_not_drawn_says_its_zeros_written_to_the_surface() {
+        let draw = Arc::new(PlaneDraw::new(None).expect("the plane draws"));
+        let drawn = DrawnPlanes::new(&draw, (64, 48), false).expect("the textures");
+        drawn.fill_taken();
+        assert!(drawn.owes_zeros(), "owed before");
+        let memory = Told::default();
+        let why = drawn.not_drawn(&memory, "the draw failed".to_owned());
+        assert_eq!(why, "the draw failed");
+        assert!(!drawn.owes_zeros(), "the zeros written");
+        assert_eq!(memory.0.load(Ordering::SeqCst), 1, "said written once");
+    }
+
+    /// Each picture not drawn is counted by its code, one a picture, in the degradation counts,
+    /// and its draw's why is what the landing logs (the module doc).
+    #[test]
+    fn a_picture_not_drawn_is_counted_by_its_code() {
+        let counted = || {
+            (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
+                .find(|&(code, _)| code == UNDRAWN_CODE)
+                .map_or(0, |(_, n)| n)
+        };
+        let before = counted();
+        for n in 1..=2 {
+            assert_eq!(
+                undrawn(format!("draw {n} failed")),
+                format!("draw {n} failed")
+            );
+            assert_eq!(counted(), before + n);
+        }
+        let in_counts = reims_vgpu_vulkan::answer::degradation_counts();
+        assert!(
+            (in_counts.iter()).any(|(code, n)| code == UNDRAWN_CODE && *n >= 2),
+            "{in_counts:?}"
+        );
     }
 }

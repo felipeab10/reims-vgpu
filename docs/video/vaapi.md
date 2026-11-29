@@ -19,6 +19,7 @@ Intel runs were made on the Iris Xe of an i9-13900H on iHD. Paths are
 |---|---|
 | H.264 syntax and the decoding process above the slice data: NAL units, `avcC`, SPS/PPS/scaling lists, slice headers, order counts, the DPB's marking, lists and bumping. Plain Rust on every host, behind an `Accelerator` trait | `src/codec/h264.rs`, `src/codec/h264/`; the bumping process HEVC shares, `src/codec/dpb.rs` |
 | HEVC syntax and the decoding process above the slice data: NAL units, `hvcC`, VPS/SPS/PPS, scaling lists, short- and long-term sets, slice segment headers, order counts, the DPB, lists and bumping. Plain Rust, behind its own `Accelerator` trait | `src/codec/hevc.rs`, `src/codec/hevc/` |
+| AV1 syntax and the decoding process above the tile data: OBUs, `av1C`, the sequence and frame headers, tile groups, the eight reference slots and the frames each temporal unit shows. Plain Rust, behind its own `Accelerator` trait | `src/codec/av1.rs`, `src/codec/av1/` |
 | The encoders' portable half: settings, GOP, parameter sets, slice headers, configuration records and rate control | `src/codec/encode.rs`, `src/codec/encode/` ("The encoders") |
 | libva's binding, written by hand for the subset used | `src/vaapi/va/ffi.rs`, checked by `src/vaapi/va/ffi_layout.c`; video processing's `src/vaapi/va/vpp_ffi.rs`, checked by `src/vaapi/va/vpp_ffi_layout.c` |
 | libva and libva-drm, loaded at run time, and a wrapper of each function the binding calls | `src/vaapi/va/libva.rs` |
@@ -27,6 +28,7 @@ Intel runs were made on the Iris Xe of an i9-13900H on iHD. Paths are
 | VA buffers and a picture's begin, render and end | `src/vaapi/va/buffer.rs` |
 | The H.264 accelerator and `H264Decoder` | `src/vaapi/va/h264.rs` |
 | The HEVC accelerator and `HevcDecoder` | `src/vaapi/va/hevc.rs` |
+| The AV1 accelerator and `Av1Decoder`, for VideoToolbox's decoders alone ([devices.md](devices.md), "AV1 on arm64 guests") | `src/vaapi/va/av1.rs`, its binding `src/vaapi/va/ffi/av1.rs`, checked by `src/vaapi/va/ffi/av1_layout.c` |
 | NV12 and P010 surface pools, a frame on one, and the ways back into caller planes | `src/vaapi/va/surface.rs`, `src/vaapi/va/frame.rs`, `src/vaapi/va/readback.rs`, `src/vaapi/va/host_memory.rs` |
 | What the driver's video processing writes into an imported surface, tried at each display's open ("The import check") | `src/vaapi/va/import_check.rs` |
 | A frame written in place into a caller's pages ("Zero copy"), and the wait for a run's writes outside the driver's lock | `src/vaapi/va/zero_copy.rs`, `src/vaapi/va/fence.rs` |
@@ -47,14 +49,23 @@ over memory of ours, the import check (`Display::import_writes` finds no
 import), and the staged and mapped copies back. Its frames come back through
 `vaGetImage`, and its tests that need dma-bufs are Linux's.
 
-On Windows a pool's surfaces are shared Direct3D 12 textures of ours
+On Windows a pool's surfaces are Direct3D 12 textures of ours
 (`src/vaapi/va/d3d12.rs`): each made on the display's adapter, NV12 or
-P010, in a shared heap, and imported by the driver through its NT handle
-(`VA_SURFACE_ATTRIB_MEM_TYPE_NTHANDLE`), so that the Vulkan platform opens
-what decodes into it (`Frame::texture`). `vaon12`'s own surfaces are not
-shared, and their export fails (UHD 630, Mesa 26.2.7). Where the adapter's
-device makes no such texture or the driver imports none, the pool's surfaces
-are the driver's own, and why is logged at info once a process. The
+P010, and handed to the driver as its resource
+(`VA_SURFACE_ATTRIB_MEM_TYPE_D3D12_RESOURCE`), so that the plane draws
+(`src/vaapi/va/d3d11.rs`), which wrap the same resource, read what decodes
+into it (`Frame::texture`). Direct3D 12 makes one device a process and
+adapter, so the driver's, the draws' and the pools' are one. No pool texture
+is shared by an NT handle: an open of one on the device that made it adds a
+charge to the process's GPU memory counters that never comes down, though
+available memory, the commit charge and DXGI's usage did not move with it
+([bugs.md](bugs.md), U34). A display whose
+driver lists no such memory type for its H.264 or HEVC decodes' surfaces is
+refused at its open, as one is where libva does not load. `vaon12`'s own
+surfaces cannot be read so, and their export fails (UHD 630, Mesa 26.2.7).
+Where the adapter's device makes no texture or the driver takes none, the
+pool's surfaces are the driver's own, and why is logged at info once a
+process. The
 Direct3D 12 binding is written by hand: `d3d12.dll` and `dxgi.dll` loaded
 as libva is, each COM method called through its vtable.
 
@@ -133,6 +144,11 @@ Both report the same for the codecs the crate drives:
 
 - Not offered: H.264 High10, 4:2:2 or 4:4:4; HEVC 4:2:2, 4:4:4, 12-bit or
   SCC.
+- AV1, for an arm64 guest's VideoToolbox alone ([devices.md](devices.md), "AV1 on arm64
+  guests"): the RX 7900 XTX decodes `AV1Profile0` up to 8192x4352 at 8 and 10 bits, its
+  surfaces from 16x16 (HEVC Main's from 64x64), and lists `AV1Profile2` (Professional) as
+  well, which is not offered (m3-max-77318 and m3-max-77432, 2026-11-27). The smallest
+  surface is the smallest frame offered (`graphics/vaapi.rs`). The Iris Xe's iHD decodes `AV1Profile0` up to 16384x16384 (m3-max-77363).
 - Encode attributes, the same for both encoders: rate control 0x416 (CBR,
   VBR, CQP, QVBR), 128 slices at most. H.264 takes packed headers 0x1f and
   references 0x10002 (two in list 0, one in list 1). HEVC takes references
@@ -187,7 +203,9 @@ whether it writes whole rows alone. Where none passes, the driver is lent
 no import of that format, and its frames come back through `vaGetImage`
 ("The copy back"). The graphics arm logs the three answers as its display
 opens, as `in place: NV12 Ok(ImportWrite { alignment: 256, whole_rows:
-false }), P010 ..., XYUV ...`.
+false }), P010 ..., XYUV ...`. The range extensions' other surfaces, P012,
+YUY2, Y210, Y212, Y410 and Y412, have no trial: no import of them is lent,
+and their frames come back through `vaGetImage` alone (`ImportWrites::of`).
 
 What the drivers answered (**measured**, libva 2.24.1, 2026-11-07):
 
@@ -994,7 +1012,7 @@ Redundant pictures are dropped.
 driver's profiles and sizes, so that a session the driver cannot serve
 fails when it is made. Through the graphics device, a refusal of one
 picture of the stream (`Error::is_picture_error`: its data, its references,
-and those after one that did not decode) lands nothing, its command buffer
+and, in an HEVC stream, those after one that did not decode) lands nothing, its command buffer
 completing as any, and every other refusal fails the decode's command
 buffer ([devices.md](devices.md), "A decode").
 
@@ -1013,9 +1031,12 @@ chroma exact; UHD 630, Mesa 26.2.7). Where a surface is not a shared
 texture, no stand-in is made, and what predicts from the lost frame is
 refused with `MissingReference`, as where the driver makes no image.
 
-After a sample that does not decode, each picture is still decoded, so
-that its references go on. Each is refused with `h264::Error::Unrecovered`,
-until an I picture, IDR or not, decodes.
+After a sample that does not decode, each picture decodes and comes out
+as any, predicting from what the DPB holds, a frame the failed sample lost
+stood in for by the copy above: a Mac's hardware decoder answers the
+pictures after a damaged one with no error and an image, concealed, until
+the next IDR picture (**measured** with VideoToolbox on a MacBook Pro of
+2019, macOS 26.7.1, UHD 630, 2026-11-20, potluck job m3-max-60715).
 
 A slice cut short does not start that state: the parser stops at its
 header, and radeonsi decodes what there is and reports nothing. After such
@@ -1119,12 +1140,34 @@ said:
   `Frame::bit_depth` says which, and `copy_p010_to` copies two bytes a
   sample. The conformance window crops in chroma units, so a 4:2:0 frame
   is always of even size.
-- Main 4:4:4 at 8 bits, for a caller that lands it, decodes into XYUV
-  surfaces (`VAProfileHEVCMain444`, `VA_RT_FORMAT_YUV444`): one plane of
-  four bytes a pixel, Cr, Cb, Y and a byte unused, in memory order, as DRM's
-  `XYUV8888` and ffmpeg's VUYX. iHD lists AYUV and XYUV for the profile
-  (2026-11-22); XYUV is the one without alpha. `Frame::is_4_4_4` says so.
-  A frame lands two ways. `Frame::write_4_4_4_to` has the driver's video
+- The range extensions' streams, for a caller that lands them
+  (`HevcDecoder::lands_range_extensions`), decode on the driver's profile
+  of the stream's chroma format and depth, into its surfaces
+  (`range_extensions_decoder`, as ffmpeg's VA-API decoder maps those
+  formats):
+
+  | stream | profile | render targets | surfaces |
+  |---|---|---|---|
+  | 4:2:0 at 8, 10, 12 bits | `HEVCMain12` | YUV420, YUV420_10, YUV420_12 | NV12, P010, P012 |
+  | 4:2:2 at 8, 10 bits | `HEVCMain422_10` | YUV422, YUV422_10 | YUY2, Y210 |
+  | 4:2:2 at 12 bits | `HEVCMain422_12` | YUV422_12 | Y212 |
+  | 4:4:4 at 8, 10, 12 bits | `HEVCMain444`, `HEVCMain444_10`, `HEVCMain444_12` | YUV444, YUV444_10, YUV444_12 | XYUV, Y410, Y412 |
+
+  P012 is P010's two planes with 12 bits at the top of each sample. The
+  rest are one plane of packed pixels (va.h's FOURCCs): YUY2 bytes Y0, Cb,
+  Y1 and Cr for each two pixels, Y210 and Y212 the same in little-endian
+  16-bit words with the bits at the top, Y410 one little-endian 32-bit word
+  a pixel with Cb in bits 0 to 9, Y in 10 to 19 and Cr in 20 to 29, Y412
+  four 16-bit words a pixel, Cb, Y, Cr and alpha, and XYUV four bytes a
+  pixel, Cr, Cb, Y and a byte unused, in memory order, as DRM's `XYUV8888`
+  and ffmpeg's VUYX. What iHD 26.3.5 on the Iris Xe lists (`vaapi-probe`,
+  2026-11-27): `HEVCMain12` with P012 and P016 surfaces, so its 4:2:0
+  streams at 8 and 10 bits have no surface of theirs and are refused;
+  `HEVCMain422_10` with YUY2 and Y210; `HEVCMain422_12` with Y212, Y216 and
+  P012; `HEVCMain444` with AYUV and XYUV (XYUV is the one without alpha);
+  `HEVCMain444_10` with Y410; and `HEVCMain444_12` with Y412, Y212, Y416
+  and P012. `Frame::is_packed` says a frame is of a packed surface, and
+  `Frame::is_xyuv` that it is XYUV. An XYUV frame lands two ways. `Frame::write_4_4_4_to` has the driver's video
   processing write its crop's even width and height, from the crop's first
   pixel, into a `PackedTarget`: one plane of XYUV pixels in a caller's
   memory, imported as zero copy imports a caller's pages, where the import
@@ -1139,12 +1182,20 @@ said:
   thread's CPU time a picture, from the driver's write to the pass's end,
   0.57 ms median and 0.87 ms mean, against 12.1 ms and 10.0 ms for the read
   back and the CPU's split; its wall time 2.1 ms median against 13.2 ms.
-  Else `ReadBack::copy_4_4_4_into` reads it back through `vaGetImage` (an
-  XYUV image: there is no staged copy back of XYUV, which has no host
-  surface) and splits it on the CPU into two planes, luma and each pixel's
-  Cb then Cr, as CoreVideo's `444v` and `444f` and ffmpeg's NV24 lay them
-  out. A decode's target (`super::target`) and the two-plane in-place write
-  into a guest's surface (`Frame::write_to_guest`) take no XYUV.
+  Else, as every other packed frame, `ReadBack::copy_packed_into` reads it
+  back through `vaGetImage` (an image of the surface's own format: there is
+  no staged copy back of a packed surface, which has no host surface) and
+  splits it on the CPU into two planes (`split_packed`): the luma, and
+  each pair's Cb then Cr, a pair for each two pixels at 4:2:2 and for each
+  pixel at 4:4:4; a byte a sample at 8 bits, and a little-endian 16-bit
+  word deeper, its bits at the top, as the packed words already hold them
+  and Y410's 10-bit fields are moved to. These are CoreVideo's two-plane
+  formats of the chroma format and depth (`422v`, `x422`, `tv22`, `444v`,
+  `x444`, `tv44`, and their full-range forms) and ffmpeg's NV16, P210,
+  P212, NV24, P410 and P412. A P012 frame copies as P010's, two bytes a
+  sample, into `tv20` or `tf20`. A decode's target (`super::target`) and the
+  two-plane in-place write into a guest's surface (`Frame::write_to_guest`)
+  take NV12 and P010 alone.
 
 ### What it refuses
 
@@ -1155,29 +1206,35 @@ anything reaches the GPU:
   name one of them;
 - in the Main profiles, chroma other than 4:2:0, bit depths above 10, and
   the range extensions (`sps_range_extension_flag` and the PPS's);
-- in the range extensions, every stream but 4:4:4 at 8 bits (Main 4:4:4's,
-  Main 4:4:4 Intra's and Main 4:4:4 Still Picture's), and of those, separate
-  colour planes, extended precision processing, which A.3.5 allows only in
-  its 16-bit profiles, and an SPS whose VUI does not read, which hides its
-  extensions (`check_range_extensions`);
+- in the range extensions (`check_range_extensions`), monochrome, depths
+  other than 8, 10 and 12 bits, separate colour planes, an SPS whose VUI
+  does not read, which hides its extensions, extended precision processing,
+  which A.3.5 allows only in its 16-bit profiles, and high precision
+  weighted prediction offsets past 8 bits, whose offsets the slice header's
+  parse holds to 8 bits' range;
 - luma and chroma of different depths, and the screen content extensions
   (`sps_scc_extension_flag` and the PPS's).
 
-The codec module decodes the 4:4:4 streams it takes with their tools: the
+The codec module decodes the range extensions' streams it takes with their tools: the
 SPS's nine range extension flags and the PPS's transform skip size,
 cross-component prediction, chroma QP offset lists and SAO offset scales,
 each held to 7.4.3.3.2's ranges, and a slice's
 `cu_chroma_qp_offset_enabled_flag`. This module's accelerator decodes them
-for a caller that lands them (`HevcDecoder::lands_4_4_4`, which
-VideoToolbox's paravirtual decoders call), on the driver's `HEVCMain444`
-into XYUV surfaces (`profile_for`, and "Surfaces, formats and readback"),
-and refuses them for any other caller, before anything reaches the driver,
-with `Error::Unsupported("HEVC 4:4:4: its caller lands 4:2:0 pictures
-alone")`. A driver with no such decoder refuses them with its own answer,
-`HEVCMain444: the driver has no decoder`. iHD 26.3.5 on an Iris Xe lists
-`HEVCMain444` VLD with 4:4:4 render targets and AYUV and XYUV surfaces up
-to 16384x16384 (`vaapi-probe`, 2026-11-22); radeonsi on the Radeon 780M
-lists none. The picture's parameters go as va_dec_hevc.h's
+for a caller that lands them (`HevcDecoder::lands_range_extensions`,
+which VideoToolbox's paravirtual decoders call), on the driver's profile of
+the stream's chroma format and depth into its surfaces (`profile_for`, and
+"Surfaces, formats and readback"), and refuses them for any other caller,
+before anything reaches the driver, with `Error::Unsupported("HEVC range
+extensions: its caller lands Main and Main 10 pictures alone")`. A stream
+of a range extensions profile that is 4:2:0 and turns none of their tools
+on, as a Main or Main 10 stream also is, decodes as Main's
+(`is_range_extensions`). A driver with no decoder of the stream refuses it
+with its own answer, as `HEVCMain444_12: the driver has no decoder`, or
+`HEVCMain12: no YUV420_12 render targets`. iHD 26.3.5 on an Iris Xe lists
+the six range extensions profiles' VLD decoders up to 16384x16384
+(`vaapi-probe`, 2026-11-27; their surfaces in "Surfaces, formats and
+readback"); radeonsi on the Radeon 780M lists none. The picture's
+parameters go as va_dec_hevc.h's
 `VAPictureParameterBufferHEVCExtension`, the base structure and the range
 extensions' (`VAPictureParameterBufferHEVCRext`: the SPS's and the PPS's
 flags, the chroma QP offset lists, the SAO offset scales and the transform
@@ -1185,7 +1242,7 @@ skip size) with screen content's zeroed, and each slice's as
 `VASliceParameterBufferHEVCExtension`, whose range extension part holds the
 prediction weights' offsets at 16 bits and
 `cu_chroma_qp_offset_enabled_flag`: the whole structures in the usual
-buffer types, as ffmpeg sends them for that profile. NVDEC decodes them too
+buffer types, as ffmpeg sends them for those profiles. NVDEC decodes them too
 ([nvidia.md](nvidia.md), "What it refuses").
 
 Parameter sets, slice headers and pictures past the standard's ranges
@@ -1210,11 +1267,81 @@ as ffmpeg's own VA-API decode did (kvz-720p-ref15 from its tenth picture
 on, on the Radeon 780M, 2026-10-24; "Testing HEVC"). Each picture after
 it is refused until an IRAP picture.
 
-x265's streams of Main 4:2:2 10 and Main 12 are refused so; its Main 4:4:4
-streams decode where the driver lists `HEVCMain444` into XYUV, and are
-refused with the driver's answer elsewhere. `HevcDecoder::new` checks the `hvcC` record's first SPS, the driver's
+x265's streams of the range extensions decode where the driver lists the
+decoder of their profile, render targets and surfaces, and are refused with
+the driver's answer elsewhere. `HevcDecoder::new` checks the `hvcC` record's first SPS, the driver's
 profile and its largest size, so that a session the driver cannot serve
 fails when it is made.
+
+## The VP9 decoder
+
+VP9 decodes for VideoToolbox's paravirtual decoders alone: the device has no VP9 op, and its
+caps entry (codec 3) is for the arm64 guest's decoder list ([devices.md](devices.md)).
+
+### Shape
+
+`vp9::Decoder<A: Accelerator>` (`src/codec/vp9`) does everything above a frame's compressed
+header:
+- a sample's frames: a superframe split by its index (Annex B), each frame's size checked
+  against the bytes before the index; a sample with no index is one frame;
+- each frame's uncompressed header (6.2, 7.2): its size coded or taken from the reference it
+  names, the render size, the loop filter's deltas and the segmentation's features kept from
+  frame to frame and set up again at an intra or error-resilient frame
+  (`setup_past_independence`), the quantizer, the tiles, and the compressed header's size, which
+  must lie in the frame;
+- the eight reference slots, a frame that shows a slot (`show_existing_frame`), and each
+  segment's quantizer scales and filter levels (8.6.1, 8.8.1, as libvpx derives them);
+- before the accelerator: an inter frame's references in their slots, of its depth and
+  subsampling, at a scale it predicts from (twice its size to a sixteenth, 8.5.2.3); a frame
+  past 16384 a side (`MAX_SIDE`), which no lab driver decodes.
+
+A frame that does not decode leaves the slots and the kept state as they were. The
+interpolation filter goes in libvpx's numbering (EIGHTTAP 0, EIGHTTAP_SMOOTH 1), which
+va_dec_vp9.h and NVDEC take.
+
+The VA accelerator (`src/vaapi/va/vp9.rs`) sends each frame whole, its uncompressed header
+first, as one slice (`VA_SLICE_DATA_FLAG_ALL`), with a `VADecPictureParameterBufferVP9` (the
+eight slots' surfaces, `VA_INVALID_SURFACE` for an empty one, and the two headers' sizes) and a
+`VASliceParameterBufferVP9` holding each segment's reference and skip features, where
+segmentation is on, and its derived scales and filter levels, as ffmpeg's `vaapi_vp9.c` fills
+them. The map's prediction probabilities go as 255 where its update is not temporal.
+
+### Surfaces and what it refuses
+
+- A frame decodes on the VA profile of its VP9 profile (`VAProfileVP9Profile0` to `3`) into
+  surfaces of its chroma format and depth, the ones HEVC's range extensions decode into
+  ("Surfaces, formats and readback"): 4:2:0 into NV12, P010 and P012 at 8, 10 and 12 bits,
+  4:2:2 into YUY2, Y210 and Y212, and 4:4:4 into XYUV, Y410 and Y412 (`vp9_decoder`). It does so
+  where the driver's VLD config of the profile makes their render targets, lists the surfaces
+  (`vaQuerySurfaceAttributes`) and takes the frame's size (`Vp9Decoder::supports`, which answers
+  the guest's stream at its session's start).
+- iHD 26.3.5 on the Iris Xe lists AYUV and XYUV surfaces for profile 1, P010, P012 and P016 for
+  profile 2, and Y410, Y412 and Y416 for profile 3, though its profile 1 and 3 decoders make
+  4:2:2 render targets. It decodes no 4:2:2 VP9: forced into YUY2, Y210, Y212, Y216, XYUV, AYUV,
+  Y410, Y412 or Y416 surfaces, a 4:2:2 frame's `vaEndPicture` fails. It decodes 12-bit 4:2:0
+  into P012 and P016 alike, and 4:4:4 at 12 bits into Y412 and Y416 alike (**measured**, potluck
+  job m3-max-77586, 2026-11-27; the table is `src/vaapi/va/vp9.rs`'s module doc).
+- A context is made for each run of frames of one format and size; a frame's references stay
+  the surfaces of the frames its slots hold, of whichever context.
+- Refused with `Error::Vp9Bitstream(vp9::Error::Unsupported(..))`, before anything reaches the
+  driver: 4:4:0, VP9's RGB colour space (a frame's `color_space` 7, or `vpcC`'s matrix
+  coefficients 0 in profile 1 or 3), a chroma format the profile does not code (4:2:0 in
+  profile 1 or 3, any other in profile 0 or 2), and a depth it does not (profiles 0 and 1 code
+  8 bits, profiles 2 and 3 code 10 and 12). A frame that predicts from an
+  empty slot, as a stream started after its key frame does, is a picture's error, until a key
+  frame fills the slots.
+- Malformed superframe indexes and headers are refused as bad data, with nothing taken from a
+  field before it is checked against the bytes (the codec module's fuzz targets `vp9-streams`
+  and `vp9-samples`).
+
+The tree's two libvpx streams (`src/codec/vp9/tests`: 640x360, profile 0 and profile 2, three
+superframes each with a hidden altref frame) decode frame by frame equal to vpxdec's MD5s
+(the ignored `vaapi::va::vp9` tests): on the RX 7900 XTX's radeonsi (potluck job m3-max-77352)
+and the Iris Xe's iHD (potluck job m3-max-77387), 2026-11-27. Its seven streams of the other
+formats (352x288, 20 frames, two superframes each: profile 2 at 12 bits, profile 1 at 4:2:2 and
+4:4:4, profile 3 at 4:2:2 and 4:4:4 at 10 and 12 bits) decode the same way where the driver
+lists their decoder and surfaces: on the Iris Xe the 12-bit 4:2:0 one and the three 4:4:4 ones,
+and on the RX 7900 XTX none (potluck jobs m3-max-77605 and m3-max-77604, 2026-11-27).
 
 ## The encoders
 
@@ -1729,12 +1856,18 @@ set, and every frame's MD5 over packed NV12 or P010 must match. Then:
 - 2- and 3-byte NAL lengths, strides padded 192 bytes, a caller holding
   24 frames;
 - a switch from Main 720p to Main 10 1080p at an IDR picture, mid-stream;
-- Main 4:2:2 10 and Main 12, which must be refused;
-- x265's Main 4:4:4 streams at 8 bits (main444-360p; main444-720p-fade,
-  with weighted prediction; main444-1366x766-ctu16, with CTBs of 16 and
-  transform skip), whose MD5s over NV24 must match where `vaapi-probe`
-  lists `HEVCMain444`'s decoder of 4:4:4 render targets and XYUV surfaces,
-  and which must be refused, naming `HEVCMain444`, where it does not;
+- x265's streams of the range extensions (`rext_streams`): Main 4:4:4 at
+  8 bits (main444-360p; main444-720p-fade, with weighted prediction;
+  main444-1366x766-ctu16, with CTBs of 16 and transform skip), Main 12
+  (main12-360p; main12-720p-fade), Main 4:2:2 10 at 8 and 10 bits
+  (main422-8-360p; main422-10-720p; main422-10-1366x766-ctu16), Main 4:2:2
+  12 (main422-12-720p-fade), Main 4:4:4 10 (main444-10-720p) and Main 4:4:4
+  12 (main444-12-720p-fade; main444-12-1366x766-ctu16), whose MD5s over
+  ffmpeg's two-plane format of their chroma format and depth (P012, NV16,
+  P210, P212, NV24, P410, P412: `rext_decoder`) must match where
+  `vaapi-probe` lists the decoder of their profile, render targets and
+  surfaces, and which must be refused, naming the profile, where it does
+  not;
 - kvazaar's kvz-720p-tiles-narrow and kvz-720p-tiles-short, whose tile
   column of 192 samples and row of 16 Main does not allow (H.265 A.3.2 and
   A.3.3: 256 and 64 at least), which must match on every frame;
@@ -1928,10 +2061,10 @@ refusal included.
   `h264::nal::access_units`, which does not follow arbitrary slice order.
 - Where zero copy declines a frame, readback is a copy, since radeonsi
   offers no `USER_PTR` surfaces ("The AMD drivers").
-- No concealment of damage: a sample with an error decodes nothing, and
-  the pictures after it are refused until an I picture decodes ("The H.264
-  decoder", "What it refuses"). Only a frame lost to a `frame_num` gap is
-  concealed, with a copy of the last reference.
+- No concealment of damage within a picture: a sample with an error
+  decodes nothing, and the pictures after it decode on, a frame it lost
+  stood in for by a copy of the last reference, as a frame lost to a
+  `frame_num` gap is ("The H.264 decoder", "What it refuses").
 - HEVC long-term pictures, list modification, a slice header's set
   predicted from the SPS's, and PCM are checked by unit tests only: neither
   x265 nor kvazaar writes them ([bugs.md](bugs.md), T1). Like H.264's

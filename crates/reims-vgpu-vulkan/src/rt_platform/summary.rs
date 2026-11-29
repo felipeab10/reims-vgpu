@@ -25,33 +25,36 @@
 //!   of the undefined layout before a command that writes them, after another resource of their
 //!   heap may have written their bytes; the draws that read an attachment of their own pass in
 //!   place, through the attachment feedback loop, and the copies into the image's shadow such a
-//!   draw takes first on a device without the loop; the acquires of another API's writes; the
-//!   barriers rt recorded; the bytes its commits' copy-ins copied from Managed buffers' bytes into
-//!   their device copies; the releases of a texture or block an unsent upload held, their bytes,
-//!   and the sends of uploads they started; the sends of groups a queue held behind its
-//!   submissions in flight, and the GPU's nanoseconds from the end of the work submitted before
-//!   each to its own start; and a pipeline's makes split in two, the nanoseconds of the driver's
-//!   `vkCreate*Pipelines` calls and of rt's calls into the translator; and the command buffers
-//!   whose GPU times stay 0, those that found no timestamp pair and those whose pair read as not
-//!   available;
+//!   draw takes first on a device without the loop; the draws beyond a draw's own that a pipeline
+//!   state whose fragment function writes `[[stencil]]` takes on a device without
+//!   `VK_EXT_shader_stencil_export`, one for each stencil bit and one for the depth; the acquires
+//!   of another API's writes; the barriers rt recorded; the bytes its commits' copy-ins copied
+//!   from Managed buffers' bytes into their device copies; the releases of a texture or block an
+//!   unsent upload held, their bytes, and the sends of uploads they started; the sends of groups a
+//!   queue held behind its submissions in flight, and the GPU's nanoseconds from the end of the
+//!   work submitted before each to its own start; and a pipeline's makes split in two, the
+//!   nanoseconds of the driver's `vkCreate*Pipelines` calls and of rt's calls into the translator;
+//!   and the command buffers whose GPU times stay 0, those that found no timestamp pair and those
+//!   whose pair read as not available;
 //! - `gauges`, some of rt's gauges as they are now, by their fields' names: the live textures,
 //!   those held in an image of their own beside their buffer, the bytes of textures' places in
 //!   texture blocks, of textures' allocations of their own and of the spills, and the textures'
 //!   resolve images and the bytes of their memory; then the bytes of the texture blocks it holds,
 //!   of the sparse ones among them and their count; and the bytes of the Private allocations that
 //!   hold taken blocks, of the taken blocks in them, and of the sparse allocations among them and
-//!   their count.
+//!   their count; and the surface planes imported (a dma-buf's on Unix, a Direct3D 11 texture's on
+//!   Windows, each a dedicated import) and their bytes.
 //!
 //! A device made after the one before reads as counted from none again: each count is what it rose
 //! by, or what it is where it fell.
 //!
 //! The syncs of copied pages (`super::copied`) have a part of their own, `rt copied: ...`
 //! ([`copied_line`]), from the process's counts by code (`crate::answer::counted_kinds`), which
-//! the degradation counts line gives only at a device's make and reset and at the process's exit:
-//! what rose since the part before, for each kind of copy (writable, read-only, unchanging) its
-//! commits that synced one, the bytes the syncs went through and their time; then the read-only
-//! copies' commits and bytes by the guest's why, those that rose alone. Read at the part, from
-//! counts the syncs keep anyway: nothing more is done as pages are synced.
+//! the degradation counts line gives only at a device's make and reset, at a host's ask and at the
+//! process's exit: what rose since the part before, for each kind of copy (writable, read-only,
+//! unchanging) its commits that synced one, the bytes the syncs went through and their time; then
+//! the read-only copies' commits and bytes by the guest's why, those that rose alone. Read at the
+//! part, from counts the syncs keep anyway: nothing more is done as pages are synced.
 
 use std::time::Duration;
 
@@ -193,6 +196,7 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
         heap_moves,
         attachment_loop_reads,
         attachment_read_copies,
+        stencil_bit_draws,
         external_acquires,
         barriers,
         managed_bytes_captured,
@@ -221,6 +225,8 @@ pub(crate) fn line(before: &rt::Metrics, now: &rt::Metrics, gauges: &rt::Gauges)
         private_take_bytes,
         private_take_sparse_bytes,
         private_take_sparse_allocations,
+        surface_imports,
+        surface_import_bytes,
     );
     format!(
         "rt: pipelines made {}, finished {} in {:.1} ms; first-use waits {} in {:.1} ms (variants \
@@ -339,6 +345,8 @@ mod tests {
         before.attachment_loop_reads = 30;
         now.attachment_loop_reads = 30 + 14;
         now.attachment_read_copies = 1;
+        before.stencil_bit_draws = 8;
+        now.stencil_bit_draws = 8 + 16;
         now.external_acquires = 2;
         now.barriers = 40 + 9;
         now.managed_bytes_captured = 1_000_000 + 98_304;
@@ -370,6 +378,8 @@ mod tests {
         gauges.private_take_bytes = 18_874_368;
         gauges.private_take_sparse_bytes = 16_777_216;
         gauges.private_take_sparse_allocations = 1;
+        gauges.surface_imports = 2;
+        gauges.surface_import_bytes = 12_441_600;
         assert_eq!(
             line(&before, &now, &gauges),
             "rt: pipelines made 3, finished 2 in 3.4 ms; first-use waits 3 in 7.5 ms (variants 2 \
@@ -381,7 +391,8 @@ mod tests {
              over-copies 4096 (dma-buf 4000, pitch 96), resolve copies 2048; counted \
              texture_clears 2, \
              texture_clear_bytes 524288, texture_clear_barriers 1, heap_moves 5, \
-             attachment_loop_reads 14, attachment_read_copies 1, external_acquires 2, barriers 9, \
+             attachment_loop_reads 14, attachment_read_copies 1, stencil_bit_draws 16, \
+             external_acquires 2, barriers 9, \
              managed_bytes_captured 98304, held_releases 3, held_release_bytes \
              16842752, held_release_starts 1, held_starts 6, held_start_gap_nanos 250000, \
              pipeline_creation_nanos 7250000, translation_nanos 3125000, untimed_command_buffers \
@@ -391,7 +402,7 @@ mod tests {
              texture_block_held_bytes 50331648, texture_block_sparse_bytes \
              16777216, texture_block_sparse_blocks 1, private_take_held_bytes 33554432, \
              private_take_bytes 18874368, private_take_sparse_bytes 16777216, \
-             private_take_sparse_allocations 1"
+             private_take_sparse_allocations 1, surface_imports 2, surface_import_bytes 12441600"
         );
         let mut fresh = rt::Metrics::default();
         fresh.pipelines_created = 2;
@@ -404,7 +415,7 @@ mod tests {
             part.ends_with(
                 "over-copies 0, resolve copies 0; counted texture_clears 0, texture_clear_bytes 0, \
                  texture_clear_barriers 0, heap_moves 0, attachment_loop_reads 0, \
-                 attachment_read_copies 0, external_acquires 0, barriers 0, \
+                 attachment_read_copies 0, stencil_bit_draws 0, external_acquires 0, barriers 0, \
                  managed_bytes_captured 0, held_releases 0, held_release_bytes 0, \
                  held_release_starts 0, held_starts 0, held_start_gap_nanos 0, \
                  pipeline_creation_nanos 0, translation_nanos 0, untimed_command_buffers 0, \
@@ -412,7 +423,8 @@ mod tests {
                  texture_block_bytes 0, texture_own_bytes 0, spilled_bytes 0, resolve_images 0, \
                  resolve_image_bytes 0, texture_block_held_bytes 0, texture_block_sparse_bytes 0, \
                  texture_block_sparse_blocks 0, private_take_held_bytes 0, private_take_bytes 0, \
-                 private_take_sparse_bytes 0, private_take_sparse_allocations 0"
+                 private_take_sparse_bytes 0, private_take_sparse_allocations 0, \
+                 surface_imports 0, surface_import_bytes 0"
             ),
             "{part}"
         );

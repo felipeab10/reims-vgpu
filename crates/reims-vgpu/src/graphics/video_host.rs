@@ -60,28 +60,37 @@
 //!   them waits, once its picture is decoded, for the oldest to land. The landing waits only
 //!   for the hardware, so the wait ends.
 //! - **A picture of the stream that does not decode** is answered with no picture
-//!   ([`picture_error`]), its command buffer completing as any other: one whose bytes do not
+//!   ([`picture_error`], which the backend answers as its error, [`NotDecoded`], and the session
+//!   takes as no picture), its command buffer completing as any other: one whose bytes do not
 //!   read as its standard reads them, one that predicts from a picture the decoder does not
-//!   hold (as a stream's first pictures do where it starts at a P picture), and one after a
-//!   picture that did not decode, before the decoding starts afresh at an I (H.264) or IRAP
-//!   (HEVC) picture: the codec crate's `is_picture_error`. The session goes on, and decodes
-//!   again from that picture. A Mac's hardware decoders answer such a picture alone and go on
-//!   (measured with VideoToolbox on a UHD 630, macOS 26.7.1): H.264's with no error, and for
-//!   most of them an image it conceals; HEVC's with `kVTVideoDecoderBadDataErr` or
+//!   hold (as a stream's first pictures do where it starts at a P picture), and, in an HEVC
+//!   stream, one after a picture that did not decode, before the decoding starts afresh at an
+//!   IRAP picture: the codec crate's `is_picture_error`. The session goes on: the H.264 pictures
+//!   after one that did not decode decode and land as any (the codec crate's H.264 decoder),
+//!   and HEVC's from the IRAP picture. A Mac's hardware decoders answer such a picture alone and
+//!   go on (measured with VideoToolbox on a UHD 630, macOS 26.7.1): H.264's with no error, and
+//!   for most of them an image it conceals; HEVC's with `kVTVideoDecoderBadDataErr` or
 //!   `kVTVideoDecoderReferenceMissingErr` and no image. The output's earlier bytes, which the
 //!   guest's decoder hands on here, are the device's own, not Apple's concealment. What is no
 //!   picture's (a stream the decoder does not take, an `avcC` or `hvcC` record's error) and
-//!   the hardware's or the host API's errors fault the command buffer.
+//!   the hardware's or the host API's errors fault the command buffer. A session's first such
+//!   picture is logged at `warn`, so a report at the default level shows that a guest was handed
+//!   an output the picture did not land in (a new output's zeros, which show green), and its end
+//!   counts them all.
 //! - **The event** is a shared event, as the host signals it: the runtime holds a command
 //!   buffer's wait for it on the host until the value is reached.
 //! - **An end** ([`Drop`]) closes the landing thread's queue and waits up to [`TEARDOWN_WAIT`]
 //!   for the last value: the thread lands every picture it was given first. A picture keeps
 //!   alive what it lands from, so a decoder may go before its last pictures land.
 //!
-//! The session logs the first picture of each way it lands at `info` ("hardware video: ..."),
-//! and its counts at its end: its pictures by the way each landed, the outputs they landed in
-//! ([`Outputs`]: how many surfaces' memory, and the most of it live at once), and the time the
-//! CPU's copies of them took.
+//! The session logs at `info` ("hardware video: ...") its start, with its codec; its first
+//! decode, with its output's size, the picture its access unit started
+//! ([`HostDecoder::last_picture`]: the first slice's type, `frame_num` and order count) and
+//! whether it decoded; the first picture of each way it lands; and its counts at its end: its
+//! pictures by the way each landed, the decodes that answered none and how many of them were
+//! pictures of the stream that do not decode, the outputs they landed in ([`Outputs`]: how many
+//! surfaces' memory, and the most of it live at once), and the time the CPU's copies of them
+//! took.
 
 #![allow(dead_code, reason = "each of the host's video arms uses a part of it")]
 
@@ -89,6 +98,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
+use reims_vgpu_graphics::wire::{RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC};
+use reims_vgpu_video::codec::PictureStart;
 use reims_vgpu_video::core::device_memory::MemoryIdentity;
 #[cfg(unix)]
 use reims_vgpu_video::core::device_wait::{KeptMark, Lingering, poll_until};
@@ -146,6 +157,15 @@ const FAILURES_LOGGED: u64 = 8;
 /// logged once per boot, then counted").
 pub(crate) const CARRIED_CODE: &str = "video-landing-failure-carried";
 
+/// The code of a VideoToolbox decoder's picture the CPU wrote into its surface's two planes from
+/// a host surface of another layout: the range extensions' packed 4:2:2 and 4:4:4 samples a
+/// VA-API driver decodes into (YUY2, Y210, Y212, Y410, Y412, and XYUV where the GPU's gather does
+/// not take it) split into luma and Cb/Cr pairs, and NVDEC's three 4:4:4 planes interleaved into
+/// two where the GPU's gather does not take them: one CPU pass a picture that a Mac, whose
+/// decoder writes the guest's format, does not make (docs/conventions.md, "Each degradation is
+/// logged once per boot, then counted").
+pub(crate) const CONVERTED_CODE: &str = "video-pictures-cpu-converted";
+
 /// A backend's error: what it could not do, which the session logs or faults the command buffer
 /// with.
 pub(crate) type BackendError = Box<dyn std::error::Error + Send + Sync>;
@@ -161,8 +181,8 @@ pub(crate) trait HostDecoder<P: Platform>: Send + 'static {
     /// sets the session handed it, and answers its picture, which the session lands in the
     /// decode's output; `None` for a picture the stream's random access skips (a RASL picture
     /// after a CRA picture at the stream's start), and for one of the stream's pictures that does
-    /// not decode ([`picture_error`]), whose output gets nothing. An error faults the command
-    /// buffer.
+    /// not decode, which it answers as the error [`picture_error`] makes ([`NotDecoded`]), whose
+    /// output gets nothing. Any other error faults the command buffer.
     ///
     /// `au` lies in the guest's bitstream buffer, in place. Its bytes stay mapped and as they are
     /// until the picture answered has landed ([`HostPicture::land`] returned), or, where none is
@@ -183,6 +203,13 @@ pub(crate) trait HostDecoder<P: Platform>: Send + 'static {
     /// that would hold one more waits, once its picture is decoded, for the oldest to land. One
     /// at the least.
     fn most_unlanded(&self) -> usize;
+
+    /// The picture the access unit last handed to [`Self::decode`] started, whether it decoded
+    /// or not, which the session logs of its first decode; `None` where it started none (no
+    /// slice, or a first slice header that did not parse), or the decoder reads no headers.
+    fn last_picture(&self) -> Option<PictureStart> {
+        None
+    }
 }
 
 /// A decoded picture, which the session's landing thread lands in its decode's output.
@@ -1069,19 +1096,24 @@ fn decode_fault(what: impl std::fmt::Display) -> Raise {
 }
 
 /// A backend's answer to a decode whose access unit is a picture of the stream that does not
-/// decode, `error` (the module docs, "A picture of the stream that does not decode"): no picture.
-/// The process's first of each kind of error is logged at `info` (`kind`), and the rest counted.
-pub(crate) fn picture_error<P: Platform>(
-    name: &str,
-    error: impl std::fmt::Display,
-) -> Option<Box<dyn HostPicture<P>>> {
-    log::info!(
-        kind:% = error;
-        "hardware video: {name}: a picture of the stream that does not decode lands nothing, its \
-         output keeping its bytes: {error}"
-    );
-    None
+/// decode, `error` (the module docs, "A picture of the stream that does not decode"): the error
+/// [`NotDecoded`], which the session answers as no picture, faulting nothing, and logs and counts
+/// ([`HostVideoSession::not_decoded`]).
+pub(crate) fn picture_error(error: impl std::fmt::Display) -> BackendError {
+    Box::new(NotDecoded(error.to_string()))
 }
+
+/// A picture of the stream that does not decode, as its decoder said it ([`picture_error`]).
+#[derive(Debug)]
+pub(crate) struct NotDecoded(String);
+
+impl std::fmt::Display for NotDecoded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotDecoded {}
 
 /// One decode's work for the landing thread: its picture, its output and its bitstream's buffer,
 /// held until its value is signalled.
@@ -1144,6 +1176,15 @@ impl Way {
     }
 }
 
+/// `codec`, an `RGFX_VIDEO_CODEC_*`, as the log lines name it.
+fn codec_says(codec: u32) -> String {
+    match codec {
+        RGFX_VIDEO_CODEC_H264 => "H.264".to_owned(),
+        RGFX_VIDEO_CODEC_HEVC => "HEVC".to_owned(),
+        other => format!("codec {other}"),
+    }
+}
+
 /// A session's counts of its pictures, logged at its end.
 #[derive(Debug, Default)]
 struct Counts {
@@ -1151,6 +1192,8 @@ struct Counts {
     landed: [u64; 6],
     /// Decodes that answered no picture.
     skipped: u64,
+    /// Of them, pictures of the stream that do not decode ([`NotDecoded`]).
+    not_decoded: u64,
     /// Pictures that failed to land.
     failed: u64,
     /// Pictures the hardware answered failed that landed as it left them.
@@ -1218,6 +1261,8 @@ struct State<P: Platform> {
     value: u64,
     /// The outputs its decodes landed in, logged at its end.
     outputs: Outputs,
+    /// Whether its first decode was logged.
+    first_said: bool,
 }
 
 impl<P: Platform> HostVideoSession<P> {
@@ -1256,6 +1301,10 @@ impl<P: Platform> HostVideoSession<P> {
                 return None;
             }
         };
+        log::info!(
+            "hardware video: {name}: a session started, of {}",
+            codec_says(codec)
+        );
         Some(Self {
             codec,
             name,
@@ -1264,11 +1313,34 @@ impl<P: Platform> HostVideoSession<P> {
                 jobs: Some(jobs),
                 value: 0,
                 outputs: Outputs::default(),
+                first_said: false,
             }),
             event,
             counts,
             landing: Some(landing),
         })
+    }
+
+    /// Counts `not`, a decode's picture of the stream that does not decode, which lands nothing,
+    /// its output keeping its bytes; the session's first is logged at `warn` (the module docs, "A
+    /// picture of the stream that does not decode"), the rest counted at its end. Answers whether
+    /// it was the first, said.
+    fn not_decoded(&self, not: &NotDecoded) -> bool {
+        let first = {
+            let mut counts = self.counts.lock();
+            counts.not_decoded += 1;
+            counts.not_decoded == 1
+        };
+        if first {
+            let name = self.name;
+            log::warn!(
+                kind:% = not;
+                "hardware video: {name}: a picture of the stream that does not decode lands \
+                 nothing, its output keeping its bytes (a new output's zeros): {not}; the \
+                 session's others are counted at its end"
+            );
+        }
+        first
     }
 }
 
@@ -1289,7 +1361,37 @@ impl<P: Platform> GraphicsVideoSession<P> for HostVideoSession<P> {
             (state.decoder.parameter_sets(decode.parameter_sets))
                 .map_err(|error| decode_fault(format_args!("its parameter sets: {error}")))?;
         }
-        let picture = state.decoder.decode(au, &output).map_err(decode_fault)?;
+        let answer = state.decoder.decode(au, &output);
+        if !state.first_said {
+            state.first_said = true;
+            let decoded = match &answer {
+                Ok(Some(_)) => "decoded",
+                Ok(None) => "no picture to land",
+                Err(error) if error.is::<NotDecoded>() => {
+                    "a picture of the stream that does not decode"
+                }
+                Err(_) => "an error, which faults its command buffer",
+            };
+            let picture = (state.decoder.last_picture())
+                .map_or_else(|| "no picture started".to_owned(), |p| p.to_string());
+            log::info!(
+                "hardware video: {}: a session's first decode, into a {}x{} output: {picture}; \
+                 {decoded}",
+                self.name,
+                output.luma.width,
+                output.luma.height
+            );
+        }
+        let picture = match answer {
+            Ok(picture) => picture,
+            Err(error) => match error.downcast::<NotDecoded>() {
+                Ok(not) => {
+                    self.not_decoded(&not);
+                    None
+                }
+                Err(error) => return Err(decode_fault(error)),
+            },
+        };
         state.outputs.saw(&output);
         let skipped = picture.is_none();
         let value = state.value + 1;
@@ -1361,14 +1463,16 @@ impl<P: Platform> Drop for HostVideoSession<P> {
             String::new()
         };
         log::info!(
-            "hardware video: {name}: a session ended after {last} decodes: landed {}; {} skipped, \
-             {} failed, {} landed as the hardware failed them{outputs_said}{cpu_said}",
+            "hardware video: {name}: a session ended after {last} decodes: landed {}; {} skipped \
+             ({} of them pictures of the stream that do not decode), {} failed, {} landed as the \
+             hardware failed them{outputs_said}{cpu_said}",
             if landed.is_empty() {
                 "none".to_owned()
             } else {
                 landed.join(", ")
             },
             counts.skipped,
+            counts.not_decoded,
             counts.failed,
             counts.landed_failed
         );

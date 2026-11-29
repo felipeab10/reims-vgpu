@@ -3000,7 +3000,7 @@ fn draws_the_scanout(
         width: drawable.width(),
         height: drawable.height(),
     };
-    if draw.encode(drawable, rect, None).is_none()
+    if draw.encode(drawable, rect, None, None).is_none()
         || platform.call_log().count(SCANOUT_BLIT) != blits + 1
     {
         return false;
@@ -3503,7 +3503,7 @@ fn a_kept_present_s_table_reaches_the_next_drawn_frame() {
     let drawn_table = || -> Vec<f32> {
         let log = platform.call_log();
         let mark = log.mark();
-        let _drawn = draw.encode(&drawable, rect, None).expect("a draw");
+        let _drawn = draw.encode(&drawable, rect, None, None).expect("a draw");
         let bound = log
             .since(mark)
             .into_iter()
@@ -5104,17 +5104,16 @@ fn a_held_walk_answered_its_submitted_holds_only_its_process_s_later_commits() {
     );
 }
 
-/// Two processes that share a surface stay in the order of IOSurface accesses with no wait for
-/// each other's commits (`decode`'s `sequencer`, `surface_order`): process 1's buffer that writes
-/// a surface, answered its `CB_SUBMITTED` and held in its walk, and process 2's buffer that reads
-/// the surface after it, naming it in its `SURFACE_ORDER` as the bundle does. The reader is
-/// committed with the writer still walking, and waits on the GPU for the writer's queue's surface
-/// timeline to reach the writer's seqno, the signal the writer's commit carries once its walk
-/// ends: the GPU runs the write first, as a Mac orders such accesses on the GPU alone
-/// (docs/graphics-kext/dgpu-oracle.md, Q16), though the reader reached the platform first. A write
-/// after another process's answered read is the same to the host: the bundle names the reader's
-/// queue and seqno from the surface's reader slots, and the host waits for a named buffer
-/// whichever slot named it
+/// Two processes that share a surface stay in the order of IOSurface accesses (`decode`'s
+/// `sequencer`, `surface_order`): process 1's buffer that writes a surface, answered its
+/// `CB_SUBMITTED` and held in its walk, and process 2's buffer that reads the surface after it,
+/// naming it in its `SURFACE_ORDER` as the bundle does. The reader, taken with the writer still
+/// walking, begins only once the writer is committed (`surface_order`, "A buffer named before
+/// the host walks it"), and waits on the GPU for the writer's queue's surface timeline to reach
+/// the writer's seqno, the signal the writer's commit carries: the GPU runs the write first, as a
+/// Mac orders such accesses (docs/graphics-kext/dgpu-oracle.md, Q16). A write after another
+/// process's answered read is the same to the host: the bundle names the reader's queue and seqno
+/// from the surface's reader slots, and the host waits for a named buffer whichever slot named it
 #[test]
 fn a_reader_in_another_process_waits_on_the_gpu_for_an_answered_writer() {
     use reims_vgpu_graphics::ops::{
@@ -5155,9 +5154,8 @@ fn a_reader_in_another_process_waits_on_the_gpu_for_an_answered_writer() {
         [(RGFX_EVT_CB_SUBMITTED, 100, 0)]
     );
 
-    // Process 2's reader names the writer's queue at its seqno: committed and completed with the
-    // writer's walk held, its commit carrying the GPU wait.
-    let mark = platform.call_log().mark();
+    // Process 2's reader names the writer's queue at its seqno: taken with the writer's walk
+    // held, it is not committed.
     let wait = RgfxSurfaceOrderWait {
         queue_obj_id: obj(1, 1),
         seqno: 1,
@@ -5172,30 +5170,37 @@ fn a_reader_in_another_process_waits_on_the_gpu_for_an_answered_writer() {
         ],
     );
     reader.send(&device, at(read, 1));
-    assert_eq!(
-        ring_events(&platform, &mut reader, 1),
-        [(RGFX_EVT_CB_COMPLETE, 200, u64::from(RGFX_CB_OK))],
-        "the reader waited for the writer's commit"
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        platform.world().committed().is_empty(),
+        "the reader was committed before the writer it names"
     );
-    let waits = events(&platform.call_log().since(mark), WAIT);
+
+    // The writer's commit signals its timeline to its seqno, and the reader's, after it, waits on
+    // the GPU for that value.
+    let mark = platform.call_log().mark();
+    gate.open();
+    committed(&platform, 2);
+    let calls = platform.call_log().since(mark);
+    let waits = events(&calls, WAIT);
     assert_eq!(
         waits.len(),
         1,
         "the reader does not wait for the writer: {waits:?}"
     );
     assert_eq!(waits[0].1, Some(1), "the reader waits for another seqno");
-
-    // The writer's commit signals that timeline to that value.
-    let mark = platform.call_log().mark();
-    gate.open();
+    let signals = events(&calls, SIGNAL);
+    assert!(
+        signals.contains(&waits[0]),
+        "the writer does not signal what the reader waits for: {signals:?} against {waits:?}"
+    );
     assert_eq!(
         ring_events(&platform, &mut writer, 1),
         [(RGFX_EVT_CB_COMPLETE, 100, u64::from(RGFX_CB_OK))]
     );
-    let signals = events(&platform.call_log().since(mark), SIGNAL);
-    assert!(
-        signals.contains(&waits[0]),
-        "the writer does not signal what the reader waits for: {signals:?} against {waits:?}"
+    assert_eq!(
+        ring_events(&platform, &mut reader, 1),
+        [(RGFX_EVT_CB_COMPLETE, 200, u64::from(RGFX_CB_OK))]
     );
 }
 
@@ -6258,12 +6263,12 @@ fn a_buffer_that_does_not_ask_rings_no_doorbell_behind_a_walk() {
     );
 }
 
-/// A queue's buffers decide their signals of its surface timeline in their turns: a buffer of
-/// another queue that names the first of two buffers, sent while the first is still walked and
-/// the second, which holds no `SURFACE_ORDER`, has been walked whole beside it, waits on the GPU
-/// for the first's signal, which comes once the first is walked. Had the second noted itself
-/// taken at its walk's end, the order would read the first as taken with no signal and the
-/// buffer would wait for nothing
+/// A queue's buffers decide their signals of its surface timeline, and note themselves taken, in
+/// their turns: a buffer of another queue that names the first of two buffers, sent while the
+/// first is still walked and the second, which holds no `SURFACE_ORDER`, has been walked whole
+/// beside it, begins only once the first is committed, and waits on the GPU for the first's
+/// signal. Had the second noted itself taken at its walk's end, the order would read the first
+/// as taken with no signal: the buffer would begin at once and wait for nothing
 #[test]
 fn a_buffer_named_while_its_queue_s_later_buffer_is_walked_first_is_waited_for() {
     use reims_vgpu_graphics::ops::{
@@ -6317,23 +6322,22 @@ fn a_buffer_named_while_its_queue_s_later_buffer_is_walked_first_is_waited_for()
     };
     let waiting = command_buffer_of(obj(1, 2), 200, &[(RGFX_OP_SURFACE_ORDER, wait.as_bytes())]);
     second.send(&device, at(waiting, 1));
-    committed(&platform, 1);
-    assert_eq!(
-        platform
-            .call_log()
-            .sels_since(mark)
-            .iter()
-            .filter(|&&s| s == WAIT)
-            .count(),
-        1,
-        "the buffer named does not wait for queue 1's buffer"
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        platform.world().committed().is_empty(),
+        "queue 2's buffer was committed before the buffer it names"
     );
-    let mark = platform.call_log().mark();
     gate.open();
     committed(&platform, 3);
+    let sels = platform.call_log().sels_since(mark);
     assert!(
-        platform.call_log().sels_since(mark).contains(&SIGNAL),
+        sels.contains(&SIGNAL),
         "queue 1's named buffer did not signal its timeline"
+    );
+    assert_eq!(
+        sels.iter().filter(|&&s| s == WAIT).count(),
+        1,
+        "queue 2's buffer does not wait for queue 1's buffer"
     );
     for cb in [100, 101] {
         assert!(complete_until_event(&platform, &mut first), "no completion");
@@ -8541,6 +8545,81 @@ fn a_library_the_platform_refuses_is_a_refused_create() {
     assert_eq!(device.decoder_object_count(), 2);
 }
 
+/// `create`, a render or compute pipeline create, naming no vertex function or no kernel: library
+/// 0 and no name, as the bundle sends a nil function.
+fn naming_no_function(mut create: Vec<u8>) -> Vec<u8> {
+    let (header, _) = RgfxMsgHeader::read_from_prefix(&create).unwrap();
+    if header.r#type == RGFX_CMD_RENDER_PIPELINE_CREATE {
+        let (mut m, _) = RgfxRenderPipelineCreate::read_from_prefix(&create).unwrap();
+        (m.vertex_library_obj_id, m.vertex_name_len) = (0, 0);
+        create[..size_of_val(&m)].copy_from_slice(m.as_bytes());
+    } else {
+        let (mut m, _) = RgfxComputePipelineCreate::read_from_prefix(&create).unwrap();
+        (m.function_library_obj_id, m.name_len) = (0, 0);
+        create[..size_of_val(&m)].copy_from_slice(m.as_bytes());
+    }
+    create
+}
+
+/// A pipeline create naming no vertex function or no kernel, as the bundle sends one where the
+/// device refused the library its program's functions were to come from, is answered refused and
+/// counted as `decode-no-function`, not as the guest protocol error `decode-bad-reference`, which
+/// a create naming a library the device never held still is. The first create of each why and
+/// kind is logged at warn, naming its kind, and the rest are folded under it
+#[test]
+fn a_create_naming_no_function_is_counted_apart_from_a_bad_reference() {
+    use reims_vgpu_vulkan::core::logging;
+
+    let count = |code: &str| {
+        (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
+            .find(|(c, _)| c == code)
+            .map_or(0, |(_, n)| n)
+    };
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&lines);
+    assert!(logging::set_hook(
+        log::LevelFilter::Warn,
+        Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+    ));
+    let before = (count("decode-no-function"), count("decode-bad-reference"));
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, _platform) = headless_on(&raised);
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    make_library(&device, &mut guest, obj(1, 10));
+    for n in 11..=12 {
+        let create = naming_no_function(render_pipeline_create(obj(1, n), obj(1, 10)));
+        guest.send(&device, create);
+        expect_reflection(&mut guest, obj(1, n), RGFX_PIPELINE_REFUSED);
+    }
+    guest.send(
+        &device,
+        naming_no_function(compute_pipeline_create(obj(1, 13), obj(1, 10))),
+    );
+    expect_reflection(&mut guest, obj(1, 13), RGFX_PIPELINE_REFUSED);
+    guest.send(&device, compute_pipeline_create(obj(1, 14), obj(1, 99)));
+    expect_reflection(&mut guest, obj(1, 14), RGFX_PIPELINE_REFUSED);
+    // The library's own creates are still made.
+    guest.send(&device, render_pipeline_create(obj(1, 15), obj(1, 10)));
+    expect_reflection(&mut guest, obj(1, 15), RGFX_PIPELINE_OK);
+    logging::clear_hook();
+    assert_eq!(count("decode-no-function") - before.0, 3);
+    assert_eq!(count("decode-bad-reference") - before.1, 1);
+    let not_carried_out: Vec<String> = (lines.lock().iter())
+        .filter(|line| line.contains("was not carried out"))
+        .cloned()
+        .collect();
+    let logged = |kind: &str, why: &str| {
+        (not_carried_out.iter())
+            .filter(|line| line.starts_with(kind) && line.ends_with(why))
+            .count()
+    };
+    assert_eq!(not_carried_out.len(), 3, "{not_carried_out:?}");
+    assert_eq!(logged("a render pipeline create", "NoFunction"), 1);
+    assert_eq!(logged("a compute pipeline create", "NoFunction"), 1);
+    assert_eq!(logged("a compute pipeline create", "BadReference"), 1);
+}
+
 /// A `HEAP_CREATE` of an Automatic heap `obj_id` of 1 MiB.
 fn heap_create(obj_id: u64) -> Vec<u8> {
     RgfxHeapCreate {
@@ -9552,7 +9631,9 @@ fn a_presented_surface_s_block_waits_for_the_display() {
         width: 64,
         height: 64,
     };
-    let (command_buffer, presents) = draw.encode(&drawable, rect, None).expect("a draw of it");
+    let (command_buffer, presents) = draw
+        .encode(&drawable, rect, None, None)
+        .expect("a draw of it");
     presents.after(&command_buffer);
     no_catch(command_buffer.commit(OnFault::Die));
     let drawing = committed(&platform, 1)[0];
@@ -9576,7 +9657,7 @@ fn a_presented_surface_s_block_waits_for_the_display() {
     );
     // A draw from here reads nothing of the block: the guest set no scanout either.
     assert!(device.control.presented[0].shown().is_none());
-    assert!(draw.encode(&drawable, rect, None).is_none());
+    assert!(draw.encode(&drawable, rect, None, None).is_none());
 
     let world = platform.world();
     assert!(world.complete(
@@ -13502,6 +13583,54 @@ fn vt_decoders_are_the_caps_decode_entries() {
     assert_eq!(vt_decoders(&main10)[0].profiles, vec![2]);
 }
 
+/// A newer host's caps list VP9 decode beside H.264 and HEVC, as codec 3, an added entry: the
+/// paravirtual path lists `vp09` with its profiles as `vpcC` numbers them, and the H.264 and
+/// HEVC decoders as an older host's caps give them. Caps with no VP9 entry, an older host's, list
+/// no `vp09`, so a newer guest's VideoToolbox finds none there.
+#[test]
+fn vt_decoders_list_vp9_beside_the_others_where_the_caps_decode_it() {
+    let entry = |codec, profiles, max_level| RgfxVideoCodecCaps {
+        codec,
+        direction: RGFX_VIDEO_DECODE,
+        profiles,
+        max_level,
+        ..RgfxVideoCodecCaps::default()
+    };
+    let mut older = RgfxVideoCaps {
+        version: RGFX_VIDEO_CAPS_VERSION,
+        codec_count: 2,
+        ..RgfxVideoCaps::default()
+    };
+    older.codecs[0] = entry(RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_HIGH, 62);
+    older.codecs[1] = entry(RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_HEVC_MAIN_10, 186);
+    let mut newer = older;
+    newer.codec_count = 3;
+    newer.codecs[2] = entry(
+        RGFX_VIDEO_CODEC_VP9,
+        RGFX_VIDEO_VP9_PROFILE_0 | RGFX_VIDEO_VP9_PROFILE_2,
+        62,
+    );
+    let listed = vt_decoders(&newer);
+    assert_eq!(listed[..2], vt_decoders(&older)[..]);
+    assert_eq!(
+        listed[2],
+        paravirt::Decoder {
+            codec: paravirt::Codec::Vp9,
+            profiles: vec![0, 2],
+            max_level: 62,
+        }
+    );
+    assert!(
+        (vt_decoders(&older).iter()).all(|d| d.codec != paravirt::Codec::Vp9),
+        "an older host's caps list no vp09"
+    );
+    // Profile 2 alone lists 2; no profile lists nothing.
+    newer.codecs[2].profiles = RGFX_VIDEO_VP9_PROFILE_2;
+    assert_eq!(vt_decoders(&newer)[2].profiles, vec![2]);
+    newer.codecs[2].profiles = 0;
+    assert_eq!(vt_decoders(&newer).len(), 2);
+}
+
 /// The pool takes as many of the addresses its config gives as the GPU's memory heaps hold,
 /// every heap summed, rounded up to 2 MiB, from their start, and stops at their end where they
 /// hold less; a device with no pool answers no range
@@ -13542,6 +13671,66 @@ fn the_pool_s_range_is_the_gpu_s_memory_heaps_at_most_the_addresses_given() {
     );
     let raised = Arc::new(AtomicU32::new(0));
     assert_eq!(headless(&raised).pool_range(), None);
+}
+
+/// A device with no Shared pool writes one warning at its start that says why, whatever kept it
+/// from one; a device with a pool writes none
+#[test]
+fn a_device_with_no_pool_warns_once_at_its_start_with_why() {
+    let no_pool_lines = |lines: Vec<reims_vgpu_vulkan::core::testkit::logs::Line>| {
+        (lines.into_iter())
+            .filter(|(level, _, line)| {
+                *level == log::Level::Warn && line.starts_with("pool: the guest has no Shared pool")
+            })
+            .map(|(_, target, line)| (target, line))
+            .collect::<Vec<_>>()
+    };
+    let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
+    let raised = Arc::new(AtomicU32::new(0));
+    let device = headless(&raised);
+    assert_eq!(device.pool_range(), None);
+    assert_eq!(
+        no_pool_lines(logs.take()),
+        [(
+            "reims_vgpu::graphics".to_owned(),
+            "pool: the guest has no Shared pool: the host gave the device no guest addresses for \
+             one; the device offers no POOL, SURFACE_CACHE_EVERY or MANAGED_AT_COPY"
+                .to_owned()
+        )]
+    );
+    let config = GraphicsConfig {
+        callbacks: GraphicsCallbacks {
+            pool_add: Some(Arc::new(|_, _, _| {})),
+            pool_remove: Some(Arc::new(|_, _| {})),
+            ..GraphicsCallbacks::default()
+        },
+        pool: Some(PoolConfig {
+            physical_address: 52 << 30,
+            physical_length: 16 << 30,
+        }),
+        ..GraphicsConfig::default()
+    };
+    let pooled = GraphicsDevice::with_platform(Arc::new(FakePlatform::new()), config).unwrap();
+    assert!(pooled.pool_range().is_some());
+    assert_eq!(no_pool_lines(logs.take()), []);
+}
+
+/// The no-pool line names each reason a device offers no pool for, and none where it offers one
+#[test]
+fn the_no_pool_line_names_why_the_device_offers_no_pool() {
+    assert_eq!(no_pool(true, true, true), None);
+    assert_eq!(
+        no_pool(false, false, false),
+        Some("the host gave the device no guest addresses for one")
+    );
+    assert_eq!(
+        no_pool(true, false, false),
+        Some("the GPU answers no memory heap")
+    );
+    assert_eq!(
+        no_pool(true, true, false),
+        Some("a Windows host offers one to an x86-64 guest alone")
+    );
 }
 
 /// A `POOL_TAKE` by context `context` of `length` bytes, as the kext posts it.

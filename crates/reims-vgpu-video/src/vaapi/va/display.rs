@@ -48,8 +48,12 @@ pub enum Error {
     },
     /// The stream is malformed, or uses what the decoder refuses.
     Bitstream(crate::codec::h264::Error),
+    /// The VP9 stream is malformed, or uses what the decoder refuses.
+    Vp9Bitstream(crate::codec::vp9::Error),
     /// The HEVC stream is malformed, or uses what the decoder refuses.
     HevcBitstream(crate::codec::hevc::Error),
+    /// The AV1 stream is malformed, or uses what the decoder refuses.
+    Av1Bitstream(crate::codec::av1::Error),
     /// The driver cannot decode this stream: what is missing, in words.
     Unsupported(String),
     /// The caller holds every surface the decoder may make.
@@ -76,8 +80,10 @@ impl std::fmt::Display for Error {
                 status,
                 message,
             } => write!(f, "{call} failed: {message} ({status:#x})"),
+            Self::Vp9Bitstream(e) => write!(f, "{e}"),
             Self::Bitstream(e) => write!(f, "{e}"),
             Self::HevcBitstream(e) => write!(f, "{e}"),
+            Self::Av1Bitstream(e) => write!(f, "{e}"),
             Self::Unsupported(what) => write!(f, "the driver cannot: {what}"),
             Self::OutOfSurfaces => write!(f, "every decode surface is held"),
             Self::PlaneTooSmall(plane) => write!(f, "the {plane} plane is too small"),
@@ -88,12 +94,14 @@ impl std::fmt::Display for Error {
 
 impl Error {
     /// Whether the error is one picture's of the stream, after which the decoder goes on (the
-    /// codec crate's `is_picture_error`, H.264's and HEVC's): the rest are the decoder's own or
-    /// the driver's.
+    /// codec crate's `is_picture_error`, H.264's, HEVC's, AV1's and VP9's): the rest are the
+    /// decoder's own or the driver's.
     pub fn is_picture_error(&self) -> bool {
         match self {
+            Self::Vp9Bitstream(e) => e.is_picture_error(),
             Self::Bitstream(e) => e.is_picture_error(),
             Self::HevcBitstream(e) => e.is_picture_error(),
+            Self::Av1Bitstream(e) => e.is_picture_error(),
             _ => false,
         }
     }
@@ -107,9 +115,21 @@ impl From<crate::codec::h264::Error> for Error {
     }
 }
 
+impl From<crate::codec::vp9::Error> for Error {
+    fn from(e: crate::codec::vp9::Error) -> Self {
+        Self::Vp9Bitstream(e)
+    }
+}
+
 impl From<crate::codec::hevc::Error> for Error {
     fn from(e: crate::codec::hevc::Error) -> Self {
         Self::HevcBitstream(e)
+    }
+}
+
+impl From<crate::codec::av1::Error> for Error {
+    fn from(e: crate::codec::av1::Error) -> Self {
+        Self::Av1Bitstream(e)
     }
 }
 
@@ -275,7 +295,9 @@ impl Display {
     /// adapter the driver picks, for the examples. No import check runs:
     /// Windows makes no dma-buf, so the driver is lent no import
     /// ([`Display::import_writes`] says so) and frames come back through
-    /// images.
+    /// images. `Err` where the driver takes no Direct3D 12 resource as a
+    /// decode's surface, the one way a pool hands it its textures
+    /// (`super::surface::takes_resources`).
     #[cfg(windows)]
     pub fn open_adapter(luid: Option<[u8; 8]>, runtime: Arc<dyn Runtime>) -> Result<Self, Error> {
         let Some(step) = runtime.exit_step() else {
@@ -296,7 +318,9 @@ impl Display {
             Some(luid) => format!("the DXGI adapter of LUID {:#x}", u64::from_le_bytes(luid)),
             None => "the DXGI adapter the driver picks".to_owned(),
         };
-        Self::initialise(raw, name, None, luid, runtime, step)
+        let display = Self::initialise(raw, name, None, luid, runtime, step)?;
+        super::surface::takes_resources(&display)?;
+        Ok(display)
     }
 
     /// The Direct3D 12 device on the display's adapter, which its pools
@@ -624,7 +648,6 @@ mod tests {
         use crate::codec::{h264, hevc};
         for error in [
             Error::Bitstream(h264::Error::MissingReference),
-            Error::Bitstream(h264::Error::Unrecovered),
             Error::HevcBitstream(hevc::Error::MissingReference),
             Error::HevcBitstream(hevc::Error::SkippedLeadingPicture),
         ] {

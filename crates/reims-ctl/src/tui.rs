@@ -51,6 +51,9 @@ pub fn run() -> Result<()> {
             kind: TextKind::Help,
         });
     }
+    // The console may be left writing escape sequences as text by what ran on it before, as the
+    // update's install script, which this reims-ctl follows, left it on Windows.
+    crate::os::console_for_drawing();
     let mut terminal = ratatui::init();
     app.kitty_keys = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     let kitty_keys = app.kitty_keys;
@@ -1190,17 +1193,13 @@ impl App {
         }
         // What runtime::warnings finds shows in the VM's details, not here.
         let host = self.host;
-        self.spawn(&vm.config.name.clone(), "starting", move |_| {
+        self.spawn(&vm.config.name.clone(), "starting", move |p| {
             // What the start did to its settings first, and why, follows the start's line.
             let mut vm = vm;
             let mut said = Vec::new();
             let warned = runtime::prepare(&mut vm, &mut |s| said.push(s.to_string()));
-            let started = runtime::start(&vm, host)?;
-            let mut s = format!(
-                "{}: running (pid {}); its window is open",
-                vm.name(),
-                started.pid
-            );
+            let started = runtime::start(&vm, host, p)?;
+            let mut s = started_line(vm.name(), started.pid, started.window);
             for n in said.iter().chain(&warned).chain(&started.note) {
                 s.push_str("; ");
                 s.push_str(n);
@@ -2910,6 +2909,20 @@ fn ssh_port_field(f: &Form) -> Result<Option<u16>> {
     Ok(crate::vm::ssh_port(p))
 }
 
+/// The line a start from this interface ends with: QEMU's pid, and that the VM's window is open
+/// where the start opened one ([`runtime::Started::window`]); else that it runs without one, as
+/// on a host where no window can open, and the key that shows its screen in this terminal.
+fn started_line(name: &str, pid: i32, window: bool) -> String {
+    if window {
+        format!("{name}: running (pid {pid}); its window is open")
+    } else {
+        format!(
+            "{name}: running (pid {pid}) without a window; {} shows its screen in this terminal",
+            VmCommand::View.key()
+        )
+    }
+}
+
 /// How reims-vgpu's fatal line starts: the line the library writes to QEMU's stderr, in one
 /// write, as it ends the process (`abort`), and at no other time.
 const FATAL: &str = "reims-vgpu: fatal: ";
@@ -3049,8 +3062,8 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
   l           turn its logs on or off
   L           view its QEMU log in less: :n shows the serial console, / searches,
               F follows the log as it grows, q comes back
-  b           write a bug report: its logs, settings, command and this host's details,
-              zipped into your Downloads folder
+  b           write a bug report: its logs, settings, command, this host's details and
+              all vulkaninfo says of its Vulkan drivers, zipped into your Downloads folder
   d           delete it
   U           make it a new OpenCore image with the installed reims-util, presenting the
               same Mac, for its graphics: on reims-vgpu with the macOS drivers of its GPU
@@ -4559,6 +4572,20 @@ mod tests {
         let saved = Vm::load(&dir).unwrap().config;
         assert!(saved.logs.enabled);
         assert_eq!(saved.memory_mib, 8192);
+    }
+
+    /// A start's line says the VM's window is open where the start opened one, and otherwise
+    /// that it runs without one and which key shows its screen here.
+    #[test]
+    fn a_start_says_whether_its_window_opened() {
+        assert_eq!(
+            started_line("t", 42, true),
+            "t: running (pid 42); its window is open"
+        );
+        assert_eq!(
+            started_line("t", 42, false),
+            "t: running (pid 42) without a window; v shows its screen in this terminal"
+        );
     }
 
     /// A status line that states a VM's state says it again once each read of the VMs' states

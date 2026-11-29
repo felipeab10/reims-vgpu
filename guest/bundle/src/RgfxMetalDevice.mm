@@ -1171,6 +1171,9 @@ RGFX_LOG_UNRECOGNIZED
 	// Where the device caches every surface the kext gives in place, a view that is a copy is a
 	// fallback, logged by its reason.
 	rgfxIOSurfaceSetCacheEvery((_caps.features() & RGFX_FEATURE_SURFACE_CACHE_EVERY) != 0);
+	// A refusal of a block in place is counted by its reason, which the kext's answer and this
+	// tell apart (RgfxSurfaceCopyReason).
+	rgfxIOSurfaceSetPagesTaken((_caps.features() & RGFX_FEATURE_SURFACE_PAGES) != 0);
 	// No-copy buffers over the process's own pages, where the kext makes pages blocks and the
 	// host took the feature that maps them.
 	if ((_caps.kextFeatures() & kRgfxKextFeaturePagesBlock) != 0 &&
@@ -1288,8 +1291,10 @@ RGFX_LOG_UNRECOGNIZED
 		memory.context = connContext;
 		memory.take = addressed ? &rgfxKextPoolTakeAddressed : &rgfxKextPoolTake;
 		memory.give = &rgfxKextPoolGive;
-		_poolSource = std::make_unique<RgfxPoolSlabSource>(*_region, *_serializer, memory,
-		                                                   managedAtOffset, managedOverCopy);
+		// Its cache of slabs is sized by the guest's RAM, as the process's own pages' is.
+		_poolSource = std::make_unique<RgfxPoolSlabSource>(
+		    *_region, *_serializer, memory, [NSProcessInfo processInfo].physicalMemory,
+		    managedAtOffset, managedOverCopy);
 		_slabs = std::make_unique<RgfxSlabs>(*_poolSource);
 	} else if (_region->hasPagesBlocks() &&
 	           (_caps.features() & RGFX_FEATURE_HEAP_OVER_PAGES) != 0) {

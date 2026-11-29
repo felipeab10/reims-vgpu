@@ -143,8 +143,9 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | the device's realize warns where BAR 2 would get no address: on a PC machine with RAM at 1 GiB ("The reims-graphics device", below) | `b7d7fdaf` |
 | the window opens at the `resolution` property's size, 1920x1080 without it | `9bf62d84` |
 | the `displays` property, 1 to 4 (1 by default, others refused at realize): display i is head i, with a console, a window under `-display none` and a cursor of its own; console i reads display i (`rvg_graphics_device_read_display_at`), so QMP's `screendump` of head i saves it ("The reims-graphics device", below) | `010bf827` |
-| file-backed guest RAM (the memfd of `reims-ctl`'s VMs) mapped 2 MiB-aligned on Linux, as anonymous RAM is, so transparent huge pages can back it where the host allows them ("Linux hosts: huge pages for guest RAM", below) | `5e83e90dc2` |
-| a shared file-backed backend's preallocated RAM collapsed into huge pages with `MADV_COLLAPSE` on Linux, 2 MiB at a time, before any device is realized, so the guest runs on huge pages at every `shmem_enabled` but `deny` ("Linux hosts: huge pages for guest RAM", below) | `53e76630` |
+| the device's `x-write-counts` property: a set to true over QMP (`qom-set`, on `/machine/peripheral/gfx` as reims-ctl names the device) has the library write its degradation counts into QEMU's log then (`rvg_write_counts`), where they changed since it last wrote them; `reims-ctl report` sets it on a running VM before it zips the VM's logs | `b057a987` |
+| file-backed guest RAM (the memfd of `reims-ctl`'s VMs) mapped 2 MiB-aligned on Linux, as anonymous RAM is | `5e83e90dc2` |
+| shared file-backed guest RAM of base pages (the memfd of `reims-ctl`'s VMs) collapsed into huge pages (`MADV_COLLAPSE`) once its prealloc has run, with a line saying how much of it the collapse put on them; the device's realize fails on a Linux host below 7.2, naming its release ("Linux hosts: guest RAM's pages and the kernel's release", below) | `695ad62c`, `458f4b7b` |
 | `isa-applesmc` answers GET_KEY_BY_INDEX, listing its keys by name and 0xb8 past the last, so the key walk macOS 15.4 and later make at boot ends ("x86-64 macOS guests: the SMC", below) | `83de566436` |
 | QMP's `screendump` in PPM, its default format, writes rows of width × 3 bytes. Upstream's wrote each row with its line buffer's stride, which pixman rounds up to 4 bytes, so a display whose width is not a multiple of 4 (a window of 3662 × 2039 pixels) read back sheared, its colours rotating from row to row; PNG's rows were right. `tests/qtest/display-screendump-test.c` dumps `bochs-display` at widths of 64, 66 and 67 | `e1360002ad` |
 | QMP's and HMP's `screendump` copy the console's surface under the BQL, then encode and write the copy on a thread of the pool with the BQL let go (`thread_pool_submit_co`), so a vCPU that touches a device the BQL guards no longer waits out the encode: a PNG of 2880x1620 takes about 120 ms on a Mac mini 2018 ("The reims-graphics device", below) | `500d30fb` |
@@ -251,7 +252,10 @@ is its transport:
   device offers the library the room the machine answers instead
   (`x-pool-room-base`, `x-pool-room-size`): from the end of RAM rounded up
   to 1 GiB to the end of the guest's physical addresses, in whole GiB
-  ("arm64 guests"), and reserves nothing. The
+  ("arm64 guests"), and reserves nothing. A device left with no pool (no
+  room, a GPU with no memory heap, or a Windows host's arm64 guest) writes
+  one warning at its start that says why (`pool: the guest has no Shared
+  pool: ...`). The
   library maps its blocks of host memory into the range as the guest's pool
   grows (`pool_add`, docs/api.md) and takes them out as it shrinks
   (`pool_remove`). Each block is a RAM region of its own, unmergeable, owned
@@ -685,62 +689,36 @@ on such an image:
 on its Vulkan platform. These are the facts of such hosts the library and
 QEMU rely on.
 
-### Linux hosts: huge pages for guest RAM
+### Linux hosts: guest RAM's pages and the kernel's release
 
-QEMU maps file-backed guest RAM, the memfd of `reims-ctl`'s VMs among it, at
-a 2 MiB-aligned address (`system/physmem.c`), as it maps anonymous RAM.
-The kernel backs a shmem mapping with a transparent huge page only where the
-mapping's address keeps the file's offset in one, so at the 4 KiB alignment
-before, the guest ran on 4 KiB pages alone.
+A VM on the reims-graphics device needs Linux 7.2 or later, under any
+accelerator. `reims-ctl` refuses to start one on an older kernel
+(`MIN_LINUX`, `crates/reims-ctl/src/runtime.rs`), and the device's realize
+fails there, naming the running release (`reims_graphics_linux_floor`, by
+`qemu_linux_release_meets_floor` in `util/cutils.c`, whose test holds its
+table: `uname`'s release by its leading `MAJOR.MINOR`, one that does not
+parse counting as older). Why: Linux 6.11 to 7.1 build a udmabuf's
+scatterlist over a large folio with entries that name its head page and an
+offset past the page, which amdgpu's import binds to the wrong host pages
+(issue 185: a macOS 26.7.2 guest's kernel memory overwritten on a Radeon 890M
+with Linux 6.18.59; the arithmetic is in
+`crates/reims-vgpu-vulkan/src/os/linux/dma_buf.rs`, "The pages' size"), and
+7.2 builds it from the pages themselves (`sg_alloc_table_from_pages`,
+upstream `5bf888673e0d`, read from v7.2's `drivers/dma-buf/udmabuf.c`).
 
-A fault, the prealloc's among them ("Linux hosts: guest RAM resident from the
-start", below), allocates a huge page for shmem only where
-`/sys/kernel/mm/transparent_hugepage/shmem_enabled` lets it: at `advise`
-(CachyOS ships it), with QEMU's `MADV_HUGEPAGE`, or at `always` or
-`within_size`. At `never`, upstream's default, it allocates 4 KiB pages. So
-once the prealloc of a shared file-backed backend (`reims-ctl`'s memfd) has
-run, and before any device is realized, QEMU collapses the backend's RAM into
-huge pages with `madvise(MADV_COLLAPSE)` (Linux 6.1), 2 MiB at a time
-(`host_memory_backend_collapse`, `backends/hostmem.c`). For a shmem file the
-kernel takes the call at every `shmem_enabled` but `deny`: a collapse the
-caller asks for sets the sysfs setting aside (`shmem_allowable_huge_orders`
-and `shmem_huge_global_enabled` in `mm/shmem.c`, read in Linux 6.13 and 7.3).
-It copies a range on 4 KiB pages onto a new huge page, maps that at 2 MiB in
-QEMU's page tables, and leaves a range already on one as it is. A range it
-cannot collapse (no free 2 MiB page after reclaim and compaction: ENOMEM)
-stays on its pages. At `deny`, or on a kernel before 6.1, every range fails
-with EINVAL, and the guest runs on the pages the prealloc gave. QEMU logs one
-line per backend with how much of it is on huge pages, the time taken and the
-first failure:
+QEMU puts the guest's RAM, the memfd of `reims-ctl`'s VMs, on 2 MiB pages: it
+advises it `MADV_HUGEPAGE` (`ram_block_add`, `system/physmem.c`), as it does
+the device's RAM from the library's memory (the region, BAR 2, and each piece
+of the Shared pool), and collapses it once its prealloc has run
+(`host_memory_backend_collapse`, `backends/hostmem.c`). The backend logs one
+line saying how many of the RAM's bytes the collapse put on huge pages, in
+how long, and its first failure. The share a host gets depends on its free
+memory as the VM starts, and the line says what it got.
 
-```
-qemu-system-x86_64: info: memory backend 'ram': 8524922880 of 8589934592 bytes on huge pages after MADV_COLLAPSE, in 11 ms; first failure: Cannot allocate memory
-```
-
-Measured on um790 (Radeon RX 7900 XTX; CachyOS, Linux 7.3.3; transparent
-huge pages `enabled` always, `defrag` defer+madvise; macos-26.7.2, 8 GiB,
-8 vCPUs, one boot to the desktop each; 2026-11-23):
-- at `advise`, the host's own setting, the prealloc's faults had put most of
-  the RAM on huge pages: after the collapse 7.94 GiB was on them, in 11 ms,
-  and 62 MiB stayed on 4 KiB pages (ENOMEM). QEMU reached its first vCPU
-  thread 0.59 s after its start. At the desktop 7.99 GiB of the RAM was
-  mapped at 2 MiB in QEMU (`ShmemPmdMapped` in `smaps_rollup`), and KVM
-  mapped the guest with 4,054 pages of 2 MiB and 44,747 of 4 KiB;
-- at `never`, the collapse put all 8 GiB on huge pages in 2.15 s, and QEMU
-  reached its first vCPU thread 2.61 s after its start. At the desktop all
-  8 GiB was mapped at 2 MiB, and KVM had 4,062 pages of 2 MiB and 43,898 of
-  4 KiB;
-- at `never` without the collapse (`c3e40185`, the commit before it), QEMU
-  reached its first vCPU thread 0.48 s after its start. At the desktop none of
-  the RAM was mapped at 2 MiB, and KVM had 2,102,206 pages of 4 KiB and none
-  of 2 MiB.
-
-`deny` was not booted. Each boot reached the desktop with no `reims-vgpu:
-fatal` line.
-
-Measured on msi-5080 (macos-26, 16 GiB, a drag and a UFO test,
-2026-10-27): KVM maps about 10 GiB of the guest at 2 MiB, none
-before, and the vCPUs' time a frame falls 6-7% at the same frame rate.
+Measured on msi-5080 (macos-26, 16 GiB, a drag and a UFO test, 2026-10-27),
+with the RAM on huge pages from the THP settings at a fault: KVM mapped about
+10 GiB of the guest at 2 MiB, and the vCPUs' time a frame was 6-7% lower than
+on 4 KiB pages at the same frame rate.
 
 ### Linux hosts: guest RAM resident from the start
 
@@ -1499,8 +1477,9 @@ once, in 5 rounds that rotate the kinds. The table gives each rate's median in M
 - On Linux the same probe put the pool within 5% of the region
   (homelab-um790-xtx-1 under KVM, `m3-max-51954`). One thread stored 28,531
   MB/s into the pool and 29,991 into the region, and 8 threads loaded 77,731
-  and 78,000. There, QEMU madvises each piece HUGEPAGE, and none to all of
-  a piece was in huge pages, against 202 of the region's 268 MiB resident.
+  and 78,000. There, QEMU madvised each piece HUGEPAGE, as it does, and none
+  to all of a piece was in huge pages, against 202 of the region's 268 MiB
+  resident.
 
 Making a piece: the pool starts with no piece, so the guest's first take
 waited for one to be made and mapped. That take, 128 KiB, waited:
@@ -1583,11 +1562,8 @@ cursor (read from code: `audio/dsoundaudio.c`):
   audio not yet played (`dsound_buffer_get_free`).
 - It clears what the play cursor has passed, so a gap plays silence rather
   than the buffer's audio from a turn earlier.
-- The output buffer's default is now 185.76 ms, so the reserve is 92.88 ms.
-  That covers two measured amounts together. The first is how far the
-  buffer's fill at a period's arrival ranged in the runs below, 61 ms at
-  most. The second is a timer run up to 30 ms late, as in the busy run
-  before the change.
+- The output buffer's default is now 185.76 ms. Until vendor/qemu
+  `4d205af8` the reserve was half of it, 92.88 ms (below).
 reims-ctl's `-audiodev` is unchanged.
 
 **Measured** after the change, the same way (2026-11-24, job
@@ -1607,6 +1583,88 @@ and 50.8 ms at p99. In the other two runs they took 10.1 ms at the median
 and 11.1 to 11.2 ms at p99. In that slow run, QEMU's timer ran up to
 137 ms late, the guest's posts came up to 334 ms apart, and the voice had 59
 gaps at rest.
+
+From vendor/qemu `207be587` and `4d205af8` the guest's audio waits less
+(read from code: `hw/audio/virtio-snd.c`, `audio/audio-be.c`,
+`audio/dsoundaudio.c`):
+- virtio-snd's TX handler has the audio backend write the guest's audio as
+  soon as it has queued the guest's messages, not at the audio timer's next
+  run. It calls `audio_be_kick`, which a mixing-engine backend answers with
+  `audio_run`, as its timer does. The timer keeps its 10 ms period, and the
+  trace event `audio_run_poll` names these runs `kick`.
+- dsound's reserve past the write cursor is 60 ms (`DSOUND_RESERVE_US`), not
+  half the buffer.
+
+The 92.88 ms reserve held three things. The first is the guest's posts:
+their arrivals spread over 43.8 ms at rest and 45.7 ms busy about their
+pace in the runs after the first change, and over 43.6 and 52.2 ms in the
+run before it. The second is the timer's wait for each post: 5.5 ms at the
+median at rest, at most 13 ms, with the timer's runs up to 30 ms apart
+busy. The third is DirectSound's cursors, which move in 10 ms steps. It had
+been sized as the 61 ms that the fill at a period's arrival ranged, plus a
+timer run 30 ms late, but the 61 ms already held the timer's wait, so that
+counted the timer twice. With the kick a post waits at most 3.6 ms for its
+write, and the reserve covers the guest's spread and a cursor step.
+
+**Measured** on the mini, the same way (2026-11-24 and 25; 200 s at rest,
+then 200 s busy). Where the stream starts on the guest's 41.67 ms grid
+decides how near the reserve the later posts come, and a run starts where
+it happens to. So each run's trace was also replayed from every post as the
+stream's start: that post's write placed the reserve past the write cursor,
+the later margins moved with it, and each fall below the write cursor
+counted as a gap. "Needed" is the smallest reserve with no gap at any
+start: the margin's largest fall from a post's write to any later read.
+
+| vendor/qemu (job) | reserve | clicks, rest / busy | fill at a period's write, median (ms) | needed, rest / busy (ms) | gaps at the worst start, rest / busy |
+|---|---|---|---|---|---|
+| `0c0ac356` (`m3-max-73497`) | 92.88 ms | 0 / 0 | 134.2 / 143.5 | 62.0 / 60.0 | 0 / 0 |
+| kick, a test build (`m3-max-73621`) | 64 ms | 0 / 0 | 110.0 / 110.0 | 50.7 / 56.0 | 0 / 0 |
+| kick, a test build (`m3-max-73644`) | 56 ms | 0 / 0 | 97.3 / 101.3 | 51.3 / 56.7 | 0 / 1 (of 2235 starts) |
+| `4d205af8` (`m3-max-73673` at rest; `m3-max-73700` and `m3-max-73711` busy) | 60 ms | 0 / 1 and 0 | 104.0 / 97.3 and 98.7 | 51.3 / 58.0 and 53.3 | 0 / 0 and 0 |
+
+The busy runs at 60 ms took the whole machine (`--exclusive`). The one
+click in `m3-max-73700`'s busy run, 28.8 s in, was a 4.75 ms skip with no
+silence. The voice had no gap there: its margin past the write cursor
+stayed over 50 ms, and the guest's posts came on their grid. Its cause is
+not found. In `m3-max-73711`, whose busy run had no click, the guest's
+`coreaudiod` logged no overload, skip or glitch; `m3-max-73700` did not
+read that log. A fill's median moves with the start phase as well as the
+reserve: 97.3 to 104.0 ms at 60 ms. The busy phase of `m3-max-73673` is not
+counted: another job ran on the mini beside it, the timer's runs came up to
+47.6 ms apart, and the guest's posts strayed up to 491 ms from their pace.
+It had 131 clicks and 18 gaps.
+
+On a Linux host, with the kick, the guest's sound had no click and the
+timer kept its period (no run without the kick was made there to compare).
+**Measured** on `homelab-gem10-1` (2026-11-25, job `m3-max-73666`,
+vendor/qemu `4d205af8`): a 26.7.2 x86-64 guest with reims-ctl's sound
+(`pipewire`) played the same tone into PipeWire's default sink, the node's
+analog output, whose monitor `parec` recorded.
+That gave 0 clicks in 203.0 s at rest and 0 in 203.0 s busy. The timer's own
+runs came 10.34 ms apart at the median at rest and 10.15 ms busy, at most
+20.56 and 11.70 ms, with no late run (`audio_timer_delayed`). There was one
+kick per post, 2,413 in each phase. The device realized paused (`-S`) first
+and quit with exit 0.
+
+The guest's own grid sets the floor. Its posts spread over 43.6 to 52.9 ms
+in these runs whatever the device does, and DirectSound adds its 30 ms lead
+and 10 ms steps. So at this reserve a period's write waits about 100 ms to
+play, and the worst start of a run needed up to 58.0 ms of reserve.
+
+What the guest's players are told of that wait is a constant. The
+device's CoreAudio properties, read in the guest (2026-11-24, job
+`m3-max-73621`), are a device latency of 0 frames, a stream latency of 0, a
+safety offset of 100 frames (2.08 ms at 48 kHz) and an IO buffer of 512
+frames. Apple's HAL plug-in for the device (`AppleVirtIOSound.driver`) sets
+both safety offsets to 100 frames and no latency at all (read from its
+x86-64 code). virtio-snd gives the guest one latency figure,
+`virtio_snd_pcm_status.latency_bytes` in each completion: the bytes queued
+in the device and not yet taken by the mixing engine, 0 for at least 99% of
+the periods. `virtio_snd_pcm_info` has no latency field. So a player that
+lines its video up with the device's latency shows each frame about 100 ms
+before its sound on a Windows host. Telling it the true figure needs a
+guest component of ours that reports it ([known-issues.md](known-issues.md),
+"Sound comes after video on Windows").
 
 ## x86-64 macOS guests
 

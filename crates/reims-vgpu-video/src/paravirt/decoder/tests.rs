@@ -99,17 +99,18 @@ impl Backend for FakeBackend {
     }
 }
 
-/// A fake backend whose arm decodes 4:4:4 streams as well as 4:2:0 ones.
-struct FourFourFour(FakeBackend);
+/// A fake backend whose arm decodes the range extensions' streams (4:2:0, 4:2:2 and 4:4:4 at 8,
+/// 10 and 12 bits) as well as Main's and Main 10's.
+struct RangeExtensions(FakeBackend);
 
-impl Backend for FourFourFour {
+impl Backend for RangeExtensions {
     fn open(&self, config: &DecoderConfig) -> Result<Box<dyn BackendDecoder>, OsStatus> {
         self.0.open(config)
     }
 
     fn declines(&self, stream: &Stream) -> Option<String> {
-        (!matches!(stream.chroma_format_idc, 1 | 3))
-            .then(|| "the arm decodes 4:2:0 and 4:4:4 pictures alone".to_owned())
+        (!matches!(stream.chroma_format_idc, 1..=3))
+            .then(|| "the arm decodes 4:2:0, 4:2:2 and 4:4:4 pictures alone".to_owned())
     }
 }
 
@@ -172,12 +173,13 @@ impl Guest {
         Self::on(codec, result, tiles, false)
     }
 
-    /// [`Guest::of`], on an arm that decodes 4:4:4 streams too where `four_four_four`.
+    /// [`Guest::of`], on an arm that decodes the range extensions' streams too where
+    /// `range_extensions`.
     fn on(
         codec: Codec,
         result: Result<Decoded, OsStatus>,
         tiles: Option<TileLimits>,
-        four_four_four: bool,
+        range_extensions: bool,
     ) -> Self {
         let calls = Calls::default();
         let regions = Regions::default();
@@ -187,14 +189,16 @@ impl Guest {
             result,
             tiles,
         };
-        let backend: Arc<dyn Backend> = if four_four_four {
-            Arc::new(FourFourFour(fake))
+        let backend: Arc<dyn Backend> = if range_extensions {
+            Arc::new(RangeExtensions(fake))
         } else {
             Arc::new(fake)
         };
         let (fourcc, profiles, max_level) = match codec {
             Codec::H264 => (*b"avc1", vec![66, 77, 100], 52),
             Codec::Hevc => (*b"hvc1", vec![1, 2, 3], 156),
+            Codec::Av1 => (*b"av01", vec![0], 19),
+            Codec::Vp9 => (*b"vp09", vec![0, 2], 62),
         };
         let decoders = vec![Decoder {
             codec,
@@ -937,13 +941,13 @@ fn hvcc_of(sps: &[u8]) -> Vec<u8> {
 fn starts_in(
     codec: Codec,
     record: &[u8],
-    four_four_four: bool,
+    range_extensions: bool,
     format: Option<&[u8; 4]>,
     what: &str,
 ) {
     let named =
         format.map(|f| Value::Array(vec![Value::Integer(i64::from(u32::from_be_bytes(*f)))]));
-    let guest = Guest::on(codec, Ok(Decoded::Landed), Some(TILES), four_four_four);
+    let guest = Guest::on(codec, Ok(Decoded::Landed), Some(TILES), range_extensions);
     guest.start(record);
     if let Some(named) = &named {
         let (_, dpba) = guest.next_of(b"Dpba");
@@ -964,7 +968,7 @@ fn starts_in(
     }
     assert!(guest.quiet(), "{what}");
 
-    let guest = Guest::on(codec, Ok(Decoded::Landed), Some(TILES), four_four_four);
+    let guest = Guest::on(codec, Ok(Decoded::Landed), Some(TILES), range_extensions);
     guest.start_tiles(record);
     if let Some(named) = &named {
         let (_, tdrs) = guest.next_of(b"TDrs");
@@ -996,13 +1000,13 @@ fn starts_in(
 #[test]
 fn each_hevc_stream_lands_in_its_format_or_is_refused_at_its_start() {
     // general_profile_idc, chroma_format_idc, the depths past 8, the range extensions, the
-    // VUI's range, and the format the pictures land in, on an arm of 4:2:0 alone and on one of
-    // 4:4:4 too. Apple's HEIC images hold 4:2:0 items of Main Still Picture and Main, and 4:4:4
-    // thumbnails and monochrome alpha items of the range extensions' profile (read with ffprobe
-    // on an M3 Max's own, macOS 27.0.1): the thumbnails land where the arm decodes 4:4:4, and
-    // the rest of the range extensions' streams nowhere, each refused at its start, not at each
-    // tile.
-    for (profile, chroma, deeper, range_extension, full_range, format, with_444) in [
+    // VUI's range, and the format the pictures land in, on an arm of Main and Main 10 alone and
+    // on one of the range extensions too: the format the guest's own software decoder lands each
+    // in (`PixelFormat::of`). Apple's HEIC images hold 4:2:0 items of Main Still Picture and
+    // Main, and 4:4:4 thumbnails and monochrome alpha items of the range extensions' profile
+    // (read with ffprobe on an M3 Max's own, macOS 27.0.1): the thumbnails land where the arm
+    // decodes 4:4:4, and the alpha items nowhere, each refused at its start, not at each tile.
+    for (profile, chroma, deeper, range_extension, full_range, format, with_rext) in [
         (1, 1, 0, false, None, Some(b"420v"), Some(b"420v")),
         (1, 1, 0, false, Some(true), Some(b"420f"), Some(b"420f")),
         (3, 1, 0, false, Some(true), Some(b"420f"), Some(b"420f")),
@@ -1010,22 +1014,33 @@ fn each_hevc_stream_lands_in_its_format_or_is_refused_at_its_start() {
         (2, 1, 2, false, Some(true), Some(b"xf20"), Some(b"xf20")),
         (4, 3, 0, true, Some(true), None, Some(b"444f")),
         (4, 3, 0, true, None, None, Some(b"444v")),
-        (4, 3, 2, true, None, None, None),
-        (4, 2, 0, true, Some(true), None, None),
-        (4, 2, 2, true, None, None, None),
+        (4, 3, 2, true, None, None, Some(b"x444")),
+        (4, 3, 2, true, Some(true), None, Some(b"xf44")),
+        (4, 3, 4, true, None, None, Some(b"tv44")),
+        (4, 3, 4, true, Some(true), None, Some(b"tf44")),
+        (4, 2, 0, true, Some(true), None, Some(b"422f")),
+        (4, 2, 0, true, None, None, Some(b"422v")),
+        (4, 2, 2, true, None, None, Some(b"x422")),
+        (4, 2, 2, true, Some(true), None, Some(b"xf22")),
+        (4, 2, 4, true, None, None, Some(b"tv22")),
+        (4, 2, 4, true, Some(true), None, Some(b"tf22")),
+        (4, 1, 4, true, None, None, Some(b"tv20")),
+        (4, 1, 4, true, Some(true), None, Some(b"tf20")),
+        (4, 1, 2, true, None, None, Some(b"x420")),
+        (4, 1, 0, true, None, None, Some(b"420v")),
+        (4, 3, 6, true, None, None, None),
         (4, 0, 0, true, Some(true), None, None),
         (1, 3, 0, false, Some(true), None, None),
         (2, 2, 2, false, None, None, None),
         (1, 0, 0, false, None, None, None),
         (2, 1, 4, false, None, None, None),
-        (4, 1, 0, true, None, None, None),
     ] {
         let sps =
             crate::codec::hevc::tests::sps_of(profile, chroma, deeper, range_extension, full_range);
         let what = format!("profile {profile}, chroma {chroma}, 8+{deeper} bits, {full_range:?}");
         starts_in(Codec::Hevc, &hvcc_of(&sps), false, format, &what);
-        let what = format!("{what}, on an arm of 4:4:4");
-        starts_in(Codec::Hevc, &hvcc_of(&sps), true, with_444, &what);
+        let what = format!("{what}, on an arm of the range extensions");
+        starts_in(Codec::Hevc, &hvcc_of(&sps), true, with_rext, &what);
     }
 }
 
@@ -1060,20 +1075,32 @@ fn a_refused_stream_is_named_by_its_profile_chroma_format_depths_and_size() {
         refused.kind(),
         "HEVC profile four chroma format three, luma eight bits, chroma eight bits"
     );
-    let four_four_four = FourFourFour(FakeBackend::landing());
+    let range_extensions = RangeExtensions(FakeBackend::landing());
     assert_eq!(
-        undecoded_on(&four_four_four, Codec::Hevc, hvcc_of(&thumbnail)),
+        undecoded_on(&range_extensions, Codec::Hevc, hvcc_of(&thumbnail)),
         None
     );
     let alpha = crate::codec::hevc::tests::sps_of(4, 0, 2, true, None);
-    let refused = undecoded_on(&four_four_four, Codec::Hevc, hvcc_of(&alpha)).expect("refused");
+    let refused = undecoded_on(&range_extensions, Codec::Hevc, hvcc_of(&alpha)).expect("refused");
     assert_eq!(
         refused.to_string(),
-        "unsupported: range extensions streams other than 4:4:4 at 8 bits (HEVC \
-         general_profile_idc 4, chroma_format_idc 0, luma 10 bits, chroma 10 bits, 64x48)"
+        "unsupported: monochrome (HEVC general_profile_idc 4, chroma_format_idc 0, luma 10 \
+         bits, chroma 10 bits, 64x48)"
     );
-    let high =
-        undecoded_on(&four_four_four, Codec::H264, avcc(&high_sps(244, 3, 2), 4)).expect("refused");
+    // A 4:2:0 stream of the range extensions' tools, on an arm of Main and Main 10 alone.
+    let twelve = crate::codec::hevc::tests::sps_of(4, 1, 4, true, None);
+    let refused = undecoded_on(&arm, Codec::Hevc, hvcc_of(&twelve)).expect("refused");
+    assert_eq!(
+        refused.to_string(),
+        "the arm decodes no range extensions pictures (HEVC general_profile_idc 4, \
+         chroma_format_idc 1, luma 12 bits, chroma 12 bits, 64x48)"
+    );
+    let high = undecoded_on(
+        &range_extensions,
+        Codec::H264,
+        avcc(&high_sps(244, 3, 2), 4),
+    )
+    .expect("refused");
     assert!(
         high.to_string().ends_with(
             "(H.264 profile_idc 244, chroma_format_idc 3, luma 10 bits, chroma 10 bits, 64x48)"
@@ -1144,7 +1171,7 @@ fn each_h264_stream_lands_in_its_4_2_0_format_or_is_refused_at_its_start() {
         (244, 3, 2, None),
     ] {
         let what = format!("profile {profile}, chroma {chroma}, 8+{deeper} bits");
-        // On an arm of 4:4:4 too: the codec refuses H.264's.
+        // On an arm of the range extensions too: the codec refuses H.264's.
         starts_in(
             Codec::H264,
             &avcc(&high_sps(profile, chroma, deeper), 4),
@@ -1259,3 +1286,113 @@ fn a_tile_that_does_not_decode_is_emitted_with_its_status_and_the_next_gets_the_
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|(sets, _, _)| *sets == annex_b_sets()));
 }
+
+/// A `vpcC` record's payload, version 1: `profile`, level 3.1, `bit_depth`, `chroma`
+/// subsampling, `full_range`, BT.709.
+fn vpcc(profile: u8, bit_depth: u8, chroma: u8, full_range: bool) -> Vec<u8> {
+    let packed = (bit_depth << 4) | (chroma << 1) | u8::from(full_range);
+    vec![1, 0, 0, 0, profile, 31, packed, 1, 1, 1, 0, 0]
+}
+
+#[test]
+fn each_vp9_stream_lands_in_its_format_or_is_refused_at_its_start() {
+    // profile, bit depth, chroma subsampling, range, and the format its frames land in, on an arm
+    // that lands 4:2:2 and 4:4:4 pictures too.
+    for (profile, depth, chroma, full_range, format) in [
+        (0, 8, 1, false, Some(b"420v")),
+        (0, 8, 0, true, Some(b"420f")),
+        (2, 10, 1, false, Some(b"x420")),
+        (2, 10, 1, true, Some(b"xf20")),
+        (2, 12, 1, false, Some(b"tv20")),
+        (1, 8, 2, false, Some(b"422v")),
+        (1, 8, 3, true, Some(b"444f")),
+        (3, 10, 2, false, Some(b"x422")),
+        (3, 10, 3, false, Some(b"x444")),
+        (3, 12, 2, true, Some(b"tf22")),
+        (3, 12, 3, false, Some(b"tv44")),
+        // A profile of another chroma format or depth than it codes.
+        (1, 8, 1, false, None),
+        (3, 8, 3, false, None),
+        (2, 10, 3, false, None),
+    ] {
+        let what = format!("profile {profile}, {depth} bits, chroma {chroma}, {full_range}");
+        let record = vpcc(profile, depth, chroma, full_range);
+        starts_in(Codec::Vp9, &record, true, format, &what);
+    }
+    // An arm that lands 4:2:0 pictures alone refuses the rest at their start.
+    let p1 = vpcc(1, 8, 3, false);
+    starts_in(Codec::Vp9, &p1, false, None, "profile 1 on a 4:2:0 arm");
+    // A record that does not read, or is not there, or is of version 0, refuses the session.
+    let mut version_0 = vpcc(0, 8, 1, false);
+    version_0[0] = 0;
+    for record in [Vec::new(), vec![1; 11], version_0] {
+        let config = DecoderConfig {
+            codec: Codec::Vp9,
+            width: 64,
+            height: 48,
+            record,
+        };
+        assert_eq!(
+            read_record(&config).err(),
+            Some(status::VIDEO_DECODER_UNSUPPORTED_DATA_FORMAT)
+        );
+    }
+}
+
+#[test]
+fn a_vp9_sample_goes_to_the_backend_whole_with_no_parameter_sets() {
+    let guest = Guest::of(Codec::Vp9, Ok(Decoded::Landed), None);
+    guest.start(&vpcc(0, 8, 1, false));
+    guest.next_of(b"Dpba");
+    guest.next_of(b"dsta");
+    let buffer = GuestUuid([0xb0; 16]);
+    // A frame's first bytes in a superframe of one, its index's sizes two bytes each, as a
+    // container holds it: the host neither splits nor converts it.
+    let superframe = [0x82, 0x49, 0x83, 0x86, 0x40, 0xc8, 0x05, 0x00, 0xc8];
+    for frame in 0..2 {
+        guest.frame(frame, 0, &one_sample(&superframe, None, false));
+        let (dbuf, _) = guest.next_of(b"Dbuf");
+        guest.answer(&dbuf, 0, Some((buffer, 7)));
+        let (demt, emitted) = guest.next_of(b"Demt");
+        assert_eq!(status_of(&emitted), Some(0));
+        guest.answer(&demt, 0, None);
+        assert_eq!(guest.next(), surface_release(&[7]), "the surface goes back");
+        guest.next_of(b"dfrm");
+    }
+    let calls = guest.calls.lock();
+    assert_eq!(calls.len(), 2);
+    for call in calls.iter() {
+        assert_eq!(*call, (Vec::new(), superframe.to_vec(), 7));
+    }
+}
+
+#[test]
+fn a_refused_vp9_stream_is_named_by_its_profile_chroma_depths_and_size() {
+    let arm = FakeBackend::landing();
+    let refused = undecoded_on(&arm, Codec::Vp9, vpcc(1, 8, 1, false)).expect("refused");
+    assert_eq!(
+        refused.to_string(),
+        "unsupported: VP9 of a chroma format its profile does not code (VP9 profile 1, \
+         chroma_format_idc 1, luma 8 bits, chroma 8 bits, 64x48)"
+    );
+    assert_eq!(
+        refused.kind(),
+        "VP9 profile one chroma format one, luma eight bits, chroma eight bits"
+    );
+    // RGB, which a record names with matrixCoefficients 0.
+    let mut rgb = vpcc(1, 8, 3, true);
+    rgb[9] = 0;
+    let rgb = undecoded_on(&arm, Codec::Vp9, rgb).expect("refused");
+    assert_eq!(rgb.why, "unsupported: VP9 in the RGB colour space");
+    // Decoded on an arm that lands 4:2:2 and 4:4:4 pictures too.
+    let range_extensions = RangeExtensions(FakeBackend::landing());
+    for decoded in [
+        vpcc(2, 10, 0, false),
+        vpcc(2, 12, 1, false),
+        vpcc(1, 8, 3, false),
+    ] {
+        assert_eq!(undecoded_on(&range_extensions, Codec::Vp9, decoded), None);
+    }
+}
+
+mod av1;

@@ -20,16 +20,26 @@
 //!   API's buffer imported on the picture's GPU (`crate::nvidia::external`), the
 //!   copy is within the GPU ([`AnnexBPicture::write_into_device`]).
 //! - **A picture NVDEC fails** fails its write or read back, as bad data
-//!   ([`Error::DecodeFailed`]), and the decoder then fails each picture
-//!   after it until an I picture (H.264) or an IRAP picture (HEVC) decodes
-//!   (`crate::nvidia::decode`'s `Failures`); or, where the caller asks
-//!   ([`AnnexBDecoder::copy_failed_pictures`]), is written or read back as
-//!   NVDEC left it, telling its status, and the pictures after it decode, as
-//!   a Mac's hardware decoders hand them on.
-//! - **A 4:4:4 picture** (HEVC's range extensions, where the caller lands
-//!   them, [`AnnexBDecoder::lands_4_4_4`]) decodes into three planes, luma,
-//!   Cb and Cr, each as large, which it reads back; its writes, of two
-//!   planes, refuse it.
+//!   ([`Error::DecodeFailed`]), and the pictures after it decode on in an
+//!   H.264 stream, while an HEVC stream's decoder fails each until an IRAP
+//!   picture decodes (`crate::nvidia::decode`'s `Failures`); or, where the
+//!   caller asks ([`AnnexBDecoder::copy_failed_pictures`]), it is written or
+//!   read back as NVDEC left it, telling its status, and the pictures after
+//!   it decode, as a Mac's hardware decoders hand them on.
+//! - **The range extensions' pictures** (HEVC's, where the caller lands
+//!   them, [`AnnexBDecoder::lands_range_extensions`]): 4:2:0 ones as Main 10's,
+//!   4:2:2 ones in two planes as well, the chroma as tall as the luma
+//!   ([`AnnexBPicture::chroma`]), and 4:4:4 ones into three planes, luma, Cb
+//!   and Cr, each as large, which it reads back; its writes, of two planes,
+//!   refuse those.
+//! - **An AV1 stream** is handed over as temporal units of OBUs, in the
+//!   low-overhead format, after its record's `configOBUs` as its
+//!   parameter sets (`nvdec::av1`); a picture NVDEC fails is followed by
+//!   the next decodes, as an H.264 stream's is.
+//! - **A VP9 stream** is handed over as its container's samples, a frame
+//!   or a superframe each, whole, with no parameter sets; each frame is sent
+//!   where it lies in the sample (`nvdec::vp9`), and a frame NVDEC fails is
+//!   followed by the next decodes, as an H.264 stream's is.
 //! - **A picture holds its decode surface** until it drops: the decoder has
 //!   [`AnnexBDecoder::SPARE_PICTURES`] surfaces beyond its references and
 //!   the picture being decoded, and a decode with none free is
@@ -38,8 +48,12 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use crate::codec::PictureStart;
+use crate::codec::av1::{Decoder as Av1Decoder, Limits as Av1Limits};
 use crate::codec::h264::{Decoder as H264Decoder, nal::NalFormat};
 use crate::codec::hevc::Decoder as HevcDecoder;
+use crate::codec::vp9::Decoder as Vp9Decoder;
+use crate::core::backend::Chroma;
 use crate::core::device_memory::DeviceMemory;
 use crate::core::runtime::Runtime;
 use crate::core::surfaces::crop_within;
@@ -48,11 +62,14 @@ use crate::nvidia::cuda::Gpu;
 use crate::nvidia::decode::Failures;
 use crate::nvidia::error::Error;
 use crate::nvidia::external::ImportedBuffer;
+use crate::nvidia::nvdec::ChromaFormat;
+use crate::nvidia::nvdec::av1::NvdecAv1;
 use crate::nvidia::nvdec::decoder::{
     Crop, Destination, InPlace, Memory, OnFailed, Picture, PictureReadBack, SPARE_SURFACES,
 };
 use crate::nvidia::nvdec::h264::NvdecH264;
 use crate::nvidia::nvdec::hevc::NvdecHevc;
+use crate::nvidia::nvdec::vp9::NvdecVp9;
 use crate::nvidia::wait::Deadline;
 
 /// A codec an [`AnnexBDecoder`] decodes.
@@ -60,9 +77,17 @@ use crate::nvidia::wait::Deadline;
 pub enum AnnexBCodec {
     /// H.264, of the profiles the codec crate decodes.
     H264,
-    /// HEVC, Main and Main 10, and the range extensions' 4:4:4 at 8 bits
-    /// where the caller lands them ([`AnnexBDecoder::lands_4_4_4`]).
+    /// HEVC, Main and Main 10, and the range extensions' 4:2:0, 4:2:2 and
+    /// 4:4:4 at 8, 10 and 12 bits where the caller lands them
+    /// ([`AnnexBDecoder::lands_range_extensions`]).
     Hevc,
+    /// AV1's Main profile, 4:2:0 at 8 and 10 bits, of frames within the
+    /// limits (NVDEC's largest and smallest, as its capability query lists
+    /// them).
+    Av1(Av1Limits),
+    /// VP9, profile 0 and profile 2 at 10 bits, 4:2:0: not Annex B, but
+    /// samples of a frame or a superframe each (module doc).
+    Vp9,
 }
 
 /// One stream's decoder of whole Annex B access units on NVDEC (module
@@ -81,6 +106,9 @@ pub struct AnnexBDecoder {
 enum Codec {
     H264(H264Decoder<NvdecH264>),
     Hevc(HevcDecoder<NvdecHevc>),
+    /// Boxed: its eight slots' state is far larger than the other decoders.
+    Av1(Box<Av1Decoder<NvdecAv1>>),
+    Vp9(Vp9Decoder<NvdecVp9>),
 }
 
 /// How an [`AnnexBDecoder`]'s pictures reached NVDEC: as a run of their
@@ -115,6 +143,11 @@ impl AnnexBDecoder {
                 NvdecHevc::new(Arc::clone(gpu)),
                 NalFormat::AnnexB,
             )),
+            AnnexBCodec::Av1(limits) => Codec::Av1(Box::new(Av1Decoder::new(
+                NvdecAv1::new(Arc::clone(gpu)),
+                limits,
+            ))),
+            AnnexBCodec::Vp9 => Codec::Vp9(Vp9Decoder::new(NvdecVp9::new(Arc::clone(gpu)))),
         };
         Self {
             codec,
@@ -125,9 +158,10 @@ impl AnnexBDecoder {
     }
 
     /// Has each picture NVDEC answers failed written or read back as NVDEC
-    /// left it, rather than failed, and the pictures after it decoded as any,
-    /// predicting from it, rather than refused until an I (H.264) or IRAP
-    /// (HEVC) picture: as a Mac's hardware decoders hand their client a
+    /// left it, rather than failed, and, in an HEVC stream, the pictures after
+    /// it decoded as any, predicting from it, rather than refused until an
+    /// IRAP picture (an H.264 stream's decode on either way: the codec
+    /// module's decoder): as a Mac's hardware decoders hand their client a
     /// picture they decoded with an error, concealed, its status 0, and decode
     /// on from it. **Measured** on a MacBook Pro of 2019, macOS 26.7.1,
     /// VideoToolbox's hardware decode: of an H.264 stream of 90 pictures whose
@@ -146,19 +180,29 @@ impl AnnexBDecoder {
         self.failed = OnFailed::Copy;
     }
 
-    /// Has an HEVC stream's 4:4:4 pictures decoded, each in three planes,
-    /// which the caller writes or reads back ([`AnnexBPicture::four_four_four`]);
-    /// without it, a 4:4:4 stream's decoder is refused when its SPS is
-    /// taken. An H.264 decoder is left as it is.
-    pub fn lands_4_4_4(&mut self) {
+    /// Has an HEVC stream of the range extensions decoded: a 4:2:0 one's
+    /// pictures as Main 10's, a 4:2:2 one's in two planes, the chroma as tall
+    /// as the luma, a 4:4:4 one's each in three planes, which the caller
+    /// writes or reads back ([`AnnexBPicture::chroma`]);
+    /// without it, a range extensions stream's decoder is refused when its SPS
+    /// is taken. An H.264 decoder is left as it is.
+    pub fn lands_range_extensions(&mut self) {
         if let Codec::Hevc(decoder) = &mut self.codec {
-            decoder.accelerator_mut().four_four_four = true;
+            decoder.accelerator_mut().range_extensions = true;
         }
     }
 
     /// Takes parameter sets (H.264's SPS and PPS, HEVC's VPS, SPS and PPS),
-    /// units in Annex B form; units that make a picture are an error.
+    /// units in Annex B form; AV1's sequence header OBUs, a record's
+    /// `configOBUs`; units that make a picture are an error, as is any byte
+    /// for VP9, which has none.
     pub fn parameter_sets(&mut self, sets: &[u8]) -> Result<(), Error> {
+        if matches!(self.codec, Codec::Vp9(_)) {
+            return match sets {
+                [] => Ok(()),
+                _ => Err(Error::Bitstream("parameter sets for VP9".to_owned())),
+            };
+        }
         match self.decode_sample(sets, false)? {
             None => Ok(()),
             Some(_) => Err(Error::Bitstream(
@@ -179,11 +223,25 @@ impl AnnexBDecoder {
         }
     }
 
+    /// The picture the last access unit started, whether it decoded or not
+    /// (see [`crate::codec::h264::Decoder::last_picture`] and
+    /// [`crate::codec::hevc::Decoder::last_picture`]).
+    pub fn last_picture(&self) -> Option<PictureStart> {
+        match &self.codec {
+            Codec::H264(decoder) => decoder.last_picture(),
+            Codec::Hevc(decoder) => decoder.last_picture(),
+            Codec::Av1(_) => None,
+            Codec::Vp9(_) => None,
+        }
+    }
+
     /// How its pictures reached NVDEC so far.
     pub fn bitstreams(&self) -> Bitstreams {
         let in_place = match &self.codec {
             Codec::H264(decoder) => &decoder.accelerator().in_place,
             Codec::Hevc(decoder) => &decoder.accelerator().in_place,
+            Codec::Av1(decoder) => &decoder.accelerator().in_place,
+            Codec::Vp9(decoder) => &decoder.accelerator().in_place,
         };
         Bitstreams {
             in_place: in_place.in_place,
@@ -203,10 +261,9 @@ impl AnnexBDecoder {
         let failed = self.failures.take();
         let on_failed = self.failed;
         let outputs = match &mut self.codec {
+            // An H.264 decoder decodes on after a picture NVDEC failed, as
+            // after any picture that does not decode (its doc).
             Codec::H264(decoder) => {
-                if failed {
-                    decoder.mark_failed();
-                }
                 let decoded = with_sample(
                     sample,
                     in_place,
@@ -233,6 +290,26 @@ impl AnnexBDecoder {
                     .map(|out| (out.picture, out.crop))
                     .collect::<Vec<_>>()
             }
+            // An AV1 decoder decodes on after a frame NVDEC failed, from what NVDEC left: its
+            // tile groups are sent in place, each frame's own.
+            Codec::Av1(decoder) => {
+                let decoded = decoder.decode(sample, id)?;
+                (decoded.into_iter())
+                    .map(|out| {
+                        let (width, height) = out.size;
+                        (Arc::clone(out.picture.output()), (0, 0, width, height))
+                    })
+                    .collect::<Vec<_>>()
+            }
+            // A VP9 decoder decodes on after a frame NVDEC failed, from what
+            // NVDEC left, as an H.264 one does; a sample shows one frame at
+            // most, the whole of it.
+            Codec::Vp9(decoder) => (decoder.decode(sample, id)?.into_iter())
+                .map(|out| {
+                    let (width, height) = out.size;
+                    (out.picture, (0, 0, width, height))
+                })
+                .collect::<Vec<_>>(),
         };
         let mut outputs = outputs.into_iter();
         let picture = outputs.next();
@@ -347,9 +424,9 @@ pub struct ReadPlane<'a> {
 pub struct ReadBack<'a>(PictureReadBack<'a>);
 
 impl ReadBack<'_> {
-    /// The luma and the chroma (interleaved Cb and Cr, half as tall), or a
-    /// 4:4:4 picture's luma, Cb and Cr, each as large
-    /// ([`AnnexBPicture::four_four_four`]).
+    /// The luma and the chroma (interleaved Cb and Cr, half as tall, or as
+    /// tall for a 4:2:2 picture), or a 4:4:4 picture's luma, Cb and Cr, each
+    /// as large ([`AnnexBPicture::chroma`]).
     pub fn planes(&self) -> Vec<ReadPlane<'_>> {
         (self.0.planes().into_iter())
             .map(|(bytes, bytes_per_row, rows)| ReadPlane {
@@ -375,18 +452,29 @@ pub struct AnnexBPicture {
 }
 
 impl AnnexBPicture {
-    /// Bytes a sample: 1 for NV12, 2 for P016 (10-bit samples in each
-    /// sample's high bits, as P010's).
+    /// Bytes a sample: 1 for NV12 and NV16, 2 for P016 and P216 (10-bit
+    /// samples in each sample's high bits, as P010's).
     pub fn bytes_per_sample(&self) -> usize {
         self.picture.bytes_per_sample()
     }
 
     /// Whether it is a 4:4:4 picture, in three planes, luma, Cb and Cr, each
-    /// as large ([`AnnexBDecoder::lands_4_4_4`]): its read back has the
+    /// as large ([`AnnexBDecoder::lands_range_extensions`]): its read back has the
     /// three, its writes of two planes refuse it, and
     /// [`Self::write_4_4_4_into_device`] takes the three.
     pub fn four_four_four(&self) -> bool {
         self.picture.plane_count() == 3
+    }
+
+    /// Its chroma format: 4:2:0 (NV12 and P016), 4:2:2 (NV16 and P216, two
+    /// planes laid out as 4:2:0's, the chroma as tall as the luma) or 4:4:4
+    /// ([`Self::four_four_four`]).
+    pub fn chroma(&self) -> Chroma {
+        match self.picture.chroma() {
+            ChromaFormat::Yuv422 => Chroma::Yuv422,
+            ChromaFormat::Yuv444 => Chroma::Yuv444,
+            ChromaFormat::Yuv420 | ChromaFormat::Monochrome => Chroma::Yuv420,
+        }
     }
 
     /// The refusal of a write of two planes, where it is 4:4:4.
@@ -569,7 +657,8 @@ impl AnnexBPicture {
         hold: Box<dyn Any + Send>,
     ) -> Result<Result<(), String>, Error> {
         if !self.four_four_four() {
-            return Ok(Err("a 4:2:0 picture's two planes into three".to_owned()));
+            let chroma = self.chroma().name();
+            return Ok(Err(format!("a {chroma} picture's two planes into three")));
         }
         // SAFETY: the caller's planes and hold, as this function's contract says.
         unsafe { self.write_planes_into_device(size, planes.into(), hold) }
@@ -647,4 +736,8 @@ impl AnnexBPicture {
 }
 
 #[cfg(test)]
+mod av1_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vp9_tests;

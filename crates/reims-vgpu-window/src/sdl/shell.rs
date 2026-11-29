@@ -18,9 +18,10 @@
 //!
 //! **The layout.** Whenever the window's size, its scale or the guest's mode changes, the image is
 //! laid out again ([`geometry::layout`]) over the window's points at its pixels per point
-//! ([`os::metrics`]), inside the room the OS keeps clear ([`os::insets`]), and the render thread
-//! draws a changed one: the drawable is the window's size in pixels, one pixel per screen pixel at
-//! any scale.
+//! ([`os::metrics`]), inside the room the OS keeps clear ([`os::insets`]), on a screen of the scale
+//! the guest is told ([`os::screen_scale`]: the window's pixels a point where SDL's sizes are
+//! points, else its screen's content scale), and the render thread draws a changed one: the
+//! drawable is the window's size in pixels, one pixel per screen pixel at any scale.
 //!
 //! **Events.** Closing the window (its close button, or the keyboard's or the window system's
 //! close) lets its input go and asks the person, in the OS's own dialog over the window
@@ -139,6 +140,19 @@ fn window_of(sdl_id: u32) -> Option<u64> {
 /// 1920×1199 points for 1920×1200 at 190%).
 fn is_asked(size: (i32, i32), asked: (i32, i32)) -> bool {
     (size.0 - asked.0).abs() <= 1 && (size.1 - asked.1).abs() <= 1
+}
+
+/// The layout of a window of `bounds` points at `density` pixels a point, inside `insets`, for
+/// the guest's `mode` ([`geometry::layout`]), on a screen of the scale `screen_scale` answers for
+/// that density ([`os::screen_scale`]), which the guest is told.
+pub(crate) fn window_layout(
+    bounds: (f64, f64),
+    density: f64,
+    insets: geometry::Insets,
+    mode: Option<(u16, u16)>,
+    screen_scale: impl FnOnce(f64) -> f64,
+) -> Layout {
+    geometry::layout(bounds, density, insets, mode).on_screen_of(screen_scale(density))
 }
 
 /// Opens `window`'s SDL window (the module doc), unless the window has ended.
@@ -459,7 +473,9 @@ impl Shell {
             return;
         };
         let insets = os::insets(self);
-        let layout = geometry::layout(bounds, density, insets, self.window.mode());
+        let layout = window_layout(bounds, density, insets, self.window.mode(), |density| {
+            os::screen_scale(self, density)
+        });
         if layout != self.layout || density.to_bits() != self.density.to_bits() {
             log::debug!(
                 target: "reims_vgpu_window",
@@ -474,6 +490,7 @@ impl Shell {
             }
         }
         self.window.surface().set_layout(layout);
+        os::laid_out(self);
     }
 
     /// The pointer moved to `point` (in points): the cursor changes as it enters or leaves the
@@ -487,15 +504,17 @@ impl Shell {
     }
 
     /// Sets the cursor: over the image the guest's, or none while the guest hides its own or the
-    /// window draws it itself (`handle`'s module doc); the host's arrow elsewhere and before the
-    /// guest has set one. SDL's cursor is the process's, so only the window the pointer is in
-    /// (SDL's mouse focus) sets it ([`cursor_step`]).
+    /// window draws it itself (`handle`'s module doc); the host's arrow elsewhere, before the
+    /// guest has set one, and while a question is open in the window ([`os::asks`]). SDL's cursor
+    /// is the process's, so only the window the pointer is in (SDL's mouse focus) sets it
+    /// ([`cursor_step`]).
     pub(crate) fn refresh_cursor(&mut self) {
         let guest = self.window.guest();
         // SAFETY: SDL's video runs on this thread.
         let has_pointer = unsafe { SDL_GetMouseFocus() } == self.sdl;
         let hidden = !guest.host_cursor_visible() && guest.cursor.is_some();
-        let ours = match cursor_step(has_pointer, self.over_image, hidden) {
+        let over_image = self.over_image && !os::asks(self);
+        let ours = match cursor_step(has_pointer, over_image, hidden) {
             CursorStep::Leave => return,
             CursorStep::Hide => {
                 // SAFETY: SDL's video runs on this thread.
@@ -685,8 +704,8 @@ fn let_go_for_close(c: &mut impl Closing) {
     }
 }
 
-/// The person answered the question a close asked ([`close_asked`]) for windows `ids`: Turn Off,
-/// or a question the OS could not show, tells each one's host, which ends the VM; Cancel tells
+/// The person answered the question a close asked ([`close_asked`]) for windows `ids`: Turn Off
+/// tells each one's host, which ends the VM; Cancel, or a question that could not show, tells
 /// none, and the VM runs on (`crate::close::answered`). A window whose display has ended tells
 /// nothing: its host's callbacks are gone.
 pub(crate) fn answered(ids: &[u64], answer: Answer) {

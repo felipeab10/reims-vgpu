@@ -79,12 +79,29 @@
 //! - **VideoToolbox's paravirtual decoders** (`VaGuestDecoder`, `super::vt`): an arm64 guest's
 //!   decode lands in the IOSurface its kext lent, written there by the driver's video processing
 //!   (`Frame::write_to_guest`, the first way above) where the import check takes the surface's
-//!   layout and memory, else read back and copied by the CPU into the surface's pages. An HEVC
-//!   4:4:4 stream at 8 bits decodes where the driver's Main 4:4:4 decoder takes it
-//!   (`declines_4_4_4`) into XYUV surfaces, split into the surface's two planes, luma and
-//!   interleaved Cb and Cr (`444v` and `444f`): on Linux by the runtime device's GPU where the
-//!   import check passed XYUV (`xyuv`), else read back and split by the CPU; every other stream
-//!   that is not 4:2:0 is refused at its session's start.
+//!   layout and memory, else read back and copied by the CPU into the surface's pages. A 4:2:0
+//!   stream of H.264, or of HEVC's Main or Main 10, decodes where the driver's decoder the VA
+//!   crate's decoder picks for it takes its coded size (`declines_4_2_0`, from the driver's own
+//!   answers: the least size its surfaces list, the largest its config and its surfaces list);
+//!   elsewhere its session is refused at its start, and the guest decodes it in software. An HEVC
+//!   stream of the range extensions decodes where the driver's decoder of its chroma format and
+//!   depth takes it (`declines_range_extensions`, from the driver's own answers: the profile, its
+//!   render-target format, its surfaces' FOURCC and sizes; the VA crate's
+//!   `range_extensions_decoder`), into the guest's two-plane format of the stream
+//!   (`PixelFormat::of`). Per host surface: P012 (4:2:0 at 12 bits) is read back and copied into
+//!   `tv20`/`tf20` as it is, the two laid out alike; the packed ones are split into the surface's
+//!   two planes, luma and interleaved Cb and Cr: YUY2 into `422v`/`422f`, Y210 into `x422`/`xf22`,
+//!   Y212 into `tv22`/`tf22`, Y410 into `x444`/`xf44` (its 10-bit fields moved to the top of 16
+//!   bits), Y412 into `tv44`/`tf44`, and XYUV into `444v`/`444f`, on Linux by the runtime device's
+//!   GPU where the import check passed XYUV (`xyuv`). The rest are read back and split by the
+//!   CPU, each picture counted (`video-pictures-cpu-converted`). Every other stream that is not
+//!   4:2:0 Main or Main 10 is refused at its session's start, naming why.
+//!   VP9 decodes there alone (`Vp9Decoder`, each sample a frame or a superframe whole): profile 0
+//!   and profile 2 at 10 bits where the driver lists them, landing as H.264's and HEVC's 4:2:0
+//!   pictures do; and profile 2 at 12 bits and profiles 1 and 3, 4:2:2 and 4:4:4 at their depths,
+//!   where the driver's decoder of the profile makes the stream's surfaces (`declines_vp9`, the VA
+//!   crate's `vp9_decoder`), landing as the range extensions' pictures of the same chroma format
+//!   and depth do.
 //! - **VideoToolbox's paravirtual encoders** (`encode::VaGuestEncoder`, `super::vt`): an arm64
 //!   guest's encoder reads each source frame from the IOSurface its kext lent: written by the
 //!   runtime device's GPU from a buffer over its pages into an input of the encoder's, as an x86
@@ -101,14 +118,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use reims_vgpu_graphics::wire::{
-    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_DECODE, RGFX_VIDEO_ENCODE,
-    RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010, RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH,
-    RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10, RgfxVideoCodecCaps,
-    RgfxVideoEncodeCaps, RgfxVideoOutputLayout,
+    RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE,
+    RGFX_VIDEO_ENCODE, RGFX_VIDEO_FORMAT_NV12, RGFX_VIDEO_FORMAT_P010, RGFX_VIDEO_H264_BASELINE,
+    RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_HEVC_MAIN_10,
+    RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2, RgfxVideoCodecCaps, RgfxVideoEncodeCaps,
+    RgfxVideoOutputLayout,
 };
 #[cfg(unix)]
 use reims_vgpu_video::codec::PictureRole;
-use reims_vgpu_video::core::backend::{BackendError as VideoError, DeviceWrite, PixelFormat};
+use reims_vgpu_video::codec::{PictureStart, vp9};
+use reims_vgpu_video::core::backend::{
+    BackendError as VideoError, Chroma, DeviceWrite, PixelFormat,
+};
 #[cfg(unix)]
 use reims_vgpu_video::core::device_memory::{
     DeviceImports, DmaBufError, MemoryIdentity, SurfaceDmaBuf,
@@ -119,13 +140,18 @@ use reims_vgpu_video::core::device_wait::KeptMark;
 use reims_vgpu_video::core::fourcc::FourCc;
 use reims_vgpu_video::core::runtime::Runtime;
 use reims_vgpu_video::core::surfaces::{PlaneLayout, SurfaceLayout};
+use reims_vgpu_video::vaapi::{AV1_PROFILE0, Av1Decoder, av1_decodes_ten_bit, av1_limits};
 use reims_vgpu_video::vaapi::{
-    Capabilities, ConfigCapabilities, Display, EncoderSupport, Entrypoint, Fourcc, Frame,
-    GuestWrites, H264_MAX_MACROBLOCKS, H264Decoder, HevcDecoder, ImportWrites, PlaneRows, Profile,
-    Target, TargetCodec, TargetFor, VideoEncoder, encoder_support,
+    Capabilities, ConfigCapabilities, Display, EncoderSupport, Entrypoint, Frame, GuestWrites,
+    H264_MAX_MACROBLOCKS, H264Decoder, HevcDecoder, ImportWrites, PlaneRows, Profile, Target,
+    TargetCodec, TargetFor, VideoEncoder, Vp9Decoder, encoder_support,
+};
+use reims_vgpu_video::vaapi::{
+    Fourcc, SurfaceCapabilities, range_extensions_decoder, rt_format_names, vp9_decoder,
 };
 #[cfg(unix)]
 use reims_vgpu_video::vaapi::{TARGET_ALIGNMENT, TargetChecks, TargetPlane, TargetShape};
+use reims_vgpu_video::vaapi::{h264_decoder_profiles, hevc_main_decoder};
 #[cfg(unix)]
 use reims_vgpu_vulkan::core::num::ToU64 as _;
 use reims_vgpu_vulkan::core::num::ToUsize as _;
@@ -139,20 +165,20 @@ use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, ExportedMemory, S
 use reims_vgpu_vulkan::core::raise::OnFault;
 use reims_vgpu_vulkan::core::sync::Mutex;
 
+use super::av1::{GuestAv1, HOST_VIDEO_CODEC_AV1};
 use super::decode::{
     GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput, PlanePages,
 };
+use super::decode_sizes::DecodeSizes;
 use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, Stream};
 
-#[cfg(windows)]
-use super::drawn::DrawnTarget;
 #[cfg(unix)]
 use super::gather::GatherPipeline;
 #[cfg(unix)]
 use super::video_host::Failed;
 use super::video_host::{
-    BackendError, DecodeOutput, Extent, HostDecoder, HostEncodeSession, HostPicture, HostPlane,
-    HostVideoSession, Landing, OutputPlane, picture_error,
+    BackendError, CONVERTED_CODE, DecodeOutput, Extent, HostDecoder, HostEncodeSession,
+    HostPicture, HostPlane, HostVideoSession, Landing, OutputPlane, picture_error,
 };
 
 mod encode;
@@ -171,8 +197,6 @@ const NAME: &str = "VA-API";
 /// `VA_RT_FORMAT_YUV420` and `VA_RT_FORMAT_YUV420_10` (va.h): 8-bit and 10-bit 4:2:0.
 const RT_YUV420: u32 = 0x0000_0001;
 const RT_YUV420_10: u32 = 0x0000_0100;
-/// `VA_RT_FORMAT_YUV444`.
-const RT_YUV444: u32 = 0x0000_0004;
 
 /// The smallest picture a decode answers where its configs' surfaces give no minimum.
 const MIN_SIZE: u32 = 16;
@@ -299,7 +323,7 @@ pub(crate) fn open_on_rt(
         return None;
     };
     let copies: Arc<dyn GpuCopies<reims_vgpu_vulkan::RtPlatform>> =
-        Arc::new(rt_windows::RtCopies::new(device, luid));
+        Arc::new(rt_windows::RtCopies::new(luid));
     let rules = PlatformRules {
         references: CachedReferences::Apart,
         encodes: false,
@@ -373,9 +397,13 @@ struct VaapiVideo<P: Platform> {
     /// What writes pictures into device caches through their memory, where the platform makes
     /// caches of dma-bufs and the driver's checks passed anything (`cache_writes`, on Unix).
     targets: Option<Arc<CacheTargets<P>>>,
-    /// The driver's HEVC Main 4:4:4 decoder, where it lists one: what VideoToolbox's sessions of
-    /// 4:4:4 streams decode on ([`declines_4_4_4`]).
-    hevc_4_4_4: Option<ConfigCapabilities>,
+    /// The driver's H.264 and HEVC decoders it lists: what VideoToolbox's sessions decode on,
+    /// checked at each one's start ([`declines`]).
+    decoders: Vec<ConfigCapabilities>,
+    /// What the driver decodes of AV1 for VideoToolbox's decoders (`super::av1`): its
+    /// `AV1Profile0` decoder's largest and smallest frames and depths; `None` where it lists
+    /// none.
+    av1: Option<GuestAv1>,
     /// The kernel that writes VideoToolbox's 4:4:4 pictures into their surfaces (`xyuv`), made at
     /// its first use and kept for the device's decoders.
     #[cfg(unix)]
@@ -405,7 +433,25 @@ impl<P: Platform> VaapiVideo<P> {
         };
         let mut caps = caps_of(&capabilities);
         caps.extend(encode::encode_caps_of(&encoders, &capabilities));
-        let hevc_4_4_4 = (capabilities.find(Profile::HEVC_MAIN444, Entrypoint::VLD)).cloned();
+        let decoders = [
+            Profile::H264_CONSTRAINED_BASELINE,
+            Profile::H264_MAIN,
+            Profile::H264_HIGH,
+            Profile::HEVC_MAIN,
+            Profile::HEVC_MAIN10,
+            Profile::HEVC_MAIN12,
+            Profile::HEVC_MAIN422_10,
+            Profile::HEVC_MAIN422_12,
+            Profile::HEVC_MAIN444,
+            Profile::HEVC_MAIN444_10,
+            Profile::HEVC_MAIN444_12,
+            Profile::VP9_PROFILE1,
+            Profile::VP9_PROFILE2,
+            Profile::VP9_PROFILE3,
+        ]
+        .into_iter()
+        .filter_map(|profile| capabilities.find(profile, Entrypoint::VLD).cloned())
+        .collect();
         if caps.is_empty() {
             return Err("the driver decodes and encodes neither H.264 nor HEVC".to_owned());
         }
@@ -420,6 +466,29 @@ impl<P: Platform> VaapiVideo<P> {
             writes_imports.p010(),
             writes_imports.xyuv(),
         );
+        // The smallest frame is the AV1 decoder's surfaces' where the driver lists one.
+        let av1_surfaces = (capabilities.find(AV1_PROFILE0, Entrypoint::VLD))
+            .and_then(|config| config.surfaces.as_ref().ok());
+        let av1 = av1_limits(&display).map(|limits| GuestAv1 {
+            max_width: limits.max_width,
+            max_height: limits.max_height,
+            ten_bit: av1_decodes_ten_bit(&display),
+            min_width: av1_surfaces.and_then(|s| s.min_width).unwrap_or(0),
+            min_height: av1_surfaces.and_then(|s| s.min_height).unwrap_or(0),
+        });
+        if let Some(av1) = av1 {
+            log::info!(
+                "hardware video: {NAME} at {at}: AV1 for VideoToolbox's decoders, Main at {} up \
+                 to {}x{}",
+                if av1.ten_bit {
+                    "8 and 10 bits"
+                } else {
+                    "8 bits"
+                },
+                av1.max_width,
+                av1.max_height,
+            );
+        }
         let imports = Arc::new(GuestWrites::new(&display));
         let targets = CacheTargets::new(
             device,
@@ -439,7 +508,8 @@ impl<P: Platform> VaapiVideo<P> {
             imports,
             copies,
             targets,
-            hevc_4_4_4,
+            decoders,
+            av1,
             #[cfg(unix)]
             gathers: Arc::new(GatherPipeline::new(device)),
         })
@@ -532,16 +602,19 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
         true
     }
 
-    /// 4:2:0 streams, and HEVC's 4:4:4 at 8 bits where the driver's Main 4:4:4 decoder decodes
-    /// them ([`declines_4_4_4`]).
+    /// 4:2:0 streams of Main and Main 10, and HEVC's range extensions where the driver's
+    /// decoder of their chroma format and depth decodes them, by the driver's own answers
+    /// ([`declines`]); AV1's at the depths and sizes the driver lists (`super::av1::declines`);
+    /// and VP9's where the driver decodes the stream's profile, chroma format, depth and size
+    /// ([`declines_vp9`]).
     fn guest_declines(&self, codec: u32, stream: &Stream) -> Option<String> {
-        match stream.chroma_format_idc {
-            1 => None,
-            3 if codec == RGFX_VIDEO_CODEC_HEVC => declines_4_4_4(self.hevc_4_4_4.as_ref(), stream),
-            _ => Some(format!(
-                "{NAME}'s decoders land 4:2:0 pictures, and HEVC's 4:4:4 at 8 bits, alone"
-            )),
+        if codec == HOST_VIDEO_CODEC_AV1 {
+            return super::av1::declines(NAME, self.av1, stream);
         }
+        if codec == RGFX_VIDEO_CODEC_VP9 {
+            return declines_vp9(&self.display, &self.decoders, stream);
+        }
+        declines(&self.decoders, codec, stream)
     }
 
     /// One for each codec the driver encodes a profile of (`encode::guest_encoders`).
@@ -561,17 +634,34 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
         Ok(Box::new(encoder))
     }
 
-    /// An HEVC decoder lands 4:4:4 pictures too, which [`Self::guest_declines`] lets through
-    /// where the driver decodes them.
+    fn guest_av1(&self) -> Option<GuestAv1> {
+        self.av1
+    }
+
+    /// An HEVC decoder lands the range extensions' pictures too, which [`Self::guest_declines`]
+    /// lets through where the driver decodes them. AV1's is the driver's `AV1Profile0` decoder,
+    /// where it lists one.
     fn guest_decoder(&self, codec: u32) -> Option<Box<dyn GuestDecoder<P>>> {
-        (self.caps.iter()).find(|c| c.codec == codec && c.direction == RGFX_VIDEO_DECODE)?;
+        let listed =
+            (self.caps.iter()).any(|c| c.codec == codec && c.direction == RGFX_VIDEO_DECODE);
+        if !listed && codec != HOST_VIDEO_CODEC_AV1 {
+            return None;
+        }
         let codec = match codec {
+            HOST_VIDEO_CODEC_AV1 => {
+                let av1 = self.av1?;
+                Codec::Av1(Box::new(Av1Decoder::without_record(
+                    &self.display,
+                    av1.limits(),
+                )))
+            }
             RGFX_VIDEO_CODEC_H264 => Codec::H264(H264Decoder::new_annex_b(&self.display)),
             RGFX_VIDEO_CODEC_HEVC => {
                 let mut decoder = HevcDecoder::new_annex_b(&self.display);
-                decoder.lands_4_4_4();
+                decoder.lands_range_extensions();
                 Codec::Hevc(decoder)
             }
+            RGFX_VIDEO_CODEC_VP9 => Codec::Vp9(Vp9Decoder::new(&self.display)),
             _ => return None,
         };
         Some(Box::new(VaGuestDecoder {
@@ -587,73 +677,206 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
     }
 }
 
-/// Why the driver decodes none of an HEVC 4:4:4 `stream`'s pictures into the XYUV surfaces the
-/// VA crate's decoder lands them from, `None` where it decodes them: on its Main 4:4:4 decoder,
-/// `config`, of 4:4:4 render targets and XYUV surfaces, at 8 bits, within its sizes.
-fn declines_4_4_4(config: Option<&ConfigCapabilities>, stream: &Stream) -> Option<String> {
-    let bits = stream.luma_bits;
-    if bits != 8 {
+/// Why the driver's decoders among `configs` take none of `stream`'s pictures, a stream of
+/// `codec` the codec module takes: an HEVC stream of the range extensions as
+/// [`declines_range_extensions`] says; a 4:2:0 stream of H.264, or of HEVC's Main or Main 10,
+/// as [`declines_4_2_0`] says; any other; `None` where they decode it.
+fn declines(configs: &[ConfigCapabilities], codec: u32, stream: &Stream) -> Option<String> {
+    if codec == RGFX_VIDEO_CODEC_HEVC && stream.range_extensions {
+        return declines_range_extensions(configs, stream);
+    }
+    if stream.chroma_format_idc != 1 || stream.range_extensions {
         return Some(format!(
-            "{NAME} decodes HEVC 4:4:4 at 8 bits here, not {bits}"
+            "{NAME}'s decoders land 4:2:0 pictures, and HEVC's range extensions where the \
+             driver decodes them, alone"
         ));
     }
-    let Some(config) = config else {
-        return Some(format!("{NAME}: the driver has no HEVC Main 4:4:4 decoder"));
+    declines_4_2_0(configs, codec, stream)
+}
+
+/// Why the driver decodes none of a 4:2:0 `stream`'s pictures, of H.264 or of HEVC's Main or
+/// Main 10, `None` where it decodes them: on the decoder among `configs` the VA crate's decoder
+/// picks for it, the first of its profiles (`h264_decoder_profiles`, `hevc_main_decoder`) the
+/// driver lists with its render targets, within its sizes ([`sizes_of`]; and H.264's at most
+/// `H264_MAX_MACROBLOCKS`, past which the VA crate's decoder refuses it).
+fn declines_4_2_0(configs: &[ConfigCapabilities], codec: u32, stream: &Stream) -> Option<String> {
+    let hevc = hevc_main_decoder(stream.luma_bits);
+    let (profiles, rt_format, max_macroblocks) = match (codec, &hevc) {
+        (RGFX_VIDEO_CODEC_H264, _) => (
+            h264_decoder_profiles(stream.profile),
+            RT_YUV420,
+            Some(H264_MAX_MACROBLOCKS),
+        ),
+        (RGFX_VIDEO_CODEC_HEVC, Some((profile, rt_format))) => {
+            (std::slice::from_ref(profile), *rt_format, None)
+        }
+        (RGFX_VIDEO_CODEC_HEVC, None) => {
+            return Some(format!(
+                "{NAME} decodes HEVC Main and Main 10 at 8 and 10 bits, not {}",
+                stream.luma_bits
+            ));
+        }
+        (other, _) => return Some(format!("{NAME} decodes no codec {other} here")),
+    };
+    let decoder = profiles.iter().find_map(|&profile| {
+        configs.iter().find(|config| {
+            config.profile == profile
+                && (config.rt_formats).is_none_or(|formats| formats & rt_format != 0)
+        })
+    });
+    let Some(config) = decoder else {
+        let names: Vec<&str> = profiles
+            .iter()
+            .filter_map(|profile| profile.name())
+            .collect();
+        return Some(format!(
+            "{NAME}: the driver has no {} decoder of {} render targets",
+            names.join(" or "),
+            rt_format_names(rt_format).join(", ")
+        ));
+    };
+    let name = config.profile.name().unwrap_or("its");
+    let sizes = DecodeSizes {
+        max_macroblocks,
+        ..sizes_of(config, config.surfaces.as_ref().ok())
+    };
+    sizes.declines(
+        &format!("{NAME} decodes {name}"),
+        stream.width,
+        stream.height,
+    )
+}
+
+/// The sizes `config`'s decoder takes, of `surfaces`: from the least its surfaces list (0 where
+/// they list none) up to the least of the largest the config and its surfaces list, either of
+/// which refuses a picture past it (iHD's H.264 config lists 8192x8192, and its surfaces 4096x4096:
+/// `docs/video/vaapi.md`, "The H.264 decoder").
+fn sizes_of(config: &ConfigCapabilities, surfaces: Option<&SurfaceCapabilities>) -> DecodeSizes {
+    let listed = |of: fn(&SurfaceCapabilities) -> Option<u32>| surfaces.and_then(of);
+    let least = |a: Option<u32>, b: Option<u32>| match (a, b) {
+        (Some(a), Some(b)) => a.min(b),
+        (a, b) => a.or(b).unwrap_or(u32::MAX),
+    };
+    DecodeSizes {
+        min: (
+            listed(|s| s.min_width).unwrap_or(0),
+            listed(|s| s.min_height).unwrap_or(0),
+        ),
+        max: (
+            least(config.max_width, listed(|s| s.max_width)),
+            least(config.max_height, listed(|s| s.max_height)),
+        ),
+        max_macroblocks: None,
+    }
+}
+
+/// Why the driver decodes none of an HEVC range extensions `stream`'s pictures into the surfaces
+/// the VA crate's decoder lands them from, `None` where it decodes them: on the decoder among
+/// `configs` of the profile of the stream's chroma format and depth (`range_extensions_decoder`),
+/// of its render targets and its surfaces' FOURCC, within its sizes.
+fn declines_range_extensions(configs: &[ConfigCapabilities], stream: &Stream) -> Option<String> {
+    let (chroma, bits) = (stream.chroma_format_idc, stream.luma_bits);
+    let Some((profile, rt_format, fourcc)) = range_extensions_decoder(chroma, bits) else {
+        return Some(format!(
+            "{NAME} decodes HEVC's range extensions of 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 \
+             bits, not chroma_format_idc {chroma} at {bits}"
+        ));
+    };
+    declines_on(configs, (profile, rt_format, fourcc), "HEVC", stream)
+}
+
+/// Why VA-API's decoders take none of a VP9 `stream`'s pictures, `None` where they take them.
+/// Profile 0 at 8 bits and profile 2 at 10, 4:2:0, decode where the driver's VLD config of the
+/// profile takes their render targets, surfaces and size (`Vp9Decoder::supports`). The rest of VP9's
+/// formats, profile 2 at 12 bits and profiles 1 and 3 at 4:2:2 and 4:4:4, decode where the
+/// driver's decoder among `configs` of the stream's profile makes the render targets and the
+/// surfaces of its chroma format and depth (`vp9_decoder`), within its sizes, as HEVC's range
+/// extensions do ([`declines_on`]), and land as theirs.
+fn declines_vp9(
+    display: &Display,
+    configs: &[ConfigCapabilities],
+    stream: &Stream,
+) -> Option<String> {
+    let (profile, bits) = (stream.profile, stream.luma_bits);
+    if stream.chroma_format_idc == 1 && matches!((profile, bits), (0, 8) | (2, 10)) {
+        let size = (stream.width, stream.height);
+        return Vp9Decoder::supports(display, profile, bits, Chroma::Yuv420, size)
+            .err()
+            .map(|error| format!("{NAME}: {error}"));
+    }
+    declines_vp9_formats(configs, stream)
+}
+
+/// [`declines_vp9`] of a stream of the formats past profile 0 and profile 2 at 10 bits, by the
+/// driver's answers in `configs` alone.
+fn declines_vp9_formats(configs: &[ConfigCapabilities], stream: &Stream) -> Option<String> {
+    let (profile, bits) = (stream.profile, stream.luma_bits);
+    let Some(chroma) = Chroma::of_idc(stream.chroma_format_idc) else {
+        return Some(format!(
+            "{NAME} decodes VP9 at 4:2:0, 4:2:2 and 4:4:4, not chroma_format_idc {}",
+            stream.chroma_format_idc
+        ));
+    };
+    let Some(decoder) = vp9_decoder(profile, chroma, bits) else {
+        return Some(format!(
+            "{NAME} decodes no VP9 profile {profile} in {chroma:?} at {bits} bits"
+        ));
+    };
+    declines_on(configs, decoder, "VP9", stream)
+}
+
+/// Why the driver decodes none of `stream`'s pictures on its decoder among `configs` of
+/// `profile`, `None` where it does: the decoder makes `rt_format` render targets and surfaces of
+/// `fourcc`, the ones the VA crate's decoder lands the stream's pictures from, within its sizes.
+/// `codec` names the codec where va.h names no profile.
+fn declines_on(
+    configs: &[ConfigCapabilities],
+    (profile, rt_format, fourcc): (Profile, u32, Fourcc),
+    codec: &str,
+    stream: &Stream,
+) -> Option<String> {
+    let name = profile.name().unwrap_or(codec);
+    let Some(config) = configs.iter().find(|config| config.profile == profile) else {
+        return Some(format!("{NAME}: the driver has no {name} decoder"));
     };
     if config
         .rt_formats
-        .is_some_and(|formats| formats & RT_YUV444 == 0)
+        .is_some_and(|formats| formats & rt_format == 0)
     {
         return Some(format!(
-            "{NAME}: the driver's HEVC Main 4:4:4 decoder has no 4:4:4 render targets"
+            "{NAME}: the driver's {name} decoder has no {} render targets",
+            rt_format_names(rt_format).join(", ")
         ));
     }
     let surfaces = match &config.surfaces {
         Ok(surfaces) => surfaces,
         Err(error) => {
-            return Some(format!(
-                "{NAME}: the HEVC Main 4:4:4 decoder's surfaces: {error}"
-            ));
+            return Some(format!("{NAME}: the {name} decoder's surfaces: {error}"));
         }
     };
-    if !surfaces.pixel_formats.contains(&Fourcc::XYUV) {
+    if !surfaces.pixel_formats.contains(&fourcc) {
         let formats: Vec<String> = (surfaces.pixel_formats.iter())
             .map(ToString::to_string)
             .collect();
         return Some(format!(
-            "{NAME} writes HEVC 4:4:4 as [{}], not XYUV",
+            "{NAME}'s {name} decoder writes [{}], not {fourcc}",
             formats.join(", ")
         ));
     }
-    let (width, height) = (stream.width, stream.height);
-    let (min_width, min_height) = (
-        surfaces.min_width.unwrap_or(0),
-        surfaces.min_height.unwrap_or(0),
-    );
-    let (max_width, max_height) = (
-        config.max_width.or(surfaces.max_width).unwrap_or(u32::MAX),
-        config
-            .max_height
-            .or(surfaces.max_height)
-            .unwrap_or(u32::MAX),
-    );
-    if width < min_width || height < min_height {
-        Some(format!(
-            "{NAME} decodes HEVC 4:4:4 from {min_width}x{min_height}, not {width}x{height}"
-        ))
-    } else if width > max_width || height > max_height {
-        Some(format!(
-            "{NAME} decodes HEVC 4:4:4 up to {max_width}x{max_height}, not {width}x{height}"
-        ))
-    } else {
-        None
-    }
+    sizes_of(config, Some(surfaces)).declines(
+        &format!("{NAME} decodes {name}"),
+        stream.width,
+        stream.height,
+    )
 }
 
-/// The caps of H.264 and HEVC decode the driver's answers give (module doc); an entry for each
-/// codec of which it lists a profile it decodes.
+/// The caps of H.264, HEVC and VP9 decode the driver's answers give (module doc); an entry for
+/// each codec of which it lists a profile it decodes.
 pub(crate) fn caps_of(caps: &Capabilities) -> Vec<RgfxVideoCodecCaps> {
-    h264_caps(caps).into_iter().chain(hevc_caps(caps)).collect()
+    (h264_caps(caps).into_iter())
+        .chain(hevc_caps(caps))
+        .chain(vp9_caps(caps))
+        .collect()
 }
 
 /// `profile`'s VLD config where the driver lists one that decodes `rt_format` (or names no
@@ -752,6 +975,30 @@ fn hevc_caps(caps: &Capabilities) -> Option<RgfxVideoCodecCaps> {
     // The current reference sets' pictures together (the module doc): a picture of more is
     // refused, and radeonsi decodes one wrongly.
     entry.max_references = 8;
+    Some(entry)
+}
+
+/// VP9 decode, for VideoToolbox's paravirtual decoders alone: profile 0 where its config decodes
+/// 8-bit 4:2:0, into NV12, and profile 2 where its config decodes 10-bit 4:2:0, into P010, at
+/// sizes up to the codec crate's bound (`vp9::MAX_SIDE`). A frame references three of the eight
+/// slots, which with the frame itself the DPB holds.
+fn vp9_caps(caps: &Capabilities) -> Option<RgfxVideoCodecCaps> {
+    let zero = vld(caps, Profile::VP9_PROFILE0, RT_YUV420);
+    let two = vld(caps, Profile::VP9_PROFILE2, RT_YUV420_10);
+    let configs: Vec<&ConfigCapabilities> = [zero, two].into_iter().flatten().collect();
+    let mut entry = decode_caps(RGFX_VIDEO_CODEC_VP9, &configs)?;
+    if zero.is_some() {
+        entry.profiles |= RGFX_VIDEO_VP9_PROFILE_0;
+        entry.formats |= RGFX_VIDEO_FORMAT_NV12;
+    }
+    if two.is_some() {
+        entry.profiles |= RGFX_VIDEO_VP9_PROFILE_2;
+        entry.formats |= RGFX_VIDEO_FORMAT_P010;
+    }
+    entry.max_size = entry.max_size.map(|side| side.min(vp9::MAX_SIDE));
+    entry.max_level = vp9::TOP_LEVEL;
+    entry.max_dpb_pictures = 9;
+    entry.max_references = 3;
     Some(entry)
 }
 
@@ -1234,10 +1481,15 @@ fn say(said: &Mutex<Vec<String>>, why: String) {
     }
 }
 
-/// A session's decoder.
+/// A session's decoder: VP9's VideoToolbox's alone (`VaGuestDecoder`), as no session of the
+/// device takes VP9.
 enum Codec {
     H264(H264Decoder),
     Hevc(HevcDecoder),
+    /// AV1's, which VideoToolbox's decoders alone make, its frames decoded into no cache; boxed,
+    /// as its eight slots' state is far larger than the other decoders.
+    Av1(Box<Av1Decoder>),
+    Vp9(Vp9Decoder),
 }
 
 /// A session's decoder, and what its pictures land through.
@@ -1277,6 +1529,8 @@ impl<P: Platform> VaDecoder<P> {
         match &mut self.codec {
             Codec::H264(decoder) => decoder.decode_into(au, id, target_for),
             Codec::Hevc(decoder) => decoder.decode_into(au, id, target_for),
+            Codec::Av1(decoder) => decoder.decode(au, id),
+            Codec::Vp9(decoder) => decoder.decode(au, id),
         }
     }
 }
@@ -1295,14 +1549,19 @@ impl<P: Platform> HostDecoder<P> for VaDecoder<P> {
         output: &DecodeOutput<P>,
     ) -> Result<Option<Box<dyn HostPicture<P>>>, BackendError> {
         let codec = match self.codec {
-            Codec::H264(_) => TargetCodec::H264,
-            Codec::Hevc(_) => TargetCodec::Hevc,
+            Codec::H264(_) => Some(TargetCodec::H264),
+            Codec::Hevc(_) => Some(TargetCodec::Hevc),
+            Codec::Av1(_) => None,
+            Codec::Vp9(_) => None,
         };
         let target_for = (self.targets.as_ref())
-            .and_then(|targets| targets.target_for(codec, output, &self.said, &self.roles));
+            .zip(codec)
+            .and_then(|(targets, codec)| {
+                targets.target_for(codec, output, &self.said, &self.roles)
+            });
         let mut frames = match self.frames(au, target_for) {
             Ok(frames) => frames,
-            Err(error) if error.is_picture_error() => return Ok(picture_error(NAME, error)),
+            Err(error) if error.is_picture_error() => return Err(picture_error(error)),
             Err(error) => return Err(error.into()),
         };
         let frame = match (frames.pop(), frames.len()) {
@@ -1318,11 +1577,6 @@ impl<P: Platform> HostDecoder<P> for VaDecoder<P> {
             copier: self.copier.clone(),
             said: Arc::clone(&self.said),
             targets: self.targets.clone(),
-            #[cfg(windows)]
-            profile: match &self.codec {
-                Codec::H264(decoder) => decoder.profile(),
-                Codec::Hevc(decoder) => decoder.profile(),
-            },
         })))
     }
 
@@ -1332,6 +1586,17 @@ impl<P: Platform> HostDecoder<P> for VaDecoder<P> {
         match self.codec {
             Codec::H264(_) => H264Decoder::SPARE_FRAMES,
             Codec::Hevc(_) => HevcDecoder::SPARE_FRAMES,
+            Codec::Av1(_) => Av1Decoder::SPARE_FRAMES,
+            Codec::Vp9(_) => Vp9Decoder::SPARE_FRAMES,
+        }
+    }
+
+    fn last_picture(&self) -> Option<PictureStart> {
+        match &self.codec {
+            Codec::H264(decoder) => decoder.last_picture(),
+            Codec::Hevc(decoder) => decoder.last_picture(),
+            Codec::Av1(_) => None,
+            Codec::Vp9(_) => None,
         }
     }
 }
@@ -1364,6 +1629,8 @@ impl<P: Platform> VaGuestDecoder<P> {
         let frames = match &mut self.codec {
             Codec::H264(decoder) => decoder.decode_into(bytes, id, None),
             Codec::Hevc(decoder) => decoder.decode_into(bytes, id, None),
+            Codec::Av1(decoder) => decoder.decode(bytes, id),
+            Codec::Vp9(decoder) => decoder.decode(bytes, id),
         };
         frames.map_err(video_error)
     }
@@ -1447,21 +1714,30 @@ impl<P: Platform> VaGuestDecoder<P> {
                 .crop_within(x, y, width, height)
                 .map_err(video_error)?;
         }
-        // A 4:4:4 stream's pictures are XYUV, which the GPU or the CPU splits into the surface's
-        // two planes; a 4:2:0 one's are NV12 or P010, which land as they are.
-        let four_four_four = frame.is_4_4_4();
+        // The range extensions' 4:2:2 and 4:4:4 pictures are packed in one plane, which the CPU
+        // splits into the surface's two planes, as the GPU does XYUV's where it takes them; a
+        // 4:2:0 one's are NV12, P010 or P012, which land as they are. The surface is of the
+        // picture's chroma format and depth (`paravirt`'s `Dpba` named it).
         let format = output.layout.pixel_format;
-        if PixelFormat::from_fourcc(format).is_some_and(PixelFormat::is_4_4_4) != four_four_four {
-            let chroma = if four_four_four { "4:4:4" } else { "4:2:0" };
+        let fits = PixelFormat::from_fourcc(format).is_some_and(|guest| {
+            guest.chroma() == frame.chroma() && u32::from(guest.bit_depth()) == frame.bit_depth()
+        });
+        if !fits {
             return Err(VideoError::Unsupported(format!(
-                "a {chroma} picture for a '{format}' surface"
+                "a {} picture for a '{format}' surface",
+                frame.surface_format_name()
             )));
         }
-        let declined = if four_four_four {
+        let declined = if frame.is_xyuv() {
             match self.gather(&frame, output)? {
                 Ok(()) => return Ok(true),
                 Err(why) => format!("a 4:4:4 picture's XYUV samples into two planes: {why}"),
             }
+        } else if frame.is_packed() {
+            format!(
+                "a picture's packed {} samples into two planes",
+                frame.surface_format_name()
+            )
         } else {
             match GuestTarget::new(&output.layout, output.memory) {
                 Ok(target) => match frame.write_to_guest(&target, &self.imports) {
@@ -1527,12 +1803,12 @@ impl<P: Platform> VaGuestDecoder<P> {
             rows: chroma.height.to_usize(),
             row_bytes: uv_row,
         };
-        if four_four_four {
-            back.copy_4_4_4_into(y, uv)
+        if frame.is_packed() {
+            back.copy_packed_into(y, uv).map_err(video_error)?;
+            reims_vgpu_vulkan::answer::count_kind(CONVERTED_CODE);
         } else {
-            back.copy_into(y, uv)
+            back.copy_into(y, uv).map_err(video_error)?;
         }
-        .map_err(video_error)?;
         drop(view);
         Ok(true)
     }
@@ -1585,7 +1861,9 @@ fn work_ended(error: &reims_vgpu_video::vaapi::Error, since: KeptMark) -> Failed
 fn video_error(error: reims_vgpu_video::vaapi::Error) -> VideoError {
     use reims_vgpu_video::vaapi::Error;
     match error {
-        Error::Bitstream(_) | Error::HevcBitstream(_) => VideoError::BadData(error.to_string()),
+        Error::Bitstream(_) | Error::HevcBitstream(_) | Error::Av1Bitstream(_) => {
+            VideoError::BadData(error.to_string())
+        }
         Error::Unsupported(why) => VideoError::Unsupported(why),
         error => VideoError::Malfunction(error.to_string()),
     }
@@ -1601,9 +1879,6 @@ struct VaPicture<P: Platform> {
     /// The caches the video decodes into, where it does: the driver's video processing writes a
     /// picture decoded elsewhere into its output's cache through their memory.
     targets: Option<Arc<CacheTargets<P>>>,
-    /// The session's VA profile, which the reads of drawn pictures name (`GpuCopier::drawn`).
-    #[cfg(windows)]
-    profile: Option<Profile>,
 }
 
 /// A session's GPU copier, its pictures' to share, or why it has none.
@@ -1667,14 +1942,10 @@ impl<P: Platform> HostPicture<P> for VaPicture<P> {
         // copied there by the CPU.
         #[cfg(windows)]
         let undrawn = match (&to.luma.drawn, &to.chroma.drawn) {
-            (Some(luma), Some(chroma)) => {
-                match luma.planes.draw(&self.frame, &mut || to.decode_done()) {
+            (Some(luma), Some(_)) => {
+                match (luma.planes).draw(&self.frame, &*luma.memory, &mut || to.decode_done()) {
                     Ok(()) => {
                         luma.memory.external_writes_done()?;
-                        // A diagnostic's reads of some pictures, once their writes are said done.
-                        if let Ok(copier) = &self.copier {
-                            (copier.lock()).drawn(&self.frame, self.profile, luma, chroma);
-                        }
                         return Ok(());
                     }
                     Err(why) => Some(format!("not drawn into its cache's surface: {why}")),
@@ -1834,20 +2105,6 @@ pub(crate) trait GpuCopier<P: Platform>: Send {
         luma: &OutputPlane<P>,
         chroma: &OutputPlane<P>,
     ) -> Result<DeviceWrite, BackendError>;
-
-    /// `frame`, of the session's `profile`, was drawn into the cache's surface over Direct3D 11
-    /// textures under `luma` and `chroma`, and its writes said done (`graphics::drawn`): a
-    /// diagnostic may read it (`rt_windows`' module doc, "The reads of real pictures"), which
-    /// decides nothing. Nothing by default.
-    #[cfg(windows)]
-    fn drawn(
-        &mut self,
-        _frame: &Frame,
-        _profile: Option<Profile>,
-        _luma: &DrawnTarget<P>,
-        _chroma: &DrawnTarget<P>,
-    ) {
-    }
 }
 
 /// What one output plane holds of a picture: the bytes from one row to the next, and its crop,

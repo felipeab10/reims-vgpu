@@ -71,6 +71,11 @@ pub fn running(vm: &Vm) -> bool {
 
 /// What is wrong with the host or the VM's files for a start, if anything.
 pub fn preflight(vm: &Vm, host: Host) -> Result<()> {
+    preflight_on(vm, host, &host_kernel)
+}
+
+/// [`preflight`], with the running kernel's version read by `kernel`.
+fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) -> Result<()> {
     let c = &vm.config;
     c.check()?;
     if !crate::host::Profile::supported_on(host).contains(&c.profile) {
@@ -132,43 +137,46 @@ pub fn preflight(vm: &Vm, host: Host) -> Result<()> {
                  yourself to the kvm group (sudo usermod -aG kvm $USER, then log in again)"
             );
         }
-        if c.graphics() == Graphics::ReimsVgpu
-            && let Some(problem) = host_kernel().and_then(kernel_problem)
-        {
-            bail!("{problem}");
-        }
+    }
+    if host.os == Os::Linux
+        && c.graphics() == Graphics::ReimsVgpu
+        && let Some(problem) = kernel().and_then(kernel_problem)
+    {
+        bail!("{problem}");
     }
     Ok(())
 }
 
-/// The oldest Linux whose KVM runs a VM on reims-vgpu's GPU. The guest's Shared memory is GPU
-/// memory the host's driver allocated, which QEMU maps into the guest. Before 6.13, KVM maps a
-/// page of a driver's mapping only where it can take a reference on the page, and the pages the
-/// drivers on TTM (amdgpu among them) allocate in higher orders have none: the guest's first
-/// write to them stops its vCPU (QEMU logs "kvm run failed Bad address"), and the VM hangs at
-/// boot. Read from Linux 6.12's `hva_to_pfn_remapped` and `ttm_pool_alloc_page`.
-pub const MIN_KVM_KERNEL: (u32, u32) = (6, 13);
+/// The oldest Linux that runs a VM on reims-vgpu's GPU, under any accelerator; QEMU's device
+/// refuses an older one at its realize too. The guest's pages reach the host's GPU as udmabuf
+/// dma-bufs of its RAM's memfd, which QEMU puts on huge pages, and before 7.2 a udmabuf over large
+/// folios has a malformed table, which an AMD GPU's import binds to the wrong pages (issue 185;
+/// read from Linux 7.1's and 7.2's `drivers/dma-buf/udmabuf.c`, upstream 5bf888673e0d). It holds
+/// KVM's own floor too: before 6.13 KVM can't map the pages TTM's drivers (amdgpu among them)
+/// allocate in higher orders, which back the guest's Shared memory (Linux 6.12's
+/// `hva_to_pfn_remapped`).
+pub const MIN_LINUX: (u32, u32) = (7, 2);
 
 /// The running kernel's version, major and minor (Linux).
 pub fn host_kernel() -> Option<(u32, u32)> {
     kernel_version(&std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?)
 }
 
-/// The major and minor version a kernel's release names: 6.12 for `6.12.117+deb13-amd64`.
+/// The major and minor version a kernel's release names: 7.1 for `7.1.9-arch1-1`.
 fn kernel_version(release: &str) -> Option<(u32, u32)> {
     let mut v = release.trim().split(|c: char| !c.is_ascii_digit());
     Some((v.next()?.parse().ok()?, v.next()?.parse().ok()?))
 }
 
-/// Why a kernel of version `v` runs no VM on reims-vgpu's GPU under KVM, if it does not
-/// ([`MIN_KVM_KERNEL`]).
+/// Why a kernel of version `v` runs no VM on reims-vgpu's GPU, if it does not ([`MIN_LINUX`]).
 pub fn kernel_problem(v: (u32, u32)) -> Option<String> {
-    (v < MIN_KVM_KERNEL).then(|| {
+    (v < MIN_LINUX).then(|| {
+        let min = format!("{}.{}", MIN_LINUX.0, MIN_LINUX.1);
         format!(
-            "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {}.{} or later: \
-             an older kernel's KVM can't map the GPU's memory into the guest, so the VM hangs at \
-             boot. Install a newer kernel, then start the VM again",
-            v.0, v.1, MIN_KVM_KERNEL.0, MIN_KVM_KERNEL.1
+            "this host runs Linux {}.{}, and a VM on reims-vgpu's GPU needs Linux {min} or later: \
+             before {min} a udmabuf over large pages is malformed, and an AMD GPU is bound to the \
+             wrong pages of the guest's memory. Install a newer kernel, then start the VM again",
+            v.0, v.1
         )
     })
 }
@@ -879,10 +887,13 @@ pub struct Started {
     pub pid: i32,
     /// A warning about how QEMU runs ([`launch_note`]), for the start's output.
     pub note: Option<String>,
+    /// Whether the start opened a window on the host ([`qemu::opens_window`]).
+    pub window: bool,
 }
 
-/// Starts the VM, and returns QEMU's pid once QMP answers.
-pub fn start(vm: &Vm, host: Host) -> Result<Started> {
+/// Starts the VM, and returns QEMU's pid once QMP answers. A start Windows refused the VM's RAM
+/// runs once more after a wait ([`retry_after`]), telling `progress`.
+pub fn start(vm: &Vm, host: Host, progress: &mut dyn FnMut(&str)) -> Result<Started> {
     if let Some(p) = pid(vm) {
         bail!("{} already runs (pid {p})", vm.name());
     }
@@ -912,73 +923,108 @@ pub fn start(vm: &Vm, host: Host) -> Result<Started> {
     }
     let note = launch_note(vm.name(), &launch);
     let sock = prepare_run(vm)?;
-
-    let mut log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(vm.qemu_log())?;
-    writeln!(
-        log,
-        "reims-ctl {} started {} at {}",
-        env!("CARGO_PKG_VERSION"),
-        vm.name(),
-        now_stamp("%Y-%m-%d %H:%M:%S %z")
-    )?;
-    match (&launch, &note) {
-        (Launch::Scope(unit), _) => writeln!(log, "in the systemd user scope {unit}")?,
-        (_, Some(n)) => writeln!(log, "warning: {n}")?,
-        _ => {}
-    }
-    log.write_all(inv.shell_script("the command").as_bytes())?;
-    writeln!(log, "----")?;
-
-    let run = launched(inv, vm.name(), &launch);
-    let mut cmd = run.command();
-    cmd.current_dir(&vm.dir);
-    crate::os::spawn_detached(cmd, log)
-        .with_context(|| format!("run {}", run.program.display()))?;
     let started = |pid| Started {
         pid,
         note: note.clone(),
+        window: qemu::opens_window(vm, &ctx),
     };
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let mut seen = false;
-    loop {
-        if let Some(p) = pid(vm) {
-            seen = true;
-            if qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok() {
-                return Ok(started(p));
-            }
-        } else if seen || Instant::now() > deadline - Duration::from_secs(50) {
-            // QEMU wrote its pid file and exited, or never wrote it.
-            std::thread::sleep(Duration::from_millis(200));
-            if pid(vm).is_none() {
-                let log = tail(&vm.qemu_log(), 15);
-                let note = match ram_refused(&log, vm.config.profile, host) {
-                    Some(how) => format!(
-                        "\n{}",
-                        memory_note(
-                            vm.name(),
-                            vm.config.memory_mib,
-                            crate::os::memory_room_mib(),
-                            how
-                        )
-                    ),
-                    None => String::new(),
-                };
-                bail!("QEMU exited:\n{log}{note}");
-            }
+    let mut tries = 0;
+    'start: loop {
+        tries += 1;
+        let mut log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(vm.qemu_log())?;
+        writeln!(
+            log,
+            "reims-ctl {} started {} at {}",
+            env!("CARGO_PKG_VERSION"),
+            vm.name(),
+            now_stamp("%Y-%m-%d %H:%M:%S %z")
+        )?;
+        match (&launch, &note) {
+            (Launch::Scope(unit), _) => writeln!(log, "in the systemd user scope {unit}")?,
+            (_, Some(n)) => writeln!(log, "warning: {n}")?,
+            _ => {}
         }
-        if Instant::now() > deadline {
-            match pid(vm) {
-                Some(p) => return Ok(started(p)),
-                None => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
+        log.write_all(inv.shell_script("the command").as_bytes())?;
+        writeln!(log, "----")?;
+
+        let run = launched(inv.clone(), vm.name(), &launch);
+        let mut cmd = run.command();
+        cmd.current_dir(&vm.dir);
+        crate::os::spawn_detached(cmd, log)
+            .with_context(|| format!("run {}", run.program.display()))?;
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut seen = false;
+        loop {
+            if let Some(p) = pid(vm) {
+                seen = true;
+                if qmp::Qmp::connect(&sock, Duration::from_secs(2)).is_ok() {
+                    return Ok(started(p));
+                }
+            } else if seen || Instant::now() > deadline - Duration::from_secs(50) {
+                // QEMU wrote its pid file and exited, or never wrote it.
+                std::thread::sleep(Duration::from_millis(200));
+                if pid(vm).is_none() {
+                    let log = tail(&vm.qemu_log(), 15);
+                    let how = ram_refused(&log, vm.config.profile, host);
+                    if let Some(wait) = retry_after(how, tries) {
+                        let line = format!(
+                            "Windows did not give the VM its RAM: starting it once more in {} s",
+                            wait.as_secs()
+                        );
+                        progress(&line);
+                        let log = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(vm.qemu_log());
+                        if let Ok(mut log) = log {
+                            let _ = writeln!(log, "reims-ctl: {line}");
+                        }
+                        std::thread::sleep(wait);
+                        continue 'start;
+                    }
+                    let note = match how {
+                        Some(how) => format!(
+                            "\n{}",
+                            memory_note(
+                                vm.name(),
+                                vm.config.memory_mib,
+                                crate::os::memory_room_mib(),
+                                how
+                            )
+                        ),
+                        None => String::new(),
+                    };
+                    bail!("QEMU exited:\n{log}{note}");
+                }
             }
+            if Instant::now() > deadline {
+                match pid(vm) {
+                    Some(p) => return Ok(started(p)),
+                    None => bail!("QEMU did not start:\n{}", tail(&vm.qemu_log(), 15)),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
         }
-        std::thread::sleep(Duration::from_millis(150));
     }
 }
+
+/// How long a start waits before it runs QEMU once more, after its `tries`th try ended `how`
+/// ([`ram_refused`]): [`COMMIT_RETRY`] after a first try Windows refused the VM's RAM
+/// ([`RamRefused::Commit`]); otherwise no more tries, and a second refusal among them ends the
+/// start with [`memory_note`]. A user's start refused so worked when it was run again 29 s
+/// later, as what Windows can commit grows where it grows a page file it manages.
+pub fn retry_after(how: Option<RamRefused>, tries: u32) -> Option<Duration> {
+    (how == Some(RamRefused::Commit) && tries == 1).then_some(COMMIT_RETRY)
+}
+
+/// How long a start Windows refused the VM's RAM waits before it runs QEMU once more
+/// ([`retry_after`]).
+pub const COMMIT_RETRY: Duration = Duration::from_secs(10);
 
 /// Stops the VM: macOS's Control-Option-Command-Power on the USB keyboard ("quit all apps,
 /// then shut down", which asks about unsaved documents), then, a third of `timeout` in, the
@@ -1015,7 +1061,7 @@ pub fn stop(
                 true
             }
             Err(e) => {
-                progress(&format!("{e}"));
+                progress(&keys_unsent(&e));
                 false
             }
         };
@@ -1044,6 +1090,11 @@ pub fn stop(
         progress(NO_SHUTDOWN);
     }
     power_off(vm, p, &mut progress)
+}
+
+/// What a stop says where its keys did not reach the guest: that, and why, `e` with its causes.
+fn keys_unsent(e: &anyhow::Error) -> String {
+    format!("Control-Option-Command-Power did not reach the guest: {e:#}")
 }
 
 /// What a stop says as it powers off a guest that did not shut down in its timeout.
@@ -1105,7 +1156,7 @@ pub enum RamRefused {
 /// more than Linux's `MemAvailable` counts or Windows grows a page file it manages, so a check
 /// would refuse starts that work (the 32 GiB VM whose RAM Windows refused, [`RamRefused::Commit`],
 /// started when it was started again 29 s later). A start that fails names the memory instead
-/// ([`memory_note`]).
+/// ([`memory_note`]), after one more try where Windows refused it ([`retry_after`]).
 pub fn ram_refused(log: &str, profile: Profile, host: Host) -> Option<RamRefused> {
     if !profile.ram_whole_at_start(host) {
         return None;
@@ -1288,23 +1339,54 @@ impl Drop for TestQemu {
 mod tests {
     use super::*;
 
-    /// A start under KVM on reims-vgpu's GPU asks for Linux 6.13 or later: Debian 13's 6.12 is
-    /// refused with the reason and what to do, and 6.13 and every later release start.
+    /// A start on reims-vgpu's GPU asks for Linux 7.2 or later: 7.1 is refused with the reason
+    /// and what to do, as are Debian 13's 6.12 and the 6.18 line, and 7.2 and every later release
+    /// start.
     #[test]
-    fn a_kvm_start_on_our_gpu_asks_for_linux_6_13() {
+    fn a_start_on_our_gpu_asks_for_linux_7_2() {
         assert_eq!(kernel_version("6.12.117+deb13-amd64\n"), Some((6, 12)));
+        assert_eq!(kernel_version("7.1.9-arch1-1"), Some((7, 1)));
         assert_eq!(kernel_version("7.3.3-1-cachyos"), Some((7, 3)));
-        assert_eq!(kernel_version("6.13"), Some((6, 13)));
+        assert_eq!(kernel_version("7.2"), Some((7, 2)));
         assert_eq!(kernel_version("garbage"), None);
-        let m = kernel_problem((6, 12)).unwrap();
+        let m = kernel_problem((7, 1)).unwrap();
         assert!(
-            m.contains("Linux 6.12") && m.contains("Linux 6.13 or later") && m.contains("hangs"),
+            m.contains("Linux 7.1,") && m.contains("Linux 7.2 or later") && m.contains("udmabuf"),
             "{m}"
         );
-        assert!(kernel_problem((5, 19)).is_some());
-        assert!(kernel_problem((6, 13)).is_none());
-        assert!(kernel_problem((6, 18)).is_none());
-        assert!(kernel_problem((7, 0)).is_none());
+        assert!(kernel_problem((6, 12)).is_some());
+        assert!(kernel_problem((6, 18)).is_some());
+        assert!(kernel_problem((7, 2)).is_none());
+        assert!(kernel_problem((7, 3)).is_none());
+        assert!(kernel_problem((8, 0)).is_none());
+    }
+
+    /// A start's check refuses a VM on reims-vgpu's GPU on Linux 7.1, naming the 7.2 it needs,
+    /// and takes it on Linux 7.2: an arm64 VM, which x86-64 Linux runs on TCG, with no /dev/kvm.
+    #[test]
+    fn a_start_on_our_gpu_refuses_linux_7_1_itself() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-floor-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let config = "name = \"t\"\nprofile = \"vmapple-arm64\"\ncpus = 2\nmemory_mib = 4096\n\
+                      disk = \"disk.img\"\n[vmapple]\naux = \"aux.img\"\necid = \"0x1\"\n";
+        std::fs::write(d.join(crate::vm::CONFIG_FILE), config).unwrap();
+        std::fs::write(d.join("disk.img"), "").unwrap();
+        std::fs::write(d.join("aux.img"), "").unwrap();
+        let vm = Vm::load(&d).unwrap();
+        let linux = Host {
+            os: Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let on =
+            |v: (u32, u32)| preflight_on(&vm, linux, &move || Some(v)).map_err(|e| e.to_string());
+        let (old, floor) = (on((7, 1)), on((7, 2)));
+        let _ = std::fs::remove_dir_all(&d);
+        let e = old.unwrap_err();
+        assert!(
+            e.contains("Linux 7.1,") && e.contains("Linux 7.2 or later"),
+            "{e}"
+        );
+        assert_eq!(floor, Ok(()));
     }
 
     /// A stop waits for QEMU to end after `quit` about twice the longest it was measured to take
@@ -1436,6 +1518,28 @@ mod tests {
             ),
             "{note}"
         );
+    }
+
+    /// A start Windows refused the VM's RAM runs once more after a wait, as a user's start run
+    /// again 29 s later worked; a second refusal, and every other end of QEMU, end the start.
+    #[test]
+    fn a_start_windows_refused_ram_runs_once_more() {
+        use RamRefused::{Allocation, Commit, Silent};
+        let windows = Host {
+            os: Os::Windows,
+            arch: crate::host::Arch::X86_64,
+        };
+        let log = "----\nC:\\qemu\\qemu-system-x86_64.exe: -object \
+                   memory-backend-ram,id=ram,size=32768M,share=on: Cannot set up guest memory \
+                   'ram': Failed to CreateFileMapping: Insufficient system resources exist to \
+                   complete the requested service.";
+        let how = ram_refused(log, Profile::Q35X86_64, windows);
+        assert_eq!(how, Some(Commit));
+        assert_eq!(retry_after(how, 1), Some(COMMIT_RETRY));
+        assert_eq!(retry_after(how, 2), None);
+        for how in [None, Some(Silent), Some(Allocation)] {
+            assert_eq!(retry_after(how, 1), None, "{how:?}");
+        }
     }
 
     /// The thrashing guard is told of above 0 only, read from its file as the kernel writes it,
@@ -1706,7 +1810,7 @@ mod tests {
         reg.save().unwrap();
         // a runs.
         let mut qemu = test_qemu(&vms[0].pidfile(), 30);
-        let r = start(&vms[1], Host::current());
+        let r = start(&vms[1], Host::current(), &mut |_| {});
         let _ = qemu.kill();
         let _ = qemu.wait();
         let e = format!("{:#}", r.unwrap_err());
@@ -1860,6 +1964,42 @@ mod tests {
         );
         let e = format!("{:#}", unreached.unwrap_err());
         assert!(e.ends_with("a forced stop powers it off"), "{e}");
+    }
+
+    /// A stop whose keys do not reach the guest says so, and why, with every cause: where QEMU
+    /// does not answer on its QMP socket, as while another program's client is connected to it
+    /// (qmp.rs), that, not the OS's bare EAGAIN, which is all a user's stop printed
+    /// ("Resource temporarily unavailable (os error 11)"); where nothing listens there, the
+    /// connect's error after the socket's path.
+    #[test]
+    fn a_stop_whose_keys_do_not_reach_the_guest_says_why() {
+        let dir = crate::testenv::SocketDir::new("stop-unanswered");
+        let sock = dir.0.join("qmp.sock");
+        // A QEMU's socket while another client is connected to it: it accepts no other.
+        let _held = crate::os::UnixListener::bind(&sock).unwrap();
+        let t = Duration::from_millis(200);
+        let unanswered = qmp::Qmp::connect(&sock, t).err();
+        let none = dir.0.join("none.sock");
+        let refused = qmp::Qmp::connect(&none, t).err();
+        let unanswered = keys_unsent(&unanswered.unwrap());
+        let refused = keys_unsent(&refused.unwrap());
+        assert_eq!(
+            unanswered,
+            format!(
+                "Control-Option-Command-Power did not reach the guest: QEMU did not answer on {} \
+                 in 0.2 s: QEMU answers one QMP client at a time, and no other while a program \
+                 stays connected to that socket",
+                sock.display()
+            )
+        );
+        let lead = format!(
+            "Control-Option-Command-Power did not reach the guest: connect to {}: ",
+            none.display()
+        );
+        assert!(
+            refused.starts_with(&lead) && refused.len() > lead.len(),
+            "{refused}"
+        );
     }
 
     /// An x86-64 VM with an installer has install steps, which name the disk to erase as Disk

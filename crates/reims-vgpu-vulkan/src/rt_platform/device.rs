@@ -238,8 +238,9 @@
 //! **Its heap textures' moves.** A texture placed in a heap whose bytes another resource of that
 //! heap may have written since the texture's own last write (Vulkan's memory aliasing) has its
 //! image moved out of `VK_IMAGE_LAYOUT_UNDEFINED`, whole, before the next command that writes it:
-//! a dispatch's slot or declared write, a pass's attachment, a draw's write or a blit's
-//! destination. A heap buffer's use that may write it marks every heap texture over its bytes so,
+//! a dispatch's slot or declared write, a pass's attachment, a draw's write, a blit's destination
+//! or a host write's copy (a `replace_region` into it, moved in that write's own upload, ahead of
+//! the copy). A heap buffer's use that may write it marks every heap texture over its bytes so,
 //! and a read before the texture's next write takes no move. rt counts those moves
 //! (`Metrics::heap_moves`), and the counts line carries them as an amount, [`HEAP_MOVES_CODE`], so
 //! a boot's line says whether its heap textures took them.
@@ -254,15 +255,29 @@
 //! [`ATTACHMENT_LOOP_READS_CODE`], [`ATTACHMENT_READ_COPIES_CODE`] and
 //! [`ATTACHMENT_READ_COPY_BYTES_CODE`], so a host's line says which route its draws took.
 //!
+//! **Its draws of stencil output by bits.** On a device without `VK_EXT_shader_stencil_export`, a
+//! draw through a pipeline state whose fragment function writes `[[stencil]]` is drawn once, then
+//! once for each stencil bit its depth-stencil state can replace, and once more for the depth
+//! where the state writes it under a compare other than `Always` and `Never`: draws Metal does not
+//! make, which store Metal's values but where fragments of one draw meet at a sample (rt's static
+//! note `PrecisionNote::StencilOutputOverlap`). Where those draws would not give Metal's answer,
+//! rt refuses the draw (`Gap::Draw` of `StencilOutput`). rt counts the draws beyond each draw's
+//! own (`Metrics::stencil_bit_draws`, 0 on a device with the extension), and the counts line
+//! carries them as an amount, [`STENCIL_BIT_DRAWS_CODE`], so a host's line says whether its draws
+//! took that route.
+//!
 //! **Its Direct3D 11 planes' hand-overs.** On Windows, each submission whose command buffers keep
 //! a plane of a Direct3D 11 surface (`super::d3d11_surface`), or whose uploads copy into or out of
 //! one, acquires those planes from `VK_QUEUE_FAMILY_EXTERNAL` in a command buffer of rt's own
 //! ahead of everything, after a global barrier from and to every stage, and releases them to that
 //! family in another after everything, so Direct3D 11 owns the planes' memory between rt's
-//! submissions. rt counts those submissions, a group that goes member by member once
-//! (`Metrics::d3d11_plane_submissions`), and the counts line carries them as an amount,
-//! [`D3D11_PLANE_SUBMISSIONS_CODE`], so a boot's line says how many of its submissions handed
-//! planes over. Off Windows no Direct3D 11 surface is made, and the amount stays 0.
+//! submissions. rt counts those `vkQueueSubmit2` calls (`Metrics::d3d11_plane_submissions`): a
+//! group sent as one submission once, and a group that goes member by member once for each of its
+//! calls that uses a plane, each handing over its own planes, which rt also counts apart
+//! (`Metrics::d3d11_plane_parts`). The counts line carries both as amounts,
+//! [`D3D11_PLANE_SUBMISSIONS_CODE`] and [`D3D11_PLANE_PARTS_CODE`], so a boot's line says how many
+//! of its submissions handed planes over, and how many of them were parts of a group sent member
+//! by member. Off Windows no Direct3D 11 surface is made, and both amounts stay 0.
 //!
 //! **Its compute dispatches.** rt counts no dispatch, so the rt platform's compute encoders count
 //! those they encode, by form, one relaxed add each (`super::compute`): the direct ones
@@ -272,6 +287,28 @@
 //! (`super::compute::DISPATCHES_DIRECT_CODE`, `super::compute::DISPATCHES_INDIRECT_CODE`), so a
 //! boot's line says what share of its dispatches, direct and indirect, ran whole threadgroups on
 //! a partial-threadgroups variant.
+//!
+//! **Its Shared memory's flushes and invalidates.** rt's Shared storage takes a host-visible,
+//! host-cached memory type, a host-coherent one first (rt's README, "Shared memory's coherence"),
+//! and the device reads once, as it is made, whether that type is host-coherent. Only where it is
+//! not (Mesa's Intel driver over the i915 kernel driver lists such a type on a GPU with no cache
+//! it shares with the CPU) does rt flush the Shared memory a submission's command buffers reach
+//! before it submits them, and flush then invalidate what a command buffer may write before the
+//! host can see its progress. Those calls reach only what the command buffer keeps: the buffers its
+//! commands bind, copy or render with, the resources `useResources:` names and the heaps
+//! `useHeaps:` names, which the compute and render encoders pass to rt (`super::compute`,
+//! `super::render`); a range a command reaches only through an address is neither flushed nor
+//! invalidated. rt counts those calls and the bytes they name, each range widened to whole
+//! multiples of the device's `nonCoherentAtomSize` (`Metrics::shared_flushes`,
+//! `shared_flushed_bytes`, `shared_invalidates`, `shared_invalidated_bytes`), and the calls of
+//! either kind that did not return success (`Metrics::shared_coherence_failures`). The counts line
+//! carries all five as amounts, [`SHARED_FLUSHES_CODE`], [`SHARED_FLUSHED_BYTES_CODE`],
+//! [`SHARED_INVALIDATES_CODE`], [`SHARED_INVALIDATED_BYTES_CODE`] and
+//! [`SHARED_COHERENCE_FAILURES_CODE`], so a boot's line on such a device says how much Shared
+//! memory its submissions reached and whether a call failed. On a device whose Shared type is
+//! host-coherent, as it is on every GPU this project's tests and boots run on, rt keeps no ranges
+//! and makes neither call, and all five stay 0: only metal2vulkan's test-only view
+//! (`--cfg m2v_shared_view`), which this build never sets, makes the calls on such a device.
 //!
 //! **Its memory at its highest.** Four of rt's gauges split the device memory a device holds past
 //! its places and blocks: the preprocess regions executions of indirect command buffers hold
@@ -295,13 +332,13 @@
 //! ([`note_gauges`]): the in-run highest, to within the looks. The gauges' thread looks every 5 s
 //! from the process's first device's open on, whether or not its lines are in the log
 //! (`super::gauge_log`); so do the counts' folds ([`fold_metrics`]: a guest device's reset, after
-//! its objects dropped, and the process's exit), and the let-go of a device once every handle but
-//! the platform's is gone, before rt's quiesce and teardown of it (`RtPlatform::let_go_of_device`),
-//! since the teardown sets every gauge to zero and the counts line of an exit after a let-go, as at
-//! a host's quit, comes after it. A value rt held between two looks is not seen. The trace's
-//! `rtcounts` carries the compiled kernels and the map's entries as they are at each of its events
-//! (`super::command`), at most one each 50 ms while command buffers commit or complete, so a traced
-//! run shows them over time.
+//! its objects dropped, a host's ask for the counts and the process's exit), and the let-go of a
+//! device once every handle but the platform's is gone, before rt's quiesce and teardown of it
+//! (`RtPlatform::let_go_of_device`), since the teardown sets every gauge to zero and the counts
+//! line of an exit after a let-go, as at a host's quit, comes after it. A value rt held between two
+//! looks is not seen. The trace's `rtcounts` carries the compiled kernels and the map's entries as
+//! they are at each of its events (`super::command`), at most one each 50 ms while command buffers
+//! commit or complete, so a traced run shows them over time.
 
 use std::sync::{Arc, OnceLock};
 
@@ -450,6 +487,29 @@ pub const UNFINISHED_WAIT_NS_CODE: &str = "rt-first-use-unfinished-wait-ns";
 /// ([`note_highest_metrics`]).
 pub const UNFINISHED_WAIT_MAX_NS_CODE: &str = "rt-first-use-unfinished-wait-max-ns";
 
+/// The code of rt's `vkFlushMappedMemoryRanges` calls over Shared memory
+/// (`Metrics::shared_flushes`), an amount on the counts line ([`fold_metrics`]): 0, as are the
+/// four codes after it, on a device whose Shared type is host-coherent (the module's docs, "Its
+/// Shared memory's flushes and invalidates").
+pub const SHARED_FLUSHES_CODE: &str = "rt-shared-flushes";
+
+/// The code of the bytes those calls named, each range widened to whole multiples of the device's
+/// `nonCoherentAtomSize` (`Metrics::shared_flushed_bytes`).
+pub const SHARED_FLUSHED_BYTES_CODE: &str = "rt-shared-flushed-bytes";
+
+/// The code of rt's `vkInvalidateMappedMemoryRanges` calls over Shared memory
+/// (`Metrics::shared_invalidates`), an amount on the counts line ([`fold_metrics`]).
+pub const SHARED_INVALIDATES_CODE: &str = "rt-shared-invalidates";
+
+/// The code of the bytes those calls named, widened as the flushes' are
+/// (`Metrics::shared_invalidated_bytes`).
+pub const SHARED_INVALIDATED_BYTES_CODE: &str = "rt-shared-invalidated-bytes";
+
+/// The code of those flushes and invalidates that did not return success
+/// (`Metrics::shared_coherence_failures`), an amount on the counts line ([`fold_metrics`]): the
+/// work goes on as after a success.
+pub const SHARED_COHERENCE_FAILURES_CODE: &str = "rt-shared-coherence-failures";
+
 /// The code of the exported blocks a public call handed out a device address in, each counted at
 /// the first, which a block's make never is (`Metrics::exported_blocks_addressed`), an amount on
 /// the counts line ([`fold_metrics`]).
@@ -519,6 +579,12 @@ pub const EXTENDED_VIEW_DISPATCHES_CODE: &str = "rt-extended-view-dispatches";
 /// (`Metrics::d3d11_plane_submissions`), an amount on the counts line ([`fold_metrics`]).
 pub const D3D11_PLANE_SUBMISSIONS_CODE: &str = "rt-d3d11-plane-submissions";
 
+/// The code of those of [`D3D11_PLANE_SUBMISSIONS_CODE`]'s calls that were a part of a group rt
+/// sent member by member, each acquiring and releasing that part's Direct3D 11 planes itself
+/// (`Metrics::d3d11_plane_parts`), an amount on the counts line ([`fold_metrics`]): 0 where no
+/// group that used a plane went member by member.
+pub const D3D11_PLANE_PARTS_CODE: &str = "rt-d3d11-plane-parts";
+
 /// The code of the dispatches and draws whose push carried a storage texture's level count or the
 /// first of its level elements (`Metrics::level_field_commands`), an amount on the counts line
 /// ([`fold_metrics`]).
@@ -542,6 +608,12 @@ pub const ATTACHMENT_READ_COPIES_CODE: &str = "rt-attachment-read-copies";
 /// The code of the bytes of those copies (`Metrics::attachment_read_copy_bytes`), an amount on
 /// the counts line ([`fold_metrics`]).
 pub const ATTACHMENT_READ_COPY_BYTES_CODE: &str = "rt-attachment-read-copy-bytes";
+
+/// The code of the draws beyond a draw's own that a pipeline state whose fragment function writes
+/// `[[stencil]]` takes on a device without `VK_EXT_shader_stencil_export`, one for each stencil
+/// bit and one for the depth (`Metrics::stencil_bit_draws`), an amount on the counts line
+/// ([`fold_metrics`]).
+pub const STENCIL_BIT_DRAWS_CODE: &str = "rt-stencil-bit-draws";
 
 /// The code of the most bytes of preprocess regions that executions of indirect command buffers
 /// held at a look (`Gauges::preprocess_used_bytes`, [`note_gauges`]).
@@ -620,10 +692,12 @@ pub(super) const OVER_COPY_METRICS: usize = 4 + 2 * 12;
 /// storage usage, the submissions that handed Direct3D 11 planes over, the dispatches and draws
 /// that pushed a storage texture's level fields, the heap textures moved out of the undefined
 /// layout, the draws that read an attachment of their own pass through the feedback loop, the
-/// copies into attachments' shadows on a device without it and their bytes, the main pipelines
-/// the states' finishes made and their nanoseconds, the first-use waits for an unfinished main
-/// pipeline and their nanoseconds, and the over-copies of a kind rt kept none of.
-const FOLDED_METRICS: usize = OVER_COPY_METRICS + 37;
+/// copies into attachments' shadows on a device without it and their bytes, the draws of stencil
+/// output by bits, the main pipelines the states' finishes made and their nanoseconds, the
+/// first-use waits for an unfinished main pipeline and their nanoseconds, the over-copies of a
+/// kind rt kept none of, and the flushes and invalidates of Shared memory, their bytes and the
+/// calls that failed.
+const FOLDED_METRICS: usize = OVER_COPY_METRICS + 44;
 
 /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
 /// a device was made.
@@ -657,9 +731,10 @@ static OVER_COPY_KINDS_LOGGED: crate::core::sync::Mutex<Vec<rt::OverCopyKind>> =
 /// through an extended usage, its submissions that handed Direct3D 11 planes over, its dispatches
 /// and draws that pushed level fields, its heap textures' moves out of the undefined layout, its
 /// draws' reads of their own attachments through the feedback loop and its copies into the
-/// attachments' shadows on a device without it, its states' finishes and their waits and its
-/// over-copies of a kind rt kept none of rose by since the last fold ([`folded_counts`]), so the
-/// counts line carries their totals, then its maxima ([`note_highest_metrics`]) and its gauges
+/// attachments' shadows on a device without it, its draws of stencil output by bits, its states'
+/// finishes and their waits, its over-copies of a kind rt kept none of and its flushes and
+/// invalidates of Shared memory rose by since the last fold ([`folded_counts`]), so the counts
+/// line carries their totals, then its maxima ([`note_highest_metrics`]) and its gauges
 /// ([`note_gauges`]) at their highest, and logs its over-copies' kinds the process had not logged
 /// ([`note_over_copy_kinds`]) (the module's docs). Nothing of rt's before the device is made.
 /// First it counts the dispatches the rt platform's compute encoders encoded since the last fold
@@ -851,16 +926,21 @@ fn over_copy_kind_line(
 /// ragged grids ([`PARTIAL_VARIANT_RAGGED_GRIDS_CODE`]) that ran a partial-threadgroups variant,
 /// the dispatches that wrote a view through its image's extended storage usage
 /// ([`EXTENDED_VIEW_DISPATCHES_CODE`]), the submissions that handed Direct3D 11 planes over
-/// ([`D3D11_PLANE_SUBMISSIONS_CODE`]), the dispatches and draws that pushed a storage texture's
+/// ([`D3D11_PLANE_SUBMISSIONS_CODE`]) and those of them that were parts of a group sent member by
+/// member ([`D3D11_PLANE_PARTS_CODE`]), the dispatches and draws that pushed a storage texture's
 /// level fields ([`LEVEL_FIELD_COMMANDS_CODE`]), the heap textures moved out of the undefined
 /// layout ([`HEAP_MOVES_CODE`]), the draws that read an attachment of their own pass through the
 /// feedback loop ([`ATTACHMENT_LOOP_READS_CODE`]), the copies into attachments' shadows on a
 /// device without it ([`ATTACHMENT_READ_COPIES_CODE`]) and their bytes
-/// ([`ATTACHMENT_READ_COPY_BYTES_CODE`]), the main pipelines the states' finishes made
+/// ([`ATTACHMENT_READ_COPY_BYTES_CODE`]), the draws of stencil output by bits
+/// ([`STENCIL_BIT_DRAWS_CODE`]), the main pipelines the states' finishes made
 /// ([`FINISHED_PIPELINES_CODE`]) and their nanoseconds ([`FINISHED_PIPELINE_NS_CODE`]), the
 /// first-use waits for an unfinished main pipeline ([`UNFINISHED_WAITS_CODE`]) and their
-/// nanoseconds ([`UNFINISHED_WAIT_NS_CODE`]), and the over-copies of a kind rt kept none of
-/// ([`OVER_COPIES_UNKEPT_KIND_CODE`]).
+/// nanoseconds ([`UNFINISHED_WAIT_NS_CODE`]), the over-copies of a kind rt kept none of
+/// ([`OVER_COPIES_UNKEPT_KIND_CODE`]), and the flushes of Shared memory
+/// ([`SHARED_FLUSHES_CODE`]) and their bytes ([`SHARED_FLUSHED_BYTES_CODE`]), its invalidates
+/// ([`SHARED_INVALIDATES_CODE`]) and their bytes ([`SHARED_INVALIDATED_BYTES_CODE`]), and those
+/// calls that failed ([`SHARED_COHERENCE_FAILURES_CODE`]).
 fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
     let over = over_copy_counts(m);
     let more = [
@@ -909,6 +989,7 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
         ),
         (EXTENDED_VIEW_DISPATCHES_CODE, m.extended_view_dispatches),
         (D3D11_PLANE_SUBMISSIONS_CODE, m.d3d11_plane_submissions),
+        (D3D11_PLANE_PARTS_CODE, m.d3d11_plane_parts),
         (LEVEL_FIELD_COMMANDS_CODE, m.level_field_commands),
         (HEAP_MOVES_CODE, m.heap_moves),
         (ATTACHMENT_LOOP_READS_CODE, m.attachment_loop_reads),
@@ -917,11 +998,17 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
             ATTACHMENT_READ_COPY_BYTES_CODE,
             m.attachment_read_copy_bytes,
         ),
+        (STENCIL_BIT_DRAWS_CODE, m.stencil_bit_draws),
         (FINISHED_PIPELINES_CODE, m.finished_pipelines),
         (FINISHED_PIPELINE_NS_CODE, m.finished_pipeline_nanos),
         (UNFINISHED_WAITS_CODE, m.first_use_unfinished_waits),
         (UNFINISHED_WAIT_NS_CODE, m.first_use_unfinished_wait_nanos),
         (OVER_COPIES_UNKEPT_KIND_CODE, m.over_copies_unkept_kind),
+        (SHARED_FLUSHES_CODE, m.shared_flushes),
+        (SHARED_FLUSHED_BYTES_CODE, m.shared_flushed_bytes),
+        (SHARED_INVALIDATES_CODE, m.shared_invalidates),
+        (SHARED_INVALIDATED_BYTES_CODE, m.shared_invalidated_bytes),
+        (SHARED_COHERENCE_FAILURES_CODE, m.shared_coherence_failures),
     ];
     std::array::from_fn(|i| match i.checked_sub(OVER_COPY_METRICS) {
         None => over[i],
@@ -1181,7 +1268,8 @@ impl From<rt::Error> for Unopened {
 }
 
 /// Makes the process's rt device (the module's docs), on a host of pages of `page_size` bytes,
-/// and logs it, then the answers rt chose its forms on there ([`RtForms`]).
+/// and logs it, then the answers rt chose its forms on there ([`RtForms`]), then, at warn, the
+/// library's build and the device's Shared memory type ([`BuildLine`]).
 pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
     let instance = crate::os::rt_instance(&crate::os::rt_instance_extensions())?;
     let listed = instance.physical_devices()?;
@@ -1285,21 +1373,40 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
             text(driver.driver_info_as_c_str())
         )
     };
+    // The alignment of rt's buffers on the device, as Vulkan's memory requirements answered it
+    // (rt's `Device::buffer_alignment`), so a user's log shows it.
     log::info!(
         target: TARGET,
         "the rt platform's device: {} ({:04x}:{:04x}), driver {driver}, registry ID {:#x}; \
-         instance extensions {:?}; device extensions {:?}; present fences: {present_fences}",
+         instance extensions {:?}; device extensions {:?}; present fences: {present_fences}; \
+         buffer alignment {}",
         facts.name,
         facts.vendor_id,
         facts.device_id,
         facts.registry_id,
         instance.extensions(),
-        device.extensions()
+        device.extensions(),
+        device.buffer_alignment()
     );
     log::info!(
         target: TARGET,
         "{}",
         RtForms::of(floor, &device, facts.unified_memory)
+    );
+    let shared = device.memory_types().shared;
+    // SAFETY: the instance listed the device and is alive.
+    let types = unsafe { raw.get_physical_device_memory_properties(physical.raw()) };
+    let shared_flags =
+        (types.memory_types_as_slice().get(shared as usize)).map(|t| t.property_flags);
+    log::warn!(
+        target: TARGET,
+        "{}",
+        BuildLine {
+            commit: crate::recorder::COMMIT,
+            pin: metal2vulkan_pin(),
+            shared,
+            shared_flags,
+        }
     );
     let caps = answers::caps(&facts);
     let gpu = format!(
@@ -1393,6 +1500,94 @@ impl std::fmt::Display for RtForms<'_> {
             self.unified_memory
         )
     }
+}
+
+/// The workspace's manifest, whose `metal2vulkan-runtime` dependency names the metal2vulkan
+/// commit the library is built on ([`metal2vulkan_pin`]).
+const MANIFEST: &str = include_str!("../../../../Cargo.toml");
+
+/// The metal2vulkan commit the library is built on: the `rev` the workspace's `Cargo.toml` names
+/// for `metal2vulkan-runtime`, or `unknown` where it names none.
+fn metal2vulkan_pin() -> &'static str {
+    pin_in(MANIFEST).unwrap_or("unknown")
+}
+
+/// The `rev` of `manifest`'s `metal2vulkan-runtime` dependency line, where it names one.
+fn pin_in(manifest: &str) -> Option<&str> {
+    let line = (manifest.lines()).find(|l| l.starts_with("metal2vulkan-runtime = "))?;
+    let (_, rev) = line.split_once("rev = \"")?;
+    rev.split_once('"').map(|(rev, _)| rev)
+}
+
+/// The line [`open`] logs at warn once its device is made, so that a user's log at the level
+/// reims-ctl writes by default, warn, says what ran: `reims-vgpu <commit> on metal2vulkan <pin>;
+/// rt's Shared memory: type <index>, <its property flags>` ([`memory_flags`]). The commit is
+/// `crate::recorder::COMMIT` (`unknown` but in `cargo xtask dist`'s builds), the pin
+/// [`metal2vulkan_pin`]'s, and the type rt's `Device::memory_types().shared`, with the flags
+/// Vulkan's memory properties give it (`unlisted` where they list no such type). The log writes a
+/// warn line once per kind (`crate::core::logging`), so a later device in the same process, one
+/// made after the release of the last graphics device let go of the first, writes it at debug. A
+/// diagnostic: the guest sees nothing of it.
+struct BuildLine {
+    /// The library's commit.
+    commit: &'static str,
+    /// The metal2vulkan commit it is built on.
+    pin: &'static str,
+    /// rt's Shared memory type, its index among the device's memory types.
+    shared: u32,
+    /// That type's property flags, where Vulkan lists it.
+    shared_flags: Option<vk::MemoryPropertyFlags>,
+}
+
+impl std::fmt::Display for BuildLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "reims-vgpu {} on metal2vulkan {}; rt's Shared memory: type {}, ",
+            self.commit, self.pin, self.shared
+        )?;
+        match self.shared_flags {
+            Some(flags) => f.write_str(&memory_flags(flags)),
+            None => f.write_str("unlisted"),
+        }
+    }
+}
+
+/// The memory property flags Vulkan names, each in `flags` by its name (`HOST_VISIBLE`), in the
+/// order of their bits.
+const MEMORY_FLAGS: [(vk::MemoryPropertyFlags, &str); 9] = {
+    use vk::MemoryPropertyFlags as F;
+    [
+        (F::DEVICE_LOCAL, "DEVICE_LOCAL"),
+        (F::HOST_VISIBLE, "HOST_VISIBLE"),
+        (F::HOST_COHERENT, "HOST_COHERENT"),
+        (F::HOST_CACHED, "HOST_CACHED"),
+        (F::LAZILY_ALLOCATED, "LAZILY_ALLOCATED"),
+        (F::PROTECTED, "PROTECTED"),
+        (F::DEVICE_COHERENT_AMD, "DEVICE_COHERENT_AMD"),
+        (F::DEVICE_UNCACHED_AMD, "DEVICE_UNCACHED_AMD"),
+        (F::RDMA_CAPABLE_NV, "RDMA_CAPABLE_NV"),
+    ]
+};
+
+/// `flags` as [`BuildLine`] writes them: the name of each of [`MEMORY_FLAGS`] it holds, then the
+/// bits left, in hex, joined by ` | `; `none` for none. (ash's `Debug` of the flags is behind a
+/// feature this build leaves off.)
+fn memory_flags(flags: vk::MemoryPropertyFlags) -> String {
+    let (mut parts, mut rest) = (Vec::new(), flags);
+    for (bit, name) in MEMORY_FLAGS {
+        if flags.contains(bit) {
+            parts.push(name.to_owned());
+            rest &= !bit;
+        }
+    }
+    if !rest.is_empty() {
+        parts.push(format!("{:#x}", rest.as_raw()));
+    }
+    if parts.is_empty() {
+        return "none".to_owned();
+    }
+    parts.join(" | ")
 }
 
 /// The options a device on `physical`, one of `instance`'s, is opened with both in the VM's
@@ -2496,6 +2691,63 @@ mod tests {
         );
     }
 
+    /// The build line names the library's commit, the metal2vulkan commit it is built on, and
+    /// rt's Shared memory type with its property flags by name, a bit without one in hex, or that
+    /// it has none, or that Vulkan lists no such type
+    #[test]
+    fn the_build_line_names_the_commits_and_the_shared_memory_type() {
+        use vk::MemoryPropertyFlags as F;
+        let mut line = BuildLine {
+            commit: "f83b1ed0ce9989db78dedf7951dd01d59e25fdd4-dirty",
+            pin: "34fcb1ef08223e5bc708547fef99fb5f02920b0e",
+            shared: 2,
+            shared_flags: Some(F::HOST_VISIBLE | F::HOST_COHERENT | F::HOST_CACHED),
+        };
+        assert_eq!(
+            line.to_string(),
+            "reims-vgpu f83b1ed0ce9989db78dedf7951dd01d59e25fdd4-dirty on metal2vulkan \
+             34fcb1ef08223e5bc708547fef99fb5f02920b0e; rt's Shared memory: type 2, \
+             HOST_VISIBLE | HOST_COHERENT | HOST_CACHED"
+        );
+        line.shared_flags = None;
+        assert!(
+            line.to_string()
+                .ends_with("rt's Shared memory: type 2, unlisted")
+        );
+        line.shared_flags = Some(F::DEVICE_LOCAL | F::from_raw(1 << 12));
+        assert!(
+            line.to_string()
+                .ends_with("rt's Shared memory: type 2, DEVICE_LOCAL | 0x1000")
+        );
+        line.shared_flags = Some(F::empty());
+        assert!(
+            line.to_string()
+                .ends_with("rt's Shared memory: type 2, none")
+        );
+    }
+
+    /// The metal2vulkan commit the build line names is the `rev` the workspace's manifest names
+    /// for metal2vulkan-runtime, the one it names for metal2vulkan's Metal types too; a manifest
+    /// that names none for metal2vulkan-runtime answers none
+    #[test]
+    fn the_pin_is_the_rev_the_manifest_names() {
+        let pin = metal2vulkan_pin();
+        assert!(
+            pin.len() == 40 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{pin}"
+        );
+        let types = (MANIFEST.lines()).find(|l| l.starts_with("metal2vulkan = "));
+        assert!(
+            types.is_some_and(|l| l.contains(&format!("rev = \"{pin}\""))),
+            "{types:?}"
+        );
+        assert_eq!(pin_in("[workspace.dependencies]\n"), None);
+        assert_eq!(
+            pin_in("metal2vulkan-runtime = { path = \"../metal2vulkan\" }"),
+            None
+        );
+    }
+
     /// Only Vulkan's `INTEGRATED_GPU` is an integrated GPU: a discrete, virtual, CPU or other
     /// device is not
     #[test]
@@ -2523,10 +2775,11 @@ mod tests {
     /// storage usage, the submissions that handed Direct3D 11 planes over, the dispatches and draws
     /// that pushed a storage texture's level fields, the heap textures moved out of the undefined
     /// layout, the draws that read an attachment of their own pass through the feedback loop, the
-    /// copies into attachments' shadows on a device without it and their bytes, the main
-    /// pipelines the states' finishes made and their nanoseconds, the first-use waits for an
-    /// unfinished main pipeline and their nanoseconds, and the over-copies of a kind rt kept none
-    /// of.
+    /// copies into attachments' shadows on a device without it and their bytes, the draws of
+    /// stencil output by bits, the main pipelines the states' finishes made and their
+    /// nanoseconds, the first-use waits for an unfinished main pipeline and their nanoseconds, the
+    /// over-copies of a kind rt kept none of, and the flushes and invalidates of Shared memory,
+    /// their bytes and the calls that failed.
     #[test]
     fn over_copies_fold_into_the_counts_by_their_rise() {
         let codes = [
@@ -2567,16 +2820,23 @@ mod tests {
             PARTIAL_VARIANT_RAGGED_GRIDS_CODE,
             EXTENDED_VIEW_DISPATCHES_CODE,
             D3D11_PLANE_SUBMISSIONS_CODE,
+            D3D11_PLANE_PARTS_CODE,
             LEVEL_FIELD_COMMANDS_CODE,
             HEAP_MOVES_CODE,
             ATTACHMENT_LOOP_READS_CODE,
             ATTACHMENT_READ_COPIES_CODE,
             ATTACHMENT_READ_COPY_BYTES_CODE,
+            STENCIL_BIT_DRAWS_CODE,
             FINISHED_PIPELINES_CODE,
             FINISHED_PIPELINE_NS_CODE,
             UNFINISHED_WAITS_CODE,
             UNFINISHED_WAIT_NS_CODE,
             OVER_COPIES_UNKEPT_KIND_CODE,
+            SHARED_FLUSHES_CODE,
+            SHARED_FLUSHED_BYTES_CODE,
+            SHARED_INVALIDATES_CODE,
+            SHARED_INVALIDATED_BYTES_CODE,
+            SHARED_COHERENCE_FAILURES_CODE,
         ];
         let counts = || {
             let all = crate::answer::degradation_counts();
@@ -2615,16 +2875,22 @@ mod tests {
         m.partial_variant_ragged_grids = 2;
         m.extended_view_dispatches = 1;
         m.d3d11_plane_submissions = 3;
+        m.d3d11_plane_parts = 1;
         m.level_field_commands = 5;
         m.heap_moves = 2;
         m.attachment_loop_reads = 7;
         m.attachment_read_copies = 1;
         m.attachment_read_copy_bytes = 1_048_576;
+        m.stencil_bit_draws = 8;
         m.finished_pipelines = 2;
         m.finished_pipeline_nanos = 12_000_000;
         m.first_use_unfinished_waits = 1;
         m.first_use_unfinished_wait_nanos = 400_000;
         m.over_copies_unkept_kind = 1;
+        m.shared_flushes = 10;
+        m.shared_flushed_bytes = 40_960;
+        m.shared_invalidates = 4;
+        m.shared_invalidated_bytes = 8_192;
         let mut folded = [0; FOLDED_METRICS];
         fold(&mut folded, folded_counts(&m));
         m.over_copies = 3;
@@ -2658,16 +2924,23 @@ mod tests {
         m.partial_variant_ragged_grids = 9;
         m.extended_view_dispatches = 4;
         m.d3d11_plane_submissions = 12;
+        m.d3d11_plane_parts = 5;
         m.level_field_commands = 8;
         m.heap_moves = 6;
         m.attachment_loop_reads = 7 + 12;
         m.attachment_read_copies = 3;
         m.attachment_read_copy_bytes = 3 * 1_048_576;
+        m.stencil_bit_draws = 8 + 16;
         m.finished_pipelines = 5;
         m.finished_pipeline_nanos = 12_000_000 + 6_750_000;
         m.first_use_unfinished_waits = 3;
         m.first_use_unfinished_wait_nanos = 400_000 + 900_000;
         m.over_copies_unkept_kind = 4;
+        m.shared_flushes = 10 + 15;
+        m.shared_flushed_bytes = 40_960 + 61_440;
+        m.shared_invalidates = 4 + 6;
+        m.shared_invalidated_bytes = 8_192 + 12_288;
+        m.shared_coherence_failures = 1;
         fold(&mut folded, folded_counts(&m));
         assert_eq!(folded, folded_counts(&m).map(|(_, n)| n));
         let after = counts();
@@ -2677,7 +2950,8 @@ mod tests {
             [
                 3, 12288, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 5, 3, 98_304, 9, 4, 4_250_000, 6,
                 28_500_000, 3, 1, 2, 3, 9_000, 2, 3, 1, 7, 5, 11, 2, 10, 4, 14_745_600, 13, 9, 4,
-                12, 8, 6, 19, 3, 3_145_728, 5, 18_750_000, 3, 1_300_000, 4
+                12, 5, 8, 6, 19, 3, 3_145_728, 24, 5, 18_750_000, 3, 1_300_000, 4, 25, 102_400, 10,
+                20_480, 1
             ]
         );
         let named = over_copy_counts(&m).map(|(code, _)| code);

@@ -217,25 +217,41 @@ Unset or unparsable values give the defaults below.
   `test: reims-vgpu-graphics::device::tests::displays::the_image_over_the_edge_leaves_the_cursor_on_the_display_of_its_hot_spot`,
   `manual` (a VM with two displays)
 - In a game: captured, once the guest has hidden its cursor on every display
-  for 50 ms (a hide while the guest has yet to show the cursor on the display
-  a crossing moves it to counts from a second after the crossing began), as
-  a game does that turns its camera by the mouse's motion, the
+  and kept it hidden for 50 ms past the hide's first move, which the absolute
+  pointer takes (a hide while the guest has yet to show the cursor on the
+  display a crossing moves it to counts from a second after the crossing
+  began), as a game does that turns its camera by the mouse's motion, the
   pointer drives the guest's own mouse (`POINTER_MOTION`,
   docs/graphics-kext/design.md, "A pointer for games"), so the camera turns
-  however far the mouse moves, past the image's edge. The window holds the
+  however far the mouse moves, past the image's edge. A game's camera turns
+  by the absolute pointer for its first moves: measured, the pointer drove
+  the guest's mouse 57 ms after a move's first report, at its 8th report,
+  with reports 8 ms apart (Linux, an x86-64 macOS 26.7.2 guest). A cursor
+  hidden until the mouse moves, as macOS hides it while text is typed, shows
+  at that first move, so the pointer never drives the guest's mouse for it
+  and no move is lost. The window holds the
   host's pointer still (`CGAssociateMouseAndMouseCursorPosition`) and hands
   the guest's mouse its unaccelerated motion, the buttons pressed meanwhile
   and a mouse wheel's notches; the guest accelerates the motion once, as its
   own mouse settings say. Once the guest shows its cursor again (the game's
-  menu, or the next move after typing hid it), the pointer is the absolute
-  one again, the host's pointer let go over the guest's cursor where it shows
+  menu), the pointer is the absolute one again, the host's pointer let go over the guest's cursor where it shows
   on the window's display, else where it was held. A button comes up by the
   route it went down by, so one held across either switch is never left
   down. Releasing capture, losing the keyboard and closing let the pointer go
-  where it was held. On the desktop, and with a guest whose kext does not
-  take `POINTER_MOTION` (one built before it, the option ROM, Ambrosia's
-  module), the pointer is the absolute one only.
+  where it was held. The release chord, or Release Input on macOS, also keeps
+  the absolute pointer until the guest next shows its cursor, captured again
+  or not: the way out of a hide that is not a game's, such as macOS's while
+  the guest's screen is recorded or shared. So a player who presses it
+  mid-game gets the guest's mouse back only once the game shows its cursor and
+  hides it again, and switching away and back does not bring it back sooner.
+  Losing the keyboard keeps nothing: captured again in a game's hide, the
+  pointer drives the guest's mouse as before. On the desktop, and with a guest
+  whose kext does not take `POINTER_MOTION` (one built before it, the option
+  ROM, Ambrosia's module), the pointer is the absolute one only.
   `test: game::the_guest_s_mouse_is_driven_once_its_cursor_stays_hidden`,
+  `test: game::a_hide_a_move_ends_drives_nothing`,
+  `test: game::a_new_hide_starts_the_count_over`,
+  `test: game::the_person_s_release_leaves_the_rest_of_that_hide_to_the_tablet`,
   `test: game::moves_go_to_the_guest_s_mouse_until_it_shows_its_cursor`,
   `test: game::a_button_comes_up_by_the_route_it_went_down_by`,
   `test: game::the_wheel_goes_to_the_driven_mouse`,
@@ -244,6 +260,8 @@ Unset or unparsable values give the defaults below.
   `test: native::macos::input::a_hidden_cursor_s_motion_drives_the_guest_s_mouse_until_it_shows`,
   `test: native::macos::input::a_button_held_across_the_switch_comes_up_by_its_own_route`,
   `test: native::macos::input::letting_go_of_a_game_gives_the_pointer_back_where_it_was_held`,
+  `test: native::macos::input::a_cursor_hidden_until_the_mouse_moves_drives_nothing`,
+  `test: native::macos::input::the_release_chord_leaves_the_rest_of_that_hide_to_the_tablet`,
   `test: reims-vgpu::graphics::tests::displays::a_window_s_device_offers_pointer_motion_and_drives_the_guest_s_mouse`,
   `test: reims-vgpu-graphics::device::tests::motion::a_crossing_s_hide_is_not_a_game_s`,
   `test: reims-vgpu-graphics::device::tests::motion::a_guest_that_did_not_take_pointer_motion_gets_none`,
@@ -252,7 +270,7 @@ Unset or unparsable values give the defaults below.
   `manual` (a game, or a probe that hides the cursor and reads its deltas:
   the camera turns past the image's edge; a drag on the desktop lands where
   the pointer is; typing in TextEdit hides the cursor, and the next move
-  shows it where the guest moved it, the host's pointer over it)
+  shows it under the host's pointer, the guest's mouse never driven)
 
 ## Keyboard
 
@@ -393,6 +411,34 @@ QEMU's `usb-tablet`, for which the host gets each event's notches too,
   scrolling setting decides it, not the host's.
   `test: scroll::the_guest_gets_the_physical_direction`
 
+On an x86-64 guest whose kext has its own mouse up (docs/graphics-kext/design.md,
+"Scrolling"), every scroll over the image goes to that mouse, on every host,
+and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
+
+- A mouse wheel scrolls one notch per notch, up, down and sideways. Each notch
+  is the tablet's notch: the same line and point deltas and the same
+  acceleration (measured on x86-64 26.7.2 and 11.7.11).
+  `test: native::sdl_thread::input::the_guest_s_own_devices_take_the_wheel_where_they_scroll`,
+  `test: native::macos::input::the_guest_s_own_devices_take_scrolling_where_they_scroll`,
+  `test: reims-vgpu-graphics::device::tests::motion::scrolling_goes_to_the_devices_the_guest_names`,
+  `manual` (an x86-64 guest on a Linux host: a sideways scroll in Finder and
+  Safari)
+- A touchpad, and a Mac's precise scrolling with its coasting, scroll the
+  kext's precise scroller beside the mouse: continuous, precise scrolling in
+  points, as far as the host reports and unaccelerated, sideways too, in steps
+  of 10 points (a line as SDL reports it), the rest carried on to the next
+  event and started afresh where the scrolling turns back. The guest gets the
+  distance only, no gesture phases (docs/known-issues.md). On Windows this is
+  read from the code and tested with the window's own events: the lab's
+  Windows host has no touchpad.
+  `test: reims-vgpu-graphics::device::tests::motion::scrolling_goes_to_the_devices_the_guest_names`,
+  `test: native::sdl_thread::input::the_guest_s_own_devices_take_the_wheel_where_they_scroll`,
+  `test: native::macos::input::the_guest_s_own_devices_take_scrolling_where_they_scroll`,
+  `manual` (a touchpad on a Linux host)
+- Where the scroller is not up, a touchpad turns the mouse's wheel one notch
+  per 10 points instead, counted the same way.
+  `test: reims-vgpu-graphics::device::tests::motion::a_mouse_alone_gets_a_notch_per_10_points`
+
 ## Cursor
 
 - Over the image, the host's cursor takes the guest's shape and hot spot, at
@@ -479,6 +525,13 @@ runtime's own device. The switches above apply, and `resolution=` too.
   screen rounded to whole points, so its pixels can pass the screen's by one
   (3841 × 2161 on a 3840 × 2160 screen at 2.1); the reims-graphics guest is
   offered the screen's own 3840 × 2160 (above). `manual`
+- On a Windows host a borderless window is SDL's full screen, and it tells
+  the shell so (`ITaskbarList2::MarkFullscreenWindow`) from when it shows
+  until it hides at the display's end: a taskbar set to hide itself stays
+  down while the window is active, with the pointer at the screen's bottom
+  edge too. Where Windows refuses the mark, that is logged and the window
+  opens as before. `manual` (a Windows host with the taskbar set to hide
+  itself)
 - The host's screens are SDL's: the primary first, then top to bottom and
   left to right, each at its scale (fractional ones included) and the
   refresh rate it is set to (its current mode's, as above); a change of
@@ -500,6 +553,22 @@ runtime's own device. The switches above apply, and `resolution=` too.
 - Sharp at any scale, fractional ones included: one drawable pixel per
   screen pixel, the swapchain made again whenever the window's pixels
   change, across screens and scale changes. `manual`
+- The reims-graphics guest is told the scale of the screen the window is
+  on, as on macOS (The picture): on Wayland the window's pixels a point; on
+  X11 and on a Windows host, where SDL's sizes are pixels and a window has
+  one pixel to each of them at any scale, the screen's content scale, SDL's
+  display scale of the window (on X11 the desktop's `Xft.dpi` over 96, else
+  GDK's scale; on Windows the monitor's scale setting, 150% telling the
+  guest 180 in 120ths). The drawable, the image and the pointer stay in the
+  window's pixels. So on a Windows screen at 150% an x86-64 guest starts
+  HiDPI at every window size from 2048 × 1536 pixels, as on macOS (a
+  2560 × 1600 screen's borderless window at 1280 × 800 points). A change of
+  the screen's scale, or a move to a screen of another, tells the guest the
+  new one.
+  `test: native::sdl_thread::render::the_guest_is_told_its_screen_s_scale`,
+  `test: sdl::units::a_window_s_scale_is_its_density_where_sizes_are_points_else_its_screen_s`,
+  `test: geometry::the_layout_carries_the_screen_s_scale`, `manual` (a
+  Windows host at 150%, X11 at a content scale above 1)
 - The window resizes freely, keeping the guest's ratio between black bars,
   and follows the guest's mode until the person resizes it (a compositor's
   rounding by a point is not the person's).
@@ -583,14 +652,17 @@ runtime's own device. The switches above apply, and `resolution=` too.
   raw motion on X11), its buttons pressed meanwhile and the wheel's notches,
   until the guest shows its cursor, where the host's pointer is let go over
   it; a button comes up by the route it went down by; releasing capture
-  (Ctrl+Alt+Super), losing the keyboard and closing let it go where it was
-  held. Gone past a shared edge when the guest hides its cursor, the pointer
-  drives the guest's mouse from there. Where the compositor refuses the lock,
-  the pointer stays the absolute one until capture changes.
+  (Ctrl+Alt+Super), losing the keyboard and closing let it go where it was held,
+  and the release chord keeps the absolute pointer until the guest next shows
+  its cursor (Pointer). Gone past a shared edge when the guest hides its cursor,
+  the pointer drives the guest's mouse from there. Where the compositor refuses
+  the lock, the pointer stays the absolute one until capture changes.
   `test: native::sdl_thread::input::the_tablet_s_events_are_unchanged_outside_a_game`,
   `test: native::sdl_thread::input::a_hidden_cursor_s_motion_drives_the_guest_s_mouse_until_it_shows`,
   `test: native::sdl_thread::input::a_button_held_across_the_switch_comes_up_by_its_own_route`,
   `test: native::sdl_thread::input::letting_go_of_a_game_gives_the_pointer_back_where_it_was_held`,
+  `test: native::sdl_thread::input::a_cursor_hidden_until_the_mouse_moves_drives_nothing`,
+  `test: native::sdl_thread::input::the_release_chord_leaves_the_rest_of_that_hide_to_the_tablet`,
   `test: reims-vgpu-graphics::device::tests::motion::motion_reaches_a_guest_that_took_it`,
   `test: reims-vgpu-graphics::device::tests::motion::a_crossing_s_hide_is_not_a_game_s`,
   `manual` (as on macOS, on a Linux host's guest boot)
@@ -632,18 +704,24 @@ runtime's own device. The switches above apply, and `resolution=` too.
   scrolling, its lines at 10 points each, in no gesture (SDL gives no
   phases); the guest gets the device's own direction.
   `test: native::sdl_thread::input::the_wheel_sends_the_devices_own_direction`
-- Cursor: over the image the guest's glyph at the image's scale, with an
-  image at the screen's own scale for HiDPI; hidden when the guest hides
-  its own; the host's arrow over the bars and the title bar. Where the guest's
+- Cursor: over the image the guest's glyph at the image's scale, the size
+  the guest draws it: on Wayland with an image at the screen's own scale
+  for HiDPI, and on X11 and a Windows host at the window's pixels, which
+  SDL draws as they are (on a Windows screen at 150%, a guest shown a
+  pixel to a screen pixel has its cursor at its own pixels, not half as
+  large again); hidden when the guest hides its own; the host's arrow over
+  the bars and the title bar. Where the guest's
   cursor position changes with no pointer move of the window's in the second
   before, the window draws the cursor into the image where the guest puts it,
   and hides the host's over the image, as on macOS.
+  `test: sdl::cursor::a_cursor_is_handed_sdl_at_the_guest_s_size_in_sdl_s_units`,
+  `test: native::sdl_thread::ui::sdl_draws_a_cursor_at_the_size_it_is_given`,
   `test: sdl::cursor::a_glyph_is_resampled_by_nearest_pixel`,
   `test: sdl::cursor::a_short_or_empty_glyph`,
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
-  `manual`
+  `manual` (a Windows host at 150%)
 - With several displays' windows open, the cursor is set only by the window
   the pointer is in: SDL's cursor is the process's, so another window's guest
   changing its cursor, or that window's layout changing, leaves the cursor
@@ -652,27 +730,51 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `manual` (a VM with two displays)
 - Leaving: closing a window (its close button, Alt+F4 or the window
   system's close, the task bar's on Windows) lets every key and button go
-  and ends capture, the key-ups reaching the guest first, then asks, in
-  SDL's message box, with macOS's words and buttons (Leaving, above),
-  Cancel the default for Return and Escape: on Linux zenity's question
-  where zenity is installed, a window of its own, else SDL's own X11
-  dialog, which the window owns on X11 and under XWayland, Cancel left of
-  Turn Off; on Windows a task dialog the window owns, Turn Off left of
-  Cancel. Turn Off asks the host to end the VM; Cancel, or the question
-  dismissed, leaves the window and the VM running, nothing held in the
-  guest and the input released. While the question is up, the library's UI
-  thread waits for it: the windows' frames keep drawing, and their events
-  wait. When to ask is as on macOS; where SDL shows no question (no zenity
-  and no X server), the close goes ahead as before, and the reason is
-  logged. The window closes at the display's release, once its swapchain is
-  gone.
+  and ends capture, the key-ups reaching the guest first, then asks, with
+  macOS's words and buttons (Leaving, above) in ASCII, Cancel the default
+  for Return and Escape. On Linux the library asks in the window itself,
+  with nothing installed on the host and the same on Wayland and X11 and
+  every desktop: a dark panel centred over the frame, Cancel left of Turn
+  Off, in an 8 by 8 pixel font each of whose pixels is a whole square of
+  the screen's, a line about 12 points high at every scale, fractional
+  ones and 4K included, and on X11 at the desktop's content scale (24
+  pixels at 200%); Tab and the arrows move the focus, Space answers
+  the focused button, a click answers the button it went down and up on,
+  the host's arrow shows over the window, and a minimized window is
+  restored and raised. Where the window draws no more (its GPU lost, or no
+  swapchain), the question shows in SDL's message box instead: zenity's
+  where zenity is installed, else SDL's own X11 dialog. On Windows a task
+  dialog the window owns, Turn Off left of Cancel. Turn Off asks the host
+  to end the VM; Cancel, or the question dismissed, leaves the window and
+  the VM running, nothing held in the guest and the input released. From
+  the close to the answer nothing of the window's input reaches the guest:
+  not a key that goes down after the close let the keys go (F4 of Alt+F4
+  on Windows, which SDL hands over after the close), nor the keys and
+  clicks the question takes, nor their ups. Where no question can show,
+  the close keeps the VM running and logs why; the VM is then turned off
+  by the guest's own shutdown or the host's stop (reims-ctl stop). The one
+  case known to reach it is a Linux host whose window draws no more (its
+  GPU lost, or no swapchain) in a Wayland session without zenity, or with
+  no X server. While a dialog is up, the library's UI thread waits for it:
+  the windows' frames keep drawing, and their events wait. When to ask is
+  as on macOS. The window closes at the display's release, once its
+  swapchain is gone.
   `test: close::a_close_asks_only_where_the_host_would_hear_of_it`,
   `test: close::only_turn_off_tells_the_host`,
   `test: sdl::shell::a_close_asks_where_the_host_hears_and_tells_it_once_turned_off`,
   `test: native::sdl_thread::input::a_cancelled_close_leaves_nothing_held_and_the_input_goes_on`,
+  `test: native::sdl_thread::input::a_key_down_after_the_close_s_lift_never_reaches_the_guest`,
+  `test: native::sdl_thread::question::the_question_s_words_are_macos_s_in_the_font`,
+  `test: native::sdl_thread::question::the_font_scales_with_the_density`,
+  `test: native::sdl_thread::question::the_question_is_laid_out_at_the_screen_s_scale`,
+  `test: native::sdl_thread::question::return_and_escape_cancel_and_space_answers_the_focus`,
+  `test: native::sdl_thread::question::a_click_answers_the_button_it_went_down_and_up_on`,
+  `test: native::sdl_thread::render::an_overlay_is_drawn_and_told_unshown_once`,
+  `test: reims-vgpu::graphics::sink::the_window_s_overlay_is_drawn_over_everything_in_a_pass_of_its_own`,
   `test: native::sdl_thread::sdl::the_question_s_default_is_cancel`,
   `test: native::sdl_thread::sdl::an_answer_is_turn_off_only_by_its_button`,
-  `manual` (the question on Wayland, X11 and Windows; Cancel, then Turn Off)
+  `manual` (the question on Wayland without zenity, X11 and Windows;
+  Cancel, then Turn Off)
 - A GPU the driver reports lost, which the library makes no new device for:
   the window stays open and keeps the last frame it showed, and draws no
   more. Its swapchain makes no Vulkan call on the lost device from then on,
@@ -707,6 +809,7 @@ captured through SDL's resizable flag. `manual`
 ## Not provided
 
 - Horizontal scrolling with QEMU's `usb-tablet`, which has no horizontal
-  wheel.
+  wheel: the firmware's, a guest without our kext's, and a VM with no window
+  of ours.
 - Fn/Globe: QEMU's USB keyboard cannot carry it.
 - HDR output.

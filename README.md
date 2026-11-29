@@ -31,9 +31,9 @@ x86-64 macOS needs an x86-64 Linux host or an x86-64 Windows PC. Our drivers loa
 and later for now; we've tested macOS 26 on an RTX 5080 laptop GPU and a Radeon 780M on Linux, and
 on an Intel UHD 630 on Windows 11.
 
-On Linux, a VM on our virtual GPU needs Linux 6.13 or later. An older kernel's KVM can't map the
-GPU's memory into the guest, so the VM hangs at boot. `reims-ctl` won't start one on an older
-kernel, and `reims-ctl doctor` shows the kernel it found.
+On Linux, a VM on our virtual GPU needs Linux 7.2 or later. Before 7.2, the kernel hands an AMD
+GPU the wrong pages of the guest's memory, which can overwrite it. `reims-ctl` won't start one on
+an older kernel, and `reims-ctl doctor` shows the kernel it found.
 
 arm64 macOS 14 to 27 runs on QEMU too, with Ambrosia, our own arm64 firmware, and the same virtual
 GPU. On an Apple silicon Mac it runs under HVF, macOS's hypervisor, and on arm64 Linux under KVM.
@@ -53,7 +53,8 @@ scripts/install-ctl.sh
 ```
 
 It installs what the build needs (apt on Ubuntu and Debian, dnf on Fedora, pacman on Arch and
-CachyOS, Homebrew on a Mac; Rust through rustup.rs), fetches `vendor/qemu`, builds the library on Vulkan (on a Mac,
+CachyOS, Homebrew on a Mac; Rust through rustup.rs), and on Linux `vulkan-tools` too, whose `vulkaninfo` goes into
+`reims-ctl report`'s zip. It fetches `vendor/qemu`, builds the library on Vulkan (on a Mac,
 on Mesa's KosmicKrisp, from Homebrew's `mesa`) and QEMU on it, installs QEMU into `~/.local/share/reims-ctl/qemu`, and
 `reims-ctl` into `~/.cargo/bin`. Where x86-64 VMs run, it installs
 [reims-util](https://github.com/steelbrain/reims-util) beside it; where arm64 VMs run, it installs
@@ -80,8 +81,8 @@ Studio. It installs `reims-ctl` into `%USERPROFILE%\.cargo\bin`. On an Intel Cor
 first install took about 20 minutes, and running it again about a minute. From a clone,
 `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` does the same. Windows support is
 newer than Linux's. The guest's H.264 and HEVC video decodes on your GPU there through Mesa's VA-API
-driver for Direct3D 12, which the install adds from MSYS2. On an Intel UHD 630 that driver doesn't
-encode, so the guest encodes video in software there.
+driver for Direct3D 12, which the install adds from MSYS2. Encoding doesn't use your GPU on Windows
+yet, whichever GPU you have, so the guest encodes video in software there.
 
 ### Set up a VM
 
@@ -153,7 +154,7 @@ logs with the host's details into Downloads for a bug report.
 reims-ctl list                  # the VMs and whether they run
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
 reims-ctl command mac           # the QEMU command it runs, as a shell script
-reims-ctl report mac            # logs, settings and the host's details, zipped, for a bug report
+reims-ctl report mac            # logs, settings, the host's details and its vulkaninfo, zipped, for a bug report
 reims-ctl update                # pull the checkout and install again
 reims-ctl update --channel development   # switch to the development branch first (stable is master)
 ```
@@ -247,7 +248,7 @@ it needs itself; working on the code needs the following.
 ### Requirements
 
 - A Linux host for the library and for VMs (on x86-64, x86-64 VMs under KVM and arm64 VMs under
-  TCG; on arm64, arm64 VMs under KVM; KVM's VMs need Linux 6.13 or later), and an Apple silicon Mac for the metallibs and the guest's
+  TCG; on arm64, arm64 VMs under KVM; VMs on our GPU need Linux 7.2 or later), and an Apple silicon Mac for the metallibs and the guest's
   kexts, where arm64 VMs run under HVF. Every Rust binary built on the Mac is arm64
   (`aarch64-apple-darwin`): rustc's arm64e target has no pointer authentication, and its binaries
   crash before `main` (`rust-toolchain.toml`).

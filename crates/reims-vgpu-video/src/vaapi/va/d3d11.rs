@@ -1,4 +1,4 @@
-//! Direct3D 11 on Windows: a picture's planes drawn from the shared texture it decoded into
+//! Direct3D 11 on Windows: a picture's planes drawn from the pool texture it decoded into
 //! (`Frame::texture`) into two textures of one plane each, which another device imports as
 //! images of one plane ([`PlaneDraw`], [`PlaneTargets`]).
 //!
@@ -10,19 +10,36 @@
 //! (`D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`): the luma as `R8_UNORM` (`R16_UNORM` for 10-bit samples) and the chroma's Cb and Cr samples packed into
 //! one texel, `Cb | Cr << 8` as `R16_UINT` (`<< 16`, `R32_UINT`), which reads as `RG8Unorm`
 //! (`RG16Unorm`) in a view of the same bits. The draws run on a Direct3D 11 device over a
-//! Direct3D 12 device of ours (D3D11On12), which opens each pool texture by its NT handle and
+//! Direct3D 12 device of ours (D3D11On12), the pools' own device (one a process and adapter,
+//! `super::d3d12`), which wraps each pool texture's resource (`CreateWrappedResource`) rather
+//! than open an NT handle of it, an open that would stay charged for good (`super::d3d12`), and
 //! reads its planes through views of `R8_UINT` and `R8G8_UINT` (`R16_UINT` and `R16G16_UINT`):
 //! one triangle a plane over the crop's extent, each pixel its texel from the crop's origin, so
 //! the targets hold what the CPU's copy writes, at their first texel, and nothing past it.
 //!
 //! A picture's targets are made without the [`PlaneDraw`]'s lock, as both devices' methods are
 //! free-threaded (neither is made single-threaded); the draws' device opens each by its NT handle
-//! (`OpenSharedResource1`) at its make. A draw records its writes and submits them with the
-//! queue's fence signalled after them, under the lock; it then waits on its caller's thread for
-//! the fence without the lock, so that another picture's draw is recorded while the GPU
-//! writes. Once the wait returns the importer may read the targets: the caller says so to it
-//! (`external_writes_done`). Nothing else orders the writes before the reads: the flush, the
-//! fence's wait and then the importer's acquire do, and no device takes a keyed mutex.
+//! (`OpenSharedResource1`) at its make. A draw records its writes, then the immediate context's
+//! signal of a fence after them, and submits both (`Flush`), under the lock; it then waits on
+//! its caller's thread for the fence without the lock, so that another picture's draw is
+//! recorded while the GPU writes. Once the wait returns the importer may read the targets: the
+//! caller says so to it (`external_writes_done`). Nothing else orders the writes before the
+//! reads: the context's signal, the fence's wait and then the importer's acquire do, and no
+//! device takes a keyed mutex. Every submission of the draws' device is ordered so, a target's
+//! clear to zeros alone too ([`PlaneDraw::zero_owed`]).
+//!
+//! The fence is the Direct3D 12 device's, made shared, which the Direct3D 11 device opens from
+//! an NT handle of it (`ID3D12Device::CreateSharedHandle`, then `ID3D11Device5::OpenSharedFence`)
+//! for the context to signal (`ID3D11DeviceContext4::Signal`). That method's page says it
+//! "Updates a fence to a specified value after all previous work has completed": the context's
+//! work recorded before it, the draws. `ID3D12CommandQueue::Signal`'s page says only that it
+//! "Updates a fence to a specified value", "from the GPU side", and nothing of what a D3D11On12
+//! context's flush has yet to submit to the queue. **Measured** (2026-11-26, Intel UHD 630, a
+//! macOS guest's adaptive stream played 16 times): a signal on the queue the device records
+//! onto, after the context's flush, passed while the context's own signal after the same draws
+//! had not at 2676 of 17663 drawn pictures (12.0 to 19.7% a pass), and the guest's GPU read of a
+//! picture then came back, at times, as the surface's earlier picture while its CPU read was
+//! right.
 //!
 //! A driver may refuse the draws' device's open of a target shared so. [`PlaneDraw::targets`]
 //! then answers the call that refused and its HRESULT (`OpenSharedResource1 failed:
@@ -32,7 +49,11 @@
 //! What a picture's draw would otherwise pay the first time is made with the [`PlaneDraw`], at a
 //! decoder's open: the devices, the shaders, compiled by `D3DCompile` at run time, and the
 //! pipelines of the four target formats, by a draw into a texture of each. A pool texture's open
-//! and views are made at its first picture, and kept while it lives.
+//! (the wrap of its resource) and views are made at its first picture, and kept while it lives:
+//! the texture tells the draws as it goes (`SharedTexture::on_let_go`), and they let go of its
+//! open then, on the thread that let go of the texture, and flush as a pair of targets let go does
+//! (below). An open keeps the texture's memory, so a pool's goes as the pool does, not at the
+//! draws' next picture of another pool, which may never come.
 //!
 //! Direct3D 11 destroys an object whose last reference goes only at a later flush of its
 //! device's immediate context ("deferred destruction", `ID3D11DeviceContext::Flush`'s
@@ -40,15 +61,15 @@
 //! would never be destroyed, and the draws' device would destroy their opens only at its next
 //! draw, all of a held session's at once. So a pair of targets let go flushes both contexts,
 //! under the lock, once its objects are released ([`PlaneTargets`]' last field): its textures
-//! and their memory go as it does.
+//! and their memory go as it does. A pool texture's open let go flushes them the same way.
 //!
 //! Pairs let go of together, as a session's are at its end on several threads, share their
-//! flushes ([`Flushes`]): a pair let go of while another's flush runs waits for the next flush,
-//! which the first of the waiting pairs makes, once, for every pair released before it began,
-//! and each pair's drop returns once a flush begun after its release is done. So a burst takes
-//! the lock and flushes once for the pairs let go of meanwhile, not once a pair, and a flush
-//! destroys no more than the pairs whose drops wait for it, one a thread: a picture's draw
-//! waiting for the lock waits for no more than that.
+//! flushes ([`Flushes`]), and so do pool textures' opens: a pair let go of while another's flush
+//! runs waits for the next flush, which the first of the waiting pairs makes, once, for every
+//! pair released before it began, and each pair's drop returns once a flush begun after its
+//! release is done. So a burst takes the lock and flushes once for the pairs let go of
+//! meanwhile, not once a pair, and a flush destroys no more than the pairs whose drops wait for
+//! it, one a thread: a picture's draw waiting for the lock waits for no more than that.
 //!
 //! A target's bytes are undefined at its make. Its owner may say they are to read zeros wherever
 //! no draw writes them ([`PlaneTargets::owe_zeros`]): the next draw whose extent leaves part of
@@ -59,12 +80,12 @@
 //! clear of each target's render target view to 0, which every target format stores as zero
 //! bits.
 //!
-//! A picture of the caller's own samples in a texture of a pool's kind ([`PlaneDraw::picture`])
-//! lets the caller check, at a video's open, what its import of the targets reads of a draw.
-//!
 //! The form is made only where both Direct3D 11 devices answer `ExtendedResourceSharing`
-//! (`D3D11_FEATURE_D3D11_OPTIONS`), which sharing the targets' formats needs; elsewhere
-//! [`PlaneDraw::new`] says why not, and the caller copies by the CPU.
+//! (`D3D11_FEATURE_D3D11_OPTIONS`), which sharing the targets' formats needs, and where the
+//! draws' device opens the shared fence and its context signals it (`ID3D11Device5`,
+//! `ID3D11DeviceContext4`); elsewhere [`PlaneDraw::new`] says why not, and the caller copies by
+//! the CPU. A signal refused at a draw fails the draw, whose picture the caller copies by the
+//! CPU too.
 //!
 //! **Measured** (2026-11-19, Intel UHD 630, Mesa 26.2.7's `vaon12`): drawn so and read back by
 //! Vulkan, 600 pictures of 1080p and 4K NV12 and 4K P010 matched `vaGetImage`'s exactly; a draw,
@@ -88,12 +109,11 @@ use std::sync::{Arc, Weak};
 use crate::core::sync::{Condvar, Mutex};
 
 use super::d3d12::{
-    Com, CommandQueueDesc, CreateEventW, DEVICE_CREATE_COMMAND_QUEUE, DEVICE_CREATE_FENCE, Device,
-    FENCE_GET_COMPLETED_VALUE, FENCE_SET_EVENT_ON_COMPLETION, Guid, Handle, Hresult,
-    IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_FENCE, IID_ID3D12_RESOURCE, QUEUE_SIGNAL, SharedTexture,
-    WAIT_OBJECT_0, WaitForSingleObject, adapter_of, check, guid, system_function,
+    Com, CommandQueueDesc, CreateEventW, DEVICE_CREATE_COMMAND_QUEUE, DEVICE_CREATE_FENCE,
+    DEVICE_CREATE_SHARED_HANDLE, Device, FENCE_GET_COMPLETED_VALUE, FENCE_SET_EVENT_ON_COMPLETION,
+    Guid, Handle, Hresult, IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_FENCE, LetGo, QUEUE_SIGNAL,
+    SharedTexture, WAIT_OBJECT_0, WaitForSingleObject, adapter_of, check, guid, system_function,
 };
-use super::surface::SurfaceFormat;
 
 const IID_ID3D11_ON12_DEVICE: Guid = guid(
     0x8561_1e73,
@@ -119,6 +139,24 @@ const IID_IDXGI_RESOURCE1: Guid = guid(
     0x4a41,
     [0x99, 0x8e, 0x54, 0xfe, 0x56, 0x7e, 0xe0, 0xc1],
 );
+const IID_ID3D11_DEVICE5: Guid = guid(
+    0x8ffd_e202,
+    0xa0e7,
+    0x45df,
+    [0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0],
+);
+const IID_ID3D11_DEVICE_CONTEXT4: Guid = guid(
+    0x9176_00da,
+    0xf58c,
+    0x4c33,
+    [0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24],
+);
+const IID_ID3D11_FENCE: Guid = guid(
+    0xaffd_e9d1,
+    0x1df7,
+    0x4bb7,
+    [0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80],
+);
 
 // The vtable indices of the methods called (the SDK's `<interface>Vtbl` structures).
 const DEVICE_CREATE_BUFFER: usize = 3;
@@ -129,7 +167,7 @@ const DEVICE_CREATE_VERTEX_SHADER: usize = 12;
 const DEVICE_CREATE_PIXEL_SHADER: usize = 15;
 const DEVICE_CHECK_FEATURE_SUPPORT: usize = 33;
 const DEVICE1_OPEN_SHARED_RESOURCE_1: usize = 48;
-const D3D12_DEVICE_OPEN_SHARED_HANDLE: usize = 32;
+const DEVICE5_OPEN_SHARED_FENCE: usize = 67;
 const CONTEXT_PS_SET_SHADER_RESOURCES: usize = 8;
 const CONTEXT_PS_SET_SHADER: usize = 9;
 const CONTEXT_VS_SET_SHADER: usize = 11;
@@ -145,6 +183,7 @@ const CONTEXT_COPY_RESOURCE: usize = 47;
 const CONTEXT_UPDATE_SUBRESOURCE: usize = 48;
 const CONTEXT_CLEAR_RENDER_TARGET_VIEW: usize = 50;
 const CONTEXT_FLUSH: usize = 111;
+const CONTEXT4_SIGNAL: usize = 147;
 const ON12_CREATE_WRAPPED_RESOURCE: usize = 3;
 const ON12_RELEASE_WRAPPED_RESOURCES: usize = 4;
 const ON12_ACQUIRE_WRAPPED_RESOURCES: usize = 5;
@@ -175,6 +214,8 @@ const D3D11_SRV_DIMENSION_TEXTURE2D: u32 = 4;
 const D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST: u32 = 4;
 const D3D12_RESOURCE_STATE_COMMON: u32 = 0;
 const D3D12_COMMAND_LIST_TYPE_DIRECT: u32 = 0;
+const D3D12_FENCE_FLAG_SHARED: u32 = 0x1;
+const GENERIC_ALL: u32 = 0x1000_0000;
 const INFINITE: u32 = u32::MAX;
 
 /// The vertex shader: one triangle over the viewport, from the vertex's index alone.
@@ -338,12 +379,18 @@ pub struct PlaneDraw {
 struct State {
     /// The Direct3D 12 device the draws run on, which opens the pool textures.
     d3d12: Device,
-    /// Its direct queue, which the Direct3D 11 device records onto.
+    /// Its direct queue, which the Direct3D 11 device records onto, and which signals nothing
+    /// but a test's control's fence ([`Self::flush_and_signal`]).
     queue: Com,
     /// The Direct3D 11 device over it, its immediate context, and its `ID3D11On12Device`.
     device: Com,
     context: Com,
     on12: Com,
+    /// The immediate context as `ID3D11DeviceContext4`, which signals the fence in the context's
+    /// own stream, and the fence as the Direct3D 11 device opened it
+    /// (`ID3D11Device5::OpenSharedFence`), which it signals ([`Self::flush_and_signal`]).
+    signals: Com,
+    signalled: Com,
     /// The native Direct3D 11 device on the adapter, which makes the targets, and its context.
     native: Com,
     native_context: Com,
@@ -352,11 +399,37 @@ struct State {
     pixel: [[Com; 2]; 2],
     /// The constant buffer of the crop's origin: its column and row, and half of each.
     origin: Com,
+    /// The fence, as the Direct3D 12 device made it, shared, which a draw waits for.
     fence: Com,
     /// The fence's last value signalled.
     value: u64,
-    /// The pool textures opened, each kept while it lives.
+    /// The pool textures opened, each kept while it lives, and let go as it goes (module doc).
     opened: Vec<Opened>,
+    /// A test's control: the fence signalled on the Direct3D 12 queue ahead of the context's
+    /// flush, in place of the context's own signal, so that it may pass before the GPU runs what
+    /// the flush submits ([`Self::flush_and_signal`]).
+    #[cfg(test)]
+    signal_ahead: bool,
+    /// A test's probe of the context's stream ([`Probe`]), once [`PlaneDraw::probe_the_stream`]
+    /// made it.
+    #[cfg(test)]
+    probe: Option<Probe>,
+}
+
+/// A test's probe of the draws' device's stream: a fence of the Direct3D 12 device's, shared,
+/// which the immediate context signals after what it recorded (`ID3D11DeviceContext4::Signal`,
+/// on the fence as the Direct3D 11 device opened it), ahead of the draws' own fence's signal
+/// ([`State::flush_and_signal`]). Direct3D 11 orders a context's signal after the work recorded
+/// before it, so the probe has not passed where the GPU has not yet run that work: a draws'
+/// fence that passed while the probe had not passed ahead of the draws.
+#[cfg(test)]
+struct Probe {
+    /// The fence as Direct3D 12 made it, which the test reads, and as the Direct3D 11 device
+    /// opened it, which the context signals.
+    fence: Com,
+    opened: Com,
+    /// The value last signalled.
+    value: u64,
 }
 
 /// The devices a picture's targets are made on, without the [`PlaneDraw`]'s lock (module doc).
@@ -369,9 +442,9 @@ struct Makers {
 
 /// A pool texture opened on the draws' device (module doc).
 struct Opened {
-    /// The texture's life: the entry goes once it no longer upgrades.
+    /// The texture's life, which the texture's drop names the entry by (module doc).
     texture: Weak<()>,
-    /// The texture's Direct3D 12 resource, opened by its NT handle.
+    /// The texture's Direct3D 12 resource, a reference of the draws' own.
     _resource: Com,
     /// The resource wrapped for the Direct3D 11 device, and its luma and chroma views.
     wrapped: Com,
@@ -399,39 +472,67 @@ struct Destroyed {
 }
 
 impl Drop for Destroyed {
-    /// The pair's objects are released by now (its last field). The pair asks for a flush and
-    /// returns once one begun after its ask is done: one that runs already began before it, so
-    /// it waits for the next, which it makes where no other pair waiting began it first.
+    /// The pair's objects are released by now (its last field): it flushes them
+    /// ([`flush_released`]).
     fn drop(&mut self) {
-        let mut owed = self.flushes.owed.lock();
-        owed.asked += 1;
-        let mine = owed.asked;
-        while owed.covered < mine {
-            if owed.flushing {
-                self.flushes.done.wait(&mut owed);
-                continue;
-            }
-            owed.flushing = true;
-            drop(owed);
-            let state = self.state.lock();
-            // Every pair that asked by now released its objects before it asked: this flush,
-            // begun after, destroys them.
-            let covers = self.flushes.owed.lock().asked;
-            state.flush_destroyed();
-            drop(state);
-            owed = self.flushes.owed.lock();
-            owed.covered = owed.covered.max(covers);
-            owed.flushing = false;
-            #[cfg(test)]
-            {
-                owed.made += 1;
-            }
-            self.flushes.done.notify_all();
-        }
+        flush_released(&self.state, &self.flushes);
     }
 }
 
-/// The flushes the pairs of a [`PlaneDraw`]'s let go of share (module doc).
+/// Destroys what the caller released of `state`'s objects (module doc): asks for a flush and
+/// returns once one begun after its ask is done. One that runs already began before it, so it
+/// waits for the next, which it makes where no other caller waiting began it first.
+fn flush_released(state: &Mutex<State>, flushes: &Flushes) {
+    let mut owed = flushes.owed.lock();
+    owed.asked += 1;
+    let mine = owed.asked;
+    while owed.covered < mine {
+        if owed.flushing {
+            flushes.done.wait(&mut owed);
+            continue;
+        }
+        owed.flushing = true;
+        drop(owed);
+        let locked = state.lock();
+        // Every caller that asked by now released its objects before it asked: this flush,
+        // begun after, destroys them.
+        let covers = flushes.owed.lock().asked;
+        locked.flush_destroyed();
+        drop(locked);
+        owed = flushes.owed.lock();
+        owed.covered = owed.covered.max(covers);
+        owed.flushing = false;
+        #[cfg(test)]
+        {
+            owed.made += 1;
+        }
+        flushes.done.notify_all();
+    }
+}
+
+/// What the draws do as a pool texture they opened goes (`SharedTexture::on_let_go`, module
+/// doc): let go of its open, under the lock, and flush it as a pair of targets let go is
+/// ([`flush_released`]); nothing once the draws' objects are gone.
+fn let_go_open(state: Weak<Mutex<State>>, flushes: Weak<Flushes>) -> LetGo {
+    Box::new(move |life: &Weak<()>| {
+        let (Some(state), Some(flushes)) = (state.upgrade(), flushes.upgrade()) else {
+            return;
+        };
+        let mut locked = state.lock();
+        let had = locked.opened.len();
+        locked
+            .opened
+            .retain(|opened| !Weak::ptr_eq(&opened.texture, life));
+        let released = locked.opened.len() < had;
+        drop(locked);
+        if released {
+            flush_released(&state, &flushes);
+        }
+    })
+}
+
+/// The flushes the pairs of a [`PlaneDraw`]'s let go of share, and its opens of pool textures
+/// let go (module doc).
 #[derive(Default)]
 struct Flushes {
     owed: Mutex<Owed>,
@@ -439,14 +540,14 @@ struct Flushes {
     done: Condvar,
 }
 
-/// The pairs let go of, and the flushes of them.
+/// The pairs and opens let go of, and the flushes of them.
 #[derive(Default)]
 struct Owed {
-    /// The pairs that asked for a flush so far, each once its objects were released.
+    /// The pairs and opens that asked for a flush so far, each once its objects were released.
     asked: u64,
-    /// The pairs the last flush done covered: every pair that had asked as it began.
+    /// The asks the last flush done covered: every one made as it began.
     covered: u64,
-    /// A pair's drop is making a flush.
+    /// A pair's drop, or an open's let go, is making a flush.
     flushing: bool,
     /// The flushes made (tests only).
     #[cfg(test)]
@@ -562,8 +663,10 @@ impl PlaneDraw {
         };
         let pixel = [pair("255.0", "8")?, pair("65535.0", "16")?];
         let origin = constant_buffer(&device)?;
-        let fence = new_fence(&d3d12.device)?;
+        let fence = new_fence(&d3d12.device, D3D12_FENCE_FLAG_SHARED)?;
         let waits = fence.query(&IID_ID3D12_FENCE, "ID3D12Fence")?;
+        let signals = context.query(&IID_ID3D11_DEVICE_CONTEXT4, "ID3D11DeviceContext4")?;
+        let signalled = open_fence(&d3d12.device, &fence, &device)?;
         let makers = Makers {
             native: native.query(&IID_ID3D11_DEVICE1, "ID3D11Device1")?,
             device: device.query(&IID_ID3D11_DEVICE1, "ID3D11Device1")?,
@@ -574,6 +677,8 @@ impl PlaneDraw {
             device,
             context,
             on12,
+            signals,
+            signalled,
             native,
             native_context,
             vertex,
@@ -582,6 +687,10 @@ impl PlaneDraw {
             fence,
             value: 0,
             opened: Vec::new(),
+            #[cfg(test)]
+            signal_ahead: false,
+            #[cfg(test)]
+            probe: None,
         };
         state.make_pipelines()?;
         Ok(PlaneDraw {
@@ -646,7 +755,15 @@ impl PlaneDraw {
             ));
         }
         let mut state = self.state.lock();
-        let at = state.opened(texture, to.ten_bit)?;
+        let (at, made) = state.opened(texture, to.ten_bit)?;
+        if made {
+            // Asked once, as the open is made: the caller holds the texture for the call, so
+            // it goes only after.
+            texture.on_let_go(let_go_open(
+                Arc::downgrade(&self.state),
+                Arc::downgrade(&self.flushes),
+            ));
+        }
         let (x, y) = origin;
         state.set_origin([x, y, x / 2, y / 2]);
         // The owed zeros are taken as the draw is recorded, under the state's lock, as
@@ -662,7 +779,7 @@ impl PlaneDraw {
             (chroma_target, &opened.views[1], &shaders[1], chroma),
         ];
         state.encode(&opened.wrapped, &draws);
-        // The flush submits the draws, and the queue signals the fence after them.
+        // The context signals the fence after the draws, and the flush submits both.
         let signalled = state.flush_and_signal();
         drop(state);
         // The wait for the GPU's writes holds no lock (module doc).
@@ -694,25 +811,57 @@ impl PlaneDraw {
         state.flush_and_wait()
     }
 
-    /// A picture in a texture of a pool's kind, `size` big in luma samples, of 10-bit samples in
-    /// 16 (P010) or 8-bit ones (NV12), holding `planes`: the luma's samples and the chroma's Cb
-    /// and Cr pairs, each row after row with nothing between them, little-endian, uploaded by the
-    /// draws' Direct3D 12 device, which returns once it is there (module doc).
-    pub fn picture(
-        &self,
-        size: (u32, u32),
-        ten_bit: bool,
-        planes: [&[u8]; 2],
-    ) -> Result<Arc<SharedTexture>, String> {
-        let format = if ten_bit {
-            SurfaceFormat::P010
-        } else {
-            SurfaceFormat::Nv12
-        };
+    /// Has the draws' fence signalled ahead of the context's flush from now (`State`'s
+    /// `signal_ahead`): a test's control, under which it may pass before the GPU ran the draws.
+    #[cfg(test)]
+    fn signal_ahead_of_the_flush(&self) {
+        self.state.lock().signal_ahead = true;
+    }
+
+    /// Makes the probe of the context's stream ([`Probe`]), which every flush signals from now.
+    #[cfg(test)]
+    fn probe_the_stream(&self) -> Result<(), String> {
+        let mut state = self.state.lock();
+        let fence = new_fence(&state.d3d12.device, D3D12_FENCE_FLAG_SHARED)?;
+        let opened = open_fence(&state.d3d12.device, &fence, &state.device)?;
+        state.probe = Some(Probe {
+            fence,
+            opened,
+            value: 0,
+        });
+        Ok(())
+    }
+
+    /// Has the probe of the context's stream passed its last signal ([`Probe`]): the GPU ran
+    /// what the context recorded before its last flush. `None` where no probe was made.
+    #[cfg(test)]
+    fn probe_passed(&self) -> Option<bool> {
         let state = self.state.lock();
-        let texture = Arc::new(state.d3d12.shared_texture(format, size.0, size.1)?);
-        state.d3d12.upload(&texture, planes)?;
-        Ok(texture)
+        let probe = state.probe.as_ref()?;
+        Some(completed(&probe.fence) >= probe.value)
+    }
+
+    /// The reasons the draws' devices answer for a removal (`GetDeviceRemovedReason`): the
+    /// Direct3D 12 device's, the D3D11On12 device's and the native one's, `S_OK` (0) where it
+    /// was not removed, for a test's failure to name.
+    #[cfg(test)]
+    fn removed_reasons(&self) -> String {
+        const DEVICE_GET_DEVICE_REMOVED_REASON: usize = 39;
+        let state = self.state.lock();
+        let d3d11 = |device: &Com| {
+            // SAFETY: the method is ID3D11Device's `GetDeviceRemovedReason`.
+            unsafe {
+                let reason: unsafe extern "system" fn(*mut c_void) -> Hresult =
+                    device.method(DEVICE_GET_DEVICE_REMOVED_REASON);
+                reason(device.raw()).cast_unsigned()
+            }
+        };
+        format!(
+            "removed reasons: Direct3D 12 {:#010x}, D3D11On12 {:#010x}, native {:#010x}",
+            state.d3d12.removed_reason().cast_unsigned(),
+            d3d11(&state.device),
+            d3d11(&state.native)
+        )
     }
 
     /// What `targets` hold, for checks: the luma's bytes and the chroma's, row after row with
@@ -783,33 +932,18 @@ impl Makers {
 }
 
 impl State {
-    /// The index in `opened` of `texture`'s open, made where there is none; the entries of
-    /// textures that no longer live are let go first.
-    fn opened(&mut self, texture: &Arc<SharedTexture>, ten_bit: bool) -> Result<usize, String> {
-        self.opened
-            .retain(|opened| opened.texture.strong_count() > 0);
+    /// The index in `opened` of `texture`'s open, and whether it is made now, where there was
+    /// none.
+    fn opened(
+        &mut self,
+        texture: &Arc<SharedTexture>,
+        ten_bit: bool,
+    ) -> Result<(usize, bool), String> {
         let life = texture.alive();
         if let Some(at) = (self.opened.iter()).position(|o| Weak::ptr_eq(&o.texture, &life)) {
-            return Ok(at);
+            return Ok((at, false));
         }
-        let mut out = null_mut();
-        // SAFETY: the method is ID3D12Device's `OpenSharedHandle`, of the texture's NT handle,
-        // which is open while the texture lives, with ID3D12Resource's IID.
-        let result = unsafe {
-            let open: unsafe extern "system" fn(
-                *mut c_void,
-                *mut c_void,
-                *const Guid,
-                *mut *mut c_void,
-            ) -> Hresult = self.d3d12.device.method(D3D12_DEVICE_OPEN_SHARED_HANDLE);
-            open(
-                self.d3d12.device.raw(),
-                texture.raw_handle(),
-                &IID_ID3D12_RESOURCE,
-                &mut out,
-            )
-        };
-        let resource = Com::made("ID3D12Device::OpenSharedHandle", result, out)?;
+        let resource = texture.resource(&self.d3d12.device)?;
         let flags = ResourceFlags {
             bind_flags: D3D11_BIND_SHADER_RESOURCE,
             misc_flags: 0,
@@ -852,7 +986,7 @@ impl State {
             wrapped,
             views,
         });
-        Ok(self.opened.len() - 1)
+        Ok((self.opened.len() - 1, true))
     }
 
     /// A view of `resource`'s plane of `format`, as the plane's format names it.
@@ -1026,23 +1160,64 @@ impl State {
         wait_for(&self.fence, value)
     }
 
-    /// Flushes what the context recorded, and signals the fence after it on the queue: the
-    /// value it reaches once the GPU did it. `Err` where a call failed.
+    /// Signals the fence after what the context recorded, in the context's own stream
+    /// (`ID3D11DeviceContext4::Signal`, of the fence as its device opened it), and flushes the
+    /// context, which submits both: the value the fence reaches once the GPU did what was
+    /// recorded. `Err` where a call failed.
+    ///
+    /// The context's signal is the one that orders the fence after the context's work
+    /// (module doc). A signal on the Direct3D 12 queue after the flush does not: on the UHD 630
+    /// it passed, at times, before the GPU ran what the flush submitted.
     fn flush_and_signal(&mut self) -> Result<u64, String> {
         self.value += 1;
-        // SAFETY: each method is the named one of its object's interface: the context's flush
-        // under the state's lock, and the queue's signal of the state's fence.
+        #[cfg(test)]
+        let ahead = self.signal_ahead;
+        #[cfg(not(test))]
+        let ahead = false;
+        #[cfg(test)]
+        self.signal_probe()?;
+        type Signal = unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult;
+        // SAFETY: each method is the named one of its object's interface, under the state's
+        // lock: the immediate context's signal of the fence its device opened, or, as a test's
+        // control, the queue's signal of the state's fence; then the context's flush.
         unsafe {
+            if ahead {
+                let signal: Signal = self.queue.method(QUEUE_SIGNAL);
+                check(
+                    "ID3D12CommandQueue::Signal",
+                    signal(self.queue.raw(), self.fence.raw(), self.value),
+                )?;
+            } else {
+                let signal: Signal = self.signals.method(CONTEXT4_SIGNAL);
+                check(
+                    "ID3D11DeviceContext4::Signal",
+                    signal(self.signals.raw(), self.signalled.raw(), self.value),
+                )?;
+            }
             let flush: unsafe extern "system" fn(*mut c_void) = self.context.method(CONTEXT_FLUSH);
             flush(self.context.raw());
-            let signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult =
-                self.queue.method(QUEUE_SIGNAL);
-            check(
-                "ID3D12CommandQueue::Signal",
-                signal(self.queue.raw(), self.fence.raw(), self.value),
-            )?;
         }
         Ok(self.value)
+    }
+
+    /// Signals the probe of the context's stream after what the context recorded ([`Probe`]),
+    /// where a test made one.
+    #[cfg(test)]
+    fn signal_probe(&mut self) -> Result<(), String> {
+        let Some(probe) = &mut self.probe else {
+            return Ok(());
+        };
+        probe.value += 1;
+        // SAFETY: the method is ID3D11DeviceContext4's `Signal`, of the immediate context under
+        // the state's lock, of the fence its device opened.
+        unsafe {
+            let signal: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> Hresult =
+                self.signals.method(CONTEXT4_SIGNAL);
+            check(
+                "ID3D11DeviceContext4::Signal",
+                signal(self.signals.raw(), probe.opened.raw(), probe.value),
+            )
+        }
     }
 
     /// Flushes the draws' device's immediate context and the native device's, so that the
@@ -1192,10 +1367,10 @@ fn direct_queue(device: &Com) -> Result<Com, String> {
     Com::made("CreateCommandQueue", result, out)
 }
 
-/// A fence of `device`'s, at 0.
-fn new_fence(device: &Com) -> Result<Com, String> {
+/// A fence of `device`'s, at 0, of `D3D12_FENCE_FLAGS` `flags`.
+fn new_fence(device: &Com, flags: u32) -> Result<Com, String> {
     let mut out = null_mut();
-    // SAFETY: the method is ID3D12Device's `CreateFence`, with no flags and ID3D12Fence's IID.
+    // SAFETY: the method is ID3D12Device's `CreateFence`, with ID3D12Fence's IID.
     let result = unsafe {
         let create: unsafe extern "system" fn(
             *mut c_void,
@@ -1204,9 +1379,61 @@ fn new_fence(device: &Com) -> Result<Com, String> {
             *const Guid,
             *mut *mut c_void,
         ) -> Hresult = device.method(DEVICE_CREATE_FENCE);
-        create(device.raw(), 0, 0, &IID_ID3D12_FENCE, &mut out)
+        create(device.raw(), 0, flags, &IID_ID3D12_FENCE, &mut out)
     };
     Com::made("CreateFence", result, out)
+}
+
+/// `fence`, a fence of `d3d12`'s made shared (`D3D12_FENCE_FLAG_SHARED`), as `device`, the
+/// Direct3D 11 device over it, opens it (`ID3D11Device5::OpenSharedFence`) from an NT handle of
+/// it (`ID3D12Device::CreateSharedHandle`), which is closed once it is open: an `ID3D11Fence`
+/// for the device's context to signal.
+fn open_fence(d3d12: &Com, fence: &Com, device: &Com) -> Result<Com, String> {
+    let mut handle = null_mut();
+    // SAFETY: the method is ID3D12Device's `CreateSharedHandle`, of a fence of the device's made
+    // shared, with no security attributes and no name, and `GENERIC_ALL`, the one access it
+    // takes.
+    let result = unsafe {
+        let create: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+            u32,
+            *const u16,
+            *mut *mut c_void,
+        ) -> Hresult = d3d12.method(DEVICE_CREATE_SHARED_HANDLE);
+        create(
+            d3d12.raw(),
+            fence.raw(),
+            null(),
+            GENERIC_ALL,
+            null(),
+            &mut handle,
+        )
+    };
+    check("ID3D12Device::CreateSharedHandle", result)?;
+    let handle = NonNull::new(handle)
+        .map(Handle)
+        .ok_or_else(|| "ID3D12Device::CreateSharedHandle made no handle".to_owned())?;
+    let device5 = device.query(&IID_ID3D11_DEVICE5, "ID3D11Device5")?;
+    let mut out = null_mut();
+    // SAFETY: the method is ID3D11Device5's `OpenSharedFence`, of an NT handle of ours, open
+    // for the call, with ID3D11Fence's IID.
+    let result = unsafe {
+        let open: unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *const Guid,
+            *mut *mut c_void,
+        ) -> Hresult = device5.method(DEVICE5_OPEN_SHARED_FENCE);
+        open(
+            device5.raw(),
+            handle.0.as_ptr(),
+            &IID_ID3D11_FENCE,
+            &mut out,
+        )
+    };
+    Com::made("OpenSharedFence", result, out)
 }
 
 /// The Direct3D 11 device over `device` that records onto `queue`, its immediate context, and

@@ -137,8 +137,10 @@ repeats the ones code cites.
     Metal's call answers where it fails, each kind's first on a line of
     stderr naming the call, and counted: `rt-unbuilt-<piece>` and
     `rt-refused-<kind>` (`rt_platform::unbuilt`).
-  - At each reset of the device and at the process's exit, two lines give
-    the counts. `reims-vgpu: degradation counts: <code> <n>, <code> <n>, …`,
+  - At each reset of the device, at the process's exit and when the host
+    asks for them (`rvg_write_counts`, which QEMU's device calls when its
+    `x-write-counts` property is set, as `reims-ctl report` does on a
+    running VM), two lines give the counts. `reims-vgpu: degradation counts: <code> <n>, <code> <n>, …`,
     on stderr, sorted by code, is every kind relayed or counted since the
     process began: the platform's (`rt-unbuilt-<piece>`,
     `rt-refused-<kind>`, `rt-refused-texture-format-<n>` and the other
@@ -149,9 +151,13 @@ repeats the ones code cites.
     decoder's (`two-ranges-kept-whole`, a command buffer dealt to two
     threads that the platform kept whole at a chunk's end, which fails at
     its stand-in; `decode-malformed`, `decode-unknown-command`,
-    `decode-refused`, `decode-bad-reference` and `decode-bad-resource-id`,
-    the messages it did not carry out, by why (`DecodeError`; one of a
-    context closed before it came is owed nothing, and not counted), and
+    `decode-refused`, `decode-bad-reference`, `decode-bad-resource-id` and
+    `decode-no-function`, the messages it did not carry out, by why
+    (`DecodeError`; `decode-no-function` is a pipeline create naming no
+    vertex function or kernel, as the bundle sends one where the device
+    refused the library its functions were to come from, and no guest
+    protocol error; one of a context closed before it came is owed
+    nothing, and not counted), and
     `decode-faulted`, those a raise kept it from, each kind's first logged;
     `read-only-pages-buffers`, the no-copy buffers it made
     over pages their process maps read-only, and `read-only-pages-kib`,
@@ -165,10 +171,13 @@ repeats the ones code cites.
     process that held such an escaped copy: no degradation,
     docs/graphics-kext/design.md, "A buffer's escaped identity"), its VA-API
     video's on the rt platform on Windows (`rt-video-gpu-copy-declined`, a
-    picture the CPU copied, the GPU's copy declined; `video-pictures-drawn`,
-    a picture drawn into a cache's planes over Direct3D 11 textures, and
-    `video-drawn-kib`, the KiB of their crops: one GPU pass a picture that
-    a Mac does not make; `video-drawn-spares-used` and
+    picture the CPU copied, the GPU's copy declined;
+    `video-pictures-undrawn`, a picture whose draw into a cache's planes
+    over Direct3D 11 textures failed, which the CPU's copy landed there
+    instead; `video-pictures-drawn`, a picture drawn into a cache's planes
+    over Direct3D 11 textures, and `video-drawn-kib`, the KiB of their
+    crops: one GPU pass a picture that a Mac does not make;
+    `video-drawn-spares-used` and
     `video-drawn-spares-missed`, such a cache's surfaces that used a spare
     made ahead and those made on the guest's ring-0 thread,
     `video-drawn-spares-waited`, those that waited for the spare being made
@@ -183,7 +192,12 @@ repeats the ones code cites.
     video's on Linux (`video-pictures-gpu-gathered`, a VideoToolbox
     decoder's 4:4:4 picture the GPU wrote into its surface's two planes
     from the decoder's scratch: one GPU pass a picture that a Mac does not
-    make) and its
+    make), its video's on Linux (`video-pictures-cpu-converted`, a
+    VideoToolbox decoder's picture the CPU wrote into its surface's two
+    planes from a host surface of another layout: VA-API's packed 4:2:2 and
+    4:4:4 samples of HEVC's range extensions, and NVDEC's three 4:4:4
+    planes where the GPU's gather does not take them; one CPU pass a
+    picture that a Mac does not make) and its
     decodes' (`video-landing-failure-carried`, a picture whose copy or
     draw into its output's caches failed after its command buffer
     completed at its decode, the session's next decode failing in its

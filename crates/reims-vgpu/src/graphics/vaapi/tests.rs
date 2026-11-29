@@ -1,6 +1,6 @@
 use super::*;
 use crate::graphics::video_choice::tested_gpu::Arm;
-use reims_vgpu_video::vaapi::{ImportWrite, SurfaceCapabilities, TargetFormat};
+use reims_vgpu_video::vaapi::{Fourcc, ImportWrite, SurfaceCapabilities, TargetFormat};
 
 /// A VLD config of `profile`, decoding `rt_formats`, up to `max` with surfaces from `min`.
 fn config(
@@ -94,6 +94,49 @@ fn the_caps_are_the_driver_s_answers() {
     );
 }
 
+/// VP9's entry, for VideoToolbox's paravirtual decoders, is profile 0 where its config decodes
+/// 8-bit 4:2:0 and profile 2 where its config decodes 10-bit, each into its format, at the least
+/// of their sizes held to the codec crate's bound, VP9's top level, and the eight slots and the
+/// frame; a profile 2 config of 8-bit surfaces alone gives no profile 2
+#[test]
+fn vp9_s_caps_are_its_profiles_configs_within_the_codec_s_bound() {
+    let caps = caps_of(&driver(vec![
+        config(Profile::VP9_PROFILE0, RT_YUV420, (16384, 16384), None),
+        config(Profile::VP9_PROFILE2, RT_YUV420_10, (32768, 16384), None),
+    ]));
+    assert_eq!(caps.len(), 1);
+    let vp9 = caps[0];
+    assert_eq!(
+        (vp9.codec, vp9.direction),
+        (RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE)
+    );
+    assert_eq!(
+        vp9.profiles,
+        RGFX_VIDEO_VP9_PROFILE_0 | RGFX_VIDEO_VP9_PROFILE_2
+    );
+    assert_eq!(vp9.formats, RGFX_VIDEO_FORMAT_NV12 | RGFX_VIDEO_FORMAT_P010);
+    assert_eq!(vp9.max_size, [16384, 16384]);
+    assert_eq!(
+        (vp9.max_level, vp9.max_dpb_pictures, vp9.max_references),
+        (62, 9, 3)
+    );
+    let eight_bit_only = caps_of(&driver(vec![
+        config(Profile::VP9_PROFILE0, RT_YUV420, (8192, 8192), None),
+        config(Profile::VP9_PROFILE2, RT_YUV420, (8192, 8192), None),
+    ]));
+    assert_eq!(eight_bit_only[0].profiles, RGFX_VIDEO_VP9_PROFILE_0);
+    assert_eq!(eight_bit_only[0].formats, RGFX_VIDEO_FORMAT_NV12);
+    assert!(
+        caps_of(&driver(vec![config(
+            Profile::VP9_PROFILE2,
+            RT_YUV420,
+            (8192, 8192),
+            None
+        )]))
+        .is_empty()
+    );
+}
+
 /// H.264's largest size keeps its pictures to `H264_MAX_MACROBLOCKS`: radeonsi's 4096x4096, which
 /// it decodes nothing at (bugs.md, U28), and iHD's 8192x8192, whose pictures past 4096 wide it
 /// refuses, are both answered 4096x4080, which holds 3840x2160 and 4096x2160; sizes within the
@@ -141,71 +184,335 @@ fn a_profile_whose_config_decodes_none_of_its_formats_is_left_out() {
     assert!(caps_of(&driver(Vec::new())).is_empty());
 }
 
-/// An HEVC 4:4:4 stream decodes where the driver's Main 4:4:4 decoder writes XYUV surfaces of
-/// 4:4:4 render targets at its size and the stream is of 8 bits, as iHD's answers on an Iris Xe
-/// (AYUV and XYUV up to 16384x16384), and is declined, naming why, everywhere else
+/// An HEVC range extensions stream decodes where the driver's decoder of its chroma format and
+/// depth writes that decoder's surfaces of the stream's render targets at its size, as iHD's
+/// answers on an Iris Xe (Main 4:4:4's AYUV and XYUV, Main 12's P012 and P016, Main 4:2:2 10's
+/// YUY2 and Y210 of 4:2:2 and 4:2:2 10-bit render targets, Main 4:4:4 12's Y412, each up to
+/// 16384x16384; potluck job m3-max-77223), and is declined, naming why, everywhere else
 #[test]
-fn an_hevc_4_4_4_stream_decodes_on_a_main_4_4_4_decoder_of_xyuv_surfaces_alone() {
+fn an_hevc_range_extensions_stream_decodes_on_its_profiles_decoder_of_its_surfaces_alone() {
     use reims_vgpu_video::paravirt::Codec as StreamCodec;
-    let stream = |luma_bits: u8, width: u32, height: u32| Stream {
+    let stream = |chroma_format_idc: u8, luma_bits: u8, width: u32, height: u32| Stream {
         codec: StreamCodec::Hevc,
         profile: 4,
-        chroma_format_idc: 3,
+        chroma_format_idc,
         luma_bits,
         chroma_bits: luma_bits,
         width,
         height,
+        range_extensions: true,
     };
-    let ayuv = Fourcc(u32::from_le_bytes(*b"AYUV"));
-    let iris = |pixel_formats: Vec<Fourcc>, rt_formats: u32| {
-        let mut config = config(
-            Profile::HEVC_MAIN444,
-            rt_formats,
-            (16384, 16384),
-            Some((16, 16)),
-        );
+    let named = |name: &[u8; 4]| Fourcc(u32::from_le_bytes(*name));
+    let iris = |profile, pixel_formats: Vec<Fourcc>, rt_formats: u32| {
+        let mut config = config(profile, rt_formats, (16384, 16384), Some((16, 16)));
         if let Ok(surfaces) = config.surfaces.as_mut() {
             surfaces.pixel_formats = pixel_formats;
         }
         config
     };
-    let taken = iris(vec![ayuv, Fourcc::XYUV], 0x0000_000f);
-    assert_eq!(declines_4_4_4(Some(&taken), &stream(8, 1920, 1080)), None);
-    assert_eq!(declines_4_4_4(Some(&taken), &stream(8, 16384, 16)), None);
+    let configs = [
+        iris(
+            Profile::HEVC_MAIN444,
+            vec![named(b"AYUV"), Fourcc::XYUV],
+            0x0000_000f,
+        ),
+        iris(
+            Profile::HEVC_MAIN12,
+            vec![Fourcc::P012, named(b"P016")],
+            0x0000_1000,
+        ),
+        iris(
+            Profile::HEVC_MAIN422_10,
+            vec![Fourcc::YUY2, Fourcc::Y210],
+            0x0000_0202,
+        ),
+        iris(Profile::HEVC_MAIN444_12, vec![Fourcc::Y412], 0x0000_4000),
+    ];
+    for taken in [
+        stream(3, 8, 1920, 1080),
+        stream(3, 8, 16384, 16),
+        stream(1, 12, 1920, 1080),
+        stream(2, 8, 1920, 1080),
+        stream(2, 10, 1920, 1080),
+        stream(3, 12, 1920, 1080),
+    ] {
+        assert_eq!(
+            declines_range_extensions(&configs, &taken),
+            None,
+            "{taken:?}"
+        );
+    }
     let declined = [
         (
-            None,
-            stream(8, 1920, 1080),
-            "VA-API: the driver has no HEVC Main 4:4:4 decoder",
+            stream(3, 10, 1920, 1080),
+            "VA-API: the driver has no HEVCMain444_10 decoder",
         ),
         (
-            Some(&taken),
-            stream(10, 1920, 1080),
-            "VA-API decodes HEVC 4:4:4 at 8 bits here, not 10",
+            stream(1, 10, 1920, 1080),
+            "VA-API: the driver's HEVCMain12 decoder has no YUV420_10 render targets",
         ),
         (
-            Some(&taken),
-            stream(8, 16400, 1080),
-            "VA-API decodes HEVC 4:4:4 up to 16384x16384, not 16400x1080",
+            stream(3, 14, 1920, 1080),
+            "VA-API decodes HEVC's range extensions of 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 \
+             bits, not chroma_format_idc 3 at 14",
         ),
         (
-            Some(&taken),
-            stream(8, 8, 8),
-            "VA-API decodes HEVC 4:4:4 from 16x16, not 8x8",
+            stream(3, 8, 16400, 1080),
+            "VA-API decodes HEVCMain444 up to 16384x16384, not 16400x1080",
+        ),
+        (
+            stream(2, 8, 8, 8),
+            "VA-API decodes HEVCMain422_10 from 16x16, not 8x8",
         ),
     ];
-    for (config, stream, why) in declined {
-        assert_eq!(declines_4_4_4(config, &stream).as_deref(), Some(why));
+    for (stream, why) in declined {
+        assert_eq!(
+            declines_range_extensions(&configs, &stream).as_deref(),
+            Some(why)
+        );
     }
-    let packed_alone = iris(vec![ayuv], 0x0000_000f);
+    let packed_alone = [iris(
+        Profile::HEVC_MAIN444,
+        vec![named(b"AYUV")],
+        0x0000_000f,
+    )];
     assert_eq!(
-        declines_4_4_4(Some(&packed_alone), &stream(8, 1920, 1080)).as_deref(),
-        Some("VA-API writes HEVC 4:4:4 as [AYUV], not XYUV")
+        declines_range_extensions(&packed_alone, &stream(3, 8, 1920, 1080)).as_deref(),
+        Some("VA-API's HEVCMain444 decoder writes [AYUV], not XYUV")
     );
-    let no_4_4_4 = iris(vec![Fourcc::XYUV], RT_YUV420);
+    let no_4_4_4 = [iris(Profile::HEVC_MAIN444, vec![Fourcc::XYUV], RT_YUV420)];
     assert_eq!(
-        declines_4_4_4(Some(&no_4_4_4), &stream(8, 1920, 1080)).as_deref(),
-        Some("VA-API: the driver's HEVC Main 4:4:4 decoder has no 4:4:4 render targets")
+        declines_range_extensions(&no_4_4_4, &stream(3, 8, 1920, 1080)).as_deref(),
+        Some("VA-API: the driver's HEVCMain444 decoder has no YUV444 render targets")
+    );
+}
+
+/// A VP9 stream past profile 0 and profile 2 at 10 bits decodes where the driver's decoder of its
+/// profile makes the render targets and surfaces of its chroma format and depth, as the Iris Xe's
+/// iHD lists them for 4:4:4 and 12-bit 4:2:0 (potluck jobs m3-max-77550 and m3-max-77586); a
+/// 4:2:2 one, whose surfaces iHD does not list, and the rest on a driver that lists profiles 0 and
+/// 2 at 10 bits alone, as radeonsi does, are declined by the driver's own answers, naming why.
+#[test]
+fn a_vp9_stream_of_profiles_1_and_3_decodes_where_the_driver_lists_its_decoder() {
+    use reims_vgpu_video::paravirt::Codec as StreamCodec;
+    let stream = |profile: u8, chroma_format_idc: u8, luma_bits: u8| Stream {
+        codec: StreamCodec::Vp9,
+        profile,
+        chroma_format_idc,
+        luma_bits,
+        chroma_bits: luma_bits,
+        width: 1920,
+        height: 1080,
+        range_extensions: false,
+    };
+    let with = |profile, pixel_formats: Vec<Fourcc>, rt_formats: u32| {
+        let mut config = config(profile, rt_formats, (16384, 16384), Some((16, 16)));
+        if let Ok(surfaces) = config.surfaces.as_mut() {
+            surfaces.pixel_formats = pixel_formats;
+        }
+        config
+    };
+    let fourcc = |name: &[u8; 4]| Fourcc(u32::from_le_bytes(*name));
+    let iris = [
+        with(
+            Profile::VP9_PROFILE1,
+            vec![fourcc(b"AYUV"), Fourcc::XYUV],
+            0x0000_0006,
+        ),
+        with(
+            Profile::VP9_PROFILE2,
+            vec![fourcc(b"P010"), Fourcc::P012, fourcc(b"P016")],
+            0x0000_1100,
+        ),
+        with(
+            Profile::VP9_PROFILE3,
+            vec![Fourcc::Y410, Fourcc::Y412, fourcc(b"Y416")],
+            0x0000_6600,
+        ),
+    ];
+    for (profile, chroma, bits) in [(1, 3, 8), (2, 1, 12), (3, 3, 10), (3, 3, 12)] {
+        let taken = stream(profile, chroma, bits);
+        assert_eq!(declines_vp9_formats(&iris, &taken), None, "{taken:?}");
+    }
+    for (taken, why) in [
+        (
+            stream(1, 2, 8),
+            "VA-API's VP9Profile1 decoder writes [AYUV, XYUV], not YUY2",
+        ),
+        (
+            stream(3, 2, 10),
+            "VA-API's VP9Profile3 decoder writes [Y410, Y412, Y416], not Y210",
+        ),
+        (
+            stream(3, 2, 12),
+            "VA-API's VP9Profile3 decoder writes [Y410, Y412, Y416], not Y212",
+        ),
+    ] {
+        assert_eq!(
+            declines_vp9_formats(&iris, &taken).as_deref(),
+            Some(why),
+            "{taken:?}"
+        );
+    }
+    let radeonsi = [
+        with(Profile::VP9_PROFILE0, vec![Fourcc::NV12], RT_YUV420),
+        with(Profile::VP9_PROFILE2, vec![], RT_YUV420_10),
+    ];
+    for (taken, why) in [
+        (
+            stream(1, 3, 8),
+            "VA-API: the driver has no VP9Profile1 decoder",
+        ),
+        (
+            stream(3, 2, 10),
+            "VA-API: the driver has no VP9Profile3 decoder",
+        ),
+        (
+            stream(2, 1, 12),
+            "VA-API: the driver's VP9Profile2 decoder has no YUV420_12 render targets",
+        ),
+        (
+            stream(1, 0, 8),
+            "VA-API decodes VP9 at 4:2:0, 4:2:2 and 4:4:4, not chroma_format_idc 0",
+        ),
+    ] {
+        assert_eq!(
+            declines_vp9_formats(&radeonsi, &taken).as_deref(),
+            Some(why),
+            "{taken:?}"
+        );
+    }
+    // A decoder that lists 4:2:2's surfaces takes a 4:2:2 stream, and one that lists the render
+    // targets but not the surfaces a stream lands from declines it.
+    let yuy2_alone = [with(Profile::VP9_PROFILE1, vec![Fourcc::YUY2], 0x0000_0006)];
+    assert_eq!(declines_vp9_formats(&yuy2_alone, &stream(1, 2, 8)), None);
+    assert_eq!(
+        declines_vp9_formats(&yuy2_alone, &stream(1, 3, 8)).as_deref(),
+        Some("VA-API's VP9Profile1 decoder writes [YUY2], not XYUV")
+    );
+}
+
+/// A 4:2:0 stream of H.264, or of HEVC's Main or Main 10, is declined at its session's start
+/// where the driver's decoder of it, the first of its profiles the driver lists with its render
+/// targets, leaves its size out (from the least its surfaces list, none where they list none, up
+/// to the least of the largest its config and its surfaces list, and H.264's 65,535 blocks), or
+/// where the driver lists none, naming why; and taken within them
+#[test]
+fn a_4_2_0_stream_outside_the_drivers_sizes_is_declined_at_its_start() {
+    use reims_vgpu_video::paravirt::Codec as StreamCodec;
+    let (h264, hevc) = (RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC);
+    // The device's codec and a 4:2:0 stream of it, of H.264's `profile_idc` or at HEVC's depth.
+    let stream = |codec: u32, profile_or_bits: u8, width: u32, height: u32| {
+        let (of, profile, bits) = if codec == h264 {
+            (StreamCodec::H264, profile_or_bits, 8)
+        } else {
+            (
+                StreamCodec::Hevc,
+                1 + u8::from(profile_or_bits == 10),
+                profile_or_bits,
+            )
+        };
+        let stream = Stream {
+            codec: of,
+            profile,
+            chroma_format_idc: 1,
+            luma_bits: bits,
+            chroma_bits: bits,
+            width,
+            height,
+            range_extensions: false,
+        };
+        (codec, stream)
+    };
+    let configs = [
+        config(Profile::H264_MAIN, RT_YUV420, (4096, 4096), Some((64, 64))),
+        config(Profile::H264_HIGH, RT_YUV420, (4096, 2304), None),
+        config(
+            Profile::HEVC_MAIN,
+            RT_YUV420,
+            (8192, 8192),
+            Some((128, 128)),
+        ),
+        config(
+            Profile::HEVC_MAIN10,
+            RT_YUV420 | RT_YUV420_10,
+            (8192, 4352),
+            None,
+        ),
+    ];
+    for (codec, taken) in [
+        stream(h264, 77, 64, 64),
+        stream(h264, 77, 4096, 4080),
+        stream(h264, 66, 64, 64),
+        stream(h264, 100, 16, 16),
+        stream(h264, 100, 3840, 2160),
+        stream(hevc, 8, 128, 128),
+        stream(hevc, 8, 8192, 8192),
+        stream(hevc, 10, 8, 8),
+        stream(hevc, 10, 8192, 4352),
+    ] {
+        assert_eq!(declines(&configs, codec, &taken), None, "{taken:?}");
+    }
+    for ((codec, declined), why) in [
+        (
+            stream(h264, 77, 48, 64),
+            "VA-API decodes H264Main from 64x64, not 48x64",
+        ),
+        (
+            stream(h264, 66, 64, 48),
+            "VA-API decodes H264Main from 64x64, not 64x48",
+        ),
+        (
+            stream(h264, 77, 4096, 4096),
+            "VA-API decodes H264Main up to 4096x4096 (65535 macroblocks), not 4096x4096",
+        ),
+        (
+            stream(h264, 100, 4096, 2320),
+            "VA-API decodes H264High up to 4096x2304 (65535 macroblocks), not 4096x2320",
+        ),
+        (
+            stream(hevc, 8, 120, 128),
+            "VA-API decodes HEVCMain from 128x128, not 120x128",
+        ),
+        (
+            stream(hevc, 8, 8200, 128),
+            "VA-API decodes HEVCMain up to 8192x8192, not 8200x128",
+        ),
+        (
+            stream(hevc, 10, 1920, 4360),
+            "VA-API decodes HEVCMain10 up to 8192x4352, not 1920x4360",
+        ),
+    ] {
+        assert_eq!(declines(&configs, codec, &declined).as_deref(), Some(why));
+    }
+    let eight_bits_alone = [
+        config(Profile::H264_HIGH, RT_YUV420, (4096, 2304), None),
+        config(Profile::HEVC_MAIN10, RT_YUV420, (8192, 4352), None),
+    ];
+    let (codec, ten_bits) = stream(hevc, 10, 1920, 1080);
+    assert_eq!(
+        declines(&eight_bits_alone, codec, &ten_bits).as_deref(),
+        Some("VA-API: the driver has no HEVCMain10 decoder of YUV420_10 render targets")
+    );
+    // iHD's H.264 config lists 8192x8192, and its surfaces 4096x4096.
+    let mut ihd = config(Profile::H264_HIGH, RT_YUV420, (8192, 8192), Some((16, 16)));
+    if let Ok(surfaces) = ihd.surfaces.as_mut() {
+        (surfaces.max_width, surfaces.max_height) = (Some(4096), Some(4096));
+    }
+    let (codec, wide) = stream(h264, 100, 4112, 2160);
+    assert_eq!(
+        declines(std::slice::from_ref(&ihd), codec, &wide).as_deref(),
+        Some("VA-API decodes H264High up to 4096x4096 (65535 macroblocks), not 4112x2160")
+    );
+    let (codec, uhd) = stream(h264, 100, 4096, 2160);
+    assert_eq!(declines(std::slice::from_ref(&ihd), codec, &uhd), None);
+    let (codec, baseline) = stream(h264, 66, 1920, 1088);
+    assert_eq!(declines(&eight_bits_alone, codec, &baseline), None);
+    let (codec, main) = stream(h264, 77, 1920, 1088);
+    assert_eq!(declines(&eight_bits_alone, codec, &main), None);
+    assert_eq!(
+        declines(&[], codec, &main).as_deref(),
+        Some("VA-API: the driver has no H264Main or H264High decoder of YUV420 render targets")
     );
 }
 
@@ -853,8 +1160,9 @@ pub(super) fn va_streams() -> Vec<std::path::PathBuf> {
 
 /// Decodes each of `streams` on `display`, in decode order, and hands each frame to `each` with
 /// its stream and its access unit's id, until `each` answered `true` (written) for `most` of the
-/// stream's frames or the stream ends. With `four_four_four`, an HEVC decoder decodes 4:4:4
-/// streams too (`HevcDecoder::lands_4_4_4`). A stream the decoder refuses is left at its refusal,
+/// stream's frames or the stream ends. With `four_four_four`, an HEVC decoder decodes the range
+/// extensions' streams too (`HevcDecoder::lands_range_extensions`), 4:4:4 among them. A stream the
+/// decoder refuses is left at its refusal,
 /// which is answered.
 pub(super) fn each_picture(
     display: &Display,
@@ -871,7 +1179,7 @@ pub(super) fn each_picture(
         let (units, mut decoder) = if stream.to_string_lossy().ends_with(".265") {
             let mut decoder = HevcDecoder::new_annex_b(display);
             if four_four_four {
-                decoder.lands_4_4_4();
+                decoder.lands_range_extensions();
             }
             (hevc::nal::access_units(&file), Codec::Hevc(decoder))
         } else {
@@ -884,6 +1192,8 @@ pub(super) fn each_picture(
             let frames = match &mut decoder {
                 Codec::H264(d) => d.decode(unit, id),
                 Codec::Hevc(d) => d.decode(unit, id),
+                Codec::Av1(d) => d.decode(unit, id),
+                Codec::Vp9(_) => panic!("an Annex B stream decoded as VP9"),
             };
             let frames = match frames {
                 Ok(frames) => frames,
