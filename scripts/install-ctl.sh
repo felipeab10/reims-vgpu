@@ -115,9 +115,6 @@ for arg in "$@"; do
       ;;
   esac
 done
-# Unset, or anything but 1, the host's checks run.
-SKIP_HOST_CHECKS=0
-[[ ${REIMS_INSTALL_SKIP_HOST_CHECKS:-} == 1 ]] && SKIP_HOST_CHECKS=1
 
 bold=$'\033[1m' red=$'\033[31m' yellow=$'\033[33m' green=$'\033[32m' off=$'\033[0m'
 [[ -t 1 ]] || bold='' red='' yellow='' green='' off=''
