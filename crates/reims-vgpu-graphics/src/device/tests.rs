@@ -11,8 +11,11 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 use super::*;
 use crate::display::CursorImage;
 
+mod cursor_color;
 mod displays;
+mod motion;
 mod posting;
+mod vt;
 
 /// How many times [`eventually`] polls, a millisecond's sleep apart, for a state the device's own
 /// threads reach: a minute at least, as a loaded host starves those threads for seconds. A test
@@ -602,10 +605,12 @@ fn present_surface_asks_the_host_and_answers_its_word() {
 }
 
 /// A host whose interrupt resets the device, as a host's `raise_interrupt` may (it may call the
-/// device), and which answers a present at once, inside [`Host::present_surface`].
+/// device), and which answers a present at once, inside [`Host::present_surface`]; it counts the
+/// settles the device's resets ask of it ([`Host::reset_settles`]).
 struct ResettingHost {
     shared: Arc<OnceLock<Weak<Shared>>>,
     resets: Arc<AtomicU32>,
+    settles: Arc<AtomicU32>,
 }
 
 impl Host for ResettingHost {
@@ -614,6 +619,9 @@ impl Host for ResettingHost {
             shared.reset();
             self.resets.fetch_add(1, Ordering::SeqCst);
         }
+    }
+    fn reset_settles(&self) {
+        self.settles.fetch_add(1, Ordering::SeqCst);
     }
     fn present_surface(
         &self,
@@ -635,6 +643,7 @@ fn a_present_answered_at_once_raises_with_no_lock_held() {
     let mut rig = Rig::with_host(Box::new(ResettingHost {
         shared: Arc::clone(&shared),
         resets: Arc::clone(&resets),
+        settles: Arc::default(),
     }));
     shared.set(Arc::downgrade(&rig.device.shared)).unwrap();
     rig.start();
@@ -652,13 +661,44 @@ fn a_present_answered_at_once_raises_with_no_lock_held() {
     );
 }
 
+/// A reset made inside the device's raise asks the host for no settle ([`Host::reset_settles`]):
+/// the host may hold around its raise what its settle takes, and the work the raise is part of
+/// began before the reset and ends only once the reset returns. A reset made outside one, the
+/// host's and the guest's `STATUS` 0, asks for it, once each
+#[test]
+fn a_reset_inside_a_raise_asks_for_no_settle() {
+    let shared = Arc::new(OnceLock::new());
+    let resets = Arc::new(AtomicU32::new(0));
+    let settles = Arc::new(AtomicU32::new(0));
+    let mut rig = Rig::with_host(Box::new(ResettingHost {
+        shared: Arc::clone(&shared),
+        resets: Arc::clone(&resets),
+        settles: Arc::clone(&settles),
+    }));
+    shared.set(Arc::downgrade(&rig.device.shared)).unwrap();
+    rig.start();
+    rig.arm();
+    rig.send(present_surface(0, HELD_SURFACE));
+    eventually(|| resets.load(Ordering::SeqCst) != 0);
+    assert_eq!(resets.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        settles.load(Ordering::SeqCst),
+        0,
+        "the reset inside the raise asked for a settle"
+    );
+    rig.device.reset();
+    assert_eq!(settles.load(Ordering::SeqCst), 1);
+    rig.device.mmio_write(RGFX_REG_STATUS.into(), 0);
+    assert_eq!(settles.load(Ordering::SeqCst), 2);
+}
+
 /// The registers read as the wire says, and `STATUS` follows the guest's writes
 #[test]
 fn the_registers_read_as_the_wire_says() {
     let rig = Rig::new();
     let read = |offset: u32| rig.device.mmio_read(offset.into());
     assert_eq!(read(RGFX_REG_MAGIC), 0x5846_4752);
-    assert_eq!(read(RGFX_REG_VERSION), 2);
+    assert_eq!(read(RGFX_REG_VERSION), 3);
     assert_eq!(read(RGFX_REG_FEATURES_LO), 0);
     assert_eq!(read(RGFX_REG_FEATURES_HI), 0);
     assert_eq!(read(RGFX_REG_STATUS), 0);
@@ -680,25 +720,32 @@ fn the_registers_read_as_the_wire_says() {
     assert_eq!(read(RGFX_REG_STATUS), 0);
 }
 
-/// `GET_DISPLAYS` answers display 0, connected, with the screen's mode as its one, preferred
-/// mode; the interrupt is raised only where the guest armed the ring, and clears `armed`
+/// `GET_DISPLAYS` answers display 0, connected, with the screen's mode first, which it prefers,
+/// then its smaller modes (`display::offered_modes`), each at the screen's rate; the interrupt is
+/// raised only where the guest armed the ring, and clears `armed`
 #[test]
 fn get_displays_answers_the_screen_s_mode() {
     let mut rig = Rig::new();
     rig.start();
     let seqno = rig.send(get_displays());
     let bytes = rig.event().unwrap();
-    assert_eq!(bytes.len(), 48);
+    assert_eq!(bytes.len(), 88);
     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
     assert_eq!(
         (header.r#type, header.size, header.seqno),
-        (RGFX_EVT_DISPLAYS, 48, seqno)
+        (RGFX_EVT_DISPLAYS, 88, seqno)
     );
     let words: Vec<u32> = bytes[16..]
         .chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(words, [1, 0, 1, 0, 1, 1280, 800, NEVER_MHZ]);
+    let n = NEVER_MHZ;
+    assert_eq!(
+        words,
+        [
+            1, 0, 1, 0, 4, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 0
+        ]
+    );
     assert_eq!(rig.interrupts.load(Ordering::SeqCst), 0, "not armed");
     rig.arm();
     rig.send(get_displays());
@@ -712,7 +759,7 @@ fn get_displays_answers_the_screen_s_mode() {
 }
 
 /// A guest that took `DISPLAY_SCALE` is told the screen's scale between the display's record and
-/// its mode; one that did not gets the answer without it (`get_displays_answers_the_screen_s_mode`)
+/// its modes; one that did not gets the answer without it (`get_displays_answers_the_screen_s_mode`)
 #[test]
 fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     struct Scales;
@@ -733,13 +780,19 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
     assert_eq!(
         (header.r#type, header.size, header.seqno),
-        (RGFX_EVT_DISPLAYS, 56, seqno)
+        (RGFX_EVT_DISPLAYS, 96, seqno)
     );
-    let words: Vec<u32> = bytes[16..56]
+    let words: Vec<u32> = bytes[16..92]
         .chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    assert_eq!(words, [1, 0, 1, 0, 1, 240, 0, 1280, 800, NEVER_MHZ]);
+    let n = NEVER_MHZ;
+    assert_eq!(
+        words,
+        [
+            1, 0, 1, 0, 4, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n
+        ]
+    );
 }
 
 /// A post whose guest took the record and armed the ring again before the post cleared `armed`
@@ -1272,8 +1325,8 @@ fn the_host_s_doorbell_file_wakes_the_device() {
     assert!(!rig.device.set_doorbell(bell.raw()), "one doorbell file");
     assert!(!rig.device.set_doorbell(wake::not_open()));
     rig.start();
-    // Let the control thread go to sleep on the empty ring.
-    std::thread::sleep(Duration::from_millis(50));
+    // The control thread sleeps on the empty ring, so the bell is what wakes it.
+    wait_control_parked(&rig);
     rig.seqno += 1;
     let mut bytes = get_displays();
     bytes[8..16].copy_from_slice(&rig.seqno.to_le_bytes());
@@ -1409,8 +1462,7 @@ fn a_post_waiting_for_room_looks_again_at_its_poll_and_stops_at_a_reset() {
         rig.send(vblank(0));
     }
     // The host has answered what the ring holds and waits for room for the next answer.
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(full(&rig), "the ring never filled");
+    assert!(eventually(|| full(&rig)), "the ring never filled");
     for seqno in 1..=count {
         assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     }
@@ -1424,8 +1476,7 @@ fn a_post_waiting_for_room_looks_again_at_its_poll_and_stops_at_a_reset() {
     for _ in 0..count {
         rig.send(vblank(0));
     }
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(full(&rig), "the ring never filled again");
+    assert!(eventually(|| full(&rig)), "the ring never filled again");
     rig.device
         .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
     (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
@@ -1979,6 +2030,88 @@ fn a_command_queue_gets_its_own_ring_loop() {
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     assert_eq!(rig.device.queue_count(), 0);
     assert_eq!(*seen.closed.lock(), vec![7]);
+}
+
+/// A host that records, in order, the messages it is handed, each with the id at its offset 16
+/// (an object's, or a command buffer's queue), and the contexts it closes, and holds a
+/// `COMMAND_BUFFER` while its gate is shut.
+#[derive(Default)]
+struct CloseOrderHost {
+    log: Arc<Mutex<Vec<(u32, u64)>>>,
+    gate: Arc<AtomicBool>,
+    in_buffer: Arc<AtomicBool>,
+}
+
+impl Host for CloseOrderHost {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn context_closed(&self, context: u32, answer: CompleteAnswer) {
+        self.log
+            .lock()
+            .push((RGFX_CMD_CONTEXT_CLOSE, u64::from(context)));
+        answer.answer(RGFX_STATUS_OK);
+    }
+    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+        let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
+        let id = RgfxObjectDestroy::read_from_prefix(message).map_or(0, |(m, _)| m.obj_id);
+        self.log.lock().push((header.r#type, id));
+        if header.r#type == RGFX_CMD_COMMAND_BUFFER {
+            self.in_buffer.store(true, Ordering::SeqCst);
+            while !self.gate.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+/// A queue's service thread hands the host the queue's `OBJECT_DESTROY` before its context's
+/// `CONTEXT_CLOSE` reaches the host, or not at all: a thread held in a command buffer while the
+/// guest destroys the queue and its process closes hands none after the close, which the host
+/// carries out dropping the queue with the context's objects. So no late destroy reaches a later
+/// process's queue of the same id once the kext gives the context's number out again
+#[test]
+fn a_closed_context_s_queue_hands_no_destroy_after_the_close() {
+    let host = CloseOrderHost::default();
+    let (log, gate, in_buffer) = (
+        Arc::clone(&host.log),
+        Arc::clone(&host.gate),
+        Arc::clone(&host.in_buffer),
+    );
+    let mut rig = Rig::with_host(Box::new(host));
+    rig.start();
+    const QUEUE: u64 = (7 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let seqno = send_queue_create(&mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    wait_queue_idle(&rig);
+    // Its thread in a command buffer the host holds.
+    publish_command_buffer(&rig, QUEUE, 100, 55, true);
+    assert!(
+        eventually(|| in_buffer.load(Ordering::SeqCst)),
+        "the buffer never reached the host"
+    );
+    // The guest destroys the queue, and its process closes: the close is carried out, and
+    // answered, while the queue's thread is still in the buffer.
+    rig.send(object_message(RGFX_CMD_OBJECT_DESTROY, QUEUE));
+    let seqno = rig.send(context_close(7));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    assert_eq!(
+        rig.device.queues_serving(),
+        1,
+        "the queue's thread is still in the buffer"
+    );
+    // The thread goes on, and ends.
+    gate.store(true, Ordering::SeqCst);
+    assert!(
+        eventually(|| rig.device.queues_serving() == 0),
+        "the queue's thread never ended"
+    );
+    let log = log.lock().clone();
+    let closed = (log.iter())
+        .position(|&e| e == (RGFX_CMD_CONTEXT_CLOSE, 7))
+        .expect("the context closed");
+    assert!(
+        !log[closed..].contains(&(RGFX_CMD_OBJECT_DESTROY, QUEUE)),
+        "a destroy handed after the close: {log:?}"
+    );
 }
 
 /// A `COMMAND_BUFFER_IN_REGION` hands the host the whole `COMMAND_BUFFER` message in the block it
@@ -3217,6 +3350,217 @@ fn surface_pages_hand_the_host_their_runs() {
         "a cached block's layout"
     );
     assert_eq!((seen[5].0.block_offset, seen[5].1.len()), (BLOCK, 0));
+}
+
+/// Where the driver took `IMPORT_ADDRESSES`, a pages block's `SURFACE_PAGES` hands the host an
+/// answer that wants an address, and is answered as an `RgfxPagesAnswer` of 32 bytes: the host's
+/// address where it answers OK, 0 where it refuses, and 0 where the device refuses the message
+/// itself (runs past the block); any other block's is answered a `COMPLETE` of 24 bytes. Where
+/// the driver did not take it, a pages block's is answered a `COMPLETE` of 24 bytes too, and its
+/// answer wants no address.
+#[test]
+fn a_pages_block_s_answer_carries_its_address_where_the_driver_took_import_addresses() {
+    const AT: u64 = 1 << 43;
+    #[derive(Clone, Default)]
+    struct Pages(Arc<Mutex<Vec<bool>>>);
+    impl Host for Pages {
+        fn raise_interrupt(&self, _vector: u32) {}
+        fn features(&self) -> u64 {
+            u64::from(RGFX_FEATURE_SURFACE_PAGES) | RGFX_FEATURE_IMPORT_ADDRESSES
+        }
+        fn surface_pages(
+            &self,
+            pages: &RgfxSurfacePages,
+            _runs: Vec<RgfxPageRun>,
+            _flags: u32,
+            _layout: Option<RgfxSurfacePagesLayout>,
+            answer: CompleteAnswer,
+        ) {
+            self.0.lock().push(answer.wants_address());
+            // A context of 9 is refused, with an address the answer drops.
+            let status = if pages.context == 9 {
+                RGFX_STATUS_REFUSED
+            } else {
+                RGFX_STATUS_OK
+            };
+            answer.answer_at(status, AT);
+        }
+    }
+    const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4000;
+    let runs = [RgfxPageRun {
+        address: 0x9000,
+        length: 0x1000,
+    }];
+    let message = |context: u32, runs_offset: u64, flags: Option<u32>| {
+        let mut bytes = RgfxSurfacePages {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_SURFACE_PAGES,
+                ..Default::default()
+            },
+            context,
+            run_count: 1,
+            block_offset: BLOCK,
+            block_size: 0x2000,
+            runs_offset,
+            length: 0x1000,
+        }
+        .as_bytes()
+        .to_vec();
+        if let Some(flags) = flags {
+            bytes.extend_from_slice(
+                RgfxSurfacePagesCache {
+                    flags,
+                    reserved_04: 0,
+                }
+                .as_bytes(),
+            );
+        }
+        bytes
+    };
+    let answer = |rig: &mut Rig| {
+        let bytes = rig.event().expect("an answer");
+        let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
+        assert_eq!(header.r#type, RGFX_EVT_COMPLETE);
+        match header.size {
+            24 => {
+                let c = RgfxComplete::read_from_bytes(&bytes).unwrap();
+                (c.header.seqno, c.status, None)
+            }
+            32 => {
+                let a = RgfxPagesAnswer::read_from_bytes(&bytes).unwrap();
+                assert_eq!(a.reserved_14, 0);
+                (a.header.seqno, a.status, Some(a.gpu_address))
+            }
+            size => panic!("an answer of {size} bytes"),
+        }
+    };
+    let private = Some(RGFX_SURFACE_PAGES_PRIVATE);
+
+    let host = Pages::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    assert_eq!(
+        u64::from(rig.device.mmio_read(RGFX_REG_FEATURES_HI.into())) << 32,
+        RGFX_FEATURE_IMPORT_ADDRESSES
+    );
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_IMPORT_ADDRESSES >> 32) as u32,
+    );
+    rig.start();
+    rig.region().write(BLOCK + 0x1000, runs.as_bytes());
+    let seqno = rig.send(message(3, BLOCK + 0x1000, private));
+    assert_eq!(answer(&mut rig), (seqno, RGFX_STATUS_OK, Some(AT)));
+    let seqno = rig.send(message(9, BLOCK + 0x1000, private));
+    assert_eq!(answer(&mut rig), (seqno, RGFX_STATUS_REFUSED, Some(0)));
+    // Runs past the block: the device's own refusal, as a pages answer still.
+    let seqno = rig.send(message(3, BLOCK + 0x1ff8, private));
+    assert_eq!(
+        answer(&mut rig),
+        (seqno, RGFX_STATUS_INVALID_ARGUMENT, Some(0))
+    );
+    // A block that is no pages block, with flags and without.
+    let seqno = rig.send(message(3, BLOCK + 0x1000, Some(RGFX_SURFACE_PAGES_CACHED)));
+    assert_eq!(answer(&mut rig), (seqno, RGFX_STATUS_OK, None));
+    let seqno = rig.send(message(3, BLOCK + 0x1000, None));
+    assert_eq!(answer(&mut rig), (seqno, RGFX_STATUS_OK, None));
+    assert_eq!(*host.0.lock(), [true, true, false, false]);
+
+    let host = Pages::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    rig.start();
+    rig.region().write(BLOCK + 0x1000, runs.as_bytes());
+    let seqno = rig.send(message(3, BLOCK + 0x1000, private));
+    assert_eq!(answer(&mut rig), (seqno, RGFX_STATUS_OK, None));
+    assert_eq!(*host.0.lock(), [false]);
+}
+
+/// Where the driver took `IMPORT_ADDRESSES_LATER` beside `IMPORT_ADDRESSES`, a pages block's
+/// `SURFACE_PAGES` hands the host an answer that wants an address and is given later, before the
+/// block's view has one; any other block's wants neither. A driver that took
+/// `IMPORT_ADDRESSES_LATER` alone, or `IMPORT_ADDRESSES` alone, has its pages blocks answered
+/// as before, with no answer given later
+#[test]
+fn a_pages_block_s_answer_is_given_later_where_the_driver_took_import_addresses_later() {
+    #[derive(Clone, Default)]
+    struct Pages(Arc<Mutex<Vec<(bool, bool)>>>);
+    impl Host for Pages {
+        fn raise_interrupt(&self, _vector: u32) {}
+        fn features(&self) -> u64 {
+            u64::from(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_IMPORT_ADDRESSES_LATER)
+                | RGFX_FEATURE_IMPORT_ADDRESSES
+        }
+        fn surface_pages(
+            &self,
+            _pages: &RgfxSurfacePages,
+            _runs: Vec<RgfxPageRun>,
+            _flags: u32,
+            _layout: Option<RgfxSurfacePagesLayout>,
+            answer: CompleteAnswer,
+        ) {
+            self.0
+                .lock()
+                .push((answer.wants_address(), answer.answers_later()));
+            answer.answer_at(RGFX_STATUS_OK, 0);
+        }
+    }
+    const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4000;
+    let runs = [RgfxPageRun {
+        address: 0x9000,
+        length: 0x1000,
+    }];
+    let message = |flags: u32| {
+        let mut bytes = RgfxSurfacePages {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_SURFACE_PAGES,
+                ..Default::default()
+            },
+            context: 3,
+            run_count: 1,
+            block_offset: BLOCK,
+            block_size: 0x2000,
+            runs_offset: BLOCK + 0x1000,
+            length: 0x1000,
+        }
+        .as_bytes()
+        .to_vec();
+        bytes.extend_from_slice(
+            RgfxSurfacePagesCache {
+                flags,
+                reserved_04: 0,
+            }
+            .as_bytes(),
+        );
+        bytes
+    };
+    let taking = |features: u64| {
+        let host = Pages::default();
+        let mut rig = Rig::with_host(Box::new(host.clone()));
+        assert_eq!(
+            rig.device.mmio_read(RGFX_REG_FEATURES_LO.into()) & RGFX_FEATURE_IMPORT_ADDRESSES_LATER,
+            RGFX_FEATURE_IMPORT_ADDRESSES_LATER
+        );
+        rig.device
+            .mmio_write(RGFX_REG_DRIVER_FEATURES_LO.into(), features as u32);
+        rig.device
+            .mmio_write(RGFX_REG_DRIVER_FEATURES_HI.into(), (features >> 32) as u32);
+        rig.start();
+        rig.region().write(BLOCK + 0x1000, runs.as_bytes());
+        for flags in [RGFX_SURFACE_PAGES_PRIVATE, RGFX_SURFACE_PAGES_CACHED] {
+            rig.send(message(flags));
+            rig.event().expect("an answer");
+        }
+        host.0.lock().clone()
+    };
+    let later = u64::from(RGFX_FEATURE_IMPORT_ADDRESSES_LATER);
+    assert_eq!(
+        taking(RGFX_FEATURE_IMPORT_ADDRESSES | later),
+        [(true, true), (false, false)]
+    );
+    assert_eq!(taking(later), [(false, false), (false, false)]);
+    assert_eq!(
+        taking(RGFX_FEATURE_IMPORT_ADDRESSES),
+        [(true, false), (false, false)]
+    );
 }
 
 /// What a [`TakingHost`] records, and what it is set to do.
@@ -5340,4 +5684,621 @@ fn a_reset_drops_what_the_lanes_have_not_begun() {
     settle();
     let order: Vec<u32> = seen.order.lock().iter().map(|&(t, _)| t).collect();
     assert_eq!(order, [RGFX_CMD_BUFFER_CREATE, HELD_ENDED, RESET_TOLD]);
+}
+
+/// The pool a [`PoolHost`] offers: 4 GiB at 52 GiB.
+const POOL_RANGE: (u64, u64) = (52 << 30, 4 << 30);
+
+/// A host with a Shared pool, which records the takes and gives it is handed, `(type, context,
+/// length or offset)`, and the messages its decoder is: it answers each take with a block at the
+/// pool offset its length is, and each give OK. It counts the driver's takes of the pool.
+#[derive(Clone, Default)]
+struct PoolHost {
+    seen: Arc<Mutex<Vec<(u32, u32, u64)>>>,
+    taken: Arc<AtomicU32>,
+}
+
+impl Host for PoolHost {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn features(&self) -> u64 {
+        RGFX_FEATURE_POOL | RGFX_FEATURE_POOL_ADDRESSES
+    }
+    fn pool_range(&self) -> (u64, u64) {
+        POOL_RANGE
+    }
+    fn pool_taken(&self) {
+        self.taken.fetch_add(1, Ordering::SeqCst);
+    }
+    fn pool_take(&self, take: &RgfxPoolTake, answer: PoolAnswer) {
+        (self.seen.lock()).push((RGFX_CMD_POOL_TAKE, take.context, take.length));
+        answer.answer(
+            RGFX_STATUS_OK,
+            take.length,
+            take.length,
+            POOL_GPU_ADDRESS + take.length,
+        );
+    }
+    fn pool_give(&self, give: &RgfxPoolGive, answer: CompleteAnswer) {
+        (self.seen.lock()).push((RGFX_CMD_POOL_GIVE, give.context, give.pool_offset));
+        answer.answer(RGFX_STATUS_OK);
+    }
+    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+        let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
+        self.seen.lock().push((header.r#type, 0, 0));
+    }
+}
+
+/// Where [`PoolHost`]'s blocks lie in the GPU's address space: a block of `n` bytes at this plus
+/// `n`.
+const POOL_GPU_ADDRESS: u64 = 1 << 45;
+
+/// A `POOL_TAKE` of `length` bytes for `context`.
+fn pool_take(context: u32, length: u64) -> Vec<u8> {
+    RgfxPoolTake {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_POOL_TAKE,
+            size: size_of::<RgfxPoolTake>() as u32,
+            seqno: 0,
+        },
+        context,
+        reserved_14: 0,
+        length,
+    }
+    .as_bytes()
+    .to_vec()
+}
+
+/// A `POOL_GIVE` of `context`'s block of `length` bytes at `pool_offset`.
+fn pool_give(context: u32, pool_offset: u64, length: u64) -> Vec<u8> {
+    RgfxPoolGive {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_POOL_GIVE,
+            size: size_of::<RgfxPoolGive>() as u32,
+            seqno: 0,
+        },
+        context,
+        reserved_14: 0,
+        pool_offset,
+        length,
+    }
+    .as_bytes()
+    .to_vec()
+}
+
+/// The pool's range reads in `POOL_BASE_LO` to `POOL_LENGTH_HI` only where the guest's driver took
+/// `POOL`, from the take on, and reads 0 before it and after a reset.
+#[test]
+fn the_pool_s_range_reads_only_where_the_driver_took_the_pool() {
+    let rig = Rig::with_host(Box::new(PoolHost::default()));
+    let read = |offset: u32| rig.device.mmio_read(offset.into());
+    let word = |lo: u32, hi: u32| (u64::from(read(hi)) << 32) | u64::from(read(lo));
+    let range = || {
+        (
+            word(RGFX_REG_POOL_BASE_LO, RGFX_REG_POOL_BASE_HI),
+            word(RGFX_REG_POOL_LENGTH_LO, RGFX_REG_POOL_LENGTH_HI),
+        )
+    };
+    assert_eq!(
+        word(RGFX_REG_FEATURES_LO, RGFX_REG_FEATURES_HI) & RGFX_FEATURE_POOL,
+        RGFX_FEATURE_POOL
+    );
+    assert_eq!(range(), (0, 0));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_POOL >> 32) as u32,
+    );
+    assert_eq!(range(), POOL_RANGE);
+    rig.start();
+    assert_eq!(range(), POOL_RANGE);
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    assert_eq!(range(), (0, 0));
+}
+
+/// The host is told each time the guest's driver takes `POOL` ([`Host::pool_taken`]), so its
+/// pool makes room ahead of the first take: at the write that takes it, not at a later write that
+/// keeps it, and again after a reset; never at a write that takes other features
+#[test]
+fn the_host_is_told_each_time_the_driver_takes_the_pool() {
+    let host = PoolHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let taken = || host.taken.load(Ordering::SeqCst);
+    let write_hi = |bits: u64| {
+        rig.device
+            .mmio_write(RGFX_REG_DRIVER_FEATURES_HI.into(), (bits >> 32) as u32);
+    };
+    write_hi(RGFX_FEATURE_POOL_ADDRESSES);
+    assert_eq!(taken(), 0);
+    write_hi(RGFX_FEATURE_POOL | RGFX_FEATURE_POOL_ADDRESSES);
+    assert_eq!(taken(), 1);
+    write_hi(RGFX_FEATURE_POOL);
+    assert_eq!(taken(), 1, "kept, not taken anew");
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    assert_eq!(taken(), 1);
+    write_hi(RGFX_FEATURE_POOL);
+    assert_eq!(taken(), 2);
+}
+
+/// A host that offers `MANAGED_AT_COPY` and records the features it is told the driver took
+/// as it became ready ([`Host::driver_ready`]).
+#[derive(Clone, Default)]
+struct ReadyHost {
+    ready: Arc<Mutex<Vec<u64>>>,
+}
+
+impl Host for ReadyHost {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn features(&self) -> u64 {
+        RGFX_FEATURE_MANAGED_AT_COPY | RGFX_FEATURE_POOL
+    }
+    fn driver_ready(&self, taken: u64) {
+        self.ready.lock().push(taken);
+    }
+}
+
+/// The host is told the features the guest's driver took as it becomes ready
+/// ([`Host::driver_ready`]): at the `STATUS` write that makes it ready, not at a write of
+/// `DRIVER_FEATURES` nor at another such write while it is ready, and again after a reset, with
+/// the features taken since.
+#[test]
+fn the_host_is_told_the_driver_s_features_as_it_becomes_ready() {
+    let host = ReadyHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let ready = || host.ready.lock().clone();
+    let write_hi = |bits: u64| {
+        rig.device
+            .mmio_write(RGFX_REG_DRIVER_FEATURES_HI.into(), (bits >> 32) as u32);
+    };
+    write_hi(RGFX_FEATURE_MANAGED_AT_COPY);
+    assert_eq!(ready(), Vec::<u64>::new());
+    rig.start();
+    assert_eq!(ready(), vec![RGFX_FEATURE_MANAGED_AT_COPY]);
+    rig.start();
+    assert_eq!(
+        ready(),
+        vec![RGFX_FEATURE_MANAGED_AT_COPY],
+        "once while ready"
+    );
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    write_hi(RGFX_FEATURE_POOL);
+    rig.start();
+    assert_eq!(
+        ready(),
+        vec![RGFX_FEATURE_MANAGED_AT_COPY, RGFX_FEATURE_POOL]
+    );
+}
+
+/// A `POOL_TAKE`'s `POOL_BLOCK` on `rig`: its status, offset, length and GPU address.
+fn pool_block(rig: &mut Rig, bytes: Vec<u8>) -> (u32, u64, u64, u64) {
+    let seqno = rig.send(bytes);
+    let event = rig.event().expect("a POOL_BLOCK");
+    let block = RgfxPoolBlock::read_from_bytes(&event).unwrap();
+    assert_eq!(
+        (block.header.r#type, block.header.size, block.header.seqno),
+        (RGFX_EVT_POOL_BLOCK, 48, seqno)
+    );
+    (
+        block.status,
+        block.pool_offset,
+        block.length,
+        block.gpu_address,
+    )
+}
+
+/// Where the driver took `POOL`, a `POOL_TAKE` goes to the host, which answers it with a
+/// `POOL_BLOCK` of its seqno, and a `POOL_GIVE` goes to the host, which answers it with a
+/// `COMPLETE`; a take too short to read is answered `INVALID_ARGUMENT` by the device. Where the
+/// driver did not take `POOL_ADDRESSES`, the block's GPU address reads 0.
+#[test]
+fn a_pool_take_and_give_go_to_the_host_where_the_driver_took_the_pool() {
+    let host = PoolHost::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_POOL >> 32) as u32,
+    );
+    rig.start();
+    assert_eq!(
+        pool_block(&mut rig, pool_take(5, 0x3_0000)),
+        (RGFX_STATUS_OK, 0x3_0000, 0x3_0000, 0)
+    );
+    let seqno = rig.send(pool_give(5, 0x3_0000, 0x3_0000));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    let mut short = pool_take(6, 0x1_0000);
+    short.truncate(24);
+    assert_eq!(
+        pool_block(&mut rig, short),
+        (RGFX_STATUS_INVALID_ARGUMENT, 0, 0, 0)
+    );
+    assert_eq!(
+        *host.seen.lock(),
+        [
+            (RGFX_CMD_POOL_TAKE, 5, 0x3_0000),
+            (RGFX_CMD_POOL_GIVE, 5, 0x3_0000)
+        ]
+    );
+}
+
+/// Where the driver took `POOL_ADDRESSES` beside `POOL`, a `POOL_BLOCK` carries the GPU address
+/// the host gave the block, and a refused take's reads 0, as its offset and length do.
+#[test]
+fn a_pool_block_carries_its_gpu_address_where_the_driver_took_pool_addresses() {
+    let host = PoolHost::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        ((RGFX_FEATURE_POOL | RGFX_FEATURE_POOL_ADDRESSES) >> 32) as u32,
+    );
+    rig.start();
+    assert_eq!(
+        pool_block(&mut rig, pool_take(5, 0x3_0000)),
+        (
+            RGFX_STATUS_OK,
+            0x3_0000,
+            0x3_0000,
+            POOL_GPU_ADDRESS + 0x3_0000
+        )
+    );
+    let mut short = pool_take(6, 0x1_0000);
+    short.truncate(24);
+    assert_eq!(
+        pool_block(&mut rig, short),
+        (RGFX_STATUS_INVALID_ARGUMENT, 0, 0, 0)
+    );
+}
+
+/// Where the driver did not take `POOL`, a `POOL_TAKE` and a `POOL_GIVE` go to the host's decoder,
+/// as messages it does not know, and the host's pool sees neither.
+#[test]
+fn pool_messages_go_to_the_decoder_where_the_driver_did_not_take_the_pool() {
+    let host = PoolHost::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    rig.start();
+    rig.send(pool_take(5, 0x1_0000));
+    rig.send(pool_give(5, 0, 0x1_0000));
+    assert!(
+        eventually(|| host.seen.lock().len() == 2),
+        "{:?}",
+        host.seen.lock()
+    );
+    assert_eq!(
+        *host.seen.lock(),
+        [(RGFX_CMD_POOL_TAKE, 0, 0), (RGFX_CMD_POOL_GIVE, 0, 0)]
+    );
+}
+
+/// A host that gives Private blocks, which records the takes and gives it is handed, `(type,
+/// context, length or address)`, and the messages its decoder is: it answers each take with a
+/// block at [`PRIVATE_GPU_ADDRESS`] plus its length, its length the take's rounded up to 64 KiB,
+/// and each give OK.
+#[derive(Clone, Default)]
+struct PrivateHost {
+    seen: Arc<Mutex<Vec<(u32, u32, u64)>>>,
+}
+
+/// Where [`PrivateHost`]'s blocks lie: a block of `n` bytes at this plus `n`.
+const PRIVATE_GPU_ADDRESS: u64 = 1 << 44;
+
+impl Host for PrivateHost {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn features(&self) -> u64 {
+        RGFX_FEATURE_PRIVATE_BLOCKS
+    }
+    fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
+        (self.seen.lock()).push((RGFX_CMD_PRIVATE_TAKE, take.context, take.length));
+        let length = take.length.next_multiple_of(RGFX_PRIVATE_BLOCK_ALIGN);
+        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length);
+    }
+    fn private_give(&self, give: &RgfxPrivateGive, answer: CompleteAnswer) {
+        (self.seen.lock()).push((RGFX_CMD_PRIVATE_GIVE, give.context, give.gpu_address));
+        answer.answer(RGFX_STATUS_OK);
+    }
+    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+        let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
+        self.seen.lock().push((header.r#type, 0, 0));
+    }
+}
+
+/// A `PRIVATE_TAKE` of `length` bytes for `context`.
+fn private_take(context: u32, length: u64) -> Vec<u8> {
+    RgfxPrivateTake {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_PRIVATE_TAKE,
+            size: size_of::<RgfxPrivateTake>() as u32,
+            seqno: 0,
+        },
+        context,
+        reserved_14: 0,
+        length,
+    }
+    .as_bytes()
+    .to_vec()
+}
+
+/// A `PRIVATE_GIVE` of `context`'s block of `length` bytes at `gpu_address`.
+fn private_give(context: u32, gpu_address: u64, length: u64) -> Vec<u8> {
+    RgfxPrivateGive {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_PRIVATE_GIVE,
+            size: size_of::<RgfxPrivateGive>() as u32,
+            seqno: 0,
+        },
+        context,
+        reserved_14: 0,
+        gpu_address,
+        length,
+    }
+    .as_bytes()
+    .to_vec()
+}
+
+/// A `PRIVATE_TAKE`'s `PRIVATE_BLOCK` on `rig`: its status, GPU address and length.
+fn private_block(rig: &mut Rig, bytes: Vec<u8>) -> (u32, u64, u64) {
+    let seqno = rig.send(bytes);
+    let event = rig.event().expect("a PRIVATE_BLOCK");
+    let block = RgfxPrivateBlock::read_from_bytes(&event).unwrap();
+    assert_eq!(
+        (block.header.r#type, block.header.size, block.header.seqno),
+        (RGFX_EVT_PRIVATE_BLOCK, 40, seqno)
+    );
+    (block.status, block.gpu_address, block.length)
+}
+
+/// Where the driver took `PRIVATE_BLOCKS`, a `PRIVATE_TAKE` goes to the host, which answers it
+/// with a `PRIVATE_BLOCK` of its seqno, and a `PRIVATE_GIVE` goes to the host, which answers it
+/// with a `COMPLETE`; a take too short to read is answered `INVALID_ARGUMENT` by the device, and
+/// a give too short to read is too.
+#[test]
+fn a_private_take_and_give_go_to_the_host_where_the_driver_took_private_blocks() {
+    let host = PrivateHost::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    assert_eq!(
+        rig.device.mmio_read(RGFX_REG_FEATURES_HI.into()) as u64,
+        RGFX_FEATURE_PRIVATE_BLOCKS >> 32
+    );
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_PRIVATE_BLOCKS >> 32) as u32,
+    );
+    rig.start();
+    assert_eq!(
+        private_block(&mut rig, private_take(5, 0x2_8000)),
+        (RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000)
+    );
+    let seqno = rig.send(private_give(5, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    let mut short = private_take(6, 0x1_0000);
+    short.truncate(24);
+    assert_eq!(
+        private_block(&mut rig, short),
+        (RGFX_STATUS_INVALID_ARGUMENT, 0, 0)
+    );
+    let mut short = private_give(6, PRIVATE_GPU_ADDRESS, 0x1_0000);
+    short.truncate(32);
+    let seqno = rig.send(short);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_INVALID_ARGUMENT));
+    assert_eq!(
+        *host.seen.lock(),
+        [
+            (RGFX_CMD_PRIVATE_TAKE, 5, 0x2_8000),
+            (RGFX_CMD_PRIVATE_GIVE, 5, PRIVATE_GPU_ADDRESS + 0x3_0000)
+        ]
+    );
+}
+
+/// A refused `PRIVATE_TAKE`'s `PRIVATE_BLOCK` reads 0 for its address and length, whatever the
+/// host passed with the refusal; and a host that gives no Private blocks refuses every take.
+#[test]
+fn a_refused_private_take_reads_no_block() {
+    struct Refusing;
+    impl Host for Refusing {
+        fn raise_interrupt(&self, _vector: u32) {}
+        fn features(&self) -> u64 {
+            RGFX_FEATURE_PRIVATE_BLOCKS
+        }
+        fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
+            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length);
+        }
+    }
+    struct NoBlocks;
+    impl Host for NoBlocks {
+        fn raise_interrupt(&self, _vector: u32) {}
+        fn features(&self) -> u64 {
+            RGFX_FEATURE_PRIVATE_BLOCKS
+        }
+    }
+    for host in [Box::new(Refusing) as Box<dyn Host>, Box::new(NoBlocks)] {
+        let mut rig = Rig::with_host(host);
+        rig.device.mmio_write(
+            RGFX_REG_DRIVER_FEATURES_HI.into(),
+            (RGFX_FEATURE_PRIVATE_BLOCKS >> 32) as u32,
+        );
+        rig.start();
+        assert_eq!(
+            private_block(&mut rig, private_take(5, 0x1_0000)),
+            (RGFX_STATUS_REFUSED, 0, 0)
+        );
+        let seqno = rig.send(private_give(5, 1 << 44, 0x1_0000));
+        let status = rig.complete();
+        assert_eq!(status.0, seqno);
+    }
+}
+
+/// Where the driver did not take `PRIVATE_BLOCKS`, a `PRIVATE_TAKE` and a `PRIVATE_GIVE` go to the
+/// host's decoder, as messages it does not know, and the host's Private blocks see neither.
+#[test]
+fn private_messages_go_to_the_decoder_where_the_driver_did_not_take_private_blocks() {
+    let host = PrivateHost::default();
+    let mut rig = Rig::with_host(Box::new(host.clone()));
+    rig.start();
+    rig.send(private_take(5, 0x1_0000));
+    rig.send(private_give(5, PRIVATE_GPU_ADDRESS, 0x1_0000));
+    assert!(
+        eventually(|| host.seen.lock().len() == 2),
+        "{:?}",
+        host.seen.lock()
+    );
+    assert_eq!(
+        *host.seen.lock(),
+        [(RGFX_CMD_PRIVATE_TAKE, 0, 0), (RGFX_CMD_PRIVATE_GIVE, 0, 0)]
+    );
+}
+
+/// A host that records what the device tells it of the guest's drivers: how many drivers left at
+/// `VERSION` ([`Host::guest_driver_left`]) and each `GUEST_BUNDLE` ([`Host::guest_bundle`]).
+#[derive(Clone, Default)]
+struct DriversHost {
+    left: Arc<AtomicU32>,
+    bundles: Arc<Mutex<Vec<GuestBundle>>>,
+}
+
+impl Host for DriversHost {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn guest_driver_left(&self) {
+        self.left.fetch_add(1, Ordering::SeqCst);
+    }
+    fn guest_bundle(&self, bundle: GuestBundle) {
+        self.bundles.lock().push(bundle);
+    }
+}
+
+/// `secs` seconds after now, on the device's clock.
+fn secs_on(secs: u64) -> u64 {
+    now_ns() + secs * 1_000_000_000
+}
+
+/// A driver that reads `VERSION` after the firmware started the device (`STATUS` 1), and reads
+/// or writes no other register in the 60 s after, left at its version check, as a kext of another
+/// wire version does: it reads `MAGIC`, `VERSION`, and `VERSION` again for its log line. The host
+/// is told on display 0's refresh once those 60 s have passed, not before, and once a reset: the
+/// next boot's, after the host's reset of the device and the firmware's start, is told again.
+#[test]
+fn a_driver_that_leaves_at_version_is_told_once_a_reset() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let left = || host.left.load(Ordering::SeqCst);
+    let read = |offset: u32| rig.device.mmio_read(offset.into());
+    let refresh = |secs: u64| rig.device.shared.refresh(0, secs_on(secs));
+    // The option ROM: its reads come before its reset and start.
+    read(RGFX_REG_MAGIC);
+    read(RGFX_REG_VERSION);
+    read(RGFX_REG_REGION_SIZE_LO);
+    rig.start();
+    // The old kext's framebuffer and accelerator.
+    for _ in 0..2 {
+        read(RGFX_REG_MAGIC);
+        read(RGFX_REG_VERSION);
+        read(RGFX_REG_VERSION);
+    }
+    refresh(59);
+    assert_eq!(left(), 0, "not before 60 s");
+    refresh(61);
+    assert_eq!(left(), 1);
+    refresh(200);
+    read(RGFX_REG_VERSION);
+    refresh(61);
+    assert_eq!(left(), 1, "once a reset");
+    // The guest's reboot: QEMU resets the device, and the firmware starts it again.
+    rig.device.reset();
+    rig.start();
+    read(RGFX_REG_MAGIC);
+    read(RGFX_REG_VERSION);
+    refresh(61);
+    assert_eq!(left(), 2);
+    assert!(host.bundles.lock().is_empty());
+}
+
+/// A driver of the host's version goes on after `VERSION`, its framebuffer reading
+/// `REGION_SIZE_HI` and its accelerator `REGION_SIZE_HI` too, as each one's start does
+/// (`start_order_test.cpp`), and is never told as one that left, however long the refreshes run;
+/// nor is a read of `VERSION` while the device is not started, as the option ROM's and Ambrosia's
+/// module's are, before their reset, nor one the host's reset of the device ends.
+#[test]
+fn a_driver_that_goes_on_after_version_is_not_told() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let left = || host.left.load(Ordering::SeqCst);
+    let read = |offset: u32| rig.device.mmio_read(offset.into());
+    let refresh = |secs: u64| rig.device.shared.refresh(0, secs_on(secs));
+    // Not started: the firmware's reads.
+    read(RGFX_REG_MAGIC);
+    read(RGFX_REG_VERSION);
+    refresh(120);
+    assert_eq!(left(), 0);
+    rig.start();
+    // The framebuffer: on at once to the region's size, then its reset and start.
+    read(RGFX_REG_MAGIC);
+    read(RGFX_REG_VERSION);
+    read(RGFX_REG_REGION_SIZE_HI);
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    rig.start();
+    // The accelerator, after the framebuffer's start.
+    read(RGFX_REG_MAGIC);
+    read(RGFX_REG_VERSION);
+    read(RGFX_REG_REGION_SIZE_HI);
+    refresh(120);
+    assert_eq!(left(), 0);
+    // A write after the read counts as going on as well, and so does a doorbell.
+    read(RGFX_REG_VERSION);
+    rig.device
+        .mmio_write(RGFX_REG_GUEST_BUNDLE.into(), RGFX_GUEST_BUNDLE_OURS);
+    read(RGFX_REG_VERSION);
+    rig.device
+        .mmio_write_taking(RGFX_REG_DOORBELL.into(), RGFX_CONTROL_RING_ID);
+    refresh(120);
+    assert_eq!(left(), 0);
+    // The host's reset ends a watched read: the device is no longer started.
+    read(RGFX_REG_VERSION);
+    rig.device.reset();
+    refresh(120);
+    assert_eq!(left(), 0);
+}
+
+/// `GUEST_BUNDLE` hands the host what the accelerator found, each field from its bits, at each
+/// write, and reads 0.
+#[test]
+fn guest_bundle_tells_the_host_what_the_accelerator_found() {
+    let host = DriversHost::default();
+    let rig = Rig::with_host(Box::new(host.clone()));
+    let write = |value: u32| {
+        rig.device.mmio_write(RGFX_REG_GUEST_BUNDLE.into(), value);
+    };
+    write(
+        RGFX_GUEST_BUNDLE_OTHER_VERSION
+            | 2 << RGFX_GUEST_BUNDLE_VERSION_SHIFT
+            | RGFX_GATE_NO_DATA_VOLUME << RGFX_GUEST_BUNDLE_GATE_SHIFT,
+    );
+    write(
+        RGFX_GUEST_BUNDLE_OTHER_VERSION
+            | RGFX_GATE_FAILED << RGFX_GUEST_BUNDLE_GATE_SHIFT
+            | 28 << RGFX_GUEST_BUNDLE_ERRNO_SHIFT,
+    );
+    write(RGFX_GUEST_BUNDLE_OURS | RGFX_GATE_PRESENT << RGFX_GUEST_BUNDLE_GATE_SHIFT);
+    assert_eq!(
+        *host.bundles.lock(),
+        [
+            GuestBundle {
+                found: RGFX_GUEST_BUNDLE_OTHER_VERSION,
+                version: 2,
+                gate: RGFX_GATE_NO_DATA_VOLUME,
+                errno: 0,
+            },
+            GuestBundle {
+                found: RGFX_GUEST_BUNDLE_OTHER_VERSION,
+                version: 0,
+                gate: RGFX_GATE_FAILED,
+                errno: 28,
+            },
+            GuestBundle {
+                found: RGFX_GUEST_BUNDLE_OURS,
+                version: 0,
+                gate: RGFX_GATE_PRESENT,
+                errno: 0,
+            },
+        ]
+    );
+    assert_eq!(rig.device.mmio_read(RGFX_REG_GUEST_BUNDLE.into()), 0);
 }

@@ -45,12 +45,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "byteorder"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
-
-[[package]]
 name = "cc"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -92,21 +86,6 @@ checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "crc"
-version = "3.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
-dependencies = [
- "crc-catalog",
-]
-
-[[package]]
-name = "crc-catalog"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crypto-common"
@@ -220,16 +199,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
-name = "lzma-rs"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
-dependencies = [
- "byteorder",
- "crc",
-]
-
-[[package]]
 name = "mach2"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -244,11 +213,10 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "metal2vulkan"
 version = "0.2.0"
-source = "git+https://github.com/steelbrain/metal2vulkan?rev=911692b55de90b69448b1cd84804a4d2718b7f15#911692b55de90b69448b1cd84804a4d2718b7f15"
+source = "git+https://github.com/steelbrain/metal2vulkan?rev=dddd91b99300d7a89a1287388876593f1e6d4b62#dddd91b99300d7a89a1287388876593f1e6d4b62"
 dependencies = [
  "ash",
  "metal2vulkan-air",
- "serde",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -256,16 +224,15 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-air"
 version = "0.2.0"
-source = "git+https://github.com/steelbrain/metal2vulkan?rev=911692b55de90b69448b1cd84804a4d2718b7f15#911692b55de90b69448b1cd84804a4d2718b7f15"
+source = "git+https://github.com/steelbrain/metal2vulkan?rev=dddd91b99300d7a89a1287388876593f1e6d4b62#dddd91b99300d7a89a1287388876593f1e6d4b62"
 dependencies = [
- "serde",
  "sha2 0.11.1",
 ]
 
 [[package]]
 name = "metal2vulkan-runtime"
 version = "0.2.0"
-source = "git+https://github.com/steelbrain/metal2vulkan?rev=911692b55de90b69448b1cd84804a4d2718b7f15#911692b55de90b69448b1cd84804a4d2718b7f15"
+source = "git+https://github.com/steelbrain/metal2vulkan?rev=dddd91b99300d7a89a1287388876593f1e6d4b62#dddd91b99300d7a89a1287388876593f1e6d4b62"
 dependencies = [
  "ash",
  "libc",
@@ -445,6 +412,7 @@ dependencies = [
 name = "reims-vgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "libc",
  "log",
  "metal2vulkan-runtime",
@@ -513,7 +481,6 @@ dependencies = [
  "ash",
  "libc",
  "log",
- "lzma-rs",
  "mach2",
  "metal2vulkan",
  "metal2vulkan-runtime",
@@ -544,6 +511,7 @@ dependencies = [
  "objc2-quartz-core",
  "reims-vgpu-vulkan",
  "sdl3-sys",
+ "windows-sys",
 ]
 
 [[package]]
@@ -584,7 +552,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]

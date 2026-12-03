@@ -25,6 +25,8 @@ fn callbacks() -> RvgGraphicsCallbacks {
         cursor_glyph_at: None,
         cursor_show_at: None,
         cursor_move_at: None,
+        pool_add: None,
+        pool_remove: None,
     }
 }
 
@@ -39,6 +41,12 @@ fn config(callbacks: &RvgGraphicsCallbacks) -> RvgGraphicsDeviceConfig {
         doorbell_pages: 0,
         display_count: 0,
         display_windows: std::ptr::null(),
+        pool_physical_address: 0,
+        pool_physical_length: 0,
+        pool_host_memory: 0,
+        headless_mode_width: 0,
+        headless_mode_height: 0,
+        headless_modes: std::ptr::null(),
     }
 }
 
@@ -116,6 +124,44 @@ fn a_headless_graphics_device_lives_and_ends() {
 
 /// A config the library refuses for its size runs no destroy; NULL config and out-pointer are
 /// refused
+/// A NULL device is RVG_ERR_INVALID_ARGUMENT from every function that answers a status, as the
+/// header's preamble says (a function without a status ends the process instead,
+/// `c_harness_null_handle_aborts`): the pool's functions, the doorbell's, and the display reads,
+/// which write nothing to the destination and a size of 0 by 0
+#[test]
+fn a_null_device_is_an_invalid_argument_where_a_status_answers() {
+    let d = std::ptr::null_mut();
+    let (_, open, _kept) = doorbells();
+    let mut dst = [0u8; 16];
+    // SAFETY: a NULL device, which each takes, and a live destination, sizes and doorbell.
+    unsafe {
+        assert_eq!(
+            rvg_graphics_device_pool_added(d, 0),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_pool_removed(d, 0),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_pool_grow(d, 1 << 21),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_set_doorbell(d, open),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        let (mut w, mut h) = (7, 7);
+        let read = rvg_graphics_device_read_display(d, dst.as_mut_ptr(), dst.len(), &mut w, &mut h);
+        assert_eq!((read, w, h), (RVG_ERR_INVALID_ARGUMENT, 0, 0));
+        let (mut w, mut h) = (7, 7);
+        let read =
+            rvg_graphics_device_read_display_at(d, 1, dst.as_mut_ptr(), dst.len(), &mut w, &mut h);
+        assert_eq!((read, w, h), (RVG_ERR_INVALID_ARGUMENT, 0, 0));
+    }
+    assert_eq!(dst, [0; 16]);
+}
+
 #[test]
 fn refused_graphics_configs() {
     let cb = callbacks();
@@ -142,14 +188,14 @@ fn refused_graphics_configs() {
             rvg_graphics_device_create(&c, &mut device),
             RVG_ERR_INVALID_ARGUMENT
         );
-        let mut big = [0u8; 80];
-        std::ptr::copy_nonoverlapping(
-            std::ptr::from_ref(&config(&cb)).cast::<u8>(),
-            big.as_mut_ptr(),
-            size_of::<RvgGraphicsDeviceConfig>(),
-        );
-        big[0] = 80;
-        big[76] = 1;
+        // A config 8 bytes longer than the library's, aligned as the config is, with a byte set
+        // past the library's size.
+        let ours = size_of::<RvgGraphicsDeviceConfig>();
+        let mut big = [0u64; size_of::<RvgGraphicsDeviceConfig>() / 8 + 1];
+        let bytes = big.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(std::ptr::from_ref(&config(&cb)).cast::<u8>(), bytes, ours);
+        bytes.cast::<u32>().write(u32::try_from(ours + 8).unwrap());
+        bytes.add(ours).write(1);
         assert_eq!(
             rvg_graphics_device_create(big.as_ptr().cast(), &mut device),
             RVG_ERR_UNSUPPORTED
@@ -360,6 +406,71 @@ fn the_display_count_makes_the_displays() {
     assert_eq!(reads[1], past);
 }
 
+/// A device with no window offers its config's headless mode, its width rounded down to a
+/// multiple of 16 and its height to even, as each display's read answers it, a share of the
+/// scanout's room on a device of several; 0 in either is 1920 x 1080, as it is for a config whose
+/// `struct_size` ends before the fields
+#[test]
+fn a_headless_device_offers_the_configs_headless_mode() {
+    let cb = RvgGraphicsCallbacks {
+        destroy: None,
+        ..callbacks()
+    };
+    let mut c = config(&cb);
+    let read = |c: &RvgGraphicsDeviceConfig| displays_of(c).1[0];
+    for ((w, h), size) in [
+        ((2560, 1441), (2560, 1440)),
+        ((1366, 768), (1360, 768)),
+        ((3840, 0), (1920, 1080)),
+        ((0, 0), (1920, 1080)),
+    ] {
+        (c.headless_mode_width, c.headless_mode_height) = (w, h);
+        assert_eq!(
+            read(&c),
+            (RVG_ERR_INVALID_ARGUMENT, size.0, size.1),
+            "{w}x{h}"
+        );
+    }
+    // Two displays share the room, each offered the same mode where it fits.
+    (c.headless_mode_width, c.headless_mode_height) = (2560, 1440);
+    c.display_count = 2;
+    let (_, reads, _) = displays_of(&c);
+    assert_eq!(reads[0], reads[1]);
+    // A host built before the fields offers 1920 x 1080 whatever lies past its size.
+    c.display_count = 0;
+    c.struct_size = std::mem::offset_of!(RvgGraphicsDeviceConfig, headless_mode_width) as u32;
+    assert_eq!(read(&c), (RVG_ERR_INVALID_ARGUMENT, 1920, 1080));
+}
+
+/// Each display of a device without a window offers its own of the config's `headless_modes`, in
+/// place of `headless_mode_width` x `headless_mode_height` for every display; NULL keeps those
+/// for every display, as a config whose `struct_size` ends before the field does whatever lies
+/// past its size
+#[test]
+fn each_headless_display_offers_its_own_of_the_configs_modes() {
+    let cb = RvgGraphicsCallbacks {
+        destroy: None,
+        ..callbacks()
+    };
+    let mut c = config(&cb);
+    (c.headless_mode_width, c.headless_mode_height) = (2560, 1440);
+    c.display_count = 2;
+    let one = displays_of(&c).1;
+    let modes = [
+        RvgDisplayCoord { x: 1920, y: 1080 },
+        RvgDisplayCoord { x: 1366, y: 768 },
+    ];
+    c.headless_modes = modes.as_ptr();
+    let reads = displays_of(&c).1;
+    assert_eq!(reads[0], (RVG_ERR_INVALID_ARGUMENT, 1920, 1080));
+    assert_eq!(reads[1], (RVG_ERR_INVALID_ARGUMENT, 1360, 768));
+    c.struct_size = std::mem::offset_of!(RvgGraphicsDeviceConfig, headless_modes) as u32;
+    assert_eq!(displays_of(&c).1, one);
+    // Past that size the field is not read: not even a pointer no array of sizes can start at.
+    c.headless_modes = std::ptr::without_provenance(1);
+    assert_eq!(displays_of(&c).1, one);
+}
+
 /// A display count past `RVG_GRAPHICS_DISPLAYS_MAX`, and display windows not given exactly where
 /// display 0's window is, are refused once the tables are the library's, running their destroys
 #[test]
@@ -541,4 +652,250 @@ fn command_buffer_copy_cost() {
             100.0 * (two - one) / two
         );
     }
+}
+
+/// What the pool's host callbacks were asked, for [`a_pool_s_pieces_reach_the_host_and_back`].
+static POOL_ASKS: parking_lot::Mutex<Vec<(bool, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+unsafe extern "C-unwind" fn pool_add(
+    _ctx: *mut c_void,
+    physical_address: u64,
+    host_address: *mut c_void,
+    length: u64,
+) {
+    assert!(!host_address.is_null());
+    POOL_ASKS.lock().push((true, physical_address, length));
+}
+
+unsafe extern "C-unwind" fn pool_remove(_ctx: *mut c_void, physical_address: u64, length: u64) {
+    POOL_ASKS.lock().push((false, physical_address, length));
+}
+
+/// A host says its hypervisor takes no cacheable mapping of the GPU's own memory as guest memory
+/// with `pool_host_memory` 1, and says nothing with 0, as a config whose `struct_size` ends before
+/// the field does, whatever lies past it; any other value is refused. On the testkit's platform,
+/// whose pool's blocks are the process's own memory, host memory already, a device with a pool
+/// takes either, on every OS, the pool then answering its range; on the rt platform, which of the
+/// pool's blocks the word picks is `reims_vgpu`'s (`graphics::pool_source`).
+#[test]
+fn a_pool_s_host_memory_blocks_are_the_host_s_ask() {
+    const BASE: u64 = 52 << 30;
+    let with_pool = RvgGraphicsCallbacks {
+        pool_add: Some(pool_add),
+        pool_remove: Some(pool_remove),
+        destroy: None,
+        ..callbacks()
+    };
+    let config = |host_memory: u32, struct_size: usize| RvgGraphicsDeviceConfig {
+        struct_size: struct_size as u32,
+        pool_physical_address: BASE,
+        pool_physical_length: 2 << 20,
+        pool_host_memory: host_memory,
+        ..config(&with_pool)
+    };
+    let whole = size_of::<RvgGraphicsDeviceConfig>();
+    let before = std::mem::offset_of!(RvgGraphicsDeviceConfig, pool_host_memory);
+    let made = |host_memory, size| {
+        let c = config(host_memory, size);
+        let mut device = std::ptr::null_mut();
+        // SAFETY: a live config and out-pointer; then a live device, released.
+        unsafe {
+            let status = rvg_graphics_device_create(&c, &mut device);
+            if status == RVG_OK {
+                let mut length = 0;
+                assert_eq!(rvg_graphics_device_pool_range(device, &mut length), BASE);
+                assert_eq!(length, 2 << 20);
+                rvg_graphics_device_release(device);
+            }
+            status
+        }
+    };
+    assert_eq!(made(0, whole), RVG_OK);
+    assert_eq!(made(7, before), RVG_OK, "a size before the field: 0");
+    assert_eq!(made(2, whole), RVG_ERR_INVALID_ARGUMENT);
+    assert_eq!(made(1, whole), RVG_OK);
+}
+
+/// A pool needs both of its callbacks and a range of whole 2 MiB; a device without one refuses
+/// the pool's calls and answers no range; a device with one takes as much of the range as the
+/// GPU's memory heaps hold, in whole 2 MiB, at most all of it, grows on the host's ask, on its
+/// pool thread, takes the host's word that it added the piece once, and its removal; a config of
+/// the fourth version, whose `struct_size` ends before the pool's fields, has no pool whatever
+/// lies past its size
+#[test]
+fn a_pool_s_pieces_reach_the_host_and_back() {
+    const BASE: u64 = 52 << 30;
+    let plain = RvgGraphicsCallbacks {
+        destroy: None,
+        ..callbacks()
+    };
+    let with_pool = RvgGraphicsCallbacks {
+        pool_add: Some(pool_add),
+        pool_remove: Some(pool_remove),
+        ..plain
+    };
+    let mut device = std::ptr::null_mut();
+    // SAFETY: live configs and out-pointers; then live devices, released.
+    unsafe {
+        for (cb, address, length) in [
+            (&plain, BASE, 64 << 30),
+            (&with_pool, BASE + 4096, 64 << 30),
+            (&with_pool, BASE, (64 << 30) + 4096),
+            (&with_pool, BASE, 0),
+        ] {
+            let c = RvgGraphicsDeviceConfig {
+                pool_physical_address: address,
+                pool_physical_length: length,
+                ..config(cb)
+            };
+            assert_eq!(
+                rvg_graphics_device_create(&c, &mut device),
+                RVG_ERR_INVALID_ARGUMENT,
+                "{address:#x} {length:#x}"
+            );
+        }
+        // The fourth version: no pool, whatever its fields hold.
+        let c = RvgGraphicsDeviceConfig {
+            struct_size: std::mem::offset_of!(RvgGraphicsDeviceConfig, pool_physical_address)
+                as u32,
+            pool_physical_address: BASE,
+            pool_physical_length: 64 << 30,
+            ..config(&plain)
+        };
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_eq!(
+            rvg_graphics_device_pool_grow(device, 1),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_pool_added(device, BASE),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        let mut length = 1;
+        assert_eq!(rvg_graphics_device_pool_range(device, &mut length), 0);
+        assert_eq!(length, 0);
+        rvg_graphics_device_release(device);
+
+        // 2 MiB, less than any GPU's memory heaps: all of it.
+        let c = RvgGraphicsDeviceConfig {
+            pool_physical_address: BASE,
+            pool_physical_length: 2 << 20,
+            ..config(&with_pool)
+        };
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_eq!(rvg_graphics_device_pool_range(device, &mut length), BASE);
+        assert_eq!(length, 2 << 20);
+        rvg_graphics_device_release(device);
+
+        // 1 TiB, more than any GPU's memory heaps: the heaps', in whole 2 MiB.
+        const ROOM: u64 = 1 << 40;
+        let c = RvgGraphicsDeviceConfig {
+            pool_physical_address: BASE,
+            pool_physical_length: ROOM,
+            ..config(&with_pool)
+        };
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_eq!(
+            rvg_graphics_device_pool_range(device, std::ptr::null_mut()),
+            BASE
+        );
+        assert_eq!(rvg_graphics_device_pool_range(device, &mut length), BASE);
+        assert!(length > 0 && length < ROOM, "{length:#x}");
+        assert_eq!(length % (2 << 20), 0, "{length:#x}");
+        assert_eq!(
+            rvg_graphics_device_pool_grow(device, 0),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(rvg_graphics_device_pool_grow(device, 1), RVG_OK);
+        for _ in 0..10_000 {
+            if !POOL_ASKS.lock().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(*POOL_ASKS.lock(), [(true, BASE, reims_vgpu::BLOCK_LEN)]);
+        assert_eq!(rvg_graphics_device_pool_added(device, BASE), RVG_OK);
+        assert_eq!(
+            rvg_graphics_device_pool_added(device, BASE),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_pool_removed(device, BASE + reims_vgpu::BLOCK_LEN),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        // The host removes its pieces before the release, and the release asks it nothing.
+        assert_eq!(rvg_graphics_device_pool_removed(device, BASE), RVG_OK);
+        rvg_graphics_device_release(device);
+    }
+    assert_eq!(POOL_ASKS.lock().len(), 1);
+}
+
+/// The quiesce ahead of the exit takes no handle: on a platform with nothing on a GPU it answers
+/// true, whatever its bound, and again at a second call
+#[test]
+fn a_quiesce_ahead_of_the_exit_with_nothing_to_stop_answers_true() {
+    assert!(rvg_quiesce_for_exit(0));
+    assert!(rvg_quiesce_for_exit(5_000));
+}
+
+/// The write of the counts takes no handle and writes the process's degradation counts on stderr
+/// before it returns, again only where they changed since, and the library's build line at each
+/// write; and the pacing line at a write from 2 to 60 s after the one before it, over the span
+/// between the two, none sooner: in a child, since the counts are the process's
+#[test]
+fn a_write_of_the_counts_writes_their_line_before_it_returns() {
+    const CODE: &str = "test-c-api-write-counts";
+    const CHILD: &str = "RVG_WRITE_COUNTS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        reims_vgpu_vulkan::answer::count_kind(CODE);
+        rvg_write_counts();
+        eprintln!("first write returned");
+        rvg_write_counts();
+        eprintln!("second write returned");
+        reims_vgpu_vulkan::answer::count_kind(CODE);
+        rvg_write_counts();
+        eprintln!("third write returned");
+        std::thread::sleep(std::time::Duration::from_millis(2_100));
+        rvg_write_counts();
+        eprintln!("fourth write returned");
+        return;
+    }
+    let test = "graphics::tests::a_write_of_the_counts_writes_their_line_before_it_returns";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let seen: Vec<&str> = (stderr.lines())
+        .filter(|l| l.starts_with("reims-vgpu: degradation counts:") || l.ends_with("returned"))
+        .collect();
+    let counted = |l: &str, n: u64| l.contains(&format!("{CODE} {n}"));
+    assert!(
+        matches!(
+            seen[..],
+            [one, "first write returned", "second write returned", two, "third write returned",
+             "fourth write returned"]
+                if counted(one, 1) && counted(two, 2)
+        ),
+        "{stderr}"
+    );
+    let builds = (stderr.lines())
+        .filter(|l| l.starts_with("reims-vgpu: build "))
+        .count();
+    assert_eq!(builds, 4, "{stderr}");
+    let pacing: Vec<&str> = (stderr.lines())
+        .filter(|l| l.starts_with("reims-vgpu: pacing") || l.ends_with("returned"))
+        .collect();
+    assert!(
+        matches!(
+            pacing[..],
+            [.., "third write returned", line, "fourth write returned"]
+                if line.starts_with("reims-vgpu: pacing over 2.")
+                    && line.contains(" s: presents 0.0/s; gpu ")
+                    && line.contains("; cpu vcpu 0% (no threads), ours ")
+        ),
+        "{stderr}"
+    );
 }

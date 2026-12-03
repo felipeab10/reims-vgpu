@@ -111,6 +111,13 @@ constexpr uint32_t kQueueCompleteDataSize = 32768;
 	// Its command buffers that commitAndWaitUntilSubmitted commits ask for their submission
 	// where the host answers it.
 	const RgfxCaps *caps = [self caps];
+	// Its set*Bytes bytes lie in Managed chunks, which the host copies into its GPU's memory at
+	// each commit, where that GPU has memory of its own, as a discrete Mac's driver copies them
+	// into its own; else in Shared chunks the GPU reads in place (RgfxUploads.h).
+	queue.uploadsManaged = caps != nullptr && caps->valid() && ![self hasUnifiedMemory];
+	// Its command buffers name those bytes in their own streams where the host takes them there.
+	queue.uploadsWritten =
+	    queue.uploadsManaged && (caps->features() & RGFX_FEATURE_UPLOADS_WRITTEN) != 0;
 	queue.asksSubmitted = caps != nullptr && (caps->features() & RGFX_FEATURE_CB_SUBMITTED) != 0;
 	// A thread that waits for one of them to be scheduled asks for its record where the host
 	// answers that.
@@ -120,12 +127,12 @@ constexpr uint32_t kQueueCompleteDataSize = 32768;
 	queue.stampsGuestTimes = caps != nullptr && (caps->features() & RGFX_FEATURE_GUEST_TIMES) != 0;
 	// A commit that finds the queue's ring full waits for the host's room record on the queue's
 	// completion ring, which the reader hands to the ring's writer, where the device's word holds
-	// SUBMIT_ROOM; else it sleeps between looks (RgfxRingWriter::post).
-	if (caps != nullptr && (caps->features() & RGFX_FEATURE_SUBMIT_ROOM) != 0) {
-		auto room = std::make_shared<RgfxRingRoomEvents>();
-		reader->setRoomEvents(room);
-		submit->setRoomEvents(room);
-	}
+	// SUBMIT_ROOM; else it sleeps between looks (RgfxRingWriter::post). Either way the reader
+	// stops the wait at the device's stop (RgfxReplyReader::stop).
+	auto room = std::make_shared<RgfxRingRoomEvents>();
+	reader->setRoomEvents(room);
+	submit->setRoomEvents(room,
+	                      caps != nullptr && (caps->features() & RGFX_FEATURE_SUBMIT_ROOM) != 0);
 	// A buffer that asks for its CB_SUBMITTED rings its doorbell apart from the rest, so the
 	// host may take the rest with no exit to its process, where the device's word holds
 	// DOORBELL_ASKS.

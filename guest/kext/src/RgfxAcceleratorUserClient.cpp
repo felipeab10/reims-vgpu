@@ -53,6 +53,7 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 	asks = {};
 	hasContext = false;
 	context = 0;
+	numberHeld = false;
 	firstUnit = 0;
 	units = 0;
 	queueCount = 0;
@@ -63,7 +64,7 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 	doorbellAddress = 0;
 	queueLock = IOLockAlloc();
 	listLock = IOLockAlloc();
-	completionLock = IOLockAlloc();
+	completionSpin = IOSimpleLockAlloc();
 	completionCount = 0;
 	completionsClosed = false;
 	windowLock = IOLockAlloc();
@@ -72,7 +73,7 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 	windowBase = 0;
 	windowSize = 0;
 	grants = grantNs = revokes = revokeNs = 0;
-	return queueLock != nullptr && listLock != nullptr && completionLock != nullptr &&
+	return queueLock != nullptr && listLock != nullptr && completionSpin != nullptr &&
 	       windowLock != nullptr;
 }
 
@@ -93,19 +94,29 @@ void RgfxAcceleratorUserClient::stop(IOService *provider)
 
 void RgfxAcceleratorUserClient::free()
 {
+	// Every pool block went with the release (releaseContext); any left goes out of the process.
+	closePoolBlocks();
+	// No call of the client's is in flight from here: its number may go to another process once
+	// its close is answered too.
+	if (numberHeld)
+		RgfxAccelerator::dropContextNumber(context);
+	numberHeld = false;
 	if (queueLock)
 		IOLockFree(queueLock);
 	queueLock = nullptr;
 	if (listLock)
 		IOLockFree(listLock);
 	listLock = nullptr;
-	if (completionLock)
-		IOLockFree(completionLock);
-	completionLock = nullptr;
+	if (completionSpin)
+		IOSimpleLockFree(completionSpin);
+	completionSpin = nullptr;
 	closeWindow();
 	if (windowLock)
 		IOLockFree(windowLock);
 	windowLock = nullptr;
+	if (poolBlocks.blocks)
+		IOFree(poolBlocks.blocks, poolBlocks.capacity * sizeof(RgfxHeldPoolBlock));
+	poolBlocks = {nullptr, 0, 0};
 	super::free();
 }
 

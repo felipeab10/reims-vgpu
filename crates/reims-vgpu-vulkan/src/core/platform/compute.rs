@@ -14,7 +14,7 @@
 
 use super::blit::ResourceRef;
 use super::types::{MtlRegion, MtlSize, NsRange};
-use super::{Handle, Platform};
+use super::{Encoded, Handle, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
 
 /// One `MTLComputeCommandEncoder` command.
@@ -251,12 +251,42 @@ impl<P: Platform> ComputeCmd<'_, P> {
         }
     }
 }
+/// A compute dispatch's grid as its encoder call takes it, for a pre-pass that makes ahead what
+/// the dispatch makes at its first use
+/// ([`ComputePipeline::prepare_dispatch`](super::resource::ComputePipeline::prepare_dispatch)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Dispatch {
+    /// `dispatchThreads:threadsPerThreadgroup:`'s threads per grid
+    /// ([`ComputeCmd::DispatchThreads`]).
+    Threads(MtlSize),
+    /// `dispatchThreadgroups:threadsPerThreadgroup:`'s threadgroups per grid
+    /// ([`ComputeCmd::DispatchThreadgroups`]).
+    Threadgroups(MtlSize),
+    /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`,
+    /// whose grid the GPU reads ([`ComputeCmd::DispatchThreadgroupsIndirect`]).
+    ThreadgroupsIndirect,
+}
+
+/// The imageblock size, width then height, of a compute encoder that `setImageblockWidth:height:`
+/// ([`ComputeCmd::SetImageblockWidth`]) has not set: 1 by 1, the size Metal's dispatches of such
+/// an encoder run a kernel's explicit imageblock at (measured on the M3 Max by metal2vulkan's
+/// conformance case `compute-imageblock-sizes`). A pre-pass passes it to
+/// [`ComputePipeline::prepare_dispatch`](super::resource::ComputePipeline::prepare_dispatch) for
+/// the dispatches before the encoder's first set.
+pub const IMAGEBLOCK_UNSET: [u64; 2] = [1, 1];
+
 /// The compute encoder core gets from `-computeCommandEncoder` or
 /// `-computeCommandEncoderWithDescriptor:` (`CommandBuffer`).
 pub trait ComputeEncoder<P: Platform>: Handle {
-    /// Sends one [`ComputeCmd`]. `on` says what a raise in a command reached both under a
-    /// handler and with none (`EndEncoding`) does; the other commands are reached one way only.
-    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, P>) -> RaiseResult<()>;
+    /// Sends one [`ComputeCmd`], and answers whether the platform recorded it ([`Encoded`], the
+    /// blit and render encoders' answer). `on` says what a raise in a command reached both under
+    /// a handler and with none (`EndEncoding`) does; the other commands are reached one way only.
+    fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, P>) -> RaiseResult<Encoded>;
+    /// [`ComputeCmd::UpdateFence`] of `fence`, sent as [`Self::encode`] sends it, answering
+    /// whether the platform recorded it, as a render or a blit encoder's command answers
+    /// ([`Encoded`]): for a caller that adds the update for itself, whose work after relies on
+    /// it.
+    fn update_fence(&self, on: OnFault, fence: &P::Fence) -> RaiseResult<Encoded>;
     /// sel: encodeEndDoWhile:offset:comparison:referenceValue: SPI
     /// Declared on MTLComputeCommandEncoderSPI (protocol).
     fn encode_end_do_while(

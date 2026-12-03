@@ -40,7 +40,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
 
 use super::surface_order::Marks;
 
@@ -93,10 +93,32 @@ impl CommitMark {
         }
     }
 
+    /// Whether a thread waits on the mark: a commit of another of the process's queues that names
+    /// the queue ([`wait`]).
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::SeqCst) > 0
+    }
+
+    /// Whether the queue ended ([`Self::end`]).
+    pub(crate) fn has_ended(&self) -> bool {
+        self.ended.load(Ordering::SeqCst)
+    }
+
     /// The queue ended: its waiters go on.
     pub(crate) fn end(&self) {
         self.ended.store(true, Ordering::SeqCst);
         self.wake();
+    }
+
+    /// The highest seqno of the queue's ring whose buffer was committed, stood in for or failed.
+    pub(crate) fn through(&self) -> u64 {
+        self.through.load(Ordering::SeqCst)
+    }
+
+    /// Whether the queue's buffers through `seqno` were committed, stood in for or failed, the
+    /// queue's end aside.
+    pub(crate) fn committed_through(&self, seqno: u64) -> bool {
+        self.through.load(Ordering::SeqCst) >= seqno
     }
 
     /// Whether a wait for the queue's buffer at `seqno` is over: it got as far as `until`, or the
@@ -129,15 +151,22 @@ impl CommitMark {
 }
 
 /// The device's resets, which end every wait so none holds a reset up, as the reset waits for the
-/// work begun before it ([`super::Decoders::resetting`]): even while none is under way, odd while
-/// one is.
+/// work begun before it ([`super::Decoders::resetting`]): a count, even while none is under way,
+/// odd while one or more are. They nest: the control thread's reset and the host's settle
+/// (`GraphicsControl::settle_for_reset`) each begin and end one, in either order or at once, and
+/// the count moves at the first begin and at the last end.
 #[derive(Default)]
-pub(crate) struct Cancel(AtomicU64);
+pub(crate) struct Cancel {
+    /// The count.
+    count: AtomicU64,
+    /// The resets under way.
+    under_way: Mutex<u32>,
+}
 
 impl Cancel {
     /// The count's value now.
     pub(crate) fn now(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+        self.count.load(Ordering::SeqCst)
     }
 
     /// Whether a reset is under way, or came, since the count read `begun` ([`Self::now`]): a wait
@@ -146,14 +175,27 @@ impl Cancel {
         !begun.is_multiple_of(2) || self.now() != begun
     }
 
-    /// A reset is under way: every wait ends, and none waits until it is done.
+    /// A reset is under way: every wait ends, and none waits until it and every other under way
+    /// are done.
     pub(crate) fn begin(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let mut under_way = self.under_way.lock();
+        if *under_way == 0 {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
+        *under_way += 1;
     }
 
-    /// The reset is done: waits wait again.
+    /// A reset begun ([`Self::begin`]) is done: once none is under way, waits wait again.
     pub(crate) fn end(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let mut under_way = self.under_way.lock();
+        debug_assert!(*under_way > 0, "a reset's end with none under way");
+        if *under_way == 0 {
+            return;
+        }
+        *under_way -= 1;
+        if *under_way == 0 {
+            self.count.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -174,12 +216,30 @@ pub(crate) fn wait(
     cancel: &Cancel,
     until: Until,
 ) -> Waited {
+    let what = match until {
+        Until::Begun => "commit-order-begun",
+        Until::Committed => "commit-order",
+    };
+    wait_telling(after, own, cancel, (until, what), &mut |_| {})
+}
+
+/// [`wait`], timed among the long waits as `what`, telling `slept` after each slice it slept,
+/// with no lock held, the index in `after` of the queue it waits for then: so its caller names a
+/// long wait in the log ([`super::surface_order::BEGIN_WAIT_LOGGED`]).
+pub(crate) fn wait_telling(
+    after: &[(Arc<Marks>, u64)],
+    own: Option<&Marks>,
+    cancel: &Cancel,
+    (until, what): (Until, &'static str),
+    slept: &mut dyn FnMut(usize),
+) -> Waited {
     let mut waited = Waited::default();
+    let began = reims_vgpu_vulkan::core::long_waits::begin();
     let begun = cancel.now();
     let over = || {
         own.is_some_and(|own| own.commit.ended.load(Ordering::SeqCst)) || cancel.cut_since(begun)
     };
-    for (marks, seqno) in after {
+    for (at, (marks, seqno)) in after.iter().enumerate() {
         let mark = &marks.commit;
         if mark.reached(*seqno, until) {
             continue;
@@ -196,6 +256,7 @@ pub(crate) fn wait(
             }
             waited.slept = true;
             let _ = mark.moved.wait_for(&mut guard, WAIT_SLICE);
+            MutexGuard::unlocked(&mut guard, || slept(at));
         }
         drop(guard);
         mark.waiters.fetch_sub(1, Ordering::SeqCst);
@@ -203,16 +264,15 @@ pub(crate) fn wait(
             break;
         }
     }
+    began.end(what);
     waited
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods)] // test scaffolding: real-time waits for the threads
 mod tests {
     use std::sync::Arc;
     use std::sync::mpsc;
     use std::thread::JoinHandle;
-    use std::time::{Duration, Instant};
 
     use reims_vgpu_graphics::ops::{
         RGFX_COMMAND_BUFFER_OPS_OFFSET, RGFX_OP_COMMIT_ORDER, RGFX_OP_SUBMITTED, RgfxCommandBuffer,
@@ -232,11 +292,6 @@ mod tests {
     const A: u64 = 1 << RGFX_CONTEXT_OBJ_ID_SHIFT | 1;
     const A2: u64 = 1 << RGFX_CONTEXT_OBJ_ID_SHIFT | 2;
     const B: u64 = 2 << RGFX_CONTEXT_OBJ_ID_SHIFT | 1;
-
-    /// How long a test waits for a thread it expects to go on.
-    const PATIENCE: Duration = Duration::from_secs(10);
-    /// How long a test watches a thread it expects to stay held.
-    const WATCH: Duration = Duration::from_millis(100);
 
     struct Rig {
         p: Arc<FakePlatform>,
@@ -362,6 +417,13 @@ mod tests {
                 .collect()
         }
 
+        /// Whether a thread waits on queue `queue`'s mark.
+        fn waited_on(&self, queue: u64) -> bool {
+            (self.dec.shared.surface_order.lock().marks(queue))
+                .commit
+                .has_waiters()
+        }
+
         /// How far queue `queue`'s buffers were begun and committed.
         fn state(&self, queue: u64) -> (u64, u64) {
             self.dec
@@ -392,33 +454,34 @@ mod tests {
         }
     }
 
-    /// `thread`'s outcome, once it ends, which it must within [`PATIENCE`].
+    /// `thread`'s outcome, once it ends, polled for as the graphics tests poll
+    /// ([`crate::graphics::tests::eventually`]: a loaded host starves the decoder's threads for
+    /// seconds).
     fn joined<T>(thread: JoinHandle<T>, what: &str) -> T {
-        let start = Instant::now();
-        while !thread.is_finished() {
-            assert!(start.elapsed() < PATIENCE, "{what} never went on");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        until(&format!("{what}'s end"), || thread.is_finished());
         thread.join().unwrap()
     }
 
-    /// Waits until `done`, which must come within [`PATIENCE`].
+    /// Waits until `done`, polled for as the graphics tests poll
+    /// ([`crate::graphics::tests::eventually`]).
     fn until(what: &str, done: impl Fn() -> bool) {
-        let start = Instant::now();
-        while !done() {
-            assert!(start.elapsed() < PATIENCE, "{what} never came");
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        assert!(
+            crate::graphics::tests::eventually(done),
+            "{what} never came"
+        );
     }
 
     /// A buffer that names a buffer of another queue of its process takes its place among the
     /// tickets only once that buffer is begun, and is committed only once it is: the host took
-    /// it first, and commits it after.
+    /// it first, and commits it after. Meanwhile it waits on the named queue's mark, which a walk
+    /// of that queue in parts sees ([`CommitMark::has_waiters`]).
     #[test]
     fn a_buffer_is_begun_and_committed_after_the_buffer_of_another_queue_it_names() {
         let r = rig();
         let x = r.carry_out("x", A2, 3, &ops(&[(A, 5)], false));
-        std::thread::sleep(WATCH);
+        until("its wait for the begin of the buffer it names", || {
+            r.waited_on(A)
+        });
         assert_eq!(r.state(A2), (0, 0), "begun before the buffer it names");
 
         let device = r.p.device();
@@ -430,7 +493,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.state(A), (5, 0));
         until("its begin", || r.state(A2).0 == 3);
-        std::thread::sleep(WATCH);
+        until("its wait on the named queue", || r.waited_on(A));
         assert!(
             r.commits().is_empty(),
             "committed before the buffer it names"
@@ -484,7 +547,9 @@ mod tests {
                 outcomes
             })
             .unwrap();
-        std::thread::sleep(WATCH);
+        // The service thread waits in the begin of the buffer that names, so it takes no later
+        // buffer.
+        until("the begin's wait for the buffer named", || r.waited_on(A));
         assert!(
             !r.submitted.lock().contains(&cb(A2, 4)),
             "its later buffer taken before the buffer named was begun"
@@ -510,7 +575,9 @@ mod tests {
         };
         let x = r.carry_out("x", A2, 3, &ops(&[(A, 5)], false));
         let y = r.carry_out("y", A, 5, &ops(&[(A2, 3)], false));
-        std::thread::sleep(WATCH);
+        until("each one's wait for the other's begin", || {
+            r.waited_on(A) && r.waited_on(A2)
+        });
         assert!(!x.is_finished() && !y.is_finished());
 
         let device = r.p.device();
@@ -552,7 +619,9 @@ mod tests {
         for how in ["op_bytes", "short", "refused"] {
             let r = rig();
             let x = r.carry_out("x", A2, 3, &ops(&[(A, 5)], false));
-            std::thread::sleep(WATCH);
+            until("its wait for the begin of the buffer it names", || {
+                r.waited_on(A)
+            });
             assert_eq!(r.state(A2), (0, 0), "begun before the buffer it names");
 
             let device = r.p.device();
@@ -575,7 +644,8 @@ mod tests {
             };
             assert_eq!(failed.err(), Some(expected), "{how}");
             until("its begin", || r.state(A2).0 == 3);
-            std::thread::sleep(WATCH);
+            // Its begin's wait ended before its begin: a wait seen now is its commit's.
+            until("its commit's wait for the failure", || r.waited_on(A));
             assert!(r.commits().is_empty(), "committed before the failure");
             drop(y);
             assert_eq!(joined(x, "the buffer"), Ok(()));
@@ -597,7 +667,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let x = r.carry_out("x", A2, 3, &ops(&[(A, 5)], false));
-            std::thread::sleep(WATCH);
+            until("its wait for the buffer it names", || r.waited_on(A));
             assert!(
                 r.commits().is_empty(),
                 "committed before the buffer it names"
@@ -623,7 +693,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let x = r.carry_out("x", A2, 3, &ops(&[(A, 5)], false));
-        std::thread::sleep(WATCH);
+        until("its wait for the buffer it names", || r.waited_on(A));
         assert!(
             r.commits().is_empty(),
             "committed before the buffer it names"
@@ -635,7 +705,7 @@ mod tests {
         r.dec.decoders().reset_done();
 
         let after = r.carry_out("after", A2, 6, &ops(&[(A, 5)], false));
-        std::thread::sleep(WATCH);
+        until("a wait after the reset", || r.waited_on(A));
         assert!(!after.is_finished(), "a wait after the reset did not wait");
         assert_eq!(
             y.finish_command_buffer(&device, &named, begun).unwrap(),
@@ -726,5 +796,31 @@ mod tests {
         r.dec.shared.surface_order.lock().marks(A).commit.begin(5);
         assert!(answer());
         assert_eq!(r.state(A2), (3, 0));
+    }
+
+    /// Two resets under way at once, the control thread's and the host's settle
+    /// (`GraphicsControl::settle_for_reset`), in either order: a wait begun before either ends at
+    /// the first's begin, one begun while either is under way ends at once, the second's begin
+    /// and the first's end among them, and waits wait again only once both have ended
+    #[test]
+    fn overlapping_resets_cut_waits_short_until_the_last_ends() {
+        let cancel = super::Cancel::default();
+        let before = cancel.now();
+        assert!(!cancel.cut_since(before));
+        cancel.begin();
+        assert!(cancel.cut_since(before));
+        cancel.begin();
+        assert!(
+            cancel.cut_since(cancel.now()),
+            "the second reset's begin let waits wait"
+        );
+        cancel.end();
+        assert!(
+            cancel.cut_since(cancel.now()),
+            "a reset's end let waits wait with another under way"
+        );
+        cancel.end();
+        assert!(!cancel.cut_since(cancel.now()), "waits stayed cut short");
+        assert!(cancel.cut_since(before));
     }
 }

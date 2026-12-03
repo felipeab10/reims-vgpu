@@ -55,6 +55,47 @@ int main()
 	CHECK(!rgfxBundleRegisters(kRgfxGateInstalling, true, false));
 	CHECK(!rgfxBundleRegisters(kRgfxGateDone, false, false));
 	CHECK(!std::strcmp(kRgfxGateInstallDoneKey, "RgfxGateInstallDone"));
+	// A read of MetalPluginName waits only while RgfxGate's watch runs and its last pass ended
+	// under another root than the reader's: the full system's root, just after FileVault's unlock
+	// left the BaseSystem whose pass registered the accelerator.
+	const unsigned long long baseRoot = 0x1000000041ull, fullRoot = 0x1000000013ull;
+	CHECK(rgfxMetalNameWaits(true, baseRoot, true, fullRoot));
+	CHECK(!rgfxMetalNameWaits(true, fullRoot, true, fullRoot));
+	CHECK(!rgfxMetalNameWaits(true, baseRoot, true, baseRoot));
+	// No watch (a boot that starts in its full system, the watch over, no RgfxGate): no wait.
+	CHECK(!rgfxMetalNameWaits(false, baseRoot, true, fullRoot));
+	CHECK(!rgfxMetalNameWaits(false, 0, true, fullRoot));
+	// No root to compare: no wait.
+	CHECK(!rgfxMetalNameWaits(true, baseRoot, false, 0));
+	CHECK(!std::strcmp(kRgfxGatePassRootKey, "RgfxGatePassRoot"));
+	// GUEST_BUNDLE's value: what was found, another bundle's version, RgfxGate's pass, and the
+	// errno of a failed one.
+	CHECK(!std::strcmp(kRgfxGateInstallResultKey, "RgfxGateInstallResult"));
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_OURS, 0, kRgfxGateDone, true, RGFX_GATE_PRESENT) ==
+	      (RGFX_GUEST_BUNDLE_OURS | RGFX_GATE_PRESENT << RGFX_GUEST_BUNDLE_GATE_SHIFT));
+	// An old bundle that RgfxGate could not replace, the disk full: both versions and ENOSPC.
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_OTHER_VERSION, 2, kRgfxGateDone, true,
+	                           RGFX_GATE_FAILED | 28u << 8) ==
+	      (RGFX_GUEST_BUNDLE_OTHER_VERSION | 2u << RGFX_GUEST_BUNDLE_VERSION_SHIFT |
+	       RGFX_GATE_FAILED << RGFX_GUEST_BUNDLE_GATE_SHIFT | 28u << RGFX_GUEST_BUNDLE_ERRNO_SHIFT));
+	// The Data volume late: RgfxGate gave up, and an errno only goes with a failed write.
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_OTHER_VERSION, 2, kRgfxGateDone, true,
+	                           RGFX_GATE_NO_DATA_VOLUME | 5u << 8) ==
+	      (RGFX_GUEST_BUNDLE_OTHER_VERSION | 2u << RGFX_GUEST_BUNDLE_VERSION_SHIFT |
+	       RGFX_GATE_NO_DATA_VOLUME << RGFX_GUEST_BUNDLE_GATE_SHIFT));
+	// A pass that ended without a result is an older RgfxGate's; none, or one under way, say so.
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_OTHER_VERSION, 0, kRgfxGateDone, false, 0) ==
+	      (RGFX_GUEST_BUNDLE_OTHER_VERSION | RGFX_GATE_UNTOLD << RGFX_GUEST_BUNDLE_GATE_SHIFT));
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_ABSENT, 0, kRgfxGateAbsent, false, 0) ==
+	      (RGFX_GUEST_BUNDLE_ABSENT | RGFX_GATE_NONE << RGFX_GUEST_BUNDLE_GATE_SHIFT));
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_GATE_BUSY, 0, kRgfxGateInstalling, true,
+	                           RGFX_GATE_FAILED | 28u << 8) ==
+	      (RGFX_GUEST_BUNDLE_GATE_BUSY | RGFX_GATE_RUNNING << RGFX_GUEST_BUNDLE_GATE_SHIFT));
+	// A version past a byte names none.
+	CHECK(rgfxGuestBundleValue(RGFX_GUEST_BUNDLE_OTHER_VERSION, 300, kRgfxGateDone, true,
+	                           RGFX_GATE_PRESENT) ==
+	      (RGFX_GUEST_BUNDLE_OTHER_VERSION | RGFX_GATE_PRESENT << RGFX_GUEST_BUNDLE_GATE_SHIFT));
+	CHECK(kRgfxOtherMarkerMax < 256 && RGFX_VERSION <= kRgfxOtherMarkerMax);
 	std::printf("bundle_paths_test: OK (%d checks)\n", checks);
 	return 0;
 }

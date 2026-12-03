@@ -11,13 +11,23 @@
 //! **SDL's settings**, before its video starts: no signal handlers of its own (the host's stay
 //! the host's), the screen saver allowed (the windows keep the host from sleeping no more than
 //! any other window), `reims-vgpu` the windows' application ID (the task bar's entry on Wayland;
-//! SDL 3.4.18's Windows driver does not read it),
-//! cursors given for the screen's scale ([`crate::sdl::cursor`]), and no quit event when the last
-//! window closes, as the windows' end is the display's.
+//! SDL 3.4.18's Windows driver does not read it), cursors drawn at the size they are given (no
+//! `SDL_MOUSE_DPI_SCALE_CURSORS`, which SDL 3.4.18's Windows driver alone reads: the window gives
+//! a cursor's image in SDL's sizes, pixels there, which the hint would scale again by the
+//! monitor's content scale; [`crate::sdl::cursor`]), no quit event when the last window closes,
+//! as the windows' end is the display's, and the locked pointer's motion as the compositor or
+//! window system accelerates it, so a captured pointer gone past the image's edge
+//! (`crate::beyond`) moves on as fast as it moved over the image.
 //!
-//! Where SDL's video does not start (no Wayland compositor and no X server to reach on Linux), the
-//! reason is logged once, no window opens, the work posted is dropped, and the host's screens are
-//! none.
+//! **The window system** the windows open through on Linux is chosen as SDL's video starts, by the
+//! GPU of the sink of the window whose opening starts the UI thread (`crate::winsys`,
+//! `super::super::window_system`): one it presents to, Wayland first, named to SDL as its video
+//! driver. Where it presents to none of the session's, SDL's video is not started, so no window
+//! opens to stay empty, and the host is told so on stderr (`crate::told`).
+//!
+//! Where SDL's video does not start (no Wayland compositor and no X server to reach on Linux, or
+//! none the GPU presents to), the reason is logged once, no window opens, the work posted is
+//! dropped, and the host's screens are none.
 //!
 //! **The host's screens** ([`screens`]): a snapshot the UI thread takes once SDL's video starts
 //! and again when SDL reports a screen added, removed, moved or changed. The main screen (SDL's
@@ -28,6 +38,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ffi::CStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -36,8 +47,11 @@ use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
 use reims_vgpu_vulkan::os::OsThreads;
 use sdl3_sys::everything::*;
 
+use crate::present::FrameSink;
 use crate::screens::HostScreen;
 use crate::sdl::sdl_error;
+use crate::told;
+use crate::winsys::Choice;
 
 /// The UI thread's stack.
 const STACK: usize = 1024 * 1024;
@@ -96,6 +110,14 @@ pub(crate) fn on_ui_thread() -> bool {
 
 /// Starts the UI thread, once.
 pub(crate) fn start() {
+    start_presenting(None);
+}
+
+/// Starts the UI thread, once, choosing the window system the windows open through by the GPU of
+/// `sink`, the sink of the window whose opening starts it (the module doc); SDL picks where the
+/// start has none, as a look at the host's screens has. The thread holds the sink only while it
+/// chooses.
+pub(crate) fn start_presenting(sink: Option<Arc<dyn FrameSink>>) {
     {
         let mut queue = QUEUE.lock();
         if queue.phase != Phase::Idle {
@@ -103,7 +125,13 @@ pub(crate) fn start() {
         }
         queue.phase = Phase::Starting;
     }
-    spawn_named(&OsThreads::new(), "reims-vgpu.ui", STACK, Box::new(()), run);
+    spawn_named(
+        &OsThreads::new(),
+        "reims-vgpu.ui",
+        STACK,
+        Box::new(()),
+        move || run(sink),
+    );
 }
 
 /// Posts `job` to the UI thread, starting it where it has not started: it runs after the work
@@ -148,25 +176,45 @@ pub(crate) fn screens() -> Vec<HostScreen> {
     screens.clone().unwrap_or_default()
 }
 
+/// SDL's settings (the module doc).
+const HINTS: [(&CStr, &CStr); 6] = [
+    (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
+    (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
+    (c"SDL_APP_ID", c"reims-vgpu"),
+    (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
+    (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
+    (c"SDL_MOUSE_RELATIVE_SYSTEM_SCALE", c"1"),
+];
+
 /// Sets SDL's settings (the module doc).
 fn set_hints() {
-    let hints: [(&CStr, &CStr); 6] = [
-        (c"SDL_NO_SIGNAL_HANDLERS", c"1"),
-        (c"SDL_VIDEO_ALLOW_SCREENSAVER", c"1"),
-        (c"SDL_APP_ID", c"reims-vgpu"),
-        (c"SDL_MOUSE_DPI_SCALE_CURSORS", c"1"),
-        (c"SDL_QUIT_ON_LAST_WINDOW_CLOSE", c"0"),
-        (c"SDL_MOUSE_FOCUS_CLICKTHROUGH", c"1"),
-    ];
-    for (name, value) in hints {
+    for (name, value) in HINTS {
         // SAFETY: both are NUL-terminated strings SDL copies.
         unsafe { SDL_SetHint(name.as_ptr(), value.as_ptr()) };
     }
 }
 
-/// Starts SDL's video: whether it started.
-fn start_video() -> bool {
+/// What the host is told where the GPU presents to none of the session's window systems.
+const PRESENTS_TO_NEITHER: &str = "this GPU cannot show a window on this desktop: it presents to \
+                                   neither its Wayland compositor nor its X server";
+
+/// Starts SDL's video, through the window system `sink`'s GPU presents to (the module doc):
+/// whether it started.
+fn start_video(sink: Option<&dyn FrameSink>) -> bool {
     set_hints();
+    let choice = super::super::window_system(sink);
+    if choice == Choice::Neither {
+        log::warn!(
+            target: "reims_vgpu_window",
+            "SDL's video does not start: {PRESENTS_TO_NEITHER}, so no window opens"
+        );
+        told::none(PRESENTS_TO_NEITHER);
+        return false;
+    }
+    if let Some(driver) = choice.driver() {
+        // SAFETY: NUL-terminated strings SDL copies, before its video starts.
+        unsafe { SDL_SetHint(c"SDL_VIDEO_DRIVER".as_ptr(), driver.as_ptr()) };
+    }
     // SAFETY: SDL's video starts on this thread, which becomes its main thread; only the hints,
     // which SDL takes on any thread before it starts, came first.
     if !unsafe { SDL_Init(SDL_INIT_VIDEO) } {
@@ -177,6 +225,9 @@ fn start_video() -> bool {
         );
         return false;
     }
+    // A modal loop of Windows' over a window lifts what its input holds as it starts.
+    #[cfg(target_os = "windows")]
+    super::super::windows::hook_messages();
     // SAFETY: SDL's video runs.
     let kind = unsafe { SDL_RegisterEvents(1) };
     WAKE.store(kind, Ordering::Release);
@@ -192,26 +243,39 @@ fn start_video() -> bool {
     log::info!(
         target: "reims_vgpu_window",
         "windows open through SDL's {driver} driver{}",
-        driver_note(&driver, std::env::var_os("WAYLAND_DISPLAY").is_some())
+        driver_note(
+            &driver,
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            choice
+        )
     );
     true
 }
 
 /// What the log adds to SDL's `driver`: where a Wayland compositor runs (`wayland_session`) and SDL
-/// took X11, that the windows are XWayland's, and why (`super::sdl`'s module doc).
-fn driver_note(driver: &str, wayland_session: bool) -> &'static str {
-    if driver == "x11" && wayland_session {
-        ", through XWayland: SDL takes it where the Wayland compositor has no fifo-v1 \
-         (SDL_VIDEO_DRIVER=wayland asks for Wayland)"
-    } else {
-        ""
+/// took X11, that the windows are XWayland's, and why: the GPU presents to X11 and not to Wayland
+/// (`choice`), or SDL took it on its own (`super::sdl`'s module doc).
+fn driver_note(driver: &str, wayland_session: bool, choice: Choice) -> &'static str {
+    match (driver, wayland_session, choice) {
+        ("x11", true, Choice::X11) => {
+            ", through XWayland: the GPU presents to the X server and not to the Wayland \
+             compositor"
+        }
+        ("x11", true, _) => {
+            ", through XWayland: SDL takes it where the Wayland compositor has no fifo-v1 \
+             (SDL_VIDEO_DRIVER=wayland asks for Wayland)"
+        }
+        _ => "",
     }
 }
 
-/// The UI thread's body.
-fn run() {
+/// The UI thread's body, starting SDL's video through the window system `sink`'s GPU presents to
+/// (the module doc), the sink let go of once it is chosen.
+fn run(sink: Option<Arc<dyn FrameSink>>) {
     ON_UI.with(|on| on.set(true));
-    if !start_video() {
+    let started = start_video(sink.as_deref());
+    drop(sink);
+    if !started {
         QUEUE.lock().phase = Phase::Failed;
         drop(std::mem::take(&mut QUEUE.lock().jobs));
         *SCREENS.lock() = Some(Vec::new());
@@ -313,7 +377,7 @@ fn host_screen(id: SDL_DisplayID) -> Option<HostScreen> {
     // SAFETY: as above.
     let content = unsafe { SDL_GetDisplayContentScale(id) };
     let density = f64::from(mode.pixel_density);
-    let scale = crate::sdl::units::pixels_per_point(mode.pixel_density, content);
+    let scale = crate::sdl::units::pixels_per_point(density, content);
     let pixels = (mode_pixels(mode.w, density), mode_pixels(mode.h, density));
     let mut fullscreen = Vec::new();
     let mut count = 0;
@@ -355,12 +419,27 @@ fn mode_pixels(points: i32, density: f64) -> u32 {
 mod tests {
     use super::*;
 
-    /// X11 in a Wayland session is named XWayland, with why SDL took it; otherwise the driver
+    /// X11 in a Wayland session is named XWayland, with why: the GPU presents to X11 and not to
+    /// Wayland, or SDL took it; otherwise the driver
     /// stands alone
     #[test]
     fn x11_in_a_wayland_session_says_xwayland() {
-        assert!(driver_note("x11", true).starts_with(", through XWayland"));
-        assert_eq!(driver_note("x11", false), "");
-        assert_eq!(driver_note("wayland", true), "");
+        assert!(driver_note("x11", true, Choice::Sdls).contains("no fifo-v1"));
+        assert!(driver_note("x11", true, Choice::X11).contains("not to the Wayland compositor"));
+        assert_eq!(driver_note("x11", false, Choice::Sdls), "");
+        assert_eq!(driver_note("x11", false, Choice::X11), "");
+        assert_eq!(driver_note("wayland", true, Choice::Sdls), "");
+    }
+
+    /// SDL is not told to scale cursors by the screen's content scale: the window gives a
+    /// cursor's image in SDL's sizes (`crate::sdl::cursor`), pixels on X11 and Windows, where
+    /// SDL 3.4.18's Windows driver would draw it again at the monitor's scale under the hint
+    #[test]
+    fn sdl_draws_a_cursor_at_the_size_it_is_given() {
+        assert!(
+            !HINTS
+                .iter()
+                .any(|&(name, _)| name == c"SDL_MOUSE_DPI_SCALE_CURSORS")
+        );
     }
 }

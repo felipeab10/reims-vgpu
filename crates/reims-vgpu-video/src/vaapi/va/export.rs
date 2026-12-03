@@ -1,7 +1,10 @@
-//! A decode surface's memory as dma-bufs, for another device to read its planes
-//! ([`super::Frame::export`]): `vaExportSurfaceHandle`, read only, each plane a layer of its
-//! own, so each plane is one image of its own format (R8 and RG8 for NV12, R16 and RG16 for P010)
-//! in its object, at its offset and pitch, laid out as the object's DRM format modifier says.
+//! A surface's memory as dma-bufs, for another device to reach its planes: a decode surface's,
+//! read only, for the device to read ([`super::Frame::export`]), and an encoder's input
+//! surface's, write only, for the device to write the frame into
+//! ([`super::VideoEncoder::input_surface`]). Either is `vaExportSurfaceHandle`, each plane a layer
+//! of its own, so each plane is one image of its own format (R8 and RG8 for NV12, R16 and RG16 for
+//! P010) in its object, at its offset and pitch, laid out as the object's DRM format modifier
+//! says. A 4:2:2 encoder's input, Y210, is one plane, one layer.
 //!
 //! A pool exports each of its surfaces once, at its first frame asked so, and keeps the export
 //! with the surface until the pool goes: the surfaces are lent again frame after frame, and the
@@ -18,10 +21,13 @@
 //! Vulkan's driver of the same GPU (RADV, ANV) imported each plane as an image of that modifier
 //! and copied it byte for byte.
 
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::{Arc, Weak};
 
-use super::display::{Display, Error, check};
+#[cfg(unix)]
+use super::display::check;
+use super::display::{Display, Error};
 use super::ffi;
 
 /// One plane of a [`SurfaceExport`]: where it lies in its dma-buf, and how.
@@ -39,28 +45,40 @@ pub struct ExportedPlane {
     pub pitch: u64,
 }
 
-/// A decode surface's memory as dma-bufs (module docs), kept while its pool lives.
+/// A surface's memory as dma-bufs (module docs), kept while its pool lives.
 #[derive(Debug)]
 pub struct SurfaceExport {
+    #[cfg(unix)]
     objects: Vec<OwnedFd>,
+    /// Its planes; a surface of one plane holds it twice.
     planes: [ExportedPlane; 2],
+    /// How many planes the surface has: 2, or 1 for Y210.
+    count: usize,
     size: (u32, u32),
     /// Its life, which another device's imports of it are let go by ([`SurfaceExport::alive`]).
     life: Arc<()>,
 }
 
 impl SurfaceExport {
-    /// The luma plane (0) or the interleaved chroma plane (1).
+    /// The luma plane (0) or the interleaved chroma plane (1); a surface of one plane's plane
+    /// for either.
     pub fn plane(&self, plane: usize) -> ExportedPlane {
-        self.planes[plane.min(1)]
+        self.planes[plane.min(self.count - 1)]
+    }
+
+    /// How many planes the surface has: 2, or 1 for a 4:2:2 encoder's input.
+    pub fn planes(&self) -> usize {
+        self.count
     }
 
     /// The dma-buf `plane` lies in, owned by the export.
+    #[cfg(unix)]
     pub fn fd(&self, plane: usize) -> BorrowedFd<'_> {
         self.objects[self.plane(plane).object].as_fd()
     }
 
-    /// The surface's width and height in luma samples: the decoded (coded) picture's.
+    /// The surface's width and height in luma samples: the decoded (coded) picture's, or the
+    /// encoder's coded size.
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
@@ -72,12 +90,42 @@ impl SurfaceExport {
     }
 }
 
-/// Exports `surface`, of `size`, on `display` (module docs); `Err` where the driver exports none,
-/// or not as one plane a layer.
+/// Exports `surface`, of `size` and two planes, on `display`, for another device to read (module
+/// docs); `Err` where the driver exports none, or not as one plane a layer.
 pub(crate) fn export(
     display: &Display,
     surface: ffi::VASurfaceID,
     size: (u32, u32),
+) -> Result<SurfaceExport, Error> {
+    export_as(display, surface, size, 2, ffi::VA_EXPORT_SURFACE_READ_ONLY)
+}
+
+/// Exports `surface`, of `size` and `planes` planes (1 or 2), on `display`, for another device to
+/// write (module docs); `Err` where the driver exports none, or not as one plane a layer.
+pub(crate) fn export_for_write(
+    display: &Display,
+    surface: ffi::VASurfaceID,
+    size: (u32, u32),
+    planes: usize,
+) -> Result<SurfaceExport, Error> {
+    export_as(
+        display,
+        surface,
+        size,
+        planes,
+        ffi::VA_EXPORT_SURFACE_WRITE_ONLY,
+    )
+}
+
+/// Exports `surface`, of `size` and `planes` planes, on `display`, with `access`, a
+/// `VA_EXPORT_SURFACE_*_ONLY` flag.
+#[cfg(unix)]
+fn export_as(
+    display: &Display,
+    surface: ffi::VASurfaceID,
+    size: (u32, u32),
+    planes: usize,
+    access: u32,
 ) -> Result<SurfaceExport, Error> {
     let mut descriptor = ffi::VADRMPRIMESurfaceDescriptor::default();
     check(
@@ -88,7 +136,7 @@ pub(crate) fn export(
                 raw,
                 surface,
                 ffi::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
-                ffi::VA_EXPORT_SURFACE_READ_ONLY | ffi::VA_EXPORT_SURFACE_SEPARATE_LAYERS,
+                access | ffi::VA_EXPORT_SURFACE_SEPARATE_LAYERS,
                 (&raw mut descriptor).cast(),
             )
         })?,
@@ -98,29 +146,49 @@ pub(crate) fn export(
     let objects: Vec<OwnedFd> = (descriptor.objects[..count].iter())
         .map(|object| unsafe { OwnedFd::from_raw_fd(object.fd) })
         .collect();
-    planes_of(&descriptor).map(|planes| SurfaceExport {
+    planes_of(&descriptor, planes).map(|found| SurfaceExport {
         objects,
-        planes,
+        planes: found,
+        count: planes,
         size,
         life: Arc::new(()),
     })
 }
 
-/// The two planes of an export of separate layers: each layer one plane in an object the export
-/// holds; `Err` with the export's shape otherwise.
-fn planes_of(descriptor: &ffi::VADRMPRIMESurfaceDescriptor) -> Result<[ExportedPlane; 2], Error> {
+/// Refused on Windows, which makes no dma-buf: a surface's planes reach another device there by
+/// no export of the driver's.
+#[cfg(windows)]
+fn export_as(
+    _display: &Display,
+    _surface: ffi::VASurfaceID,
+    _size: (u32, u32),
+    _planes: usize,
+    _access: u32,
+) -> Result<SurfaceExport, Error> {
+    Err(Error::Unsupported(
+        "a surface exported as dma-bufs: this host makes none".to_owned(),
+    ))
+}
+
+/// The `planes` planes (1 or 2) of an export of separate layers: each layer one plane in an object
+/// the export holds, a surface of one plane's twice; `Err` with the export's shape otherwise.
+#[cfg(unix)]
+fn planes_of(
+    descriptor: &ffi::VADRMPRIMESurfaceDescriptor,
+    planes: usize,
+) -> Result<[ExportedPlane; 2], Error> {
     let shape = || {
         let layers =
             &descriptor.layers[..usize::try_from(descriptor.num_layers).unwrap_or(0).min(4)];
         Error::Unsupported(format!(
-            "the decode surface exported as {} objects and {} layers of {:?} planes: not a layer \
-             of one plane for each of its two planes",
+            "the surface exported as {} objects and {} layers of {:?} planes: not a layer \
+             of one plane for each of its {planes} planes",
             descriptor.num_objects,
             descriptor.num_layers,
             layers.iter().map(|l| l.num_planes).collect::<Vec<_>>(),
         ))
     };
-    if descriptor.num_layers != 2 {
+    if usize::try_from(descriptor.num_layers).ok() != Some(planes) || !(1..=2).contains(&planes) {
         return Err(shape());
     }
     let plane = |layer: &ffi::VADRMPRIMESurfaceLayer| -> Result<ExportedPlane, Error> {
@@ -137,10 +205,17 @@ fn planes_of(descriptor: &ffi::VADRMPRIMESurfaceDescriptor) -> Result<[ExportedP
             pitch: u64::from(layer.pitch[0]),
         })
     };
-    Ok([plane(&descriptor.layers[0])?, plane(&descriptor.layers[1])?])
+    let first = plane(&descriptor.layers[0])?;
+    let second = if planes == 2 {
+        plane(&descriptor.layers[1])?
+    } else {
+        first
+    };
+    Ok([first, second])
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
 
@@ -167,7 +242,7 @@ mod tests {
         d.objects[0].drm_format_modifier = 0x0200_0000_1040_1b04;
         d.layers[0] = layer(0, 0, 3840);
         d.layers[1] = layer(0, 8_847_360, 4096);
-        let planes = planes_of(&d).expect("two planes");
+        let planes = planes_of(&d, 2).expect("two planes");
         assert_eq!(
             planes[1],
             ExportedPlane {
@@ -192,14 +267,25 @@ mod tests {
         };
         d.layers[0] = layer(0, 0, 3840);
         d.layers[0].num_planes = 2;
-        assert!(planes_of(&d).is_err(), "one layer");
+        assert!(planes_of(&d, 2).is_err(), "one layer");
+        assert!(planes_of(&d, 1).is_err(), "one layer of two planes");
         d.num_layers = 2;
         d.layers[1] = layer(0, 8_847_360, 4096);
-        assert!(planes_of(&d).is_err(), "a layer of two planes");
+        assert!(planes_of(&d, 2).is_err(), "a layer of two planes");
         d.layers[0].num_planes = 1;
         d.layers[1].object_index[0] = 1;
-        assert!(planes_of(&d).is_err(), "an object past the export's");
+        assert!(planes_of(&d, 2).is_err(), "an object past the export's");
         d.layers[1].object_index[0] = 0;
-        assert!(planes_of(&d).is_ok());
+        assert!(planes_of(&d, 2).is_ok());
+        assert!(
+            planes_of(&d, 1).is_err(),
+            "two layers of a surface of one plane"
+        );
+        d.num_layers = 1;
+        assert_eq!(
+            planes_of(&d, 1).map(|p| p[1].pitch).ok(),
+            Some(3840),
+            "a surface of one plane, its one layer"
+        );
     }
 }

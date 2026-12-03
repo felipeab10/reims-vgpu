@@ -13,6 +13,8 @@
 #import "RgfxMetalError.h"
 #import "RgfxPipelineReflection.h"
 #import "RgfxReflection.h"
+#import "RgfxTexture.h"
+#include "RgfxLog.hpp"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -39,7 +41,7 @@ void logAnsweredByShadow(Class cls, SEL cmd)
 		if (!logged.insert({cls, cmd}).second)
 			return;
 	}
-	NSLog(@"RGFX: answered by Metal's own function: -[%s %s]", class_getName(cls), sel_getName(cmd));
+	rgfxLogLine(@"RGFX: answered by Metal's own function: -[%s %s]", class_getName(cls), sel_getName(cmd));
 }
 
 // Logs, once per reason, that a kernel's function of OpenCL mode was not made.
@@ -52,7 +54,7 @@ void logClOnce(const std::string &why)
 		if (!said.insert(why).second)
 			return;
 	}
-	NSLog(@"RGFX: an OpenCL kernel's function was not made: %s; answered nil", why.c_str());
+	rgfxLogLine(@"RGFX: an OpenCL kernel's function was not made: %s; answered nil", why.c_str());
 }
 
 NSArray<NSNumber *> *numbersOf(const std::vector<uint32_t> &values)
@@ -114,6 +116,10 @@ bool isRendererPluginData(NSData *data)
 	BOOL _haveType;
 	RgfxBitCodeHash _hash;                        // the bitcode hash, from the library's table
 	BOOL _haveHash;
+	// The lock of the stand-in hash bitCodeHash makes. The function's own, never the object's: an
+	// app may hold @synchronized(function) while another thread reads the hash (AN APP'S LOCKS,
+	// tests/queue_tests.mm). A plain mutex: it is held over the hash's arithmetic alone.
+	std::mutex _hashLock;
 	MTLPatchType _patchType;                      // the [[patch]] type and control point
 	NSInteger _patchControlPointCount;            //   count, from the library's table
 	MTLFunctionOptions _options;                  // the descriptor's, where made from one
@@ -132,6 +138,10 @@ bool isRendererPluginData(NSData *data)
 	NSData *_pluginData;                            //   bindings, and its plugin data
 	std::mutex _relocationsLock;                    // guards _relocations
 	NSArray *_relocations;                          // what -relocations answers, as set
+	std::vector<RgfxStageAttributeDecl> _declaredAttributes; // its entry's, from its library
+	BOOL _haveDeclaredAttributes;                            //   (set before it is vended)
+	std::once_flag _attributesMade;                          // _attributes, made once
+	NSArray *_attributes;                                    // what the two getters answer
 }
 
 + (instancetype)functionWithLibrary:(RgfxResource *)library
@@ -223,17 +233,16 @@ bool isRendererPluginData(NSData *data)
 // their pipelines by it: the SHA-256 of "rgfx-function-v1", its library's id and its name.
 - (const RgfxBitCodeHash *)bitCodeHash
 {
-	@synchronized(self) {
-		if (!_haveHash) {
-			static const char kPrefix[] = "rgfx-function-v1";
-			CC_SHA256_CTX ctx;
-			CC_SHA256_Init(&ctx);
-			CC_SHA256_Update(&ctx, kPrefix, sizeof(kPrefix) - 1);
-			CC_SHA256_Update(&ctx, &_libraryObjId, sizeof(_libraryObjId));
-			CC_SHA256_Update(&ctx, _name.data(), static_cast<CC_LONG>(_name.size()));
-			CC_SHA256_Final(_hash.bytes, &ctx);
-			_haveHash = YES;
-		}
+	std::lock_guard<std::mutex> hold(_hashLock);
+	if (!_haveHash) {
+		static const char kPrefix[] = "rgfx-function-v1";
+		CC_SHA256_CTX ctx;
+		CC_SHA256_Init(&ctx);
+		CC_SHA256_Update(&ctx, kPrefix, sizeof(kPrefix) - 1);
+		CC_SHA256_Update(&ctx, &_libraryObjId, sizeof(_libraryObjId));
+		CC_SHA256_Update(&ctx, _name.data(), static_cast<CC_LONG>(_name.size()));
+		CC_SHA256_Final(_hash.bytes, &ctx);
+		_haveHash = YES;
 	}
 	return &_hash;
 }
@@ -248,18 +257,34 @@ bool isRendererPluginData(NSData *data)
 	return _unspecialised != nil;
 }
 
-+ (NSError *)rgfxUnspecialisedError:(id<MTLFunction>)function role:(NSString *)role
+// Metal's validation ends the process at a pipeline of such a function, a required constant's
+// or an optional one's, with these words, on the AMD 5300M, the Intel 630 and the M3 Max alike:
+// compute (by a function, by a descriptor and at a binary archive's add of one), render (its
+// vertex and its fragment function) and mesh, in validateWithDevice: at the line each names
+// (oracle_aborts kernel.*, render.*, mesh.mesh and archive.kernel, dgpu-oracle.md Q52). A tile
+// pipeline's is not measured, and ends the process in its descriptor's words.
++ (void)rgfxEndAtUnspecialised:(id<MTLFunction>)function
+                          role:(NSString *)role
+                      pipeline:(NSString *)pipeline
+                        device:(id<MTLDevice>)device
 {
 	if (![(id)function isKindOfClass:[RgfxFunction class]] ||
 	    ![(RgfxFunction *)function rgfxUnspecialised])
-		return nil;
-	// Metal asserts here (measured: macOS 27 Metal, compute and render, with or without its
-	// validation layer); the lane ends no process on its input, so the pipeline is refused.
-	NSString *what = [NSString
-	    stringWithFormat:@"%@ %@ cannot be used to build a pipeline state. Use "
-	                     @"newFunctionWithName:constantValues:... to get the specialized function",
-	                     role, function.name];
-	return RgfxMakeError(RgfxMetalErrorInvalidDescriptor, what);
+		return;
+	const bool apple = rgfxAppleGPU(device);
+	const char *where = "validateWithDevice";
+	if ([pipeline isEqualToString:@"Compute"])
+		where = apple ? "validateWithDevice:1623" : "validateWithDevice:1530";
+	else if ([pipeline isEqualToString:@"Render"])
+		where = apple ? "validateWithDevice:5101" : "validateWithDevice:5044";
+	else if ([pipeline isEqualToString:@"Mesh Render"])
+		where = apple ? "validateWithDevice:1956" : "validateWithDevice:1884";
+	RgfxMetalAssertionFailed(
+	    where, [NSString stringWithFormat:@"%@ Pipeline Descriptor Validation\n%@ %@ cannot be used "
+	                                      @"to build a pipeline state. Use "
+	                                      @"newFunctionWithName:constantValues:... to get the "
+	                                      @"specialized function\n",
+	                                      pipeline, role, function.name]);
 }
 
 // --- MTLFunction -------------------------------------------------------------
@@ -288,18 +313,39 @@ bool isRendererPluginData(NSData *data)
 	return _unspecialised ?: @{};
 }
 
-// A vertex function's attributes, and a kernel's stage-in attributes, which Metal reads from the
-// function's reflection: the bundle reads none of it from the library, so it answers nil, logged.
+- (void)rgfxSetDeclaredStageAttributes:(const std::vector<RgfxStageAttributeDecl> &)attributes
+{
+	_declaredAttributes = attributes;
+	_haveDeclaredAttributes = YES;
+}
+
+- (BOOL)rgfxDeclaredStageAttributes:(std::vector<RgfxStageAttributeDecl> &)out
+{
+	out = _declaredAttributes;
+	return _haveDeclaredAttributes;
+}
+
+// The function's stage input attributes, made once (RgfxStageAttributesOf).
+- (NSArray *)rgfxStageAttributes
+{
+	std::call_once(_attributesMade, [self] { _attributes = RgfxStageAttributesOf(self); });
+	return _attributes;
+}
+
+// A vertex function's stage input attributes, and a kernel's, as Metal's function answers them: a
+// vertex function answers the same objects for both getters, a kernel answers its own for
+// stageInputAttributes and nil for vertexAttributes, and a fragment function nil for both
+// (measured: tools/oracle/oracle_fnreflect, the AMD 5300M and the Intel 630 on macOS 26.7.1 and the
+// M3 Max on macOS 27.0.1).
 - (NSArray<MTLVertexAttribute *> *)vertexAttributes
 {
-	RGFX_UNSUPPORTED("a function's vertex attributes (its reflection is not read)");
-	return nil;
+	return self.functionType == MTLFunctionTypeVertex ? [self rgfxStageAttributes] : nil;
 }
 
 - (NSArray<MTLAttribute *> *)stageInputAttributes
 {
-	RGFX_UNSUPPORTED("a function's stage-in attributes (its reflection is not read)");
-	return nil;
+	const MTLFunctionType type = self.functionType;
+	return type == MTLFunctionTypeVertex || type == MTLFunctionTypeKernel ? [self rgfxStageAttributes] : nil;
 }
 
 // The MTLFunction SPI reflectionWithOptions:, which the system's GL renderer sends each kernel of
@@ -400,9 +446,9 @@ bool isRendererPluginData(NSData *data)
 	if (_shadow == nil) {
 		static std::once_flag logged;
 		std::call_once(logged, [&] {
-			NSLog(@"RGFX: %s: Metal's own library made no function of its constant values: %@ "
-			      @"(logged once a process)",
-			      _name.c_str(), error.localizedDescription);
+			rgfxLogLine(@"RGFX: %s: Metal's own library made no function of its constant values: %@ "
+			            @"(logged once a process)",
+			            _name.c_str(), error.localizedDescription);
 		});
 	}
 	return _shadow;
@@ -468,9 +514,9 @@ bool isRendererPluginData(NSData *data)
 		if (!rgfxStitchableReflection(*_visible, &returnType, &arguments, &why)) {
 			static std::once_flag logged;
 			std::call_once(logged, [&] {
-				NSLog(@"RGFX: %s: no reflection made (%@): Metal's own function answers it (logged "
-				      @"once a process)",
-				      _name.c_str(), why);
+				rgfxLogLine(@"RGFX: %s: no reflection made (%@): Metal's own function answers it (logged "
+				            @"once a process)",
+				            _name.c_str(), why);
 			});
 			return;
 		}
@@ -641,8 +687,8 @@ bool isRendererPluginData(NSData *data)
 - (void)setPluginData:(id)pluginData
 {
 	(void)pluginData;
-	NSLog(@"RGFX: -[%s setPluginData:] ends the process, as Metal's function does",
-	      class_getName([self class]));
+	rgfxLogDeathLine(@"RGFX: -[%s setPluginData:] ends the process, as Metal's function does",
+	            class_getName([self class]));
 	abort();
 }
 
@@ -787,4 +833,39 @@ id<MTLFunction> RgfxCollectLinkedFunctions(MTLLinkedFunctions *linked, RgfxLinke
 			return foreign;
 	}
 	return add(linked.privateFunctions, RGFX_LINKED_PRIVATE_FUNCTIONS, nullptr);
+}
+
+// A pipeline that links a function made with no values for the constants it declares, a
+// required one's or an optional one's, is refused by Metal's compiler, never its validation, with
+// these words: CompilerError 2 on the AMD 5300M and the Intel 630, AGXMetalG15X_M1 3 on the M3
+// Max (oracle_aborts linked.*, dgpu-oracle.md Q52), as the host's platform refused it before the
+// host made each linked function with its values.
+NSError *RgfxUnspecialisedLinkedError(MTLLinkedFunctions *linked, id<MTLDevice> device)
+{
+	if (linked == nil)
+		return nil;
+	const bool apple = rgfxAppleGPU(device);
+	auto first = [apple](NSArray<id<MTLFunction>> *functions) -> NSError * {
+		for (id<MTLFunction> fn in functions) {
+			if ([(id)fn isKindOfClass:[RgfxFunction class]] && [(RgfxFunction *)fn rgfxUnspecialised])
+				return [NSError
+				    errorWithDomain:apple ? @"AGXMetalG15X_M1" : @"CompilerError"
+				               code:apple ? 3 : 2
+				           userInfo:@{
+					           NSLocalizedDescriptionKey :
+					               @"error: cannot lower module with unresolved function constants\n"
+				           }];
+		}
+		return nil;
+	};
+	if (NSError *refusal = first(linked.functions))
+		return refusal;
+	if (NSError *refusal = first(linked.binaryFunctions))
+		return refusal;
+	NSDictionary<NSString *, NSArray<id<MTLFunction>> *> *groups = linked.groups;
+	for (NSString *name in [groups.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+		if (NSError *refusal = first(groups[name]))
+			return refusal;
+	}
+	return first(linked.privateFunctions);
 }

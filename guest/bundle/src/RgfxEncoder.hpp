@@ -206,6 +206,11 @@ public:
 	/// then the `size` bytes of parameter sets at `parameterSets`, padded to whole words.
 	void videoDecodeH265(const RgfxVideoOpDecodeH265 &body, const uint8_t *parameterSets,
 	                     uint32_t size);
+	/// Encodes a frame (RGFX_OP_VIDEO_ENCODE_H264 or RGFX_OP_VIDEO_ENCODE_H265, `tag`): `body`,
+	/// then the session's settings at `settings` where they changed since its last encode (null
+	/// for none); the op's settings_size says which.
+	void videoEncode(uint16_t tag, const RgfxVideoOpEncode &body,
+	                 const RgfxVideoEncodeSettings *settings);
 
 	// --- render ops (RGFX_OP_RENDER_*, group 1) --------------------------------
 
@@ -608,6 +613,14 @@ public:
 	}
 	/// The uses recorded so far, which the caller now holds.
 	std::vector<std::shared_ptr<void>> takeSurfaceUses() { return std::move(m_surfaceUses); }
+	/// Records that a draw or dispatch of the command buffer may write a texture through an
+	/// argument buffer: its function's arguments are unknown, or one of its argument buffers
+	/// writes textures (RgfxSurfaceBindings::noteWrites). A texture a residency set holds is
+	/// reached so with no use named (the Metal shell's rgfxNoteResidentSurfaces).
+	void noteIndirectTextureWrites() { m_indirectTextureWrites = true; }
+	/// Whether a draw or dispatch so far may write a texture through an argument buffer
+	/// (noteIndirectTextureWrites).
+	bool indirectTextureWrites() const { return m_indirectTextureWrites; }
 	/// Records that the command buffer uses the IOSurface view `shadow`, a copy of the surface's
 	/// pages, which its commit syncs from them where a CPU wrote them since (the Metal shell's
 	/// RgfxSurfaceShadow, opaque here; its caller notes each once a command buffer, by
@@ -628,6 +641,10 @@ public:
 	/// Puts one RGFX_OP_COMMIT_ORDER naming `waits` (`count` of them) before the op stream's first
 	/// op, as prependSurfaceOrder does; nothing where `count` is 0.
 	void prependCommitOrder(const RgfxSurfaceOrderWait *waits, size_t count);
+	/// Puts one RGFX_OP_UPLOADS_WRITTEN of the `count` records `written` (the bytes the buffer's
+	/// encoders wrote in each Managed upload chunk, RgfxUploadArena::tellWritten) before the op
+	/// stream's first op, as prependCommitOrder does; nothing where `count` is 0.
+	void prependUploadsWritten(const RgfxUploadWritten *written, size_t count);
 	/// Where the device's word holds RGFX_FEATURE_GUEST_TIMES: the finished stream starts with
 	/// RGFX_OP_GUEST_TIMES (the last op put first, by finish), the buffer made at `beganNs`, the
 	/// guest's clock (rgfxGuestClockNs), committed as noteCommitted says, and posted as its message
@@ -779,8 +796,9 @@ private:
 	void grow(size_t n);
 	// Gives back the block the builder holds, if any.
 	void giveBackBlock();
-	// A video decode op of `tag`: its header, the `n` bytes of its body at `body`, then the
-	// `size` bytes of parameter sets at `parameterSets`, padded with zeros to whole words.
+	// A video op of `tag`: its header, the `n` bytes of its body at `body`, then the `size` bytes
+	// at `parameterSets` (a decode's parameter sets, an encode's settings), padded with zeros to
+	// whole words.
 	void appendVideoDecode(uint16_t tag, const void *body, size_t n, const uint8_t *parameterSets,
 	                       uint32_t size);
 
@@ -820,6 +838,7 @@ private:
 	std::vector<std::shared_ptr<void>> m_surfaceUses;
 	std::vector<std::shared_ptr<void>> m_surfaceSyncs;
 	std::vector<RgfxShadowUse> m_shadowUses;
+	bool m_indirectTextureWrites = false;
 	void (*m_keep)(void *, const void *) = nullptr;
 	void *m_keepContext = nullptr;
 	const void *m_lastKept = nullptr;

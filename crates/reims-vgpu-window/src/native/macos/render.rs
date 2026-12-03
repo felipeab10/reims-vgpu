@@ -11,9 +11,7 @@
 //!
 //! Each draw goes through the sink's presenter over a Vulkan surface of the layer
 //! ([`super::metal_surface::LayerTarget`]), as on Linux (`crate::present`): made at the first
-//! draw, tried again after [`RETRY`] where no image came in time, made again where one ends. One
-//! parked, its GPU device stopped, leaves the window as it is: no new window opens on macOS
-//! (`crate::present`, "A parked presenter").
+//! draw, tried again after [`RETRY`] where no image came in time, made again where one ends.
 //! Its swapchain sizes the layer's drawables (from the layer's bounds and scale, which the view
 //! keeps), and takes them. The presenter goes before the thread lets its reference to the layer
 //! go.
@@ -274,7 +272,7 @@ pub(crate) fn start(window: Arc<Window>) {
 fn run(window: &Window) {
     let surface = window.surface();
     let mut layer: Option<LayerRef> = None;
-    let mut presenting = Presenting::default();
+    let mut presenting = Presenting::new(window.port());
     let mut retry = None;
     while let Some(work) = surface.next(layer.is_none(), retry.take()) {
         // A frame is a step of the exit gate's: the process's exit waits for the frame in
@@ -298,11 +296,15 @@ fn run(window: &Window) {
         }
         if presenting.draw(
             work.layout.drawable,
-            work.layout.scale,
+            work.layout.screen_scale,
             work.layout.pixels,
             cursor.as_ref(),
+            None,
         ) {
             retry = Some(work.layout);
+        }
+        if presenting.shown() {
+            window.set_shown();
         }
     }
     // The swapchain and the surface go before the layer under them.

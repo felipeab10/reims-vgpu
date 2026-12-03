@@ -14,10 +14,12 @@
 
 #import "RgfxFunction.h"
 #import "RgfxMetalError.h"
+#import "RgfxTexture.h" // rgfxAppleGPU
 
 #include "RgfxKnownPipelines.hpp"
 #include "RgfxReplyReader.hpp"
 #include "RgfxSerializer.hpp"
+#include "RgfxLog.hpp"
 
 // The reflection-fill entry the reader's handler calls (defined below); declared here
 // so the lambda in rgfxRegisterWithReplyReader: sees its signature.
@@ -323,15 +325,14 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		return nil;
 	}
 
-	NSError *unspecialised =
-	    [RgfxFunction rgfxUnspecialisedError:descriptor.vertexFunction role:@"vertexFunction"]
-	        ?: [RgfxFunction rgfxUnspecialisedError:descriptor.fragmentFunction
-	                                           role:@"fragmentFunction"];
-	if (unspecialised != nil) {
-		if (error)
-			*error = unspecialised;
-		return nil;
-	}
+	[RgfxFunction rgfxEndAtUnspecialised:descriptor.vertexFunction
+	                                 role:@"vertexFunction"
+	                             pipeline:@"Render"
+	                               device:device];
+	[RgfxFunction rgfxEndAtUnspecialised:descriptor.fragmentFunction
+	                                 role:@"fragmentFunction"
+	                             pipeline:@"Render"
+	                               device:device];
 
 	RgfxRenderPipelineParams p = {};
 	if (!fillFunctionRef(p.vertex, descriptor.vertexFunction) ||
@@ -344,7 +345,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		                     foreign.name, NSStringFromClass([(id)foreign class])];
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: %@", msg);
+			rgfxLogLine(@"RGFX: %@", msg);
 		if (error)
 			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor, msg);
 		return nil;
@@ -364,10 +365,18 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		                     foreignLinked.name, NSStringFromClass([(id)foreignLinked class])];
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: %@", msg);
+			rgfxLogLine(@"RGFX: %@", msg);
 		if (error)
 			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor, msg);
 		return nil;
+	}
+	for (SEL stage : { @selector(vertexLinkedFunctions), @selector(fragmentLinkedFunctions) }) {
+		if (NSError *unspecialised =
+		        RgfxUnspecialisedLinkedError(stageLinkedFunctions(descriptor, stage), device)) {
+			if (error)
+				*error = unspecialised;
+			return nil;
+		}
 	}
 	p.vertex_linked = vertexLinked.refs.empty() ? nullptr : vertexLinked.refs.data();
 	p.vertex_linked_count = static_cast<uint32_t>(vertexLinked.refs.size());
@@ -396,10 +405,30 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		flags |= RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED;
 	if (descriptor.supportIndirectCommandBuffers)
 		flags |= RGFX_RENDER_PIPELINE_SUPPORT_ICB;
+	if (descriptor.isTessellationFactorScaleEnabled)
+		flags |= RGFX_RENDER_PIPELINE_TESSELLATION_FACTOR_SCALE;
 	p.flags = flags;
 	p.input_primitive_topology = static_cast<uint32_t>(descriptor.inputPrimitiveTopology);
 	p.max_vertex_amplification_count =
 	    static_cast<uint32_t>(descriptor.maxVertexAmplificationCount);
+	// The tessellation state a post-tessellation vertex function draws its patches with.
+	p.tessellation_partition_mode = static_cast<uint32_t>(descriptor.tessellationPartitionMode);
+	p.max_tessellation_factor = wire32(descriptor.maxTessellationFactor);
+	p.tessellation_factor_format = static_cast<uint32_t>(descriptor.tessellationFactorFormat);
+	p.tessellation_control_point_index_type =
+	    static_cast<uint32_t>(descriptor.tessellationControlPointIndexType);
+	p.tessellation_factor_step_function =
+	    static_cast<uint32_t>(descriptor.tessellationFactorStepFunction);
+	p.tessellation_output_winding_order =
+	    static_cast<uint32_t>(descriptor.tessellationOutputWindingOrder);
+	// The call stack depths reached MTLRenderPipelineDescriptor in macOS 12, asked by selector as
+	// compressionType is (RgfxTexture.mm); a descriptor without them has Metal's depth of 1.
+	p.max_vertex_call_stack_depth = 1;
+	p.max_fragment_call_stack_depth = 1;
+	if ([descriptor respondsToSelector:@selector(maxVertexCallStackDepth)])
+		p.max_vertex_call_stack_depth = wire32(descriptor.maxVertexCallStackDepth);
+	if ([descriptor respondsToSelector:@selector(maxFragmentCallStackDepth)])
+		p.max_fragment_call_stack_depth = wire32(descriptor.maxFragmentCallStackDepth);
 	RgfxRenderPipelinePrivateState privateState = {};
 	if (serializer->carriesPrivateRenderState()) {
 		privateState = privateStateOf(descriptor);
@@ -521,16 +550,18 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		return nil;
 	}
 
-	NSError *unspecialised =
-	    [RgfxFunction rgfxUnspecialisedError:descriptor.objectFunction role:@"objectFunction"]
-	        ?: [RgfxFunction rgfxUnspecialisedError:descriptor.meshFunction role:@"meshFunction"]
-	        ?: [RgfxFunction rgfxUnspecialisedError:descriptor.fragmentFunction
-	                                           role:@"fragmentFunction"];
-	if (unspecialised != nil) {
-		if (error)
-			*error = unspecialised;
-		return nil;
-	}
+	[RgfxFunction rgfxEndAtUnspecialised:descriptor.objectFunction
+	                                 role:@"objectFunction"
+	                             pipeline:@"Mesh Render"
+	                               device:device];
+	[RgfxFunction rgfxEndAtUnspecialised:descriptor.meshFunction
+	                                 role:@"meshFunction"
+	                             pipeline:@"Mesh Render"
+	                               device:device];
+	[RgfxFunction rgfxEndAtUnspecialised:descriptor.fragmentFunction
+	                                 role:@"fragmentFunction"
+	                             pipeline:@"Mesh Render"
+	                               device:device];
 
 	RgfxMeshRenderPipelineParams p = {};
 	id<MTLFunction> foreign = nil;
@@ -546,7 +577,7 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		                     foreign.name, NSStringFromClass([(id)foreign class])];
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: %@", msg);
+			rgfxLogLine(@"RGFX: %@", msg);
 		if (error)
 			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor, msg);
 		return nil;
@@ -574,10 +605,19 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		                     foreignLinked.name, NSStringFromClass([(id)foreignLinked class])];
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: %@", msg);
+			rgfxLogLine(@"RGFX: %@", msg);
 		if (error)
 			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor, msg);
 		return nil;
+	}
+	for (SEL stage : { @selector(objectLinkedFunctions), @selector(meshLinkedFunctions),
+	                   @selector(fragmentLinkedFunctions) }) {
+		if (NSError *unspecialised =
+		        RgfxUnspecialisedLinkedError(stageLinkedFunctions(descriptor, stage), device)) {
+			if (error)
+				*error = unspecialised;
+			return nil;
+		}
 	}
 	p.object_linked = objectLinked.refs.empty() ? nullptr : objectLinked.refs.data();
 	p.object_linked_count = static_cast<uint32_t>(objectLinked.refs.size());
@@ -668,7 +708,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 		_textureWriteRoundingMode = ((NSInteger (*)(id, SEL))objc_msgSend)(descriptor, rounding);
 	if (_textureWriteRoundingMode != 0)
 		RgfxLogUnsupported([self class], rounding,
-		                   "a texture write rounding mode other than the default (none on the wire)");
+		                   "a texture write rounding mode other than the default (the bundle sends "
+		                   "none: the host's pipeline rounds as its default)");
 }
 
 - (void)rgfxTakeKnown:(const RgfxPipelineReflection &)known
@@ -773,8 +814,8 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 	_answer.take(*r);
 	static char site;
 	if (r->status != RGFX_PIPELINE_OK && rgfxLogFirst(&site, r->status))
-		NSLog(@"RGFX: the device refused render pipeline %llu, made as an equal one it accepted",
-		      static_cast<unsigned long long>(self.rgfxObjId));
+		rgfxLogLine(@"RGFX: the device refused render pipeline %llu, made as an equal one it accepted",
+		            static_cast<unsigned long long>(self.rgfxObjId));
 }
 
 // Stores the host's reflection, and a mesh render pipeline's limits after it; the getters below
@@ -816,9 +857,14 @@ RgfxRenderPipelinePrivateState privateStateOf(MTLRenderPipelineDescriptor *d)
 	return NO;
 }
 
+// An Apple GPU's tile memory a sample of the pipeline's colour attachments takes: the host's answer
+// on an Apple GPU's device (rgfxAppleGPU, the arm64 guest's: the M3 Max answers 4 for a pipeline of
+// one BGRA8 attachment), and 0 on any other, as the x86 Macs' devices answer for every pipeline,
+// having no tile memory (measured: tools/oracle/oracle_fnreflect, the AMD 5300M and the Intel 630 on
+// macOS 26.7.1, r_plain, r_mixed and r_mesh).
 - (NSUInteger)imageblockSampleLength
 {
-	if (_haveReflection) {
+	if (_haveReflection && rgfxAppleGPU(self.device)) {
 		return _reflection.imageblock_sample_length;
 	}
 	return 0;
