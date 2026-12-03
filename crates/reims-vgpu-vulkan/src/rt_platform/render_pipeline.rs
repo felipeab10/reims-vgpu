@@ -458,6 +458,15 @@ fn private_state(private: &mut PrivateRenderState, p: &PrivateRenderDesc) {
 ///
 /// Err: the first value it has no value of, named.
 fn tessellation(t: &TessellationDesc) -> Result<Option<TessellationDescriptor>, String> {
+    // The guest marks a pipeline with no tessellation stage by sending the "not
+    // applicable" sentinel (0xFFFFFFFF) as its partition mode: a tessellation stage
+    // never draws without a real partition mode, so every other field it carries is
+    // meaningless and the guest's own renderer ignores it. Measured on a MacPro7,1
+    // guest's first pipeline (boot of 30/11, seqno 12): partition mode 4294967295
+    // with the remaining fields not all at that value.
+    if t.partition_mode == 0xFFFF_FFFF {
+        return Ok(None);
+    }
     if *t == TessellationDesc::default() {
         return Ok(None);
     }
@@ -749,6 +758,25 @@ mod tests {
         );
 
         assert_eq!(tessellation(&TessellationDesc::default()), Ok(None));
+        // All-0xFFFFFFFF (NA sentinel) should be treated as absence of tessellation.
+        let na = TessellationDesc {
+            partition_mode: 0xFFFF_FFFF,
+            max_factor: 0xFFFF_FFFF,
+            factor_scale_enabled: false,
+            factor_format: 0xFFFF_FFFF,
+            control_point_index_type: 0xFFFF_FFFF,
+            factor_step_function: 0xFFFF_FFFF,
+            output_winding: 0xFFFF_FFFF,
+        };
+        assert_eq!(tessellation(&na), Ok(None));
+        // The same sentinel as the partition mode alone, with the other fields at
+        // Metal's defaults, is what a MacPro7,1 guest sends for a pipeline with no
+        // tessellation stage (measured on taeho1's boot of 30/11, seqno 12).
+        let na_partition_only = TessellationDesc {
+            partition_mode: 0xFFFF_FFFF,
+            ..TessellationDesc::default()
+        };
+        assert_eq!(tessellation(&na_partition_only), Ok(None));
         let t = TessellationDesc {
             partition_mode: 2,
             max_factor: 64,

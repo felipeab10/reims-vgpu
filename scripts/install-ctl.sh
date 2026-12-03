@@ -75,7 +75,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The PATH this ran with, which the user's shell has; the build's own puts rustup's first.
 START_PATH="$PATH"
 YES=0 UPDATE=0 SKIP_QEMU=0
-SKIP_HOST_CHECKS="${REIMS_INSTALL_SKIP_HOST_CHECKS:-0}"
+# Unset, or anything but 1, the host's checks run.
+SKIP_HOST_CHECKS=0
+[[ ${REIMS_INSTALL_SKIP_HOST_CHECKS:-} == 1 ]] && SKIP_HOST_CHECKS=1
 for arg in "$@"; do
   case "$arg" in
     --yes | -y) YES=1 ;;
@@ -91,9 +93,6 @@ for arg in "$@"; do
       ;;
   esac
 done
-# Unset, or anything but 1, the host's checks run.
-SKIP_HOST_CHECKS=0
-[[ ${REIMS_INSTALL_SKIP_HOST_CHECKS:-} == 1 ]] && SKIP_HOST_CHECKS=1
 
 bold=$'\033[1m' red=$'\033[31m' yellow=$'\033[33m' green=$'\033[32m' off=$'\033[0m'
 [[ -t 1 ]] || bold='' red='' yellow='' green='' off=''
