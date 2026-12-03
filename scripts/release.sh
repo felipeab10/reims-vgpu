@@ -27,11 +27,15 @@
 # Variáveis de ambiente:
 #   QEMU_BIN_OVERRIDE=/caminho/qemu-system-x86_64   usa esse QEMU no pacote
 #   CTL_BIN_OVERRIDE=/caminho/reims-ctl             usa esse motor no pacote
+#   HELPER_BIN_OVERRIDE=/caminho/reims-vgpu-compile usa esse stage helper no pacote
 # ==============================================================================
 set -euo pipefail
 
 REPO="felipeab10/reims-vgpu"
 ASSET="reims-vgpu-linux-x86_64.tar.gz"
+# O stage helper a library inicia de ao lado do QEMU (rt_platform/stage.rs). Só o
+# Linux x86_64 é empacotado aqui, então não há sufixo `.exe`.
+HELPER_NAME="reims-vgpu-compile"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
@@ -79,6 +83,7 @@ com uma tag apontando para um Release que não existe.
 Variáveis de ambiente:
   QEMU_BIN_OVERRIDE=/caminho/qemu-system-x86_64   usa esse QEMU no pacote
   CTL_BIN_OVERRIDE=/caminho/reims-ctl             usa esse motor no pacote
+  HELPER_BIN_OVERRIDE=/caminho/reims-vgpu-compile usa esse stage helper no pacote
 USAGE
 }
 
@@ -332,10 +337,37 @@ else
     done
 fi
 
+# O stage helper `reims-vgpu-compile` fica ao lado do QEMU, e a library o inicia de
+# lá (crates/reims-vgpu-vulkan/src/rt_platform/stage.rs); sem ele a VM sobe sem GPU.
+# `make qemu` o deixa em build/qemu/ (Makefile, HELPER), o install-ctl.sh em
+# `$CACHE/qemu-build-<plataforma>/` e `$CACHE/qemu-stage` antes de instalar, e o
+# `cargo xtask dist` o escreve em <target>/dist-vulkan/bin/. Procuramos, em ordem,
+# de junto do QEMU escolhido, do build/qemu, do cache e do dist tree.
+HELPER_BIN=""
+if [[ -n "${HELPER_BIN_OVERRIDE:-}" ]]; then
+    HELPER_BIN="${HELPER_BIN_OVERRIDE}"
+else
+    for candidato in \
+        "$(dirname "${QEMU_BIN}")/${HELPER_NAME}" \
+        "build/qemu/${HELPER_NAME}" \
+        "target/dist-vulkan/bin/${HELPER_NAME}" \
+        "target/x86_64-unknown-linux-gnu/dist-vulkan/bin/${HELPER_NAME}" \
+        "${CACHE_DIR}/qemu-build-${BUILD_PLATFORM}/${HELPER_NAME}"
+    do
+        [[ -f "${candidato}" ]] && { HELPER_BIN="${candidato}"; break; }
+    done
+    if [[ -z "${HELPER_BIN}" ]]; then
+        while IFS= read -r found; do
+            [[ -n "${found}" ]] && { HELPER_BIN="${found}"; break; }
+        done < <(find "${CACHE_DIR}" -maxdepth 3 -name "${HELPER_NAME}" -type f 2>/dev/null || true)
+    fi
+fi
+
 MISSING=()
 [[ -f "${QEMU_BIN}" ]] || MISSING+=("QEMU (${QEMU_BIN})")
 [[ -f "${GRAPHICS_ROM_BIN}" ]] || MISSING+=("a ROM do ReimsGraphics (firmware/prebuilt/ReimsGraphics.rom)")
 [[ -n "${CTL_BIN}" && -f "${CTL_BIN}" ]] || MISSING+=("o motor reims-ctl (target/release/reims-ctl)")
+[[ -n "${HELPER_BIN}" && -x "${HELPER_BIN}" ]] || MISSING+=("o stage helper reims-vgpu-compile (target/dist-vulkan/bin/, ou build/qemu/)")
 [[ -d "vendor/qemu/pc-bios" ]] || MISSING+=("vendor/qemu/pc-bios/")
 
 if [[ "${#MISSING[@]}" -gt 0 ]]; then
@@ -356,9 +388,12 @@ if [[ "${#MISSING[@]}" -gt 0 ]]; then
     say "  target/release/reims-ctl"
     say "e a ROM do device em"
     say "  firmware/prebuilt/ReimsGraphics.rom (make -C firmware prebuilt)"
+    say "e o stage helper em"
+    say "  target/dist-vulkan/bin/${HELPER_NAME} (cargo xtask dist)"
     say ""
     say "Para apontar o QEMU na mão: ${GREEN}QEMU_BIN_OVERRIDE=/caminho/qemu-system-x86_64 $0${NC}"
     say "Para apontar o motor na mão: ${GREEN}CTL_BIN_OVERRIDE=/caminho/reims-ctl $0${NC}"
+    say "Para apontar o stage helper na mão: ${GREEN}HELPER_BIN_OVERRIDE=/caminho/${HELPER_NAME} $0${NC}"
     say ""
     say "Nada foi criado nem publicado (a tag seria ${NEXT_TAG})."
     exit 1
@@ -366,6 +401,7 @@ fi
 say "  ✓ QEMU: ${QEMU_BIN} ($(du -h "${QEMU_BIN}" | cut -f1))"
 say "  ✓ Motor: ${CTL_BIN} ($(du -h "${CTL_BIN}" | cut -f1))"
 say "  ✓ ROM:  ${GRAPHICS_ROM_BIN} (embutida no reims-ctl)"
+say "  ✓ Helper: ${HELPER_BIN}"
 say "  ✓ pc-bios presente"
 
 if ! "${QEMU_BIN}" --version >/dev/null 2>&1; then
@@ -444,6 +480,7 @@ say "${BLUE}▶ Empacotando ${ASSET}...${NC}"
 
 # Mesmo layout que o QEMU instalado pelo install-ctl.sh usa:
 #   bin/qemu-system-x86_64
+#   bin/reims-vgpu-compile     <- o stage helper, ao lado do QEMU (rt_platform/stage.rs)
 #   share/qemu/... (pc-bios)   <- as ROMs padrão do QEMU
 #   firmware/prebuilt/ReimsGraphics.rom <- a ROM do device graphics, que o
 #                                 reims-ctl embutida entrega pelo `romfile`
@@ -456,6 +493,13 @@ mkdir -p "${DIST_TMP}/bin"
 mkdir -p "${DIST_TMP}/firmware/prebuilt"
 
 cp -a "${QEMU_BIN}" "${DIST_TMP}/vendor/qemu/build/bin/qemu-system-x86_64"
+
+# O stage helper, ao lado do QEMU: a library (link estático) inicia
+# reims-vgpu-compile de ao lado do executável do processo (rt_platform/stage.rs),
+# como `make qemu` o deixa (Makefile, HELPER). Sem ele o QEMU empacotado sobe a
+# VM sem GPU; por isso o MISSING acima recusa publicar sem ele.
+cp -a "${HELPER_BIN}" "${DIST_TMP}/vendor/qemu/build/bin/${HELPER_NAME}"
+chmod 0755 "${DIST_TMP}/vendor/qemu/build/bin/${HELPER_NAME}"
 
 # O motor, em `bin/reims-ctl`: é onde `core.reims_build` o procura no pacote
 # (`PREBUILT_REIMS_CTL_RELS`). O appliance o instala em `~/.cargo/bin`, o mesmo
@@ -498,6 +542,7 @@ TAR_LIST="$(tar -tzf "${OUT_TAR}")" || die "não consegui listar o tarball gerad
 
 for esperado in \
     'vendor/qemu/build/bin/qemu-system-x86_64' \
+    'vendor/qemu/build/bin/reims-vgpu-compile' \
     'firmware/prebuilt/ReimsGraphics.rom' \
     'vendor/qemu/build/share/qemu/' \
     'bin/reims-ctl'
@@ -564,6 +609,7 @@ então o mesmo binário serve em qualquer host com Vulkan 1.2+.
 
 Conteúdo do pacote:
   vendor/qemu/build/bin/qemu-system-x86_64   QEMU com reims-graphics-pci
+  vendor/qemu/build/bin/reims-vgpu-compile   stage helper, iniciado ao lado do QEMU
   firmware/prebuilt/ReimsGraphics.rom        ROM do device (embutida no reims-ctl)
   vendor/qemu/build/share/qemu/              pc-bios do QEMU
   vm/ovmf/                                   firmware UEFI
