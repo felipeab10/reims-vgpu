@@ -135,6 +135,14 @@ impl CursorLead {
         std::mem::replace(&mut self.guest_leads, false)
     }
 
+    /// A pointer that is not the window's own moved the guest's cursor (another window's captured
+    /// pointer gone past its image's edge, `crate::beyond`): the host's pointer is not over the
+    /// image, so the guest leads, and the window draws the cursor. Whether that changed who does.
+    pub(crate) fn pointer_beyond(&mut self) -> bool {
+        self.pointer_sent = None;
+        !std::mem::replace(&mut self.guest_leads, true)
+    }
+
     /// The guest's cursor position last read.
     pub(crate) fn at(&self) -> Option<(u16, u16)> {
         self.at
@@ -186,6 +194,17 @@ pub struct DrawnCursor {
     pub at: (u16, u16),
 }
 
+/// An image the window draws over its frame, a pixel of it to a pixel of the drawable, clipped to
+/// the drawable, wherever the frame comes from: on Linux the question a close asks
+/// (`native::sdl_thread::question`).
+#[derive(Clone, Debug)]
+pub struct DrawnOverlay {
+    /// Its pixels, opaque or blended over the frame by their alpha; the hot spot is not used.
+    pub image: Arc<Glyph>,
+    /// Its top left, in the drawable's pixels.
+    pub at: (u64, u64),
+}
+
 /// What a window posts to its UI thread: `native`'s posts, or a test's.
 pub(crate) struct UiPosts {
     /// Starts the window's render thread and posts its opening.
@@ -235,6 +254,8 @@ pub struct Window {
     cursor_posted: AtomicBool,
     /// How many frames the window was asked to draw ([`Window::new_frame`]).
     frames_asked: AtomicU64,
+    /// Set at the window's first frame presented ([`Window::shown`]).
+    shown: AtomicBool,
     /// What the render thread draws with.
     surface: Surface,
     /// What it posts to the UI thread.
@@ -279,6 +300,7 @@ impl Window {
             open_posted: AtomicBool::new(false),
             cursor_posted: AtomicBool::new(false),
             frames_asked: AtomicU64::new(0),
+            shown: AtomicBool::new(false),
             surface: Surface::new(),
             posts,
         })
@@ -333,6 +355,17 @@ impl Window {
         self.frames_asked.load(Ordering::Relaxed)
     }
 
+    /// Whether the window presented its first frame: from then on it shows the display, where a
+    /// window on Wayland is not even mapped before (the host is told so on stderr, `crate::told`).
+    pub fn shown(&self) -> bool {
+        self.shown.load(Ordering::Acquire)
+    }
+
+    /// The render thread presented the window's first frame ([`Window::shown`]).
+    pub(crate) fn set_shown(&self) {
+        self.shown.store(true, Ordering::Release);
+    }
+
     /// The display offers the guest `width` by `height` first: the window opens sized for it
     /// until the guest sets a mode. It sizes a window that has opened already for nothing.
     pub fn offered_mode(&self, width: u16, height: u16) {
@@ -371,6 +404,13 @@ impl Window {
     pub fn cursor_show(&self, show: bool) {
         let drawn = {
             let mut guest = self.guest.lock();
+            if guest.cursor_visible != show {
+                log::debug!(
+                    target: "reims_vgpu_window",
+                    "the guest {} its cursor",
+                    if show { "shows" } else { "hides" }
+                );
+            }
             guest.cursor_visible = show;
             guest.lead.guest_leads()
         };
@@ -402,6 +442,28 @@ impl Window {
         if drawn {
             self.surface.request_draw();
         }
+    }
+
+    /// A captured pointer gone past an image's edge onto the guest's desktop is over this
+    /// window's display at (`x`, `y`) of a `width` by `height` mode, with the `BUTTON_*`
+    /// `buttons` held (`crate::beyond`, [`crate::PointerBeyond`]): the host's pointer callback
+    /// gets it, while the window lives, as from the window's own pointer. The host's pointer is
+    /// not over the image (it is held, hidden, over the window it left, or over this one's edge),
+    /// so the window draws the guest's cursor where the guest puts it (the module doc) until its
+    /// own pointer moves it again. On the UI thread, as a callback.
+    pub fn pointer_from_beyond(&self, x: u16, y: u16, width: u16, height: u16, buttons: u32) {
+        let Some(pointer) = self.callbacks().and_then(|callbacks| callbacks.pointer) else {
+            return;
+        };
+        if self.guest.lock().lead.pointer_beyond() {
+            log::debug!(
+                target: "reims_vgpu_window",
+                "a pointer from beyond moves the guest's cursor: the window draws it"
+            );
+            self.post_cursor_refresh();
+            self.surface.request_draw();
+        }
+        pointer(x, y, width, height, buttons);
     }
 
     /// Posts a cursor refresh to the UI thread, unless one is posted and has not run yet: it
@@ -509,6 +571,13 @@ impl Window {
             mode: guest.mode?,
             at: guest.lead.at()?,
         })
+    }
+
+    /// The guest's cursor's hot spot, in its mode's pixels, where the guest shows it on the
+    /// window's display.
+    pub(crate) fn shown_cursor_at(&self) -> Option<(u16, u16)> {
+        let guest = self.guest.lock();
+        guest.cursor_visible.then(|| guest.lead.at()).flatten()
     }
 
     /// What the guest last reported.
@@ -784,5 +853,40 @@ mod tests {
             "the guest following the pointer"
         );
         window.close();
+    }
+
+    /// A captured pointer gone past another window's image's edge goes to this window's host
+    /// callback while the window lives, and the window draws the guest's cursor there, as the
+    /// host's pointer is not over its image; its own pointer event gives the cursor back to the
+    /// host's
+    #[test]
+    fn a_pointer_from_beyond_reaches_the_host_and_the_window_draws_the_cursor() {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let into = Arc::clone(&sent);
+        let mut config = WindowConfig::default();
+        config.callbacks.pointer = Some(Arc::new(move |x, y, w, h, buttons| {
+            into.lock().push((x, y, w, h, buttons));
+        }));
+        let window = Window::new(config, 1, title(1));
+        let g = glyph(4);
+        window.cursor_glyph(g.width, g.height, g.hot_spot, &g.rgba);
+        window.guest_mode(1920, 1080);
+        window.cursor_show(true);
+        window.cursor_at((10, 20));
+        window.pointer_sent();
+        assert!(window.drawn_cursor().is_none(), "the host's pointer leads");
+        window.pointer_from_beyond(0, 500, 1920, 1080, crate::BUTTON_LEFT);
+        assert_eq!(*sent.lock(), [(0, 500, 1920, 1080, crate::BUTTON_LEFT)]);
+        assert_eq!(window.drawn_cursor().unwrap().at, (10, 20));
+        window.cursor_at((1, 500));
+        assert_eq!(window.drawn_cursor().unwrap().at, (1, 500));
+        window.pointer_sent();
+        assert!(
+            window.drawn_cursor().is_none(),
+            "its own pointer leads again"
+        );
+        window.close();
+        window.pointer_from_beyond(2, 500, 1920, 1080, 0);
+        assert_eq!(sent.lock().len(), 1, "nothing after the end");
     }
 }

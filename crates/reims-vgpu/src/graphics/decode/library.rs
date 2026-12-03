@@ -69,6 +69,10 @@ const KEY_PIECE: usize = 256 << 10;
 /// for that key of no larger one (its `kRgfxWholeKeyMost`).
 const WHOLE_KEY_MOST: usize = 4 << 20;
 
+/// The fewest bytes of a library whose key is hashed on a thread of its own beside the platform's
+/// make of it ([`make_library`]): below them, the hash takes less time than starting the thread.
+pub(crate) const KEY_BESIDE_MIN: usize = 64 << 10;
+
 /// The most bytes of keyed libraries the cache keeps once no id names them.
 pub(crate) const RELEASED_BUDGET: u64 = 64 << 20;
 
@@ -354,10 +358,14 @@ impl<P: Platform> LibrarySlot<P> {
 
     /// The library once it is made; `None` where the platform refused it.
     pub(crate) fn wait(&self) -> Option<P::Library> {
+        let began = reims_vgpu_vulkan::core::long_waits::begin();
         let mut made = self.made.lock();
         loop {
             if let Some(library) = &*made {
-                return library.as_ref().map(Handle::clone_ref);
+                let library = library.as_ref().map(Handle::clone_ref);
+                drop(made);
+                began.end("library-make");
+                return library;
             }
             self.done.wait(&mut made);
         }
@@ -371,6 +379,14 @@ pub(crate) enum LibraryRef<P: Platform> {
 }
 
 impl<P: Platform> LibraryRef<P> {
+    /// Another reference to the same library, or to the same make of it.
+    pub(crate) fn clone_ref(&self) -> Self {
+        match self {
+            LibraryRef::Ready(library) => LibraryRef::Ready(library.clone_ref()),
+            LibraryRef::Making(slot) => LibraryRef::Making(Arc::clone(slot)),
+        }
+    }
+
     /// The library, waiting for its make where it is being made; `None` where that was refused.
     pub(crate) fn resolve(self) -> Option<P::Library> {
         match self {
@@ -441,23 +457,42 @@ impl<P: Platform> MadeLibrary<P> {
 }
 
 /// The middle step of a library create, with no lock held: the key checked and the library made
-/// from the bytes, unchanged. A platform raise propagates; the caller then stores
+/// from the bytes, unchanged. The platform's make needs nothing of the key, so the key is hashed
+/// beside it, on a thread of its own, where the bytes are at least [`KEY_BESIDE_MIN`], and
+/// joined before this returns: the library is stored, and its create answered, with its key
+/// known, as when the key is hashed first. A platform raise propagates; the caller then stores
 /// [`MadeLibrary::refused`].
 pub(crate) fn make_library<P: Platform>(
     device: &P::Device,
     job: &LibraryJob<P>,
 ) -> RaiseResult<MadeLibrary<P>> {
-    // Under the guest's key where the host vouches for it, else, where it cannot, under the key of
-    // the whole bytes.
-    let key = job.guest_key.and_then(|guest| {
-        let key = match verified_key(&job.bytes) {
-            Some(host) => (host == guest).then_some(host)?,
-            None => whole_key(&job.bytes)?,
-        };
-        Some((key, job.bytes.len() as u64))
-    });
+    let bytes = job.bytes.as_slice();
+    let (key, made) = match job.guest_key {
+        Some(guest) if bytes.len() >= KEY_BESIDE_MIN => std::thread::scope(|scope| {
+            let hashing = std::thread::Builder::new()
+                .name("reims-vgpu.graphics-key".into())
+                .spawn_scoped(scope, move || {
+                    reims_vgpu_vulkan::pacing::name_this_thread();
+                    library_key(guest, bytes)
+                });
+            let made = device.new_library(bytes);
+            let key = match hashing {
+                // The hash panics nowhere; a panic there unwinds here, as it would inline.
+                Ok(hashing) => hashing
+                    .join()
+                    .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+                // No thread to hash on: the key is hashed after the make.
+                Err(_) => library_key(guest, bytes),
+            };
+            (key, made)
+        }),
+        guest => (
+            guest.and_then(|guest| library_key(guest, bytes)),
+            device.new_library(bytes),
+        ),
+    };
     // A nil library and a build failure both mean no usable library.
-    let (library, refusal) = match device.new_library(&job.bytes)? {
+    let (library, refusal) = match made? {
         Ok(Some(library)) => (Some(library), None),
         Ok(None) => (None, Some("the platform answered nil".to_owned())),
         Err(e) => (
@@ -473,6 +508,18 @@ pub(crate) fn make_library<P: Platform>(
         resets: job.resets,
         refusal,
     })
+}
+
+/// The key a library of `bytes`, which the guest sent with key `guest`, is kept under, and the
+/// bytes' length: the guest's key where the host vouches for it ([`verified_key`]), else, where it
+/// cannot vouch for any, the key of the whole bytes ([`whole_key`]); none where the host vouches
+/// for another key than the guest's, or for none and the bytes have no whole key.
+fn library_key(guest: LibraryKey, bytes: &[u8]) -> Option<(LibraryKey, u64)> {
+    let key = match verified_key(bytes) {
+        Some(host) => (host == guest).then_some(host)?,
+        None => whole_key(bytes)?,
+    };
+    Some((key, bytes.len() as u64))
 }
 
 /// A `COMPLETE` for the create at `seqno`.
@@ -658,6 +705,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// block, and the library's whole bytes are handed back once the chunks reach its length. A
     /// span in no block of the sender's is a bad reference; a chunk out of order or past the
     /// length is malformed and drops what came before.
+    ///
+    /// The bytes kept are what came: nothing bounds the length a chunk states before the chunks
+    /// come, so none is reserved for it, and each chunk grows them to at most twice what came,
+    /// never past the stated length.
     fn take_library_chunk(
         &self,
         m: &RgfxLibraryFromRegion,
@@ -682,7 +733,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
         let mut bytes = if m.chunk_offset == 0 {
             chunks.remove(&m.obj_id);
-            Vec::with_capacity(usize::try_from(m.total_length).unwrap_or(0).min(1 << 30))
+            Vec::new()
         } else {
             match chunks.remove(&m.obj_id) {
                 Some(b) => b,
@@ -695,6 +746,14 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .is_none_or(|end| end > m.total_length)
         {
             return Err(DecodeError::Malformed);
+        }
+        // At most twice what came, and never past the stated length, which the check above
+        // holds the chunk within.
+        let came = bytes.len() + chunk.len();
+        if came > bytes.capacity() {
+            let stated = usize::try_from(m.total_length).unwrap_or(usize::MAX);
+            let grown = came.max(bytes.len().saturating_mul(2)).min(stated);
+            bytes.reserve_exact(grown - bytes.len());
         }
         bytes.extend_from_slice(&chunk);
         if (bytes.len() as u64) < m.total_length {
@@ -962,5 +1021,72 @@ pub(crate) mod tests {
         assert_eq!(cache.len(), 2);
         assert!(cache.take(&b, 40).is_some());
         assert!(cache.take(&a, 40).is_some());
+    }
+
+    /// The bytes kept of a library's chunks are what came, not the length the chunks state,
+    /// which nothing bounds before they come: a first chunk of 64 bytes of a library said to be
+    /// 2^40 bytes long keeps 64 bytes, and each later chunk grows them to at most twice what came,
+    /// and never past the stated length. The chunks of one whose bytes all come are handed back
+    /// unchanged
+    #[test]
+    fn a_library_s_chunks_keep_no_more_than_came() {
+        use reims_vgpu_graphics::region::Region;
+        use reims_vgpu_graphics::wire::{
+            RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RgfxLibraryFromRegion,
+        };
+        use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+        let blocks = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+        let size = blocks + 0x10_0000 + RGFX_CURSOR_SPAN;
+        let region = Arc::new(Region::new(size as usize).unwrap());
+        let dec = GraphicsDecoder::<FakePlatform>::new(
+            Arc::new(FakePlatform::new()),
+            Arc::clone(&region),
+        );
+        let (staging, ack) = (blocks + 0x4000, blocks + 0x100);
+        let air: Vec<u8> = (0..100u32).map(|i| (i * 7) as u8).collect();
+        assert!(region.write(staging, &air));
+        let chunk = |obj_id: u64, at: u64, len: u64, total: u64| RgfxLibraryFromRegion {
+            obj_id,
+            region_offset: staging + at,
+            byte_length: len,
+            total_length: total,
+            chunk_offset: at,
+            ack_offset: ack,
+            ack_value: 1,
+            ..RgfxLibraryFromRegion::default()
+        };
+        let kept = |obj_id: u64| {
+            let libraries = dec.shared.libraries.lock();
+            libraries
+                .chunks
+                .get(&obj_id)
+                .map(|b| (b.len(), b.capacity()))
+        };
+
+        // A length past any library's.
+        let total = 1 << 40;
+        assert_eq!(dec.take_library_chunk(&chunk(30, 0, 64, total)), Ok(None));
+        let (len, capacity) = kept(30).unwrap();
+        assert_eq!(len, 64);
+        assert!(capacity <= 2 * len, "{capacity} kept for 64 bytes");
+        assert_eq!(dec.take_library_chunk(&chunk(30, 64, 32, total)), Ok(None));
+        let (len, capacity) = kept(30).unwrap();
+        assert_eq!(len, 96);
+        assert!(capacity <= 2 * len, "{capacity} kept for 96 bytes");
+
+        // The whole of a library: never past its length.
+        assert_eq!(dec.take_library_chunk(&chunk(31, 0, 64, 100)), Ok(None));
+        let whole = dec
+            .take_library_chunk(&chunk(31, 64, 36, 100))
+            .unwrap()
+            .unwrap();
+        assert_eq!(whole, air);
+        assert!(
+            whole.capacity() <= 100,
+            "{} kept for 100 bytes",
+            whole.capacity()
+        );
+        assert_eq!(kept(31), None);
     }
 }

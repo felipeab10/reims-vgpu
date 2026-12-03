@@ -36,6 +36,7 @@
 #import "RgfxUnsupported.h"
 
 #include "RgfxBinaryArchiveFile.hpp"
+#include "RgfxFiles.hpp"
 
 NSErrorDomain const RgfxBinaryArchiveMissDomain = @"reims-graphics";
 
@@ -312,12 +313,14 @@ bool ours(id<MTLFunction> fn)
 }
 
 // The refusal of `fn` in `role` that a pipeline create would answer too: another device's
-// function, or one made with no values for its constants.
-NSError *refusalOf(id<MTLFunction> fn, NSString *role)
+// function. One made with no values for the constants it declares ends the process, as Metal's
+// validation of the descriptor does at the add (`pipeline` its kind), as at the create.
+NSError *refusalOf(id<MTLFunction> fn, NSString *role, NSString *pipeline, id<MTLDevice> device)
 {
 	if (!ours(fn))
 		return foreignFunction(fn);
-	return [RgfxFunction rgfxUnspecialisedError:fn role:role];
+	[RgfxFunction rgfxEndAtUnspecialised:fn role:role pipeline:pipeline device:device];
+	return nil;
 }
 
 NSString *hex(const RgfxArchiveEntry &e)
@@ -508,7 +511,7 @@ RGFX_LOG_UNRECOGNIZED
 		refusal = validation(@"Compute Pipeline Descriptor Validation\ncomputeFunction must not be "
 		                     @"nil.\n");
 	else
-		refusal = refusalOf(descriptor.computeFunction, @"computeFunction");
+		refusal = refusalOf(descriptor.computeFunction, @"function", @"Compute", _device);
 	if (refusal != nil) {
 		if (error)
 			*error = refusal;
@@ -526,8 +529,8 @@ RGFX_LOG_UNRECOGNIZED
 		refusal = validation(@"Render Pipeline Descriptor Validation\nvertexFunction must not be "
 		                     @"nil.\n");
 	else
-		refusal = refusalOf(descriptor.vertexFunction, @"vertexFunction")
-		              ?: refusalOf(descriptor.fragmentFunction, @"fragmentFunction");
+		refusal = refusalOf(descriptor.vertexFunction, @"vertexFunction", @"Render", _device)
+		              ?: refusalOf(descriptor.fragmentFunction, @"fragmentFunction", @"Render", _device);
 	if (refusal != nil) {
 		if (error)
 			*error = refusal;
@@ -547,7 +550,7 @@ RGFX_LOG_UNRECOGNIZED
 		refusal = validation(@"Tile Render Pipeline Descriptor Validation\ntileFunction must not "
 		                     @"be nil\ntileFunction is associated with a different device\n");
 	else
-		refusal = refusalOf(descriptor.tileFunction, @"tileFunction");
+		refusal = refusalOf(descriptor.tileFunction, @"tileFunction", @"Tile Render", _device);
 	if (refusal != nil) {
 		if (error)
 			*error = refusal;
@@ -602,6 +605,17 @@ RGFX_LOG_UNRECOGNIZED
 	[self rgfxAdd:functionKey(fn, options)];
 }
 
++ (void)rgfxCompileVisibleFunction:(id<MTLFunction>)function descriptor:(id)descriptor archive:(id)archive
+{
+	if (![archive isKindOfClass:[RgfxBinaryArchive class]] ||
+	    ![(id)function isKindOfClass:[RgfxFunction class]])
+		return;
+	MTLFunctionOptions options = [descriptor isKindOfClass:[MTLFunctionDescriptor class]]
+	                                 ? ((MTLFunctionDescriptor *)descriptor).options
+	                                 : function.options;
+	[(RgfxBinaryArchive *)archive rgfxAddFunction:(RgfxFunction *)function options:options];
+}
+
 // Metal's archive adds a stitched library by stitching it on its device into the archive
 // (newLibraryWithStitchedDescriptor:destinationBinaryArchive:error:, measured: macOS 27), so it
 // answers what that stitch answers: NO and Metal's error for a graph Metal cannot stitch, YES for
@@ -653,11 +667,9 @@ RGFX_LOG_UNRECOGNIZED
 {
 	// Metal answers a URL it cannot write to before it looks at what there is to write
 	// (measured: an empty archive to a missing directory answers Invalid URL).
-	BOOL directory = NO;
-	NSString *parent = url.URLByDeletingLastPathComponent.path;
-	if (url == nil || !url.isFileURL || parent == nil ||
-	    ![[NSFileManager defaultManager] fileExistsAtPath:parent isDirectory:&directory] ||
-	    !directory) {
+	// The bundle's own file calls from here on (RgfxFiles.hpp).
+	const char *parent = url.isFileURL ? url.URLByDeletingLastPathComponent.fileSystemRepresentation : nullptr;
+	if (parent == nullptr || !RgfxIsDirectory(parent)) {
 		if (error)
 			*error = invalidURL();
 		return NO;
@@ -677,8 +689,10 @@ RGFX_LOG_UNRECOGNIZED
 		}
 		bytes = rgfxWriteArchiveFile(kept);
 	}
-	NSData *data = [NSData dataWithBytes:bytes.data() length:bytes.size()];
-	if (![data writeToURL:url atomically:YES]) {
+	// Written whole beside the file and renamed over it (RgfxWriteFileWhole), with the bundle's own
+	// file calls: a sandboxed app's profile takes each of them (RgfxFiles.hpp).
+	const char *path = url.fileSystemRepresentation;
+	if (path == nullptr || RgfxWriteFileWhole(path, bytes.data(), bytes.size()) != 0) {
 		if (error)
 			*error = invalidURL();
 		return NO;

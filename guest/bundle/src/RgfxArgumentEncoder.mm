@@ -16,6 +16,7 @@
 
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
+#include "RgfxLog.hpp"
 
 namespace {
 
@@ -68,9 +69,17 @@ std::shared_ptr<const RgfxArgLayout> hostLayout(RgfxRegion *region, Post post, c
 	return nullptr;
 }
 
-/// The wire's descriptor of `d`.
-RgfxArgumentDescriptor wireDescriptor(MTLArgumentDescriptor *d)
+/// The wire's descriptor of `d`, in `*out`: false where a value is past the wire's 32 bits (a
+/// data type, an index, an array length, an access, a texture type or a block alignment), which
+/// Metal makes no encoder of, as the host answers for one (rt_platform/argument.rs, "Refusals").
+bool wireDescriptor(MTLArgumentDescriptor *d, RgfxArgumentDescriptor *out)
 {
+	const NSUInteger values[] = {d.dataType,          d.index,       d.arrayLength,
+	                             (NSUInteger)d.access, d.textureType, d.constantBlockAlignment};
+	for (NSUInteger v : values) {
+		if (v > UINT32_MAX)
+			return false;
+	}
 	RgfxArgumentDescriptor w = {};
 	w.data_type = static_cast<uint32_t>(d.dataType);
 	w.index = static_cast<uint32_t>(d.index);
@@ -78,7 +87,8 @@ RgfxArgumentDescriptor wireDescriptor(MTLArgumentDescriptor *d)
 	w.access = static_cast<uint32_t>(d.access);
 	w.texture_type = static_cast<uint32_t>(d.textureType);
 	w.constant_block_alignment = static_cast<uint32_t>(d.constantBlockAlignment);
-	return w;
+	*out = w;
+	return true;
 }
 
 uint64_t resourceId(MTLResourceID id)
@@ -189,13 +199,20 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	if (region == nullptr || serializer == nullptr || arguments.count > UINT32_MAX) {
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: newArgumentEncoderWithArguments: no encoder: no device region");
+			rgfxLogLine(@"RGFX: newArgumentEncoderWithArguments: no encoder: no device region");
 		return nil;
 	}
-	std::vector<RgfxArgumentDescriptor> wire;
-	wire.reserve(arguments.count);
-	for (MTLArgumentDescriptor *d in arguments)
-		wire.push_back(wireDescriptor(d));
+	std::vector<RgfxArgumentDescriptor> wire(arguments.count);
+	for (NSUInteger i = 0; i < arguments.count; i++) {
+		if (!wireDescriptor(arguments[i], &wire[i])) {
+			static char site;
+			if (rgfxLogFirst(&site))
+				rgfxLogLine(@"RGFX: newArgumentEncoderWithArguments: no encoder: argument %lu has "
+				            @"a value past 32 bits",
+				            static_cast<unsigned long>(i));
+			return nil;
+		}
+	}
 	const char *why = "";
 	auto layout = hostLayout(
 	    region,
@@ -208,8 +225,8 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	if (!layout) {
 		static char site;
 		if (rgfxLogFirst(&site, rgfxLogKindOf(why)))
-			NSLog(@"RGFX: newArgumentEncoderWithArguments: (%lu arguments): no encoder: %s",
-			      static_cast<unsigned long>(arguments.count), why);
+			rgfxLogLine(@"RGFX: newArgumentEncoderWithArguments: (%lu arguments): no encoder: %s",
+			            static_cast<unsigned long>(arguments.count), why);
 		return nil;
 	}
 	return [[self alloc] initWithLayout:layout device:device serializer:serializer];
@@ -241,9 +258,9 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	    function.rgfxLibraryObjId == RGFX_OBJ_NONE) {
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: newArgumentEncoderWithBufferIndex:%lu: no encoder: no device region or "
-			      @"library",
-			      static_cast<unsigned long>(bufferIndex));
+			rgfxLogLine(@"RGFX: newArgumentEncoderWithBufferIndex:%lu: no encoder: no device region or "
+			            @"library",
+			            static_cast<unsigned long>(bufferIndex));
 		return nil;
 	}
 	const char *why = "";
@@ -259,8 +276,8 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	if (!layout) {
 		static char site;
 		if (rgfxLogFirst(&site, rgfxLogKindOf(why)))
-			NSLog(@"RGFX: newArgumentEncoderWithBufferIndex:%lu of %s: no encoder: %s",
-			      static_cast<unsigned long>(bufferIndex), function.rgfxEntryPointUTF8, why);
+			rgfxLogLine(@"RGFX: newArgumentEncoderWithBufferIndex:%lu of %s: no encoder: %s",
+			            static_cast<unsigned long>(bufferIndex), function.rgfxEntryPointUTF8, why);
 		return nil;
 	}
 	return [[self alloc] initWithLayout:layout device:device serializer:serializer];
@@ -285,9 +302,9 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	if (arguments == nil) {
 		static char site;
 		if (rgfxLogFirst(&site))
-			NSLog(@"RGFX: newArgumentEncoderWithBufferBinding: %@: no encoder: a member is a "
-			      @"struct, which no argument descriptor names",
-			      binding.name);
+			rgfxLogLine(@"RGFX: newArgumentEncoderWithBufferBinding: %@: no encoder: a member is a "
+			            @"struct, which no argument descriptor names",
+			            binding.name);
 		return nil;
 	}
 	return [self encoderOfArguments:arguments region:region device:device serializer:serializer];
@@ -333,8 +350,8 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	if (_argumentBuffer == nil) {
 		static char site;
 		if (rgfxLogFirst(&site, reinterpret_cast<uintptr_t>(cmd)))
-			NSLog(@"RGFX: -[MTLArgumentEncoder %s]: no argument buffer set; nothing written",
-			      sel_getName(cmd));
+			rgfxLogLine(@"RGFX: -[MTLArgumentEncoder %s]: no argument buffer set; nothing written",
+			            sel_getName(cmd));
 		return nullptr;
 	}
 	uint8_t *contents = static_cast<uint8_t *>(_argumentBuffer.contents);
@@ -347,9 +364,9 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 	    start + size > _argumentBuffer.length) {
 		static char site;
 		if (rgfxLogFirst(&site, reinterpret_cast<uintptr_t>(cmd)))
-			NSLog(@"RGFX: -[MTLArgumentEncoder %s]: index %lu lies past the argument buffer, "
-			      @"or in one the CPU cannot write; nothing written",
-			      sel_getName(cmd), static_cast<unsigned long>(index));
+			rgfxLogLine(@"RGFX: -[MTLArgumentEncoder %s]: index %lu lies past the argument buffer, "
+			            @"or in one the CPU cannot write; nothing written",
+			            sel_getName(cmd), static_cast<unsigned long>(index));
 		return nullptr;
 	}
 	return contents + start;
@@ -363,8 +380,12 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 
 // --- the arguments -------------------------------------------------------------------
 
+// The words a buffer and a texture leave are their identities, which a no-copy buffer's escape
+// note covers (RgfxEscapes): the note goes, by this act, before the word is written.
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
+	if (RgfxIsResource(buffer))
+		RgfxEscapes((RgfxResource *)buffer, RGFX_BUFFER_ESCAPED_ARGUMENT_ENCODER);
 	[self rgfxWord:buffer != nil ? buffer.gpuAddress + offset : 0 atIndex:index cmd:_cmd];
 }
 
@@ -378,6 +399,8 @@ NSArray<MTLArgumentDescriptor *> *RgfxDescriptorsOfArguments(MTLStructType *type
 
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index
 {
+	if (RgfxIsResource(texture))
+		RgfxEscapes((RgfxResource *)texture, RGFX_BUFFER_ESCAPED_ARGUMENT_ENCODER);
 	[self rgfxWord:texture != nil ? resourceId(texture.gpuResourceID) : 0 atIndex:index cmd:_cmd];
 }
 

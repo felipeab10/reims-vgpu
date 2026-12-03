@@ -37,6 +37,13 @@
 //! tickets issued before it, and a buffer only for the range messages that came before its begin:
 //! the waits end.
 //!
+//! A reset of the device under way, or come since a wait began, ends the wait
+//! ([`super::commit_order::Cancel`], [`Sequencer::wake`]), as it ends every wait of a buffer for
+//! other queues' buffers: a buffer answered on its doorbell's thread whose queue the reset ended
+//! before the queue's thread took it is never begun, and its ticket is given back only as the
+//! reset drops its queue, which comes after the walks begun before the reset, a waiting commit's
+//! among them (`GraphicsControl::settle_for_reset`).
+//!
 //! A doorbell's thread issues a ticket allocating nothing ([`Sequencer::issue`]): the order keeps
 //! room for [`TICKETS_ROOM`] tickets out from its make, and refuses one there past that.
 
@@ -45,6 +52,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
+
+use super::commit_order::Cancel;
 
 /// A range message's work, carried out once its context's tickets before it are given back.
 pub(crate) type RangeOp = Box<dyn FnOnce() + Send>;
@@ -60,6 +69,9 @@ struct Open {
     /// before an older one stays until that one is.
     tickets: VecDeque<(u64, Option<u32>, bool)>,
     ranges: HashMap<u32, Ranges>,
+    /// The threads waiting for tickets or range messages ([`Sequencer::wait_for`],
+    /// [`Sequencer::wait_for_ranges`]), by the context of the command buffer each is to commit.
+    waiting: HashMap<Option<u32>, usize>,
 }
 
 impl Default for Open {
@@ -67,6 +79,7 @@ impl Default for Open {
         Open {
             tickets: VecDeque::with_capacity(TICKETS_ROOM),
             ranges: HashMap::new(),
+            waiting: HashMap::new(),
         }
     }
 }
@@ -78,6 +91,16 @@ impl Open {
             .take_while(move |&&(number, _, _)| number <= mark)
             .filter(|&&(_, _, given_back)| !given_back)
             .map(|&(_, context, _)| context)
+    }
+
+    /// A thread waiting to commit a command buffer of `context` stops waiting.
+    fn stop_waiting(&mut self, context: Option<u32>) {
+        if let Some(n) = self.waiting.get_mut(&context) {
+            *n -= 1;
+            if *n == 0 {
+                self.waiting.remove(&context);
+            }
+        }
     }
 }
 
@@ -169,17 +192,39 @@ impl Sequencer {
 
     /// Waits, with no lock of the caller's held, until every ticket up to `mark` that a command
     /// buffer of `context` is committed after is given back: its own context's, and those of no
-    /// context (the module doc). A buffer of no context waits for every one.
-    pub(crate) fn wait_for(&self, context: Option<u32>, mark: u64) {
+    /// context (the module doc). A buffer of no context waits for every one. A reset of
+    /// `cancel`'s under way, or come since the wait began, ends it (the module doc).
+    pub(crate) fn wait_for(&self, context: Option<u32>, mark: u64, cancel: &Cancel) {
         if self.done_through.load(Ordering::Acquire) >= mark {
             return;
         }
+        let begun = cancel.now();
+        let began = reims_vgpu_vulkan::core::long_waits::begin();
         let mut open = self.open.lock();
+        let mut waits = false;
         while self.done_through.load(Ordering::Acquire) < mark
             && open.out_through(mark).any(|holder| orders(context, holder))
+            && !cancel.cut_since(begun)
         {
+            if !std::mem::replace(&mut waits, true) {
+                *open.waiting.entry(context).or_default() += 1;
+            }
             self.given_back.wait(&mut open);
         }
+        if waits {
+            open.stop_waiting(context);
+        }
+        drop(open);
+        began.end("sequencer-tickets");
+    }
+
+    /// Whether a thread waits to commit a command buffer that `context`'s tickets or range
+    /// messages hold up ([`Self::wait_for`], [`Self::wait_for_ranges`]): one of `context`, or of
+    /// none. `false` where the order is busy. Waits for nothing.
+    pub(crate) fn holds_up(&self, context: u32) -> bool {
+        self.open
+            .try_lock()
+            .is_some_and(|open| (open.waiting.keys()).any(|&waiter| orders(waiter, Some(context))))
     }
 
     /// Whether a command buffer of `context` marked at `mark` would be committed now, waiting for
@@ -231,12 +276,34 @@ impl Sequencer {
     }
 
     /// Waits, with no lock of the caller's held, until `asked` range messages of `context` are
-    /// carried out.
-    pub(crate) fn wait_for_ranges(&self, context: u32, asked: u64) {
+    /// carried out, or a reset of `cancel`'s is under way or came since the wait began (the
+    /// module doc).
+    pub(crate) fn wait_for_ranges(&self, context: u32, asked: u64, cancel: &Cancel) {
+        let begun = cancel.now();
+        let began = reims_vgpu_vulkan::core::long_waits::begin();
         let mut open = self.open.lock();
-        while open.ranges.get(&context).is_some_and(|r| r.done < asked) {
+        let mut waits = false;
+        while open.ranges.get(&context).is_some_and(|r| r.done < asked) && !cancel.cut_since(begun)
+        {
+            if !std::mem::replace(&mut waits, true) {
+                *open.waiting.entry(Some(context)).or_default() += 1;
+            }
             self.given_back.wait(&mut open);
         }
+        if waits {
+            open.stop_waiting(Some(context));
+        }
+        drop(open);
+        began.end("sequencer-ranges");
+    }
+
+    /// A reset of the device has begun ([`Cancel::begin`], `Decoders::resetting`): every thread
+    /// waiting for tickets or range messages ([`Self::wait_for`], [`Self::wait_for_ranges`])
+    /// looks again, and its wait ends. Woken with the order held, so a thread that looked before
+    /// the reset began is waiting by then.
+    pub(crate) fn wake(&self) {
+        let _open = self.open.lock();
+        self.given_back.notify_all();
     }
 
     /// Carries out, on this thread and one at a time, each range message of `context` whose
@@ -321,10 +388,21 @@ impl Drop for Ticket {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
 
     use super::*;
+
+    /// The resets of a device that is never reset, for the waits that see none.
+    static NO_RESET: LazyLock<Cancel> = LazyLock::new(Cancel::default);
+
+    /// Whether a thread waits to commit a buffer of `context` on `s` ([`Sequencer::holds_up`]),
+    /// polled until it does as the graphics tests wait
+    /// ([`crate::graphics::tests::eventually`]).
+    fn waits(s: &Sequencer, context: Option<u32>) -> bool {
+        // A thread of no context holds up every context, context 0 among them.
+        crate::graphics::tests::eventually(|| s.holds_up(context.unwrap_or(0)))
+    }
 
     /// A commit marked after a ticket waits for it, and one marked before does not.
     #[test]
@@ -334,18 +412,59 @@ mod tests {
         let ticket = s.issue(Some(1), false).unwrap();
         let after = s.mark();
         // Marked before the ticket: not held up.
-        s.wait_for(Some(1), before);
+        s.wait_for(Some(1), before, &NO_RESET);
         let went = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                s.wait_for(Some(1), after);
+                s.wait_for(Some(1), after, &NO_RESET);
                 went.store(true, Ordering::Release);
             });
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(waits(&s, Some(1)), "held up by the open ticket");
             assert!(!went.load(Ordering::Acquire), "held up by the open ticket");
             drop(ticket);
         });
         assert!(went.load(Ordering::Acquire));
+    }
+
+    /// A thread waiting to commit a buffer of a context, for a ticket or for a range message,
+    /// holds up that context while it waits, and a thread of no context holds up every one
+    /// ([`Sequencer::holds_up`]): a walk of the context in parts then goes on unpaced.
+    #[test]
+    fn a_commit_waiting_for_tickets_or_ranges_holds_up_its_context() {
+        type Wait = dyn Fn(&Sequencer, u64, u64) + Sync;
+        let case = |what: &str, wait: &Wait, holds: [bool; 2]| {
+            let s = Arc::new(Sequencer::default());
+            let ticket = s.issue(Some(1), false).unwrap();
+            let mark = s.mark();
+            s.after_context(1, Box::new(|| {}));
+            let asked = s.ranges_asked(1, false).unwrap().unwrap();
+            assert!(!s.holds_up(1) && !s.holds_up(2), "{what}: none waits");
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait(&s, mark, asked));
+                assert!(
+                    crate::graphics::tests::eventually(|| [s.holds_up(1), s.holds_up(2)] == holds),
+                    "{what}"
+                );
+                assert!(!waiter.is_finished(), "{what}: waits for the ticket");
+                drop(ticket);
+            });
+            assert!(!s.holds_up(1) && !s.holds_up(2), "{what}: the wait ended");
+        };
+        case(
+            "a ticket, context 1",
+            &|s, mark, _| s.wait_for(Some(1), mark, &NO_RESET),
+            [true, false],
+        );
+        case(
+            "a ticket, no context",
+            &|s, mark, _| s.wait_for(None, mark, &NO_RESET),
+            [true, true],
+        );
+        case(
+            "a range message, context 1",
+            &|s, _, asked| s.wait_for_ranges(1, asked, &NO_RESET),
+            [true, false],
+        );
     }
 
     /// Tickets given back out of order: the order holds through the oldest still out.
@@ -359,7 +478,7 @@ mod tests {
         assert!(s.done_through.load(Ordering::Acquire) < mark);
         drop(first);
         assert_eq!(s.done_through.load(Ordering::Acquire), mark);
-        s.wait_for(None, mark);
+        s.wait_for(None, mark, &NO_RESET);
     }
 
     /// A commit waits for its own context's tickets alone: one of context 1 marked after context
@@ -371,16 +490,16 @@ mod tests {
         let other = s.issue(Some(2), false).unwrap();
         let mark = s.mark();
         // Another context's ticket: not held up.
-        s.wait_for(Some(1), mark);
+        s.wait_for(Some(1), mark, &NO_RESET);
         let held_up = |context: Option<u32>, mark: u64, ticket: Ticket| {
             let went = AtomicBool::new(false);
             std::thread::scope(|scope| {
                 scope.spawn(|| {
-                    s.wait_for(context, mark);
+                    s.wait_for(context, mark, &NO_RESET);
                     went.store(true, Ordering::Release);
                 });
-                std::thread::sleep(Duration::from_millis(50));
-                let early = went.load(Ordering::Acquire);
+                let held = waits(&s, context);
+                let early = !held || went.load(Ordering::Acquire);
                 drop(ticket);
                 assert!(
                     !early,
@@ -430,10 +549,10 @@ mod tests {
         let went = AtomicBool::new(false);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                s.wait_for_ranges(1, asked);
+                s.wait_for_ranges(1, asked, &NO_RESET);
                 went.store(true, Ordering::Release);
             });
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(waits(&s, Some(1)), "committed before the range messages");
             assert!(
                 !went.load(Ordering::Acquire),
                 "committed before the range messages"
@@ -444,5 +563,68 @@ mod tests {
         assert_eq!(*done.lock(), [1, 2, 3], "in the order they came");
         assert_eq!(s.ranges_asked(1, false), Some(None));
         drop(other);
+    }
+
+    /// A reset of the device ends a commit's wait for its context's tickets, and for its range
+    /// messages (the module doc): a wait under way as the reset begins wakes and ends, one begun
+    /// while the reset is under way does not wait, and once the reset has ended, a wait waits
+    /// again. A buffer answered on its doorbell's thread whose queue the reset ended holds its
+    /// ticket until the reset drops the queue, after the walks begun before the reset, which
+    /// would otherwise wait for it there
+    #[test]
+    fn a_reset_ends_a_commit_s_wait_for_tickets_and_range_messages() {
+        type Wait = dyn Fn(&Sequencer, u64, u64, &Cancel) + Sync;
+        // A ticket of context 1 out, and a range message of the context behind it: what a commit
+        // marked now waits for, its mark and its range messages.
+        let held = |s: &Arc<Sequencer>| {
+            let ticket = s.issue(Some(1), false).unwrap();
+            let mark = s.mark();
+            s.after_context(1, Box::new(|| {}));
+            (ticket, mark, s.ranges_asked(1, false).unwrap().unwrap())
+        };
+        let case = |what: &str, wait: &Wait| {
+            let s = Arc::new(Sequencer::default());
+            let cancel = Cancel::default();
+            let (ticket, mark, asked) = held(&s);
+            let ended = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait(&s, mark, asked, &cancel));
+                assert!(waits(&s, Some(1)), "{what}: did not wait");
+                cancel.begin();
+                s.wake();
+                let ended = crate::graphics::tests::eventually(|| waiter.is_finished());
+                // A wait the reset did not end goes on once its ticket is given back.
+                drop(ticket);
+                ended
+            });
+            assert!(ended, "{what}: a wait under way as the reset began went on");
+            let (ticket, mark, asked) = held(&s);
+            let ended = std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait(&s, mark, asked, &cancel));
+                let ended = crate::graphics::tests::eventually(|| waiter.is_finished());
+                drop(ticket);
+                ended
+            });
+            assert!(
+                ended,
+                "{what}: a wait begun with the reset under way waited"
+            );
+            cancel.end();
+            let (ticket, mark, asked) = held(&s);
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| wait(&s, mark, asked, &cancel));
+                assert!(waits(&s, Some(1)), "{what}: did not wait after the reset");
+                assert!(
+                    !waiter.is_finished(),
+                    "{what}: did not wait after the reset"
+                );
+                drop(ticket);
+            });
+        };
+        case("a ticket", &|s, mark, _, cancel| {
+            s.wait_for(Some(1), mark, cancel);
+        });
+        case("a range message", &|s, _, asked, cancel| {
+            s.wait_for_ranges(1, asked, cancel);
+        });
     }
 }

@@ -270,17 +270,20 @@ pub fn new_state<C: Kind>(w: &Arc<World>, index: Option<(Space, Option<u64>)>) -
 
 #[cfg(test)]
 mod tests {
-    use super::super::objects::{CompleteOn, GPU_VA_BASE};
+    use super::super::objects::{CompleteOn, DeallocatorWatch, GPU_VA_BASE};
     use super::super::platform::FakePlatform;
     use super::super::script::Step;
     use super::*;
+    use crate::core::platform::HostRange;
     use crate::core::platform::Platform;
     use crate::core::platform::command::{CommandBuffer, CommandQueue};
     use crate::core::platform::device::GpuDevice;
     use crate::core::platform::event::SharedEvent;
     use crate::core::platform::resource::{Buffer, GpuResource, Texture};
     use crate::core::platform::types::{CommandBufferStatus, MtlSize};
-    use crate::core::platform::values::{IcbDesc, RateMapDesc, TextureDesc};
+    use crate::core::platform::values::{
+        BufferDesc, HeapDesc, IcbDesc, OptionSet, RateMapDesc, TextureDesc,
+    };
     use crate::core::raise::OnFault;
 
     /// Buffers get a GPU VA, contents unless private, and refuse past the fake's limit
@@ -354,6 +357,52 @@ mod tests {
         let cb2 = q.command_buffer(OnFault::Die).unwrap().unwrap();
         cb2.commit(OnFault::Die).unwrap();
         assert_eq!(cb2.status(), CommandBufferStatus::COMPLETED);
+    }
+
+    /// A render command is refused, recording nothing, where the script answers nil for it, and
+    /// recorded otherwise; so is a run of draws, refused where any of its commands is
+    #[test]
+    fn a_render_command_the_script_answers_nil_is_refused() {
+        use crate::core::platform::Encoded;
+        use crate::core::platform::render::{RenderCmd, RenderEncoder, VertexDraw};
+        const DRAW: &str = "drawPrimitives:vertexStart:vertexCount:";
+        let p = FakePlatform::new();
+        let q = p.device().new_command_queue().unwrap();
+        let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
+        let pass = p.new_render_pass_descriptor();
+        let e = cb.render_encoder(OnFault::Die, &pass).unwrap().unwrap();
+        let draw = VertexDraw {
+            buffer: None,
+            offset: 0,
+            index: 0,
+            primitive_type: 3,
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        p.script().push(DRAW, Step::Nil);
+        assert_eq!(
+            e.encode(OnFault::Die, draw.primitives()),
+            Ok(Encoded::REFUSED)
+        );
+        assert_eq!(
+            e.encode(OnFault::Die, draw.primitives()),
+            Ok(Encoded::RECORDED)
+        );
+        p.script().push(DRAW, Step::Default);
+        p.script().push(DRAW, Step::Nil);
+        assert_eq!(
+            e.encode_draws(OnFault::Die, &[draw, draw, draw]),
+            Ok(Encoded::REFUSED)
+        );
+        assert_eq!(p.call_log().count(DRAW), 5, "every draw sent");
+        assert_eq!(
+            e.encode_draws(OnFault::Die, &[draw, draw]),
+            Ok(Encoded::RECORDED)
+        );
+        assert_eq!(
+            e.encode(OnFault::Die, RenderCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
     }
 
     /// A device answers the fake's default caps until a test sets its own
@@ -481,5 +530,134 @@ mod tests {
         let e = p.device().new_shared_event().unwrap();
         e.set_signaled_value(5).unwrap();
         assert!(e.wait_until_signaled_value(5, 0));
+    }
+
+    /// A compute command is refused, recording nothing, where the script answers nil for it, and
+    /// recorded otherwise: a dispatch and any other command alike.
+    #[test]
+    fn a_compute_command_the_script_answers_nil_is_refused() {
+        use crate::core::platform::Encoded;
+        use crate::core::platform::compute::{ComputeCmd, ComputeEncoder};
+        const DISPATCH: &str = "dispatchThreadgroups:threadsPerThreadgroup:";
+        const BARRIER: &str = "memoryBarrierWithScope:";
+        let p = FakePlatform::new();
+        let q = p.device().new_command_queue().unwrap();
+        let cb = q.command_buffer(OnFault::Die).unwrap().unwrap();
+        let e = cb.compute_encoder(OnFault::Die).unwrap().unwrap();
+        let dispatch = || ComputeCmd::DispatchThreadgroups {
+            threadgroups_per_grid: MtlSize::new(1, 1, 1),
+            threads_per_threadgroup: MtlSize::new(1, 1, 1),
+        };
+        p.script().push(DISPATCH, Step::Nil);
+        assert_eq!(e.encode(OnFault::Die, dispatch()), Ok(Encoded::REFUSED));
+        assert_eq!(e.encode(OnFault::Die, dispatch()), Ok(Encoded::RECORDED));
+        p.script().push(BARRIER, Step::Nil);
+        let barrier = ComputeCmd::MemoryBarrierWithScope { scope: 1 };
+        assert_eq!(e.encode(OnFault::Die, barrier), Ok(Encoded::REFUSED));
+        assert_eq!(p.call_log().count(DISPATCH), 2, "every dispatch sent");
+        assert_eq!(
+            e.encode(OnFault::Die, ComputeCmd::EndEncoding),
+            Ok(Encoded::RECORDED)
+        );
+    }
+
+    /// A no-copy buffer the device refuses, by either maker, nil or raised, drops its deallocator
+    /// unrun before the make returns, on the caller's thread, as the Vulkan platform does (core's
+    /// `NoCopyDeallocator`).
+    #[test]
+    fn a_refused_no_copy_buffer_drops_its_deallocator_unrun() {
+        let p = FakePlatform::new();
+        let d = p.device();
+        let memory = vec![0_u8; 64];
+        let bytes = HostRange::of_slice(&memory);
+        let raise = Step::Raise {
+            name: "NSInvalidArgumentException".to_owned(),
+            reason: "a scripted raise".to_owned(),
+        };
+        for step in [Step::Nil, raise] {
+            let watch = DeallocatorWatch::new();
+            let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
+            p.script().push(sel, step.clone());
+            let made =
+                d.new_buffer_over_host_memory(OnFault::Return, bytes, 0, Some(watch.deallocator()));
+            let refused = made.is_ok_and(|b| b.is_none());
+            assert_eq!(refused, matches!(step, Step::Nil), "{step:?}");
+            assert!(watch.dropped_unrun_here(), "{step:?}");
+
+            let watch = DeallocatorWatch::new();
+            p.script().push("newBufferWithDescriptor:", step.clone());
+            let made = d.new_buffer(BufferDesc {
+                length: 64,
+                options: vec![OptionSet::ResourceOptions(0)],
+                pinned_gpu_address: None,
+                contents: Some(bytes),
+                no_copy: true,
+                deallocator: Some(watch.buffer_deallocator()),
+                zero_from: None,
+            });
+            let refused = made.is_ok_and(|b| b.is_none());
+            assert_eq!(refused, matches!(step, Step::Nil), "{step:?}");
+            assert!(watch.dropped_unrun_here(), "{step:?}");
+        }
+    }
+
+    /// A heap over host memory the device refuses drops its deallocator unrun before the make
+    /// returns, on the caller's thread, as the Vulkan platform does.
+    #[test]
+    fn a_refused_heap_over_host_memory_drops_its_deallocator_unrun() {
+        let p = FakePlatform::new();
+        let d = p.device();
+        let memory = vec![0_u8; 0x4000];
+        let desc = HeapDesc {
+            size: 0x4000,
+            heap_type: 1,
+            options: vec![OptionSet::ResourceOptions(0)],
+            pinned_gpu_address: None,
+        };
+        let watch = DeallocatorWatch::new();
+        p.script().push("newHeapWithDescriptor:", Step::Nil);
+        let bytes = HostRange::of_slice(&memory);
+        let made = d.new_heap_over_host_memory(bytes, &desc, Some(watch.deallocator()));
+        assert!(made.unwrap().heap.is_none());
+        assert!(watch.dropped_unrun_here());
+    }
+
+    /// A visible function table rt would refuse is nil, as the Vulkan platform answers it, and
+    /// the call is still sent: rt's length rule, the table's header and four bytes an entry past
+    /// `MAX_BUFFER_LENGTH`, refuses any count whose words overflow (a guest's count of
+    /// 0x40a3_ca00_0000_0000 among them) and one entry past the longest table it makes. A table
+    /// within the rule is made with its entries.
+    #[test]
+    fn a_function_table_rt_refuses_is_nil() {
+        use super::resource::rt_refuses_function_table;
+        use crate::core::platform::function_table::VisibleFunctionTable;
+        use crate::core::platform::resource::ComputePipeline;
+        const SEL: &str = "newVisibleFunctionTableWithDescriptor:";
+        let header = metal2vulkan::bind::function_table_entry_offset(0);
+        let most = (metal2vulkan_runtime::MAX_BUFFER_LENGTH - header) / 4;
+        assert!(
+            !rt_refuses_function_table(most),
+            "rt makes {most:#x} entries"
+        );
+        assert!(
+            rt_refuses_function_table(most + 1),
+            "rt refuses {:#x}",
+            most + 1
+        );
+        let p = FakePlatform::new();
+        let pipeline = p
+            .device()
+            .new_compute_pipeline_state_for_function(None)
+            .unwrap()
+            .unwrap();
+        let refused = [u64::MAX, 0x40a3_ca00_0000_0000, most + 1];
+        for count in refused {
+            let made = pipeline.new_visible_function_table(count).unwrap();
+            assert!(made.is_none(), "{count:#x} entries");
+        }
+        assert_eq!(p.call_log().count(SEL), refused.len(), "every make sent");
+        let table = pipeline.new_visible_function_table(3).unwrap().unwrap();
+        assert_eq!(table.entries(), vec![None; 3]);
+        assert_eq!(table.allocated_size(), 256 + 8 * 3);
     }
 }

@@ -34,3 +34,4 @@ __pycache__/
 # Release do GitHub, não o histórico do git.
 /reims-vgpu-linux-x86_64.tar.gz
 /reims-vgpu-linux-x86_64.tar.gz.sha256
+/crates/reims-restore/target/

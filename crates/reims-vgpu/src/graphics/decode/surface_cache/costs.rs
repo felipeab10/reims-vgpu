@@ -2,7 +2,7 @@
 //! its time goes (ignored: a measurement, not a check). Run it alone, holding the host's GPU:
 //!
 //! ```sh
-//! cargo nextest run -p reims-vgpu --features vulkan -E 'test(/download_costs/)' \
+//! cargo nextest run -p reims-vgpu -E 'test(/download_costs/)' \
 //!   --run-ignored only --no-capture
 //! ```
 //!
@@ -13,7 +13,7 @@
 //! over it is its cache. Each round a command buffer of queue 1 names the surface's use as a
 //! write (`RGFX_OP_SURFACE_USE`, `RGFX_SURFACE_USE_WRITES`) and does nothing else; after a pause
 //! of `RGK_BENCH_GAP_US` microseconds (default 3000), in which the GPU runs it, the cache is
-//! downloaded, timed on the host's clock, which the platform's GPU times are on
+//! downloaded, timed on the runtime's host clock, which the platform's GPU times are on
 //! (`handler_cost::host_ns`):
 //!
 //! - `write`: the writing command buffer's decode, which, once a download has copied the surface
@@ -21,12 +21,8 @@
 //!   decoder's thread (`SurfaceCaches::early_copies`); a case's first write takes none;
 //! - `record+commit`: the download's call, which records the copy and commits it;
 //! - `to GPU start`: from the call's return to the copy's `GPUStartTime`, when the GPU began it
-//!   (the Vulkan platform's GPU times are the GPU's: `reims_vgpu_vulkan::platform`, "GPU times are
-//!   the GPU's"; on MoltenVK the host time the runtime called the driver's submission that
-//!   carried it);
-//! - `GPU start to end`: from `GPUStartTime` to `GPUEndTime`: the GPU's run of the copy (on
-//!   MoltenVK, to the host time the runtime saw the copy done, with what the driver and the
-//!   runtime take around it, whose fixed part the one-page case shows);
+//!   (the rt platform's GPU times: `rt_platform/command.rs`);
+//! - `GPU start to end`: from `GPUStartTime` to `GPUEndTime`: the GPU's run of the copy;
 //! - `answer`: from `GPUEndTime` to the answer;
 //! - `lock`: from the call to the answer, which a CPU lock of the surface waits for, past its
 //!   ring's messages.
@@ -45,9 +41,7 @@
 //! (default all of it: a booted guest's surfaces are pages from anywhere in its RAM), and
 //! `RGK_BENCH_CASES` a comma list of the cases' names to run; `RGK_BENCH_TOUCH=0` leaves the RAM's
 //! pages untouched until the platform maps them. Each case's line names the [`CHUNK`]s of the RAM
-//! its pages lie in (`chunks`): the runtime imports a RAM it is handed whole in pieces of that
-//! size on NVIDIA's driver, and copies by runs with a dispatch per piece the runs touch
-//! (metal2vulkan's `host_ram/copy.rs`, "Runs of words: one dispatch per chunk").
+//! its pages lie in (`chunks`).
 
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -74,8 +68,8 @@ use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
 use zerocopy::IntoBytes;
 
 use super::super::handler_cost::host_ns;
+use super::super::surface_pages::GUEST_PAGE;
 use super::super::surface_pages::costs::{RAM, XorShift, env_u64, guest_ram, surface_runs};
-use super::super::surface_pages::{GUEST_PAGE, Lease};
 use super::super::{GraphicsDecoder, no_raise};
 use super::{CachePages, CopyTrace, ON, STORAGE_PRIVATE, STORAGE_SHARED, runs_at};
 use crate::platform::ApiPlatform;
@@ -280,7 +274,7 @@ impl<P: ApiPlatform> Bench<P> {
         };
         let gone = self.dec.decode(&self.device, destroy.as_bytes());
         assert_eq!(gone.ok(), Some(Ok(())));
-        (self.dec).block_released(&self.device, block, 0, Box::new(|| ()), no_raise());
+        (self.dec).block_released(&self.device, block, 0, || (), Box::new(|| ()), no_raise());
     }
 
     /// A command buffer of [`QUEUE`] that names a write of each block of `blocks`, at the CPU's
@@ -429,7 +423,7 @@ fn measure<P: ApiPlatform>(label: &str) {
     let only = std::env::var("RGK_BENCH_CASES").ok();
     let picked_in = env_u64("RGK_BENCH_SPREAD_MIB", ram_bytes / MIB).min(ram_bytes / MIB) * MIB;
     let ram = guest_ram(ram_bytes, env_u64("RGK_BENCH_TOUCH", 1) == 1);
-    let lease: Lease = Arc::from(platform.guest_memory(&ram.map));
+    let lease = ram.lease(platform.guest_memory(&ram.map));
     let core = CoreMemoryMap::new(Arc::clone(&platform), &ram.map.to_core()).expect("a memory map");
     let size = BLOCK + 0x10_0000 + RGFX_CURSOR_SPAN;
     let region = Arc::new(crate::platform::test_region(&*platform, size.to_usize()));
@@ -577,8 +571,11 @@ fn raw<P: ApiPlatform>(label: &str, device: &P::Device, sizes: &[u64], rounds: u
                         size: bytes,
                     },
                 ))
-                .expect("no raise");
-                blit.encode(ON, BlitCmd::EndEncoding).expect("no raise");
+                .expect("no raise")
+                .go_on();
+                blit.encode(ON, BlitCmd::EndEncoding)
+                    .expect("no raise")
+                    .go_on();
                 let (tx, rx) = mpsc::channel::<(u64, Option<(u64, u64)>)>();
                 (cb.add_completion_seen_handler(
                     ON,
@@ -608,9 +605,9 @@ fn raw<P: ApiPlatform>(label: &str, device: &P::Device, sizes: &[u64], rounds: u
     }
 }
 
-/// The Vulkan platform's downloads (module docs).
+/// The rt platform's downloads (module docs).
 #[test]
 #[ignore = "a measurement: run it alone, holding the host's GPU"]
 fn download_costs_vulkan() {
-    measure::<reims_vgpu_vulkan::VulkanPlatform>("vulkan");
+    measure::<reims_vgpu_vulkan::RtPlatform>("rt");
 }

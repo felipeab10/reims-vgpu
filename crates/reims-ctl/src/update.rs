@@ -2,6 +2,12 @@
 //! builds and installs the new reims-ctl and QEMU. The new QEMU goes beside the old one, so
 //! running VMs keep theirs; the new reims-ctl replaces this binary, so restart it afterwards.
 //!
+//! Windows refuses to replace a program's file while it runs, as this one does through the
+//! update, so there the script first renames the installed reims-ctl and reims-util beside
+//! themselves (`NAME.old-N`, which the processes running them keep) and copies them back, and the
+//! install replaces the copies. reims-ctl removes the files set aside as it starts, once no
+//! process runs them ([`remove_set_aside`]).
+//!
 //! The checkout's branch is the channel an update follows: master is stable, and development
 //! gets changes first. Choosing a channel checks its branch out before the script runs, so the
 //! script that builds is that branch's own, and later updates stay on it.
@@ -11,6 +17,8 @@ use crate::paths;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::time::SystemTime;
 
 /// The branches an update can follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -61,33 +69,108 @@ pub fn following(repo: &Path) -> String {
     }
 }
 
-/// Updates from the checkout, first switching it to `channel`'s branch where one is given.
-pub fn update(channel: Option<Channel>) -> Result<()> {
-    let i = Install::load().context(
-        "no install record: run scripts/install-ctl.sh in your reims-vgpu checkout once, and \
-         reims-ctl update can use it from then on",
-    )?;
+/// What an update did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// It built and installed the checkout's commit.
+    Updated,
+    /// The install was already the latest commit of the branch the checkout follows: it built
+    /// nothing ([`current`]).
+    Current,
+}
+
+/// Updates from the checkout, first switching it to `channel`'s branch where one is given. Where
+/// the install is already the latest commit of that branch ([`current`]), it says so and builds
+/// nothing; scripts/install-ctl.sh run by hand builds it again.
+pub fn update(channel: Option<Channel>) -> Result<Outcome> {
+    let i = Install::load().with_context(|| {
+        format!(
+            "no install record: run {} in your reims-vgpu checkout once, and reims-ctl update \
+             can use it from then on",
+            crate::install::INSTALL_SCRIPT
+        )
+    })?;
     if let Some(c) = channel {
         switch(&i.repo, c)?;
     }
-    let script = i.repo.join("scripts/install-ctl.sh");
+    if let Some(commit) = current(&i) {
+        println!(
+            "reims-ctl is up to date: it and its QEMU were installed from {commit}, the latest \
+             commit of {}. Nothing to build.",
+            following(&i.repo)
+        );
+        return Ok(Outcome::Current);
+    }
+    let script = i.repo.join("scripts").join("install-ctl.sh");
     if !script.is_file() {
         bail!("{} is missing: was the checkout moved?", script.display());
     }
-    let mut bash = Command::new("bash");
+    let mut bash = crate::os::install_script(&i.shell, &script)?;
     for v in GIT_REPOSITORY_ENV {
         bash.env_remove(v);
     }
-    let status = bash
-        .arg(&script)
-        .arg("--update")
-        .current_dir(&i.repo)
-        .status()
-        .context("run bash")?;
+    bash.arg("--update").current_dir(&i.repo);
+    let status = run_on_console(&mut bash)
+        .with_context(|| format!("run {}", bash.get_program().to_string_lossy()))?;
     if !status.success() {
         bail!("the update failed (exit {})", status.code().unwrap_or(-1));
     }
-    Ok(())
+    Ok(Outcome::Updated)
+}
+
+/// Runs `cmd`, which an update runs on the console (the install script's bash, git), to its end,
+/// and gives the console back the modes it had before (`os::keep_console_modes`), before
+/// reims-ctl writes anything after it or starts the new reims-ctl. On Windows these are MSYS2's
+/// programs where the install ran in MSYS2's shell, and an update that ran there left a Windows
+/// Terminal's console writing reims-ctl's line ends and escape sequences as characters.
+pub(crate) fn run_on_console(cmd: &mut Command) -> std::io::Result<std::process::ExitStatus> {
+    let _console = crate::os::keep_console_modes();
+    cmd.status()
+}
+
+/// The install's commit, as recorded, where an update would build it again and change nothing:
+/// the checkout's HEAD is the commit the install was built from, its QEMU build is that commit's
+/// (an install with --skip-qemu keeps an older one, named for the commit it was built at), and
+/// the remote branch the checkout's branch tracks is at HEAD now. The remote's branch is read
+/// with `git ls-remote`, which moves no ref, so the script's pull sees the remote-tracking ref as
+/// it was. None wherever one of those does not hold or cannot be read: a detached HEAD, a branch
+/// that tracks none, a remote that does not answer. The script then runs as before.
+fn current(i: &Install) -> Option<String> {
+    let repo = &i.repo;
+    if i.commit.is_empty() {
+        return None;
+    }
+    let head = git_output(repo, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])?;
+    let installed = git_output(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "-q",
+            &format!("{}^{{commit}}", i.commit),
+        ],
+    )?;
+    let qemu_of_it = i.qemu.is_dir()
+        && i.qemu
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(&format!("-{}", i.commit)));
+    if installed != head || !qemu_of_it {
+        return None;
+    }
+    let branch = current_branch(repo)?;
+    let remote = git_output(repo, &["config", &format!("branch.{branch}.remote")])?;
+    let latest = if remote == "." {
+        git_output(repo, &["rev-parse", "--verify", "-q", "@{u}"])?
+    } else {
+        let merge = git_output(repo, &["config", &format!("branch.{branch}.merge")])?;
+        let listed = git_output(repo, &["ls-remote", &remote, &merge])?;
+        listed
+            .lines()
+            .find_map(|l| l.split_once('\t').filter(|(_, r)| *r == merge))
+            .map(|(sha, _)| sha.to_string())?
+    };
+    (latest == head).then(|| i.commit.clone())
 }
 
 /// Checks out `c`'s branch in `repo`, fetched from the remote the current branch tracks (origin
@@ -170,11 +253,12 @@ pub(crate) fn git_command(repo: &Path) -> Command {
     for v in GIT_REPOSITORY_ENV {
         c.env_remove(v);
     }
+    crate::os::no_glob(&mut c);
     c
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<()> {
-    let status = git_command(repo).args(args).status().context("run git")?;
+    let status = run_on_console(git_command(repo).args(args)).context("run git")?;
     if !status.success() {
         bail!("git {} failed", args.join(" "));
     }
@@ -188,10 +272,98 @@ fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
     (o.status.success() && !out.is_empty()).then_some(out)
 }
 
+/// Removes the programs in `bin` that scripts/install-ctl.sh set aside on Windows before it
+/// installed new ones over them (its `set_aside`: reims-ctl's and reims-util's files, each
+/// renamed `NAME.old-N`). One a process still runs stays where Windows refuses to delete it (as
+/// NTFS does), for a later start. Other files stay.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn remove_set_aside(bin: &Path) {
+    const PROGRAMS: [&str; 2] = ["reims-ctl.exe", "reims-util.exe"];
+    let Ok(entries) = std::fs::read_dir(bin) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let set_aside = name.to_str().is_some_and(|name| {
+            PROGRAMS.iter().any(|&p| {
+                name.strip_prefix(p)
+                    .and_then(|n| n.strip_prefix(".old-"))
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        });
+        if set_aside {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// A program's file as reims-ctl tells one build's from another's at the same path: its length,
+/// its time of last write and its identity ([`crate::os::file_id`]), the last of which an install
+/// that writes the new build anew there changes, whatever times it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryFile {
+    len: u64,
+    modified: Option<SystemTime>,
+    id: Option<(u64, u64)>,
+}
+
+impl BinaryFile {
+    pub fn of(path: &Path) -> Option<BinaryFile> {
+        let m = std::fs::metadata(path).ok()?;
+        Some(BinaryFile {
+            len: m.len(),
+            modified: m.modified().ok(),
+            id: crate::os::file_id(path, &m),
+        })
+    }
+}
+
+/// This process's binary as it started ([`note_binary`]): its path, and its file then.
+static STARTED_FROM: OnceLock<Option<(PathBuf, BinaryFile)>> = OnceLock::new();
+
+/// Notes this process's binary, its path and its file, as reims-ctl starts, before an update from
+/// another terminal can install a new one there ([`binary_replaced`]).
+pub fn note_binary() {
+    STARTED_FROM.get_or_init(|| {
+        let exe = restart_path(std::env::current_exe().ok()?);
+        let file = BinaryFile::of(&exe)?;
+        Some((exe, file))
+    });
+}
+
+/// Where this process's binary has been replaced since it started ([`note_binary`]): the path
+/// that holds another build now, as an update run from another terminal leaves it while this
+/// interface stays open. None where it was not noted, or its path holds it still, or nothing.
+pub fn binary_replaced() -> Option<PathBuf> {
+    let (exe, then) = STARTED_FROM.get()?.as_ref()?;
+    replaced(exe, then).then(|| exe.clone())
+}
+
+/// Whether the file at `path` is no longer `then`, the file noted there: another file is there
+/// now. A path that holds nothing now holds no other build, and is not taken for one.
+fn replaced(path: &Path, then: &BinaryFile) -> bool {
+    BinaryFile::of(path).is_some_and(|now| now != *then)
+}
+
+/// What a start refuses where this process's binary, at `exe`, was replaced since it started
+/// ([`binary_replaced`]): it carries the guest's kexts and the device's option ROM of its own
+/// build, which it would give the VM, and the QEMU it starts, with the library in it, is the
+/// install's, the newer build's.
+pub fn replaced_note(exe: &Path) -> String {
+    format!(
+        "reims-ctl was updated since this one started ({} holds another build now): quit it and \
+         run reims-ctl again. This one carries older macOS drivers and option ROM than the QEMU \
+         it would start, which can keep the guest from using its GPU",
+        paths::tilde(exe)
+    )
+}
+
 /// The binary to run after an update, from the path this process was started from
-/// (`std::env::current_exe`). The update installs the new reims-ctl over that path (cargo install
-/// --force writes it anew), so it names the new binary. On Linux the path is read from
-/// /proc/self/exe, which names a file replaced since as "PATH (deleted)": PATH is the new one.
+/// (`std::env::current_exe`), read before the update, which on Windows renames this running
+/// binary aside ([`remove_set_aside`]). The update installs the new reims-ctl over that path
+/// (cargo install --force writes it anew), so it names the new binary. On Linux the path is read
+/// from /proc/self/exe, which names a file replaced since as "PATH (deleted)": PATH is the new
+/// one.
 pub fn restart_path(exe: PathBuf) -> PathBuf {
     if exe.exists() {
         return exe;
@@ -225,6 +397,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A binary another is installed over at its path since it was noted, as an update installs
+    /// the new reims-ctl over the one an open interface runs, is told from the one noted: by its
+    /// file, whether the new one is written beside it and renamed over it, as cargo install
+    /// does, or written in its place, and even where it keeps its length and time of last
+    /// write. The one noted, left as it was, is not; nor is a path that holds nothing now.
+    #[test]
+    fn a_binary_installed_over_the_one_noted_is_seen() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-replaced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let bin = d.join("reims-ctl");
+        std::fs::write(&bin, "build a").unwrap();
+        let noted = BinaryFile::of(&bin).unwrap();
+        let kept = replaced(&bin, &noted);
+        // Written beside it and renamed over it, of the same length and time of last write.
+        let new = d.join("reims-ctl.new");
+        std::fs::write(&new, "build b").unwrap();
+        let f = std::fs::File::options().write(true).open(&new).unwrap();
+        f.set_modified(std::fs::metadata(&bin).unwrap().modified().unwrap())
+            .unwrap();
+        drop(f);
+        std::fs::rename(&new, &bin).unwrap();
+        let renamed_over = replaced(&bin, &noted);
+        let noted = BinaryFile::of(&bin).unwrap();
+        // Written in its place.
+        std::fs::write(&bin, "build c, longer").unwrap();
+        let written_over = replaced(&bin, &noted);
+        std::fs::remove_file(&bin).unwrap();
+        let gone = replaced(&bin, &noted);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(
+            (kept, renamed_over, written_over, gone),
+            (false, true, true, false),
+            "(kept, renamed over, written over, gone)"
+        );
+        let note = replaced_note(Path::new("/opt/bin/reims-ctl"));
+        // The note shows the path in the host's own separators (`paths::tilde`).
+        let shown = if cfg!(windows) {
+            r"\opt\bin\reims-ctl"
+        } else {
+            "/opt/bin/reims-ctl"
+        };
+        assert!(
+            note.starts_with(&format!(
+                "reims-ctl was updated since this one started ({shown} holds another build now): \
+                 quit it and run reims-ctl again."
+            )),
+            "{note}"
+        );
+    }
+
+    /// A start removes what the installer set aside, reims-ctl's and reims-util's `NAME.old-N`,
+    /// and leaves the programs themselves and every other file, a near name's among them.
+    #[test]
+    fn a_start_removes_the_programs_the_installer_set_aside() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-set-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let gone = [
+            "reims-ctl.exe.old-0",
+            "reims-ctl.exe.old-12",
+            "reims-util.exe.old-3",
+        ];
+        let kept = [
+            "reims-ctl.exe",
+            "reims-util.exe",
+            "reims-ctl.exe.old-",
+            "reims-ctl.exe.old-1x",
+            "reims-ctl.old-0",
+            "qemu.exe.old-0",
+            "reims-ctl.exe.old-0.txt",
+        ];
+        for n in gone.iter().chain(&kept) {
+            std::fs::write(d.join(n), n).unwrap();
+        }
+        remove_set_aside(&d);
+        let mut left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut want: Vec<_> = kept.iter().map(|n| n.to_string()).collect();
+        want.sort();
+        assert_eq!(left, want);
+        // A directory that is not there is no error.
+        remove_set_aside(&d.join("none"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// What /proc/self/exe names for a running binary replaced as an update replaces it: the
     /// path with " (deleted)", which [`restart_path`] maps back to the path, now the new binary.
     #[cfg(target_os = "linux")]
@@ -235,7 +496,21 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let bin = d.join("sleeper");
         std::fs::copy("/bin/sleep", &bin).unwrap();
-        let mut child = Command::new(&bin).arg("30").spawn().unwrap();
+        // The copy's write handle is closed, but another test's child forked while it was open
+        // holds it until that child execs, and an exec of a file open for writing fails with
+        // ETXTBSY: spawn again until that child has let go of it.
+        let busy = std::time::Instant::now();
+        let mut child = loop {
+            match Command::new(&bin).arg("30").spawn() {
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ETXTBSY)
+                        && busy.elapsed() < std::time::Duration::from_secs(10) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                spawned => break spawned.unwrap(),
+            }
+        };
         // spawn returns once the child's exec lets go of this process's memory, which the kernel
         // does a moment before it names the new binary as the child's exe: wait for that name.
         let exe = format!("/proc/{}/exe", child.id());
@@ -289,6 +564,74 @@ mod tests {
         assert_eq!(Channel::of("master"), Some(Channel::Stable));
         assert_eq!(Channel::of("development"), Some(Channel::Development));
         assert_eq!(Channel::of("steelbrain/feature"), None);
+    }
+
+    /// An update builds nothing only where the checkout's HEAD, the remote branch it tracks, the
+    /// install's commit and its QEMU build's commit are one: a commit on the remote, a checkout
+    /// moved past the install, a QEMU kept from another commit (--skip-qemu) and a detached HEAD
+    /// each build.
+    #[test]
+    fn an_update_builds_nothing_where_the_install_is_the_remotes_latest_commit() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-current-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (origin, clone) = (d.join("origin"), d.join("clone"));
+        std::fs::create_dir_all(&origin).unwrap();
+        run(&origin, &["init", "-q", "-b", "master"]);
+        run(&origin, &["config", "user.name", "t"]);
+        run(&origin, &["config", "user.email", "t@t"]);
+        let commit_on = |dir: &Path, s: &str| {
+            std::fs::write(dir.join("file"), s).unwrap();
+            run(dir, &["add", "file"]);
+            run(dir, &["commit", "-q", "-m", s]);
+        };
+        commit_on(&origin, "one");
+        run(
+            &d,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let short = || git_output(&clone, &["rev-parse", "--short", "HEAD"]).unwrap();
+        // As install-ctl.sh names a QEMU build: its time, then the commit it was built at.
+        let qemu_at = |c: &str| {
+            let q = d.join(format!("qemu/20261116-010203-{c}"));
+            std::fs::create_dir_all(&q).unwrap();
+            q
+        };
+        let install = |commit: &str, qemu: PathBuf| Install {
+            repo: clone.clone(),
+            commit: commit.into(),
+            qemu,
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        let first = short();
+        assert_eq!(
+            current(&install(&first, qemu_at(&first))),
+            Some(first.clone())
+        );
+        // A commit on the remote: the update builds it.
+        commit_on(&origin, "two");
+        assert_eq!(current(&install(&first, qemu_at(&first))), None);
+        // The checkout pulled it, and the install is still the first commit's.
+        run(&clone, &["pull", "-q", "--ff-only"]);
+        let second = short();
+        assert_eq!(current(&install(&first, qemu_at(&first))), None);
+        // reims-ctl installed from it, with the first commit's QEMU kept.
+        assert_eq!(current(&install(&second, qemu_at(&first))), None);
+        assert_eq!(current(&install(&second, d.join("qemu/gone"))), None);
+        assert_eq!(
+            current(&install(&second, qemu_at(&second))),
+            Some(second.clone())
+        );
+        // No record of a commit, and a detached HEAD, which follows no remote branch.
+        assert_eq!(current(&install("", qemu_at(&second))), None);
+        run(&clone, &["switch", "-q", "--detach"]);
+        assert_eq!(current(&install(&second, qemu_at(&second))), None);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

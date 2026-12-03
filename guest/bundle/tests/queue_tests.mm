@@ -37,6 +37,7 @@
 #import "RgfxResidencySet.h"
 #import "RgfxResource.h"
 #import "RgfxSharedEvent.h"
+#import "RgfxTexture.h"
 #import "RgfxUnsupported.h"
 
 #include "RgfxCompletionThread.hpp"
@@ -50,6 +51,7 @@
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing
 
 void rgfxQueueTests(const char *self);
+void rgfxQueueWaitTests(const char *self);
 int rgfxQueueDiesCase(const char *name);
 int rgfxQueueTimings(int rounds);
 
@@ -86,6 +88,18 @@ int rgfxQueueTimings(int rounds);
 
 @implementation QueueTestSpiHandle
 RGFX_RESOURCE_SPI
+@end
+
+// A device for that queue alone: it answers newCommandQueue with the queue it is given.
+@interface QueueTestCopyDevice : NSObject
+@property(nonatomic, strong) id<MTLCommandQueue> queue;
+@end
+
+@implementation QueueTestCopyDevice
+- (id<MTLCommandQueue>)newCommandQueue
+{
+	return self.queue;
+}
 @end
 
 // The command-buffer SPI the guest's frameworks send (MTLCommandBufferSPI), as the AMD 5300M's and
@@ -156,6 +170,17 @@ RGFX_RESOURCE_SPI
 - (NSArray *)subdivideCounterList:(NSArray *)list;
 - (void)dispatchAvailableCompletionNotifications;
 - (void)finish;
+@end
+
+// The command-queue SPI's priority members (MTLCommandQueueSPI), and the queue's GPUPriority.
+@protocol QueueTestPrioritySPI
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
+- (NSUInteger)GPUPriority;
+- (NSUInteger)getGPUPriority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
+- (NSUInteger)getBackgroundGPUPriority;
 @end
 
 // The setters of Metal's queue descriptor's internal subclass, which the Mac's descriptor is.
@@ -1631,6 +1656,7 @@ void test_no_copy_write_backs_land_at_the_take()
 		                                           length:0x4000
 		                                          options:MTLResourceStorageModeShared
 		                                      deallocator:nil
+		                                        maxLength:0
 		                                           region:&region
 		                                            slabs:&slabs
 		                                           device:nil
@@ -2168,6 +2194,37 @@ void test_command_queue_spi_state()
 	}
 }
 
+// The priorities a new queue reads back, and what each setter leaves, as on the AMD 5300M and the
+// Intel 630 (measured, macOS 26.7.1, oracle_prio's readback, docs/graphics-kext/dgpu-oracle.md
+// Q50): GPU priority 1 and background priority 2; every setter answers YES; a GPU priority set
+// reads back, its offset form's too, and a background priority set of 2 leaves both as they were.
+void test_queue_priorities_read_back_as_metals()
+{
+	@autoreleasepool {
+		Queue a, b, c, d;
+		id<QueueTestPrioritySPI> first = (id<QueueTestPrioritySPI>)a.queue;
+		CHECK(first.getGPUPriority == 1 && first.GPUPriority == 1 &&
+		      first.getBackgroundGPUPriority == 2);
+		CHECK([first setBackgroundGPUPriority:2]);
+		CHECK(first.getGPUPriority == 1 && first.getBackgroundGPUPriority == 2);
+		CHECK([first setGPUPriority:2]);
+		CHECK(first.getGPUPriority == 2 && first.GPUPriority == 2 &&
+		      first.getBackgroundGPUPriority == 2);
+
+		id<QueueTestPrioritySPI> second = (id<QueueTestPrioritySPI>)b.queue;
+		CHECK([second setGPUPriority:0]);
+		CHECK(second.getGPUPriority == 0 && second.getBackgroundGPUPriority == 2);
+
+		id<QueueTestPrioritySPI> third = (id<QueueTestPrioritySPI>)c.queue;
+		CHECK([third setGPUPriority:2 offset:1]);
+		CHECK(third.getGPUPriority == 2 && third.getBackgroundGPUPriority == 2);
+
+		id<QueueTestPrioritySPI> fourth = (id<QueueTestPrioritySPI>)d.queue;
+		CHECK([fourth setBackgroundGPUPriority:2 offset:1]);
+		CHECK(fourth.getGPUPriority == 1 && fourth.getBackgroundGPUPriority == 2);
+	}
+}
+
 // What a descriptor names beyond the command buffer count the queue takes, as Metal's base queue
 // does: its quality of service, its commit queue and switches, and its completion queue, where
 // its buffers' handlers then run.
@@ -2258,6 +2315,163 @@ void test_finish_waits_for_committed_buffers()
 	}
 }
 
+// Where no thread drives the queue's ring (none could be made, or it was destroyed), finish takes
+// the ring itself, as a buffer's waits do, and returns at the completions the host put there. (It
+// waited for good: nothing took the ring.)
+void test_finish_takes_the_ring_where_no_thread_drives_it()
+{
+	@autoreleasepool {
+		Queue q(true);
+		id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+		[cb commit];
+		RgfxCbComplete done = {};
+		done.header.type = RGFX_EVT_CB_COMPLETE;
+		done.header.size = sizeof(done);
+		done.header.seqno = nextSeqno(q);
+		done.cb_obj_id = ((RgfxResource *)cb).rgfxObjId;
+		done.status = RGFX_CB_OK;
+		CHECK(q.completion.postFromHost(&done, sizeof(done)));
+		dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+		RgfxCommandQueue *queue = q.queue;
+		std::thread([queue, finished] {
+			@autoreleasepool {
+				[(id<QueueTestCommandQueueSPI>)queue finish];
+			}
+			dispatch_semaphore_signal(finished);
+		}).detach();
+		CHECK(waitFor(finished, 5) == 0);
+		CHECK(cb.status == MTLCommandBufferStatusCompleted);
+	}
+}
+
+// The device's stop (the kext closes the process's completions, which ends the completion
+// thread's wait: FakeKext::close) leaves no completion to come and the rings perhaps gone from the
+// process: each command buffer in flight fails then, as a GPU recovery's victim does on a Mac
+// (MTLCommandBufferStatusError, MTLCommandBufferErrorInternal, Discarded), its scheduled and
+// completed handlers run, and each wait for it returns: waitUntilCompleted, waitUntilScheduled, the
+// queue's finish, and its commandBuffer waiting for the slot the two buffers held. A buffer
+// committed after the stop fails at its commit, with nothing put on its ring, and its
+// commitAndWaitUntilSubmitted returns. (Each waited for good: the readers went undriven at the
+// stop, and the waiters took rings no record would come on.)
+void test_the_device_s_stop_ends_the_waits_for_its_buffers()
+{
+	@autoreleasepool {
+		Queue q(true, 2);
+		Driven driven({&q});
+		std::atomic<int> scheduled{0}, completed{0};
+		std::atomic<int> *scheduledp = &scheduled, *completedp = &completed;
+		auto make = [&] {
+			id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+			[cb addScheduledHandler:^(id<MTLCommandBuffer> x) {
+				(void)x;
+				scheduledp->fetch_add(1);
+			}];
+			[cb addCompletedHandler:^(id<MTLCommandBuffer> x) {
+				(void)x;
+				completedp->fetch_add(1);
+			}];
+			return cb;
+		};
+		id<MTLCommandBuffer> a = make();
+		[a commit];
+		(void)nextSeqno(q);
+		id<MTLCommandBuffer> b = make();
+		[b commit];
+		(void)nextSeqno(q);
+
+		// Each wait on a thread of its own.
+		dispatch_semaphore_t returned = dispatch_semaphore_create(0);
+		RgfxCommandQueue *queue = q.queue;
+		id<MTLCommandBuffer> third = nil;
+		id<MTLCommandBuffer> __strong *thirdp = &third;
+		std::vector<std::function<void()>> waits = {
+		    [a] { [a waitUntilCompleted]; },
+		    [b] { [b waitUntilScheduled]; },
+		    [queue] { [(id<QueueTestCommandQueueSPI>)queue finish]; },
+		    [queue, thirdp] { *thirdp = [queue commandBuffer]; }, // both slots are held
+		};
+		for (const std::function<void()> &wait : waits) {
+			std::thread([wait, returned] {
+				@autoreleasepool {
+					wait();
+				}
+				dispatch_semaphore_signal(returned);
+			}).detach();
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		CHECK(waitFor(returned, 0) != 0); // nothing completed them
+
+		driven.kext->close(); // the device stops
+		for (size_t i = 0; i < waits.size(); i++)
+			CHECK(waitFor(returned, 5) == 0);
+		for (id<MTLCommandBuffer> cb in @[ a, b ]) {
+			CHECK(cb.status == MTLCommandBufferStatusError);
+			CHECK([cb.error.domain isEqualToString:MTLCommandBufferErrorDomain]);
+			CHECK(cb.error.code == MTLCommandBufferErrorInternal);
+			CHECK([cb.error.localizedDescription
+			    hasPrefix:@"Discarded (victim of GPU error/recovery)"]);
+		}
+		// finish and waitUntilCompleted returned after the handlers they wait for.
+		CHECK(completed.load() == 2 && scheduled.load() == 2);
+
+		// After the stop: a commit fails at once, unposted, and one that waits for its submission
+		// returns.
+		CHECK(third != nil);
+		dispatch_semaphore_t thirdDone = dispatch_semaphore_create(0);
+		[third addCompletedHandler:^(id<MTLCommandBuffer> x) {
+			(void)x;
+			dispatch_semaphore_signal(thirdDone);
+		}];
+		[third commit];
+		CHECK(waitFor(thirdDone, 5) == 0);
+		CHECK(third.status == MTLCommandBufferStatusError &&
+		      third.error.code == MTLCommandBufferErrorInternal);
+		id<MTLCommandBuffer> fourth = [q.queue commandBuffer];
+		(void)[(id<MTLCommandBufferSPI>)fourth commitAndWaitUntilSubmitted];
+		[fourth waitUntilCompleted];
+		CHECK(fourth.status == MTLCommandBufferStatusError &&
+		      fourth.error.code == MTLCommandBufferErrorInternal);
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(!q.submit.next(&h, &bytes));
+	}
+}
+
+// The device's stop ends a commit's wait for room on its queue's full ring (RgfxRingWriter::post,
+// whose room events the queue's reader stops): the commit returns, and the buffer fails as a GPU
+// recovery's victim, with nothing more put on the ring. (It waited for good: no room comes once
+// the device stopped, and the ring may be gone from the process.)
+void test_the_device_s_stop_ends_a_commit_s_wait_for_room()
+{
+	@autoreleasepool {
+		Queue q(true);
+		auto room = std::make_shared<RgfxRingRoomEvents>();
+		[q.queue sharedReplyReader]->setRoomEvents(room);
+		q.submitWriter.setRoomEvents(room, true);
+		Driven driven({&q});
+		uint8_t filler[256] = {};
+		while (q.submitWriter.tryPost(RGFX_CMD_COMMAND_BUFFER, filler, sizeof(filler), nullptr)) {
+		}
+		const uint64_t full = q.submit.producer();
+		id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+		dispatch_semaphore_t committed = dispatch_semaphore_create(0);
+		std::thread([cb, committed] {
+			@autoreleasepool {
+				[cb commit];
+			}
+			dispatch_semaphore_signal(committed);
+		}).detach();
+		CHECK(waitFor(committed, 0.05) != 0); // it waits for room
+
+		driven.kext->close(); // the device stops
+		CHECK(waitFor(committed, 5) == 0);
+		[cb waitUntilCompleted];
+		CHECK(cb.status == MTLCommandBufferStatusError &&
+		      cb.error.code == MTLCommandBufferErrorInternal);
+		CHECK(q.submit.producer() == full);
+	}
+}
+
 #if RgfxMakesResidencySets
 // The arm64 device's queue holds a residency set as many times as it was added, and its command
 // buffer holds the sets it uses, and those its render and compute encoders are given, until it
@@ -2344,6 +2558,168 @@ void test_residency_sets_are_held_until_let_go()
 	      !RgfxUnsupportedWasLogged([RgfxCommandQueue class], @selector(addResidencySet:)));
 }
 #endif
+
+// The obj_ids of the OBJECT_DESTROYs on `control`, in the order sent; every message is taken off
+// the ring.
+std::vector<uint64_t> destroysOn(TestRing &control)
+{
+	std::vector<uint64_t> ids;
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	while (control.next(&h, &bytes)) {
+		RgfxObjectDestroy m = {};
+		if (h.type != RGFX_CMD_OBJECT_DESTROY || bytes.size() < sizeof(m))
+			continue;
+		std::memcpy(&m, bytes.data(), sizeof(m));
+		ids.push_back(m.obj_id);
+	}
+	return ids;
+}
+
+// How a case of test_buffers_keep_what_they_name_until_completed makes its command buffer.
+enum class KeepCase { kUnretained, kUnretainedDescriptor, kRetained };
+
+// One case of test_buffers_keep_what_they_name_until_completed: a buffer made as `made` says.
+void keepsWhatItNamesUntilCompleted(KeepCase made)
+{
+	TestRing *control = nullptr;
+	std::vector<uint64_t> named;
+	@autoreleasepool {
+		Queue q(true);
+		control = &q.control;
+		int &calls = *new int(0);
+		q.ids.setResourceIdSource(&oneIdChunk, &calls);
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:8
+		                                                      height:8
+		                                                   mipmapped:NO];
+		desc.storageMode = MTLStorageModePrivate;
+		auto makeTexture = [&] {
+			RgfxTexture *t = [RgfxTexture textureWithDescriptor:desc
+			                                               heap:RGFX_OBJ_NONE
+			                                         heapOffset:0
+			                                             device:nil
+			                                         serializer:&q.ser];
+			CHECK(t != nil);
+			return t;
+		};
+		auto makeBuffer = [&] {
+			RgfxBuffer *b = [RgfxBuffer bufferWithLength:256
+			                                     options:MTLResourceStorageModePrivate
+			                                      device:nil
+			                                  serializer:&q.ser];
+			CHECK(b != nil);
+			return b;
+		};
+		id<MTLCommandBuffer> cb = nil;
+		switch (made) {
+		case KeepCase::kUnretained:
+			cb = [q.queue commandBufferWithUnretainedReferences];
+			break;
+		case KeepCase::kUnretainedDescriptor: {
+			MTLCommandBufferDescriptor *d = [MTLCommandBufferDescriptor new];
+			d.retainedReferences = NO;
+			cb = [q.queue commandBufferWithDescriptor:d];
+			break;
+		}
+		case KeepCase::kRetained:
+			cb = [q.queue commandBuffer];
+			break;
+		}
+		CHECK(cb != nil && cb.retainedReferences == (made == KeepCase::kRetained));
+		// Its handler, added before the commit as Metal requires, takes what was destroyed by then.
+		bool handled = false;
+		std::vector<uint64_t> atHandler;
+		bool *handledp = &handled;
+		std::vector<uint64_t> *atHandlerp = &atHandler;
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+			(void)c;
+			*handledp = true;
+			*atHandlerp = destroysOn(*control);
+		}];
+		std::vector<uint64_t> resourceIds;
+		@autoreleasepool {
+			// A blit names a buffer and a texture; a compute pass binds an argument buffer and
+			// makes resident a texture only it reaches (useResource:usage:).
+			RgfxTexture *copied = makeTexture();
+			RgfxBuffer *source = makeBuffer();
+			RgfxBuffer *arguments = makeBuffer();
+			RgfxTexture *resident = makeTexture();
+			named = {copied.rgfxObjId, source.rgfxObjId, arguments.rgfxObjId, resident.rgfxObjId};
+			resourceIds = {[copied gpuResourceID]._impl, [resident gpuResourceID]._impl};
+			id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+			[blit copyFromBuffer:source
+			           sourceOffset:0
+			      sourceBytesPerRow:32
+			    sourceBytesPerImage:256
+			             sourceSize:MTLSizeMake(8, 8, 1)
+			              toTexture:copied
+			       destinationSlice:0
+			       destinationLevel:0
+			      destinationOrigin:MTLOriginMake(0, 0, 0)];
+			[blit endEncoding];
+			id<MTLComputeCommandEncoder> compute = [cb computeCommandEncoder];
+			[compute setBuffer:arguments offset:0 atIndex:0];
+			[compute useResource:resident usage:MTLResourceUsageRead];
+			[compute endEncoding];
+#if RgfxMakesResidencySets
+			// The arm64 device's buffer also holds a residency set it uses, and with it a texture
+			// committed to the set (test_residency_sets_are_held_until_let_go).
+			RgfxResidencySet *set = [[RgfxResidencySet alloc] initWithDevice:nil descriptor:nil];
+			RgfxTexture *inSet = makeTexture();
+			named.push_back(inSet.rgfxObjId);
+			resourceIds.push_back([inSet gpuResourceID]._impl);
+			[set addAllocation:inSet];
+			[set commit];
+			[cb useResidencySet:set];
+#endif
+			[cb commit];
+		} // the app lets them go while the buffer is in flight
+		const std::vector<uint64_t> early = destroysOn(q.control);
+		for (uint64_t obj : named)
+			CHECK(std::count(early.begin(), early.end(), obj) == 0);
+		// A texture made meanwhile takes another resource id, and goes at once.
+		uint64_t otherId = 0;
+		@autoreleasepool {
+			RgfxTexture *other = makeTexture();
+			otherId = other.rgfxObjId;
+			const uint64_t otherResourceId = [other gpuResourceID]._impl;
+			CHECK(std::count(resourceIds.begin(), resourceIds.end(), otherResourceId) == 0);
+		}
+		CHECK(destroysOn(q.control) == std::vector<uint64_t>{otherId});
+
+		complete(q, cb);
+		CHECK(handled);
+		const std::vector<uint64_t> after = destroysOn(q.control);
+		for (uint64_t obj : named) {
+			CHECK(std::count(atHandler.begin(), atHandler.end(), obj) == 0);
+			CHECK(std::count(after.begin(), after.end(), obj) == 1);
+		}
+	}
+	// Once each: none of them is destroyed again as the buffer and its queue go.
+	const std::vector<uint64_t> gone = destroysOn(*control);
+	for (uint64_t obj : named)
+		CHECK(std::count(gone.begin(), gone.end(), obj) == 0);
+}
+
+// A command buffer keeps what its encoders name until the host's completion of it is delivered,
+// whether it retains references or not, so the host never sees an object's destroy, nor its
+// resource id go to another, before a buffer that names it has run. Each object a buffer names
+// (a buffer and a texture a blit names, an argument buffer a compute pass binds and a texture it
+// makes resident with useResource:usage:, and on the arm64 device a texture committed to a
+// residency set the buffer uses), let go by the app once the buffer is committed, reaches the
+// host's OBJECT_DESTROY only after the buffer's completed handlers have run, and once; a texture
+// made meanwhile takes another resource id. A buffer made with unretained references, by
+// commandBufferWithUnretainedReferences or by a descriptor, keeps them as one made with retained
+// references does, though it answers retainedReferences NO (RgfxCmdBuffer's
+// commandBufferForQueue:, its keeper).
+void test_buffers_keep_what_they_name_until_completed()
+{
+	keepsWhatItNamesUntilCompleted(KeepCase::kUnretained);
+	keepsWhatItNamesUntilCompleted(KeepCase::kUnretainedDescriptor);
+	keepsWhatItNamesUntilCompleted(KeepCase::kRetained);
+}
 
 
 #if defined(__arm64__)
@@ -2587,11 +2963,181 @@ void test_a_scheduled_signal_takes_only_a_shared_event()
 }
 #endif
 
+// AN APP'S LOCKS. An app may take @synchronized on an object Metal hands it and hold it while
+// it waits for Metal's work on that object: a 2D game on a common engine holds its command
+// buffer's across the buffer's commit and waitUntilCompleted. The bundle takes no lock on an
+// object an app can reach, so each wait below returns, its work done on another thread: the
+// buffer's completion, a buffer of the queue made, encoded, committed and completed, the
+// function's bitcode hash, and the device's queue for the CPU's texture copies. Each case
+// (rgfxQueueLockCase) runs in a process of its own, which must end within 10 s: a case that
+// deadlocks is that case's timeout, not a stuck run.
+constexpr int kLockCaseSeconds = 10;
+
+bool lockCaseFinishes(const char *name)
+{
+	char *args[] = {const_cast<char *>(g_self), const_cast<char *>("--queue-lock"),
+	                const_cast<char *>(name), nullptr};
+	pid_t pid = 0;
+	CHECK(posix_spawn(&pid, g_self, nullptr, nullptr, args, *_NSGetEnviron()) == 0);
+	const auto start = std::chrono::steady_clock::now();
+	int status = 0;
+	pid_t ended = 0;
+	while (ended == 0 &&
+	       std::chrono::steady_clock::now() - start < std::chrono::seconds(kLockCaseSeconds)) {
+		ended = waitpid(pid, &status, WNOHANG);
+		if (ended == 0)
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	const long ms = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+	                                      std::chrono::steady_clock::now() - start)
+	                                      .count());
+	if (ended == 0) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &status, 0);
+		std::fprintf(stderr, "queue-lock %s: TIMEOUT, no end within %d s (killed)\n", name,
+		             kLockCaseSeconds);
+		return false;
+	}
+	const bool ok = ended == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+	std::fprintf(stderr, "queue-lock %s: %s in %ld ms (status %d)\n", name,
+	             ok ? "finished" : "FAILED", ms, status);
+	return ok;
+}
+
+void test_an_apps_locks_hold_nothing_of_the_bundle()
+{
+	bool ok = true;
+	for (const char *name : {"buffer", "buffer-handler", "queue", "function", "device"})
+		ok = lockCaseFinishes(name) && ok;
+	CHECK(ok);
+}
+
 } // namespace
+
+// The tests of the waits that end where nothing else takes the ring or at the device's stop alone
+// (shell_tests --waits), which rgfxQueueTests runs among the rest.
+void rgfxQueueWaitTests(const char *self)
+{
+	g_self = self;
+	test_finish_takes_the_ring_where_no_thread_drives_it();
+	test_the_device_s_stop_ends_the_waits_for_its_buffers();
+	test_the_device_s_stop_ends_a_commit_s_wait_for_room();
+}
+
+void rgfxQueueLockTests(const char *self)
+{
+	g_self = self;
+	test_an_apps_locks_hold_nothing_of_the_bundle();
+}
+
+// The cases of test_an_apps_locks_hold_nothing_of_the_bundle: the calling thread holds the
+// object's lock and waits for work another thread does, which is started inside the lock.
+int rgfxQueueLockCase(const char *name)
+{
+	@autoreleasepool {
+		dispatch_semaphore_t done = dispatch_semaphore_create(0);
+		std::thread other;
+		const bool handler = std::strcmp(name, "buffer-handler") == 0;
+		if (handler || std::strcmp(name, "buffer") == 0) {
+			// The buffer's commit and wait under its lock, the host completing it meanwhile;
+			// with a completed handler, its completion runs on the queue's completion queue.
+			Queue q(true);
+			Driven driven({&q});
+			id<MTLCommandBuffer> cb = [q.queue commandBuffer];
+			std::atomic<bool> ran{false};
+			std::atomic<bool> *ranp = &ran;
+			if (handler) {
+				[cb addCompletedHandler:^(id<MTLCommandBuffer> x) {
+					(void)x;
+					ranp->store(true);
+				}];
+			}
+			@synchronized(cb) {
+				other = std::thread([&] {
+					const uint64_t seqno = nextSeqno(q);
+					hostScheduled(q, *driven.kext, seqno, cb);
+					hostComplete(q, *driven.kext, seqno, cb);
+				});
+				[cb commit];
+				[cb waitUntilCompleted];
+			}
+			other.join();
+			CHECK(cb.status == MTLCommandBufferStatusCompleted);
+			CHECK(ran.load() == handler);
+			return 0;
+		}
+		if (std::strcmp(name, "queue") == 0) {
+			// A buffer of the queue, made, encoded, committed and completed on another thread.
+			Queue q(true);
+			Driven driven({&q});
+			id<MTLCommandQueue> queue = q.queue;
+			MTLCommandBufferStatus status = MTLCommandBufferStatusNotEnqueued;
+			@synchronized(queue) {
+				other = std::thread([&] {
+					@autoreleasepool {
+						id<MTLCommandBuffer> cb = [queue commandBuffer];
+						[[cb blitCommandEncoder] endEncoding];
+						[cb commit];
+						hostComplete(q, *driven.kext, nextSeqno(q), cb);
+						[cb waitUntilCompleted];
+						status = cb.status;
+					}
+					dispatch_semaphore_signal(done);
+				});
+				dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+			}
+			other.join();
+			CHECK(status == MTLCommandBufferStatusCompleted);
+			return 0;
+		}
+		if (std::strcmp(name, "function") == 0) {
+			// The function's bitcode hash, which a binary archive's key reads.
+			RgfxFunction *fn = [RgfxFunction functionWithLibrary:nil
+			                                                name:@"f"
+			                                           constants:nullptr
+			                                               count:0
+			                                              device:nil
+			                                          serializer:nullptr];
+			const RgfxBitCodeHash *hash = nullptr;
+			@synchronized(fn) {
+				other = std::thread([&] {
+					hash = [fn bitCodeHash];
+					dispatch_semaphore_signal(done);
+				});
+				dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+			}
+			other.join();
+			CHECK(hash != nullptr && hash == [fn bitCodeHash]);
+			return 0;
+		}
+		if (std::strcmp(name, "device") == 0) {
+			// The device's copy queue, which a CPU copy into or out of a texture takes first.
+			Queue q(true);
+			QueueTestCopyDevice *device = [QueueTestCopyDevice new];
+			device.queue = q.queue;
+			id<MTLDevice> asDevice = (id<MTLDevice>)device;
+			id<MTLCommandQueue> got = nil;
+			@synchronized(device) {
+				other = std::thread([&] {
+					got = rgfxCopyQueue(asDevice);
+					dispatch_semaphore_signal(done);
+				});
+				dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+			}
+			other.join();
+			CHECK(got == q.queue);
+			CHECK(rgfxCopyQueue(asDevice) == q.queue); // kept with the device
+			return 0;
+		}
+	}
+	std::fprintf(stderr, "queue-lock: no case %s\n", name);
+	return 1;
+}
 
 void rgfxQueueTests(const char *self)
 {
 	g_self = self;
+	test_an_apps_locks_hold_nothing_of_the_bundle();
 	test_encoder_keeps_its_buffer_until_it_ends();
 	test_encoder_spi_members();
 	test_handlers_after_commit_end_the_process();
@@ -2605,6 +3151,7 @@ void rgfxQueueTests(const char *self)
 	test_threads_commit_in_enqueue_order();
 	test_submitted_waits_for_the_buffers_before();
 	test_resources_wait_for_their_buffers_in_flight();
+	test_buffers_keep_what_they_name_until_completed();
 	test_enqueue_and_commit_are_once();
 	test_buffers_let_go_give_their_blocks_back();
 	test_in_place_writes_retire_at_the_take();
@@ -2613,8 +3160,12 @@ void rgfxQueueTests(const char *self)
 	test_async_waits_run_after_their_handlers();
 	test_command_buffer_spi_state();
 	test_command_queue_spi_state();
+	test_queue_priorities_read_back_as_metals();
 	test_queue_takes_its_descriptor();
 	test_finish_waits_for_committed_buffers();
+	test_finish_takes_the_ring_where_no_thread_drives_it();
+	test_the_device_s_stop_ends_the_waits_for_its_buffers();
+	test_the_device_s_stop_ends_a_commit_s_wait_for_room();
 #if RgfxMakesResidencySets
 	test_residency_sets_are_held_until_let_go();
 #endif

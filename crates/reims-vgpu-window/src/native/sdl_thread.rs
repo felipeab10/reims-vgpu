@@ -3,7 +3,8 @@
 //! (`crate::sdl`), and what the SDL thread does its own way is here: SDL runs on the library's UI
 //! thread (`ui`), where the window opens, changes and ends, as `sdl` places, sizes and ends it,
 //! and its events become the host's input (`input`, `keymap`); each window's render thread draws
-//! into its swapchain (`render`). What the OS under it adds is its own file (`super::linux`: the
+//! into its swapchain (`render`), on Linux with the question a close asks over the frame
+//! (`question`). What the OS under it adds is its own file (`super::linux`: the
 //! GPU a Wayland compositor composites on; `super::windows`). This file is what the shared window
 //! code asks of it: the render thread (`render`, through the display's
 //! [`FrameSink`](crate::FrameSink)), the window's opening, changes and end, posted to the UI
@@ -11,6 +12,8 @@
 
 mod input;
 mod keymap;
+#[cfg(target_os = "linux")]
+mod question;
 mod render;
 pub(crate) mod sdl;
 mod ui;
@@ -27,9 +30,11 @@ use crate::screens::HostScreen;
 use crate::sdl::shell;
 
 /// Starts `window`'s render thread and posts its opening to the UI thread, starting that where it
-/// has not started.
+/// has not started, with the window's sink, whose GPU the window system the windows open through
+/// is chosen by (`ui::start_presenting`).
 pub(crate) fn open(window: &Arc<Window>) {
     render::start(Arc::clone(window));
+    ui::start_presenting(window.sink());
     let window = Arc::downgrade(window);
     ui::post(move || {
         if let Some(window) = window.upgrade() {
@@ -49,8 +54,11 @@ pub(crate) fn cursor_changed(id: u64) {
     ui::post(move || shell::cursor_changed(id));
 }
 
-/// Posts the close of window `id` to the UI thread.
+/// Posts the close of window `id` to the UI thread, ending first a question of its that zenity
+/// shows, which the UI thread waits for (`sdl::end_dialog_of`).
 pub(crate) fn close(id: u64) {
+    #[cfg(target_os = "linux")]
+    sdl::end_dialog_of(id);
     ui::post(move || shell::close(id));
 }
 
