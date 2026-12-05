@@ -387,7 +387,7 @@ fn each_display_s_mode_count_is_the_records_that_follow_it() {
             let listed = listed(&rig.event().unwrap(), scaled);
             assert_eq!(listed.len(), count, "{count} displays");
             for (i, (id, scale, modes)) in listed.into_iter().enumerate() {
-                let offered = crate::display::offered_modes(screens[i], count as u32);
+                let offered = crate::display::offered_modes(screens[i], &[], count as u32);
                 assert_eq!(id, i as u32);
                 assert_eq!(scale, if scaled { screens[i].scale_120ths } else { 0 });
                 let want: Vec<[u32; 3]> = (offered.iter())
@@ -976,7 +976,7 @@ fn placed(scale: u32, x1: i32, y1: i32) -> Rig {
     rig
 }
 
-/// The captured pointer held at an edge of display 0's window where the guest's desktop puts
+/// A drag's pointer held at an edge of display 0's window where the guest's desktop puts
 /// display 1 goes on onto display 1, as the guest arranged them, its moves scaled as over display
 /// 0's window, and comes back across the same edge; edges no display meets hold it
 #[test]

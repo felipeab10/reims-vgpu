@@ -16,6 +16,7 @@
 #include "RgfxPipeColor.hpp"
 #include "RgfxPointerDevice.hpp"
 #include "RgfxRegionMapping.hpp"
+#include "RgfxSurfaceHold.hpp"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMessage.h>
@@ -1244,6 +1245,10 @@ void ReimsGraphics::handleEvent(UInt32 type, UInt64 seqno, const volatile UInt8 
 		// (ReimsGraphicsPointer.cpp).
 		pointerOver(payload, size);
 		return;
+	case RGFX_EVT_SURFACE_HOLD_LOWERED:
+		// The host lowered a hold word a CPU lock waits on (RgfxSurfaceHold.hpp): its vector is
+		// the wake, as this pass's end wakes the waiting locks (RgfxAccelerator::queueInterrupt).
+		return;
 	default:
 		// The creates' and queries' answers, a POOL_TAKE's POOL_BLOCK, a PRIVATE_TAKE's
 		// PRIVATE_BLOCK, and a VT_MESSAGE's VT_STATUS (RgfxVtService.hpp): each for the
@@ -1646,6 +1651,18 @@ IOReturn ReimsGraphics::setScanout(const Mode &mode)
 	IOReturn r = command(RGFX_CMD_SET_SCANOUT, &s, sizeof(s));
 	if (r != kIOReturnSuccess)
 		return r;
+	// Where the host took DISPLAY_RATE, it lists each size again at its screen's other rates, and
+	// runs the display's refreshes at the rate of the mode set; a host that did not lists one rate.
+	if (displayRateTaken) {
+		RgfxSetDisplayRate rate = {};
+		rate.display = displayId;
+		rate.refresh_mhz = mode.refreshMhz;
+		const IOReturn rr = command(RGFX_CMD_SET_DISPLAY_RATE, &rate, sizeof(rate));
+		if (rr != kIOReturnSuccess)
+			IOLog("ReimsGraphics: display %u: the rate %u.%03u Hz not set (0x%x): its refreshes "
+			      "keep the rate before\n",
+			      displayId, mode.refreshMhz / 1000, mode.refreshMhz % 1000, rr);
+	}
 	const UInt64 span = static_cast<UInt64>(stride) * mode.height;
 	IOLockLock(stateLock);
 	modeSet.set(mode);
@@ -1847,6 +1864,7 @@ bool ReimsGraphics::start(IOService *provider)
 	submitRoom = false;
 	displayColorTaken = false;
 	displayScaleTaken = false;
+	displayRateTaken = false;
 	displayScale = 0;
 	hostTime = false;
 	guestTimes = false;
@@ -2053,6 +2071,16 @@ bool ReimsGraphics::start(IOService *provider)
 		constexpr uint64_t kCarriesPast = RGFX_FEATURE_MULTI_DISPLAY | RGFX_FEATURE_POINTER_OVER |
 		                                  RGFX_FEATURE_DISPLAY_BOUNDS;
 		displayBoundsTaken = (took & kCarriesPast) == kCarriesPast;
+		// Of feature bits 64 to 95, those taken (RgfxSurfaceHold.hpp): SURFACE_HOLD and
+		// DISPLAY_RATE. A host older than DRIVER_FEATURES_EXT reads 0 at both offsets and ignores
+		// the write.
+		const UInt32 offeredExt = readRegister(RGFX_REG_FEATURES_EXT);
+		writeRegister(RGFX_REG_DRIVER_FEATURES_EXT, rgfxDriverFeaturesExt(offeredExt));
+		const UInt32 tookExt = readRegister(RGFX_REG_DRIVER_FEATURES_EXT);
+		displayRateTaken = (tookExt & RGFX_FEATURE_EXT_DISPLAY_RATE) != 0;
+		IOLog("ReimsGraphics: features 64 to 95 offered 0x%x, taken 0x%x\n", offeredExt, tookExt);
+		setProperty("RgfxFeaturesExtOffered", offeredExt, 32);
+		setProperty("RgfxFeaturesExtTaken", tookExt, 32);
 	}
 	produced = load64(ring(RGFX_CONTROL_SUBMIT_OFFSET) + kRingProducer);
 	consumed = load64(ring(RGFX_CONTROL_COMPLETE_OFFSET) + kRingConsumer);
@@ -2209,6 +2237,7 @@ void ReimsGraphics::quiesce()
 		IOLockWakeup(stateLock, &room, false);
 		IOLockUnlock(stateLock);
 		rgfxSurfaceLocksStopped();
+		rgfxSharedTexturesStopped();
 	} else {
 		ready = false;
 	}
@@ -2267,6 +2296,12 @@ void ReimsGraphics::publishBootConsole()
 // registers it may misread (design.md, "The wire's version"). One that took it resets it, and the
 // reset keeps the scanout (design.md, "Reset"), so the boot framebuffer driver the OS falls back to
 // after a failed start is still seen.
+//
+// The device's mappings (its registers, rings, control data, cursor slot and region) stay until
+// the framebuffer is freed (releaseMappings), not just stopped: the accelerator and its clients,
+// which are not the framebuffer's clients and may stop after it, post on its rings and ring its
+// doorbell, each holding the framebuffer, up to their own stops; a post that read it ready as it
+// stopped writes into mappings that are still there.
 void ReimsGraphics::teardown()
 {
 	if (registers && taken)
@@ -2276,6 +2311,10 @@ void ReimsGraphics::teardown()
 	OSSafeReleaseNULL(kick);
 	OSSafeReleaseNULL(lookGate);
 	OSSafeReleaseNULL(workLoop);
+}
+
+void ReimsGraphics::releaseMappings()
+{
 	OSSafeReleaseNULL(cursorMap);
 	OSSafeReleaseNULL(controlDataMap);
 	OSSafeReleaseNULL(ringMap);
@@ -2507,6 +2546,7 @@ bool ReimsGraphics::startHead(IOService *provider)
 	cursorColorTaken = device->cursorColorTaken;
 #endif
 	displayScaleTaken = device->displayScaleTaken;
+	displayRateTaken = device->displayRateTaken;
 	displayPowerTaken = device->displayPowerTaken;
 	assignedLength = device->assignedLength;
 	started = false;
@@ -2568,7 +2608,7 @@ void ReimsGraphics::stopHead(IOService *provider)
 	freeMobileChanges();
 #endif
 	super::stop(provider);
-	OSSafeReleaseNULL(region);
+	// Its region goes at the free, as display 0's mappings do (releaseMappings).
 }
 
 void ReimsGraphics::nameAccelerator(const char *path)
@@ -2640,6 +2680,8 @@ void ReimsGraphics::free()
 	}
 	OSSafeReleaseNULL(queueTarget);
 	OSSafeReleaseNULL(releaseTarget);
+	// No one holds the framebuffer: no post or doorbell can reach the mappings any more.
+	releaseMappings();
 #if defined(__arm64e__)
 	OSSafeReleaseNULL(mobileSwapAnswer);
 	OSSafeReleaseNULL(mobileSwapLoop);

@@ -286,14 +286,19 @@ Stages:
      failed with `MTLCommandBufferErrorInvalidResource`, and the Dock's icons
      were blank (an x86-64 macOS 26 guest). With no Apple family, as an
      Intel or AMD Mac answers, they draw.
-   - Today the lane carries Apple1's and Apple2's pieces (argument encoders,
+   - Today the lane carries Apple1's to Apple3's pieces: argument encoders,
      placement in `Automatic` heaps with the heap texture size, programmable
-     sample positions, texture views and Metal IO queues; the IO queues are
-     Metal's own over the bundle's device, with nothing on the wire) and
-     binary archives, so it claims no Apple family. Apple3 waits on indirect
-     command buffers. Each family's pieces are listed in `device_info.rs`
-     (`APPLE_PIECES`), and the claim rises to Apple7 when the last of its
-     pieces lands, then family by family.
+     sample positions, texture views and Metal IO queues (the IO queues are
+     Metal's own over the bundle's device, with nothing on the wire),
+     indirect command buffers, render and compute, with the memory barriers
+     of a compute one's commands, and binary archives. Of the later
+     families' pieces it carries mesh shading and rasterization rate maps,
+     each where the platform makes them. It still claims no Apple family:
+     the families stay at none until it carries every piece up to Apple7's,
+     and the first it lacks are Apple4's tile pipelines and imageblocks.
+     Each family's pieces are listed in `device_info.rs` (`APPLE_PIECES`,
+     the carried ones in `WIRED`), and the claim rises to Apple7 when the
+     last of its pieces lands, then family by family.
    - Mac1, Mac2, Common1 to Common3 and Metal3 keep the platform's answer for
      now, though their rows need some of the same pieces: argument encoders
      for Mac1, Mac2 and Metal3, and the heaps, sample positions and IO
@@ -1626,7 +1631,7 @@ Stages:
       (`guest/kext/src/RgfxAccelerator.cpp`, `nameProviderForVideo`).
     - **macOS 11 keeps small H.264 pictures off the hardware.** AppleGVA's
       H.264 decoder on 11 declines a picture of at most 480×320 pixels
-      (153,600) where the session plays video (read from AppleGVA's code,
+      (153,600) where the session plays video (AppleGVA
       108.7.2). Its session create fails with
       −12913 (`kVTVideoDecoderNotAvailableNowErr`), which
       `VTIsHardwareDecodeSupported` still counts as supported. AppleGVA logs
@@ -1711,7 +1716,17 @@ Stages:
         only the session's size, so it cannot refuse such a session, and the
         nub stands only where the host encodes both profiles. A host of Main
         alone gets none, and VideoToolbox encodes HEVC in software, as
-        before.
+        before. A try published the nub with Main alone where the host
+        encodes no Main 10, with a driver that took such a host's encoder
+        and failed a Main 10 frame's settings, on an RX 550 host with a
+        macOS 26.7.2 guest. A Main session that required the hardware
+        encoder was made on `hevc.gva`, and the host decoded all 30 of its
+        frames. Two Main 10 sessions were made on `hevc.gva` too, one with
+        no encoder specification, as an app makes one, and one that
+        required the hardware. Each emitted none of its 30 frames and
+        reported no error (**measured**, 2026-12-03, m3-max-85941). With
+        Main alone, a Main 10 encode that VideoToolbox does in software
+        would get nothing back, so the rule stands.
       - **The driver path is a link to the bundle.** The plug-in loads the
         driver the generation names, `AppleIntelSKLGraphicsVADriver.bundle`,
         from `/Library/GPUBundles` before `/System/Library/Extensions`, and
@@ -1875,7 +1890,7 @@ Stages:
       command fails: a schedule that answers 5 reaches the client as
       `kVTVideoDecoderMalfunctionErr` (-12911). It takes every query of a
       decode for its completion, reading neither its status nor its error
-      word (read from AppleGVA's code on macOS 26.7.1), and a detail word, a
+      word (macOS 26.7.1), and a detail word, a
       failed query call, and the statuses 0 and 3 alike deliver the picture
       as decoded (measured on the guest with the RTX 5080). So a command the
       driver cannot resolve or send (no output surface, refused parameter
@@ -1889,7 +1904,7 @@ Stages:
       a failed schedule nor any query answer tried, and a picture whose
       schedule failed is not decoded at all (measured on the guest with the
       RTX 5080, 2026-11-07); its pipelines schedule their commands one at a
-      time and keep no decode's result (read from its code). So an H.264
+      time and keep no decode's result. So an H.264
       schedule waits for no verdict, and an H.264 picture the host fails
       reaches the client as decoded ([D25](../video/bugs.md)). What the
       driver can tell before a picture, the coded size AppleGVA gives each
@@ -1942,8 +1957,8 @@ Stages:
     for its decoders and encoders, and registers each one the host lists as
     `paravirtualized:<ID>`, hardware-accelerated; its own
     `ParavirtualizedVideoDecoder` and `ParavirtualizedVideoEncoder` then run
-    each session as messages to the host (read from VideoToolbox and the
-    support framework, macOS 27.0.1 arm64e). Apple's VMs carry those
+    each session as messages to the host (macOS 27.0.1
+    on arm64). Apple's VMs carry those
     messages over a virtio device of their own; ours carry them over the
     device's rings, and `reims_vgpu_video::paravirt` reads and writes them
     on the host.
@@ -1964,8 +1979,8 @@ Stages:
       framebuffer publishes a service of that class (`RgfxVtService.hpp`),
       whose user client answers
       the framework's five selectors as Apple's kext of that class does
-      (read from `AppleVideoToolboxParavirtualization.kext` 15.0.0, the
-      macOS 27.2.1 arm64e VM kernel collection): 0 sizes the message buffer
+      (`AppleVideoToolboxParavirtualization.kext` 15.0.0, in
+      macOS 27.2.1's arm64e VMs): 0 sizes the message buffer
       (at most 10 MiB) and answers its capacity and the user addresses of
       the buffer and of the host-message queue, an IOSharedDataQueue the
       kext maps into the process; 1 and 2 register and deregister a 16-byte
@@ -2024,7 +2039,13 @@ Stages:
       A message that finds it full goes onto the control completion ring
       (`vt-ring-full`, once a spell). A deregistration of a
       UUID the client registered sends the host `-uui` for it, and so does
-      a client's close for each UUID it holds, as Apple's kext does.
+      a client's close for each UUID it holds, as Apple's kext does. The
+      host closes the session of a `-uui`, a `-dec`, `-enc` or `-mep`, each
+      session at an `-all`, the one a create of its UUID replaces, and
+      each at the device's release, as the device's reset closes them
+      (`paravirt::Host`): its requests
+      waiting for the guest end at once, it sends nothing more, and its
+      thread carries out no message past the one in hand.
     - **A lent surface is the host's until its `rels`.** The kext holds
       each surface it lends, retained and its memory wired, from the send
       until the host's `rels` names its lend (a `VT_MESSAGE` event of the
@@ -2032,7 +2053,12 @@ Stages:
       becomes of the client; the service's stop lets go of every lend. The
       host lets go of a message's surfaces at once where no session takes
       the message, and of a decoder's output once it has emitted the frame
-      written into its pages.
+      written into its pages. At the device's reset the host ends every
+      session, as `-all` does, and the reset returns only once each one's
+      message in hand has ended (`paravirt::Host::end_sessions`), so nothing
+      of a session writes the rebooted guest's memory; one that has not
+      ended within the reset's bound ends the process, as GPU work that
+      outlives it does.
     - **The answers are the host's arms'.** `decs` lists one decoder for
       each codec the caps decode, `dcap` its profiles and level from the
       caps' entry; a codec the host lacks is not listed, so VideoToolbox
@@ -2226,6 +2252,8 @@ sit in BAR0 from 0x800.
 | 0x03c | `HOST_TIME_HI` | RO | its high 32 bits |
 | 0x040 | `DOORBELL_PAGE_BIND` | WO | under `DOORBELL_PAGES`, binds doorbell page `value & 0xff` of BAR4 to context `value >> 8`, or unbinds it for context 0 ("BAR4: the doorbell pages", below); a reset unbinds every page; reads 0 |
 | 0x054 | `GUEST_BUNDLE` | WO | what the accelerator found of its Metal bundle as WindowServer opened the display, once a boot ("The guest's bundle, told to the host", below); reads 0, and a host that does not know it ignores the write |
+| 0x058 | `FEATURES_EXT` | RO | feature bits 64-95 the host offers ("Negotiated features", below): bit 0, `SHARED_TEXTURE_NAMES` ("Shared textures across processes"), used with no take; bit 2, `SURFACE_HOLD` ("The surface hold"), taken in `DRIVER_FEATURES_EXT`; bit 3, `DISPLAY_RATE` ("Display"), taken in `DRIVER_FEATURES_EXT`; bit 1 is never offered nor reused (the hold with its word in the block's header, which hosts and kexts built before the word moved offer and take); a write is ignored |
+| 0x05c | `DRIVER_FEATURES_EXT` | RW | the bits 64-95 the guest's driver took of those `FEATURES_EXT` offers that are taken (bit 2, `SURFACE_HOLD`; bit 3, `DISPLAY_RATE`); a write while `STATUS` is 1 is ignored, a reset clears it, and a read answers the bits taken |
 
 **The wire's version.** `VERSION` reads `RGFX_VERSION`
 (`crates/reims-vgpu-graphics/src/wire.rs`), the version of the wire the host
@@ -2335,6 +2363,20 @@ arm): a guest built after it writes it to a host built before it for nothing,
 and a guest built before it never writes it, so a host built after it then
 says nothing of the bundle. The size table names it at version 3.
 
+`FEATURES_EXT` (0x058, RO) leaves the version where it is too. No register of
+an earlier version sat at 0x058, and every host so far reads 0 at an offset it
+does not know (`Device::mmio_read`), so a guest built after it reads no offer
+from a host built before it, and a guest built before it never reads it and
+sends none of the messages its bits name. QEMU's `reims-graphics-pci` passes
+every read below the MSI-X table (`RVG_GRAPHICS_MSIX_OFFSET`, 0x800) to the
+library, 0x058 among them. The size table names it at version 3.
+
+`DRIVER_FEATURES_EXT` (0x05c, RW) leaves it there too, for the same reasons: no
+register sat at 0x05c, a host before it reads 0 there and ignores a write, and
+a guest before it never writes it and takes nothing of bits 64-95. Its event,
+`SURFACE_HOLD_LOWERED`, goes only to a guest that took `SURFACE_HOLD`. The
+size table names both at version 3.
+
 **Negotiated features.** A change lands as a feature bit, and moves `VERSION`
 only where no negotiation can carry it.
 - The host offers its bits in `FEATURES_LO` and `FEATURES_HI`. Bits 0-2
@@ -2352,6 +2394,114 @@ only where no negotiation can carry it.
   `STATUS` 0 or the host's) clears the set. A guest that never writes it (the
   option ROM, a kext built before the registers) gets the wire as it was, and
   a host built before them reads them as 0, so its guest takes nothing.
+- Bits 64-95 are `FEATURES_EXT`'s. Each but those `DRIVER_FEATURES_EXT`
+  (0x05c) takes is used with no take: a guest that sees one may send the
+  messages it names, and the host carries out nothing else for a guest that
+  does, so a guest that never reads the register, or a host before it that
+  reads 0 there, keeps the wire as it was. A taken one is written into
+  `DRIVER_FEATURES_EXT` with `DRIVER_FEATURES_LO` and `_HI`, before `STATUS`
+  1, and read back; the kext logs and sets on its service
+  `RgfxFeaturesExtOffered` and `RgfxFeaturesExtTaken`. A host before the
+  register reads 0 there and ignores the write, so its guest takes nothing.
+  Bit 66, `FEATURES_EXT`'s bit 2, is `SURFACE_HOLD`, taken ("The surface
+  hold", below). Bit 65, `FEATURES_EXT`'s bit 1, is retired and never reused:
+  hosts built before the hold word left the block's header offered the hold
+  there, with the word at the header's byte 8, and kexts built before it take
+  it. No host offers it now and a write of it takes nothing, so an older kext
+  on this host, or this kext on an older host, takes no hold. Bit 64,
+  `FEATURES_EXT`'s bit 0, is `SHARED_TEXTURE_NAMES`: ring 0 carries
+  `SHARED_TEXTURE_CREATE` (574) from a process, and `SHARED_TEXTURE_NAME`,
+  `_IMPORT` and `_UNNAME` (575 to 577) from the accelerator kext ("Shared
+  textures across processes"). Every host offers it. The accelerator reads
+  the register at each `Features` call and each export and import, sets its
+  own feature bit 1 << 21 `SharedTextures` only where the bit is offered, and
+  refuses both calls where it is not; the bundle makes no shared texture
+  without the kext's bit. Bit 67, `FEATURES_EXT`'s bit 3, is `DISPLAY_RATE`,
+  taken: a display offers its sizes again at its screen's other rates, and
+  ring 0 carries `SET_DISPLAY_RATE` (13, `RgfxSetDisplayRate`: display u32,
+  refresh_mhz u32), answered by `COMPLETE`, the rate of the mode the guest
+  set, at which the host then runs the display's refreshes ("Display",
+  below). Every host offers it, and the x86-64 and arm64e kexts take it. A
+  kext built before it takes nothing and is offered each size at the screen's
+  rate alone; a kext that takes it on a host before it takes nothing either,
+  and sends no `SET_DISPLAY_RATE`.
+- **The surface hold.** A host whose GPU shares the CPU's memory may make an
+  image in place over guest pages it imports by their pointer (metal2vulkan's
+  runtime does, over a host-memory import on a device of one memory) by
+  copying the bytes under the image out and back around the image's first
+  layout move, so a CPU write of those bytes between the two copies is lost.
+  The host offers `SURFACE_HOLD` there, and makes such an image over a cached
+  surface's pages only for a guest that took it; the x86-64 and arm64e kexts
+  take it. Where taken:
+  - A cached surface's block (`RGFX_SURFACE_PAGES_CACHED`) holds a 32-bit hold
+    word in its own part, which no process maps: every block in place keeps a
+    page past the span its holders map and before its runs, its hold page
+    (`RGFX_SURFACE_HOLD_ROOM`, 4 KiB), and the word is its first `u32`, at
+    region offset `runs_offset - RGFX_SURFACE_HOLD_ROOM`, where the host finds
+    it (`hold_word_at`). The kext maps the page with the header and stores 0
+    into the word as it caches the block. So only the kext and the host write
+    it: no process holding the surface can raise it and hold another's locks. A
+    cached block whose word would lie in its first `RGFX_SURFACE_HOLD_ROOM`
+    bytes, where its header lies, has none: counted (`rt-shape-hold-no-word`),
+    and its makes that copy are declined `no-lock-hold`; our kexts lay out none.
+    The page costs the region 4 KiB a block in place on x86-64 and 0 or 16 KiB
+    on arm64, where blocks are whole 16 KiB pages; the kext logs what the live
+    blocks' pages take (`RgfxAccelerator: in-place surface blocks: ...`), and
+    the host its holds (`IOSurface holds: ...`). Around the span, the host
+    raises the word (`RGFX_SURFACE_HOLD_RAISED`), and after a full fence reads
+    the surface's CPU generation at byte 16: where it moved since the host
+    decided on the make, the host lowers the word and makes nothing in place,
+    the shape taking the host's own image until a later begin moves it. Once the
+    bytes are back it stores 0, and where a lock waited, posts
+    `SURFACE_HOLD_LOWERED` (0x413, the block's offset) on ring 0's completion
+    ring, whose vector wakes the lock. A read-write CPU lock (the device cache's
+    op 2) stores the new generation, and after a full fence reads the word:
+    while it is raised, it sets `RGFX_SURFACE_HOLD_WAITED` beside it and sleeps,
+    until the device's next vector or 1 ms (`RgfxSurfaceHold.hpp`). So either
+    the host reads the lock's generation, or the lock goes on once the bytes are
+    back. A read-only lock waits for nothing. A lock's wait also ends, the word
+    still raised, where the device stops or resets (its stop wakes every
+    sleeping lock, which finds it answering no more) or the lock's thread is
+    aborted (`rgfxHoldSleep`). The host lowers the word on every exit of a make
+    whose span it opened: rt's `after`, or, where the make fails or unwinds past
+    it, the fence's own drop (`HoldFence`). So a lock waits as long as the
+    host's span lasts, with no bound of its own: a lock that went on with the
+    word raised would lose its writes to the span's copy back, and no process
+    can hold the word up, as only the kext and the host write it. A lock's wait
+    is not bounded by the host. The longest span seen over a guest's walk on a
+    Linux host's Iris Xe was 57.9 ms (**measured**; its cause not yet split),
+    which is what one walk showed, not a limit. The host also keeps its own
+    writers of the pages out of the span: a make refuses (`busy`) where a
+    command buffer that uses the cache is begun and not finished or committed
+    and not ended, a copy into the pages or a fill out of them is in flight, or
+    the pages lack a write the cache holds (one that ended since the make was
+    decided, which a download inside the span would copy into them). A begin
+    that uses the block, the block's `BLOCK_RELEASE` and a `SURFACE_PAGES` that
+    names its pages again wait for the span's end: at the answer of either of
+    the last two the guest takes the pages back.
+  - A `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` over a buffer a
+    `BUFFER_OVER_PAGES` made (the host's refusal of it among them) is answered
+    by a `COMPLETE` of `OK` once carried out, the texture made or refused. The
+    bundle posts such a create through the kext's Submit with
+    `kRgfxSubmitAnswered`, which waits for the answer, so the creating thread
+    writes the buffer only after the make. Every such create is answered,
+    whether or not its pages' import goes by their pointer, the kind of import
+    a make copies out and back: the host answers a pages block before it
+    imports its pages (`IMPORT_ADDRESSES_LATER`), and on Linux the import alone
+    finds which kind it is. The kext posts such a create as an ask of its
+    context, which the context's close waits for, so the create goes onto the
+    ring before the context's `CONTEXT_CLOSE`: the host answers it from the
+    context's objects, and past the close would find no buffer to answer it
+    by, the creating thread then waiting until its process ends.
+    A texture over a Managed buffer over pages is not answered.
+  The hold leaves a write to the pages inside the span by a guest thread
+  holding no read-write lock, or by another thread during an answered create,
+  and a write by anything but the guest's CPUs (another device's DMA): such
+  a write is lost there, where a Mac keeps it. A guest that does not take the
+  hold gets no image made so over a cached surface's pages (refused
+  `no-lock-hold`: up front where every import of the pages is by pointer, as
+  on a Mac host; on Linux once a make over the block's import would copy) and
+  no answered create.
 - A feature with a mode per queue rides `QUEUE_CREATE`'s tail,
   `RgfxQueueCreateFlags` (`flags`, `RGFX_QUEUE_*`) after its 56 bytes. The kext
   sends the tail only with a flag set. A flag whose feature the guest did not
@@ -2790,7 +2940,7 @@ only where no negotiation can carry it.
 - Bit 50, `FEATURES_HI`'s bit 18, is `DISPLAY_BOUNDS`, meaningful only with
   `MULTI_DISPLAY` and `POINTER_OVER`: the guest tells the host each display's
   rectangle in its desktop with the command `DISPLAY_BOUNDS`, by which the
-  host carries its captured pointer past one display's edge onto the display
+  host carries a drag past one display's edge onto the display
   the guest placed there ("A drag across displays", below). The device offers
   it beside the two, only on a device of two displays or more, and carries
   the pointer past an edge only for a guest that took all three. Both kexts
@@ -2798,8 +2948,8 @@ only where no negotiation can carry it.
   do not.
 - Bit 51, `FEATURES_HI`'s bit 19, is `POINTER_MOTION`: the guest publishes a
   mouse of its own, which the event `POINTER_MOTION` drives, and the host's
-  captured pointer drives it while the guest hides its cursor ("A pointer for
-  games", below). The device offers it where the host made it with a window,
+  pointer drives it while the guest hides its cursor, the window has the
+  keyboard and the pointer is over its image ("A pointer for games", below). The device offers it where the host made it with a window,
   on a device of one display as of several, and sends the event only to a
   guest that took it. Both kexts take it; the firmware drivers do not.
 - Bit 52, `FEATURES_HI`'s bit 20, is `VT_MESSAGES`: ring 0 carries the arm64e
@@ -2812,7 +2962,10 @@ only where no negotiation can carry it.
   `RgfxVtHostMessage`, its bytes inline, `seqno` 0), sent only to a guest that
   took the bit (item 17 of "Decided", above). The device refuses a
   `VT_MESSAGE` of a guest that did not take it as one it could not read
-  (`RGFX_VT_STATUS_MALFORMED`). The arm64e kext takes it, and publishes the
+  (`RGFX_VT_STATUS_MALFORMED`). For one it cannot read from a guest that
+  took it, it first sends a `rels` of the nonzero lends the message's
+  struct names, so the kext, which holds each lend of a message it posted
+  until a `rels` names it, gets them back. The arm64e kext takes it, and publishes the
   service only where the caps list a decoder; the x86-64 kext and the firmware
   drivers do not. The host offers it where its video arm lands VideoToolbox's
   decodes in the guest's surfaces (item 17).
@@ -2956,11 +3109,18 @@ until its close, from
 which its bundle picks every buffer's, heap's and texture's address
 (`guest/kext/src/RgfxContextSlots.hpp`). The guest's addresses are
 `[2^46, 2^47)` (`RGFX_CONTEXT_VA_BASE` to `RGFX_CONTEXT_VA_END`), which the
-host's own ranges never reach, in 1024 units of 64 GiB
+host's own ranges do not reach on a GPU, in 1024 units of 64 GiB
 (`RGFX_CONTEXT_VA_UNIT`); a context holds an aligned run of units: one, unless
 the device's `maxBufferLength` is more than 32 GiB, and then the least power of
 two that holds twice it (at most 32), so a buffer of `maxBufferLength` always
 fits. The kext reads `maxBufferLength` from the device info at the first open.
+A CPU device is a known limit: its device addresses are the host process's own,
+and lavapipe (Mesa 26.2.4, on GitHub's ubuntu-26.04 runner, 2026-12-03) put a
+buffer of the host's in the process's mmap area, inside the range, in each of
+three runs (at `0x7322_e400_0000`, `0x7d3a_5800_0000` and `0x788f_6400_0000`),
+where reims-vgpu's `on_vulkan_the_host_s_own_ranges_lie_outside_every_unit`
+fails; the GPUs' drivers measured place none there
+(`reims_vgpu_vulkan::rt_platform::buffer`, "A pinned address").
 `OpenContext` answers the range's span sixth (kext feature `ContextSpan`); a
 bundle that asks for five values picks through `RGFX_CONTEXT_VA_SPAN`, 2 TiB,
 and gets an aligned run of 32 units, so an older bundle keeps working on a
@@ -3008,12 +3168,16 @@ the kext posts for the buffer's context before the process learns of the block,
 after the surface's `SURFACE_PAGES` was answered: what the buffer reads of the
 surface the host made there, and the buffer names none of the other process's
 objects, so it waits for its own context's share and for none of the other
-process's messages. Textures do not cross processes, and a shared event crosses
-only by its name ("Shared events across processes"): the process that makes an
-event of another's posts its own `SHARED_EVENT_IMPORT`, an object message of
-its context's, which its buffers that name the event wait for, and the kext's
-`SHARED_EVENT_UNNAME` is context 0's, which no buffer is. A
-display command (`GET_DISPLAYS` to `SET_DISPLAY_POWER`), a `SURFACE_DOWNLOAD`
+process's messages. A shared texture and a shared event each cross only by
+their names ("Shared textures across processes", "Shared events across
+processes"): the process that opens another's texture has the kext post its
+`SHARED_TEXTURE_IMPORT`, an object message of its context's, whose answer it
+waits for before it has the texture, so a buffer that names the texture
+follows it; the process that makes an event of another's posts its own
+`SHARED_EVENT_IMPORT`, an object message of its context's, which its buffers
+that name the event wait for; and the kext's `SHARED_TEXTURE_UNNAME` and
+`SHARED_EVENT_UNNAME` are context 0's, which no buffer is. A
+display command (`GET_DISPLAYS` to `SET_DISPLAY_POWER`, and `SET_DISPLAY_RATE`), a `SURFACE_DOWNLOAD`
 or a `PIPELINE_ANSWERS` holds up no buffer: none reads what they make. A
 present waits for the writers
 the guest's record of its surface names, whatever the host has taken, those of
@@ -3259,7 +3423,7 @@ The kext knows WindowServer's client by two tests at its open: the opening
 process is named `WindowServer`, and it holds the entitlement
 `com.apple.private.graphics-restart-no-kill`
 (`IOUserClient::copyClientEntitlement`). WindowServer holds that entitlement on
-macOS 26.7.1 and 27, read from its signature (`com.apple.WindowServer`,
+macOS 26.7.1 and 27 (`com.apple.WindowServer`,
 a platform binary). With SIP on, AMFI refuses any `com.apple.private`
 entitlement to a binary Apple did not sign. So a process that only takes
 WindowServer's name fails the second test. The direct tests, the process's
@@ -3694,6 +3858,7 @@ named.
 | 10 | `CURSOR_COLOR` | display u32, on u32, then the source's curves (red, green, blue: form u32 and seven f32 parameters each), the source's matrix to XYZ and the matrix from XYZ to the blend space (nine f32 each, row by row), and the blend space's curves (`CURSOR_COLOR`) | none |
 | 11 | `SCROLL_DEVICES` | devices u32 (`RGFX_SCROLL_DEVICE_WHEEL` 1, `_PRECISE` 2), a reserved u32: the guest's own devices that scroll, after each start ("Scrolling") | none |
 | 12 | `HIDDEN_PLACES` | reports u32 (1 where the guest reports where its hidden cursor goes), a reserved u32; after each start ("A pointer for games", the hidden cursor's place) | none |
+| 13 | `SET_DISPLAY_RATE` | display u32, refresh_mhz u32: the rate of the mode the guest set, after each `SET_SCANOUT` of a mode (`DISPLAY_RATE`) | `COMPLETE` |
 
 Scanout pixels are 32-bit BGRA8 (`kIO32BGRAPixelFormat`), the one format in
 stage 2.
@@ -3713,16 +3878,37 @@ stage 2.
 
 **Display.** The first mode offered, which the guest prefers, is the host
 window's size, its width rounded down to a multiple of 16 pixels and its height
-to even, at its screen's refresh rate (the guest runs at the host screen's
-rate). 16 BGRA8 pixels are a 64-byte line of the GPU's memory: a guest surface
+to even, at its screen's refresh rate. 16 BGRA8 pixels are a 64-byte line of the GPU's memory: a guest surface
 of the mode's width over the guest's RAM, as the desktop's are, starts and ends
 each row on a line, which Intel's Vulkan driver needs to draw it in place (the
 window crate's `geometry`). After it come the smaller modes of its ratio at a
 Mac's steps, at the same rate: 7/8, 47/60, 3/4, 2/3, 1/2 and 3/8 of its width,
 rounded down to a multiple of 16, each with the first mode's ratio of that
 width rounded down to even, none below 800 × 600, and only those whose scanout
-fits the display's room, at most eight modes in all
-(`crates/reims-vgpu-graphics/src/display.rs`, `offered_modes`). Four of the
+fits the display's room (`crates/reims-vgpu-graphics/src/display.rs`,
+`offered_modes`). For a guest that took `DISPLAY_RATE` (bit 67), where the
+display's screen lists other rates at its size (a borderless window's screen),
+every size comes again at each of them, in the
+same order, highest rate first, as a Mac lists a screen's rates for each of
+its sizes: only rates below the screen's own, which the host's screen keeps
+running at, each more than 0.5 Hz from the screen's and from the others, since
+the kexts take a listed rate within 500 mHz of another for the same mode; of
+two closer than that, the one nearer the screen's rate is kept (60 Hz rather
+than 59.94 below 120). Every size takes the same rates, as many as 24 modes in
+all leave room for: two besides the screen's where seven sizes fit. Where the
+host sets the display one rate (`Screen::fixed_rate`: a VM's refresh rate, which
+reaches a window's display as `REIMS_VGPU_WINDOW_REFRESH_RATE`), such a guest's
+display offers every size at that rate alone, in place of the screen's rate and
+its other rates, and at the screen's rate where the set one is above it; the
+host only lists other modes, and nothing the kexts send or take changes. After each
+`SET_SCANOUT` of a mode such a guest sends `SET_DISPLAY_RATE` with the mode's
+rate, and the host runs the display's refreshes at it, its `VBLANK`s and the
+presents it answers at them among them, while the display offers a mode at
+that rate, and at the screen's rate otherwise: from the refresh that finds the
+rate gone from the modes offered, and after a reset. The host's screen keeps its
+own rate, so a rate that does not divide it judders: the window shows its frames
+for uneven counts of the screen's refreshes (two or three each at 50 Hz on a
+120 Hz screen). Four of the
 steps, 7/8, 3/4, 1/2 and 3/8, are those of the modes of its own ratio a Mac's
 built-in panel lists below its native one: CoreGraphics lists a MacBook Pro
 16-inch's (2019, macOS 26.7.1) 3072 × 1920 panel at 2688 × 1680,
@@ -3735,8 +3921,9 @@ the steps of the 3008 × 1692 and 2560 × 1440 a Mac lists for an external
 list, not read on a Mac of ours. A 3840 × 2160 window is offered 3360 × 1890,
 3008 × 1692, 2880 × 1620, 2560 × 1440, 1920 × 1080 and 1440 × 810 after its
 own. The display
-record's mode count is the mode records that follow it. The guest is told the
-first mode's changes (`DISPLAY_CHANGED`), which the smaller modes follow; the
+record's mode count is the mode records that follow it. The guest is told each
+change of the modes offered (`DISPLAY_CHANGED`): of the first mode, which the
+smaller modes follow, or of the screen's other rates; the
 kexts name the first mode the display's native and default one, and its EDID
 and attributes keep the first mode's size at every mode, so the display is as
 dense at a smaller mode. At a smaller mode the window keeps its size, and its
@@ -3789,12 +3976,32 @@ timing ID the framebuffer gives (potluck m3-max-78005) and with none
 (m3-max-78416, whose `IOFBConfig` holds `IOFB0Hz` beside modes of 59.9996 Hz);
 with a scratch framebuffer that gave every mode 120 Hz on the same host, no
 `IOFB0Hz`, 120 Hz on all seven and System Information's "@ 120.00Hz"
-(m3-max-78544). The framebuffer lists no mode at a rate the host screen does
-not run, so the 0 stays: CVDisplayLink's nominal period still comes from the
-framebuffer's pixel clock and count (`timingFor`), at the host's rate, and
-the display pipe's refresh times from the host's `VBLANK`s
-(`RgfxVblankClock.hpp`). The arm64e framebuffer's modes, IOMobileFramebuffer's
-timing elements, list at the host's rate.
+(m3-max-78544). A titled window's display lists its screen's rate alone, so
+on a 60 Hz screen the 0 stays: CVDisplayLink's nominal period still comes
+from the framebuffer's pixel clock and count (`timingFor`), at the host's
+rate, and the display pipe's refresh times from the host's `VBLANK`s
+(`RgfxVblankClock.hpp`). A borderless window's display lists its screen's
+lower rates as well (`DISPLAY_RATE`, "Display", above), and a mode's rate
+reads as listed wherever one of them lies outside the range: on a 120 Hz
+screen, no `IOFB0Hz`, and every size at 120 and at 60 Hz (potluck
+m3-max-86474). The arm64e framebuffer's modes, IOMobileFramebuffer's timing
+elements, list at the host's rate.
+
+**A borderless display's first start in an x86-64 guest.** Where each size
+is listed at more than one rate, x86-64 macOS starts a display its disk has
+not seen on the default size at 60 Hz, though the kext names the size at the
+screen's rate the default and native mode: CoreGraphics moves the default
+flag (`kDisplayModeDefaultFlag` in `CGDisplayModeGetIOFlags`) from the
+HiDPI mode at 120 Hz to the same size's at 60 Hz, while the framebuffer's
+`IOFBConfig` keeps it on the 120 Hz mode's `DM` record. Listing the other
+rates' modes first left it at 60 Hz, and with the 60 Hz mode of the default
+size not safe the guest started at the next size down, at 60 Hz (macOS
+26.7.2 on a 120 Hz screen, scratch kexts; potluck m3-max-86474). The guest's
+NVRAM plays no part, and the disk holds no windowserver preferences file
+for it: of three boots on copies, a fresh disk started at 60 Hz with fresh
+NVRAM and with the NVRAM of a boot before, and the disk of that boot started
+at 120 Hz (m3-max-86426, one such pair). A mode set through CoreGraphics
+(`CGConfigureDisplayWithDisplayMode`) moves it to 120 Hz and back at once.
 
 **The cursor's colour.** An arm64 WindowServer gives each layer a colour
 chain of its own (item 13): the layer's source curve and matrix to XYZ
@@ -3832,7 +4039,7 @@ published size (measured): it runs at 1x on a 1x screen and HiDPI above 1x
 at every size. x86-64 macOS starts a display HiDPI on a default mode of at
 least 3840 × 2160, from 3800 pixels wide where its EDID is 32 inches across
 or more, and, where the display is built in, on a default mode of at least
-2048 × 1536 at more than 160 pixels per inch (read from macOS 26.7.2's
+2048 × 1536 at more than 160 pixels per inch (macOS 26.7.2's
 CoreDisplay). The x86-64 framebuffer says its display is built in
 (`kIOConnectionBuiltIn`, as a Mac's own panel is), and its EDID is at most
 20 inches across, so on a screen at 1.5x or more (above 160 pixels per inch)
@@ -4040,7 +4247,7 @@ displays or more offers the feature (lane mmhost), the x86-64 kext takes it
 (lane mmx86), and the arm64e kext takes it where the firmware placed a node
 for each display (lane mma64), which our configuration asks of Ambrosia 0.1.3
 or later (A1); reims-ctl sets the count (lane mmctl). The pointer crossing and
-a captured drag across displays from Linux's windows are built on x86-64
+a drag across displays from Linux's windows are built on x86-64
 (lanes ptrcross and dragcross: `POINTER_OVER` and `DISPLAY_BOUNDS`, below) and
 on arm64 (lane a64ptr, A3).
 
@@ -4087,8 +4294,8 @@ disconnects a display rather than ending the VM.
 
 **Messages name their display.** Each display message carries the display's
 id already: `SET_SCANOUT`, `SET_CURSOR`, `MOVE_CURSOR`, `SET_VBLANK`,
-`SET_DISPLAY_POWER`, `PRESENT_SURFACE`, `DISPLAY_COLOR`, `DISPLAY_CHANGED` and
-`VBLANK`. Display 0 keeps today's encoding exactly, and display i's id is i, so
+`SET_DISPLAY_POWER`, `SET_DISPLAY_RATE`, `PRESENT_SURFACE`, `DISPLAY_COLOR`,
+`DISPLAY_CHANGED` and `VBLANK`. Display 0 keeps today's encoding exactly, and display i's id is i, so
 no layout changes and `VERSION` stays 2. An id at or past the count is
 refused `NO_DISPLAY` (a `DISPLAY_COLOR` dropped and logged, as now). Each
 display has its own:
@@ -4101,7 +4308,7 @@ display has its own:
   `DISPLAY_CHANGED` of display i. Without windows every display offers
   1920 × 1080 at 60 Hz first;
 - **`VBLANK`s**, while the guest has them on for it, at each refresh of its
-  window's screen, stamped on a grid of its own and counted from 0 at a reset;
+  window's screen, or at the rate the guest set for it (`SET_DISPLAY_RATE`), stamped on a grid of its own and counted from 0 at a reset;
   one dropped for want of room counts as `vblank-dropped`, as now;
 - **presents and colour**: `PRESENT_SURFACE` and `DISPLAY_COLOR` of display i
   show and colour display i alone, and a present is answered at the refresh of
@@ -4247,7 +4454,7 @@ pixels of its mode, and the buttons held):
   mirror on the display it was on, potluck job m3-max-37089),
   after which they go on as before, so a guest that never moves its cursor
   loses nothing for longer. A cursor the guest keeps hidden never shows, so
-  its crossing holds the positions the whole second; a captured game, which
+  its crossing holds the positions the whole second; a game's lock, which
   drives the guest's mouse instead ("A pointer for games"), is not held. A
   position whose buttons changed always goes on:
   no click or release is held or lost. The device logs, at debug, how long
@@ -4308,7 +4515,7 @@ pixels of its mode, and the buttons held):
     the crossing before it saw the cursor there), and the crossing is over.
     Where the cursor shows on another display instead, or shows no move and
     is not there (its point held at the very pixel the cursor was at, as a
-    captured pointer pushed past its window's edge is after the displays
+    drag pushed past its window's edge is after the displays
     were rearranged), it posts again at
     that pixel of the display placed beside each other display in turn
     (right of it, left, below, above, top or left edges aligned), until the
@@ -4362,7 +4569,7 @@ pixels of its mode, and the buttons held):
   - **What the host is told.** Each confirmed rectangle, in
     `DISPLAY_BOUNDS`, as the x86-64 kext tells its own ("A drag across
     displays", below), after each move of the cursor where it changed. A
-    display the cursor never went to has none told, so a captured drag
+    display the cursor never went to has none told, so a drag
     stays at the edge it meets; after the guest's displays are rearranged,
     the first crossing onto a moved display lands as before, posts again,
     and its landing beside the other display confirms the new place.
@@ -4373,9 +4580,9 @@ pixels of its mode, and the buttons held):
   service passes over an event type it does not know (`handleEvent`'s
   default), and the option ROM's and Ambrosia's module's waits pass over every
   event but the answer they wait for.
-- **A drag across displays.** The click that begins a drag captures input
-  in its window, and capture holds the host's pointer over that window's
-  image (features.md, "Capture"). On a Mac with two displays, a window
+- **A drag across displays.** A drag that begins over a window's image is
+  sent to the guest past the image's edge, held at the edge
+  (features.md, "Pointer"). On a Mac with two displays, a window
   dragged past the edge where the displays meet goes on onto the other one.
   The host's two windows may sit anywhere on its desktop, on one screen or
   two, in any order, so the host cannot hand the pointer from one window to
@@ -4399,8 +4606,8 @@ pixels of its mode, and the buttons held):
     each move where one changed ("The arm64e kext", above). The device
     keeps the latest of each display until a reset; it drops a rectangle of
     no area or of a display the guest does not see.
-  - **Leaving the image.** The window, captured, with its pointer moving
-    toward an image edge and within 32 points of it (`beyond::REACH`), asks
+  - **Leaving the image.** The window, in a drag (a button the guest was
+    told is down), with its pointer moving toward an image edge and within 32 points of it (`beyond::REACH`), asks
     the device whether a display meets the display's edge there: a point
     half a pixel past it lies in another display's rectangle
     (`PointerLink::adjoins`). Not at the edge alone: KWin keeps a confined
@@ -4426,14 +4633,16 @@ pixels of its mode, and the buttons held):
     which tells the device and hands it to the host as its own pointer's
     (`Window::pointer_from_beyond`, the bridge in
     `crates/reims-vgpu/src/window.rs`): the crossing and its hold are the
-    uncaptured pointer's, the buttons held make the kext's move a drag, and
+    window's own pointer's, the buttons held make the kext's move a drag, and
     that window draws the guest's cursor, as no pointer of its own moves it.
   - **Coming back.** A position back on the window's own display, out of
     reach of the shared edge, ends it: the window lets the host's pointer go at the
     guest's cursor's place in its image, and the pointer is the window's
-    again. Releasing capture (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows),
-    losing the keyboard or the window's end let the host's pointer go where
-    it was held. Buttons
+    again. The drag's last button up lets the host's pointer go where it
+    is, moved nowhere, and the guest's cursor stays where the drag left it
+    (`Hold::Free`, `Beyond::dropped`). The release chord (Ctrl+Alt+Super,
+    Ctrl+Alt+Win on Windows), losing the keyboard or the window's end let
+    the host's pointer go where it was held. Buttons
     pressed and released while away go to the display the pointer is on.
   - **Compatibility.** A guest that did not take `DISPLAY_BOUNDS` (a kext
     built before it), or told no rectangles (the arm64e kext before the
@@ -4441,7 +4650,7 @@ pixels of its mode, and the buttons held):
     image's edge, as before; so does a compositor that
     refuses the lock. The macOS window keeps it so too: the logic is the
     window crate's, free of the OS (`beyond.rs`), and the SDL window on Linux
-    and Windows drives it; on macOS a captured drag stays on its display
+    and Windows drives it; on macOS a drag stays on its display
     (features.md). A device of one display offers no bit and sends nothing
     new.
   - **What QEMU sees.** Nothing new: each position is window k's pointer
@@ -4464,13 +4673,13 @@ display i's is port i's, titled "Reims vGPU (port i)", opened on host screen i
 or the main screen (`REIMS_VGPU_WINDOW_SCREENS` picks), and cascaded where two
 share a screen. In features.md:
 - each window keeps the entries of "The picture", "Matching the host's
-  screen", "Borderless", "Pointer", "Keyboard", "Capture", "Scrolling" and
-  "Cursor" for its own display ("Pointer"'s first entry, the guest's pointer
-  under the host's, waits on X1 for displays 1 and up). A capture holds the
-  pointer over its own window's image, so reaching another display's window
-  takes a release (⌃⌥⌘) or a move uncaptured, but for a captured pointer on
-  Linux pushed past an edge where the guest placed another display ("A drag
-  across displays");
+  screen", "Borderless", "Pointer", "Keyboard", "The keyboard and the
+  pointer", "Scrolling" and "Cursor" for its own display ("Pointer"'s first
+  entry, the guest's pointer under the host's, waits on X1 for displays 1 and
+  up). The pointer moves from one display's window into another's freely; a
+  drag stays on its own window's image, held at the edge, but on Linux and
+  Windows one pushed past an edge where the guest placed another display goes
+  on there ("A drag across displays");
 - "The VM is an app", the switches and "Leaving" (closing any window powers the
   VM off) are the process's;
 - the entries written for several windows were never walked with a second
@@ -4507,8 +4716,8 @@ The device control (`RgfxDeviceControl`, the AGDC) lists every display's
 framebuffer in its attribute 0x980 and answers 0x925, 0x711 and 0x986 for each
 display by its index (`RgfxAgdcDisplays.hpp`): IOPresentment builds a
 framebuffer's display pipe only where 0x980 lists it, and CoreDisplay shows
-nothing on a framebuffer without one (read from macOS 26.7.1's IOPresentment,
-`ioPresentmentPopulateIOFramebufferEntries`; measured on 26.7.2: with display 0
+nothing on a framebuffer without one (macOS 26.7.1;
+measured on 26.7.2: with display 0
 alone listed, display 1 stayed black, WindowServer logging "Unable to find
 display pipe for IOFB service"). With one display the control answers as it did
 before (`tests/agdc_displays_test.cpp`). Each display pipe client works on the
@@ -4550,12 +4759,12 @@ takes before it asks for the next (`dfr`, `AppleTV` and `external`) waits until
 the next display's service has matched, so it is in the process's batch by
 the time the process asks for it. The arm64e class overrides
 `copyProperty(const char *)` for it, the overload a process's property read
-asks first (read from 14.6.1's and 27.0.1's kernels). The kernel's own reads never wait, nor does a read of any
+asks first (14.6.1 and 27.0.1). The kernel's own reads never wait, nor does a read of any
 other key; the hold and the window together end well inside the process's 30
 seconds. The window opens only where heads started, at two displays or more.
 
 The window also keeps the displays' order. A process's notification hands it
-the services waiting for it last first (read from 27.0.1's kernel), and the
+the services waiting for it last first (27.0.1), and the
 first service a process takes is its main display, the one with the menu bar
 and the Dock, at the left. With both services waiting, an arm64 15.6.1 guest
 took display 1's first in one of two boots (m3-max-34945). So the release
@@ -4565,9 +4774,9 @@ deadline has passed. A process waiting for the services then finds them one
 at a time, in display order, and display 0 is its main display, as on x86-64.
 
 The window rests on the order in which WindowServer reads those keys: of each
-service it takes, before it asks for the next. That order was read from
-27.0.1's framework alone; 14.6.1's framework was not read (its guest has no
-disassembler), only its kernel's read path and WindowServer's log. A release
+service it takes, before it asks for the next. That order holds for
+27.0.1's framework; for 14.6.1's it is not established, beyond what
+WindowServer logs. A release
 whose framework reads none of the three keys before it asks for the next
 service gets nothing from the window: it can take fewer services than it
 counted nodes in its one batch, and then drives those displays and leaves the
@@ -4721,12 +4930,10 @@ it.
   bundle for every count), so it needs Ambrosia 0.1.3 or later.
 - A2, the arm64 services. How IOMobileFramebuffer.framework pairs the displays
   it counted with services, and what a second service of one kext needs for
-  WindowServer to drive it (its index, its UUID, its swaps and cursor): read
-  from macOS 14.6.1's and 27.0.1's framework (`iomfb_populate_all_display_infos`
-  and the service matching) and from how AppleParavirtGPU publishes a display
-  per port, kept local and never committed, then checked by a boot of arm64 14
-  with two displays under TCG. Read from 27.0.1 (the framework, and the kernel
-  collection's IOMobileGraphicsFamily and AppleParavirtGPU):
+  WindowServer to drive it (its index, its UUID, its swaps and cursor), on
+  macOS 14.6.1 and 27.0.1, beside how AppleParavirtGPU publishes a display
+  per port, checked by a boot of arm64 14
+  with two displays under TCG. On 27.0.1:
   - The framework pairs by count alone. It counts the children of `/arm-io`
     whose `device_type` is `display-subsystem` or `ext-display-subsystem`,
     with an AppleParavirtGPU's `DisplayPortCount` where a child's
@@ -4751,13 +4958,12 @@ it.
     index, its UUID from its own display's serial, its own swap queue and
     clients (the class's, per instance) and its own cursor plane, layer 1.
   On 14.6.1, IOMobileFramebufferLegacy's start ends with the same virtual
-  `registerService(0)` (read from its kernel collection), and WindowServer
+  `registerService(0)`, and WindowServer
   logs the same steps of the framework's wait: a populate thread that waits
   for as many framebuffers as it counted (`pthread_dependency_wait_np expect:
   1`) and runs its run loop "for 30 seconds" (a boot of arm64 14.6.1 at two
-  displays with display 0's node alone, potluck job m3-max-34581). The guest's
-  `dyld_info` has no disassembler there, so the framework's code itself was
-  read on 27.0.1 alone.
+  displays with display 0's node alone, potluck job m3-max-34581). What the
+  framework does beyond that log is established on 27.0.1 alone.
 - A3, the pointer on arm64: X1's question on an arm64 guest, found on mma64's
   first boot of arm64 14 with two displays, as X1 is. Measured on arm64 14.6.1
   under TCG with two displays, display 1 at (1920, 0) of the guest's
@@ -4827,8 +5033,8 @@ the change.
 ## A pointer for games
 
 A VM's pointer is QEMU's USB tablet: absolute, a position in the display's
-range. Captured, the host's pointer is held over the window's image, and the
-tablet at the image's edge (features.md, "Pointer"). A game that hides the
+range. The tablet is sent over the window's image alone, and in a drag held
+at the image's edge (features.md, "Pointer"). A game that hides the
 cursor and turns its camera by the mouse's motion (a cursor disassociated
 from the mouse, `CGAssociateMouseAndMouseCursorPosition(false)`, read
 through NSEvent's or CGEvent's deltas, an event tap, or GCMouse) gets no
@@ -4867,8 +5073,9 @@ tablet. So the guest gets a mouse of its own, whose motion has no edge:
   buttons owed after it, so a press or a release is never merged into a move;
   past 64 owed, the last takes the new buttons. A reset forgets the hidden
   cursor and the owed motion.
-- **The window.** Captured, a hide's first move goes to the tablet, as while
-  the guest shows its cursor. Once the guest's cursor has stayed hidden for
+- **The window.** While it has the keyboard and the pointer is over its
+  image, a hide's first move goes to the tablet, as while the guest shows its
+  cursor. Once the guest's cursor has stayed hidden for
   50 ms past that move (`reims_vgpu_window::game::SETTLE_NS`), the window's
   next move locks the host's pointer where it is and
   hands its motion to the guest's mouse in the device's own counts,
@@ -4880,18 +5087,18 @@ tablet. So the guest gets a mouse of its own, whose motion has no edge:
   moves, and shows it at that move (about 1 ms after the move that reached
   the guest: lane ptrswitch, potluck job m3-max-75911, x86-64 26.7.2), so
   typing never drives the guest's mouse and no move after it is lost; a show,
-  or a hide that reads shorter than at its first move, starts the count over,
-  and so does a change of capture. The settle is also past WindowServer's
+  or a hide that reads shorter than at its first move, starts the count over.
+  The settle is also past WindowServer's
   dozen hides and shows as it starts, and the hide and show of the cursor
   crossing displays, which the device counts from a second after its
   `POINTER_OVER`. Buttons pressed meanwhile
   and a mouse wheel's notches go to the guest's mouse too. At the guest's next
   show of its cursor (the game's menu), the pointer is the
   tablet's again, the host's pointer let go over the guest's cursor where it
-  shows on the window's display, else where it was held; releasing capture,
+  shows on the window's display, else where it was held; the release chord,
   losing the keyboard and closing let it go where it was held. The release
-  chord (and macOS's Release Input) also leaves the rest of that hide to the
-  tablet, captured again or not, until the guest shows its cursor: the way out
+  chord also leaves the rest of that hide to the tablet, with the keyboard
+  regained or not, until the guest shows its cursor: the way out
   of a hide that is not a game's where its cursor's place does not tell it
   (below). A button comes
   up by the route it went down by, the tablet or the guest's mouse, so one
@@ -5211,7 +5418,14 @@ It maps a span in before the process learns of it. Before the span can go to
 anyone else, it maps the window's own memory back over the span, read-only:
 before a block's free marks it freed, and when a hold ends, a scanout grant
 goes or a mode change moves the scanout. At the close the whole window goes,
-every span in it, before the context's blocks are freed. Each span is whole
+every span in it, before the context's blocks are freed. The framebuffer's
+own mappings of the device (its rings, control data, cursor slot, registers
+and region) stay until it is freed, not just stopped: the accelerator and its
+clients, which are not its clients and may stop after it, post on its rings
+and ring its doorbell up to their own stops, so a post that runs past its stop
+meets no mapping gone. So do the accelerator's region and registers, which a
+surface's CPU lock in any process and the release worker reach with no client
+of their own. Each span is whole
 pages past the region's head, so no mapped page holds a byte of anything else.
 A page here is the process's: 4 KiB on x86-64 and 16 KiB on arm64, where the
 kext maps the whole 16 KiB pages of a block's part a process uses (a plane's
@@ -6746,6 +6960,96 @@ behind a GPU wait by then, and a platform takes back no committed buffer:
 running it is the only end that holds nothing for good, so its writes land
 where a Mac's never do.
 
+**Shared textures across processes.** A process hands its shared texture
+(`newSharedTextureWithDescriptor:`) to another as Metal's do: by its handle
+(`newSharedTextureHandle`), Metal's own `MTLSharedTextureHandle`, which NSXPC
+carries; the other process opens it (`newSharedTextureWithHandle:`). Both are
+the one host texture, which each process's GPU work reads and writes with no
+copy. What Metal answers was measured on the M3 Max under macOS 27 and on the
+AMD 5300M and the Intel 630 under macOS 26.7.1
+(`guest/bundle/tools/oracle/oracle_shtex.m`, alike on all three but where
+said):
+- the creator makes a Private texture, answers nil for Shared, Managed and
+  Memoryless before it validates anything else, and otherwise answers as the
+  plain creator does, format by format (nil for RGBA16Float_XR on the 5300M
+  and the M3, which the 630 makes; the device answers as its guest's model);
+- each handle is a new object, labelled as the texture, over the same
+  IOSurface, and the texture's `iosurface` stays nil;
+- the opened texture has the texture's shape, the handle's label and its own
+  `gpuResourceID`, is shareable, and its handles carry the same IOSurface; it
+  keeps the texels once the creator's texture is gone, and a handle that
+  outlived the texture still opens it;
+- a view of a shared or an opened texture is not shareable and has no handle;
+- a keyed archiver refuses a handle, and a nil handle is answered nil by the
+  5300M and the M3 (the 630 ends the process; the device answers nil).
+
+- **The token is the capability.** The bundle makes a shared texture's handles
+  over one IOSurface of its own, a page that holds no texels (the token), made
+  at the texture's first handle and kept while the texture lives. Its creation
+  properties name the device's `registryID` under `kMetalRegistryID`: Metal's
+  handle made over a surface answers the device of that ID, in the process
+  and once NSXPC has carried it to another, and ends the process for a
+  surface that names no device's ID or another's (measured: `oracle_shtex`
+  made, the 5300M). A process
+  reaches an IOSurface by its ID only where it holds it (IOSurfaceRoot's
+  lookup in the caller's task), whether it made it or NSXPC carried it a
+  handle, so the token proves the caller may open the texture. Two calls on
+  the accelerator's own client name and open textures by it
+  (`RgfxSharedTextureNames.hpp`, `RgfxSharedTextures.cpp`):
+  `SharedTextureExport` (23), once a token, has the kext name the caller's texture device-wide,
+  `SHARED_TEXTURE_NAME`, a name from 1 the kext never gives again, answered
+  `COMPLETE`; `SharedTextureImport` (24), by any process that holds the token,
+  has the kext open the name as the caller's new texture at the id and
+  resource id the bundle picked, `SHARED_TEXTURE_IMPORT`, answered
+  `SHARED_TEXTURE` with the texture's descriptor, which the new texture
+  answers. Each looks the token up in the caller's task and names the
+  caller's context, an id of which it takes alone, and the kext posts through
+  the caller's own client of that context, so a process names and opens
+  textures in no context but its own. `Submit` refuses the three messages:
+  only the kext builds them.
+- **One storage, a view per holder.** `SHARED_TEXTURE_CREATE` has the host
+  make the texture's storage itself, of the platform's own address and
+  resource index, which no context holds, and the sender's texture as a view
+  over all of it at the resource id the sender picked; each process that
+  opens the name gets a view of its own, at its own resource id
+  (`decode::shared_textures`). A holder's id and resource id are its own
+  context's, gone at its destroy or its context's close. The opened texture
+  answers the descriptor the wire carries (type, format, sizes, levels,
+  slices, samples, usage, the storage, cache and hazard modes, and swizzle),
+  and Metal's defaults for `allowGPUOptimizedContents` and `compressionType`.
+- **The token holds the name, the name holds the storage.** The kext watches
+  each named token through a device cache of its own on it. As IOSurface tells
+  it a client of the token went, it looks, outside IOSurface's lock, whether
+  anything but the kext still holds the token: a process's client of it, or a
+  mach port or an XPC object carrying it, each counted in the surface's
+  references. Once nothing does, no process can reach the token again, and
+  the kext posts `SHARED_TEXTURE_UNNAME`. A token whose clients all went while
+  a port carried it is looked at again at each later export. The storage goes
+  once its last view and its last name have, so a handle in flight opens the
+  texture after its creator is gone, as Metal's does. At the device's stop the
+  kext forgets every name, which the host forgot at its reset.
+- **Bounded.** The kext holds at most 1024 names at once, device-wide
+  (`kRgfxSharedTextureNamesMax`): an export past it is refused
+  (`kIOReturnNoResources`), counted, and logged at the first and at each power
+  of two after, and the bundle's handle is nil.
+- **Negotiated.** The host offers the four messages in `FEATURES_EXT` bit 0,
+  `SHARED_TEXTURE_NAMES` ("Negotiated features"), the kext sets
+  1 << 21 `SharedTextures` only where it is offered, and the bundle takes the
+  two calls only with that bit (`rgfxOfferedTextureShare`). A guest set on a
+  host before it, or on a kext before it, answers nil from the three creators
+  and sends none of the messages, as before. `supportsSharedTextureHandles`
+  answers YES where the bundle takes the calls, as Metal's devices answer,
+  and NO elsewhere.
+- **Residual: what the handle's IOSurface holds.** Metal's handle carries the
+  texture's own IOSurface; ours carries the token, a page with nothing in it.
+  No public API reads a handle's IOSurface. A view of a shared texture
+  likewise answers a nil `iosurface`, where Metal's views answer a surface of
+  their own; that is undocumented, and no guest framework is shown to rely on
+  it.
+- **Not built: `newSharedTextureWithHandle:withResourceIndex:`**, the SPI form
+  at a resource index the caller picks: unsupported, nil. The device picks
+  every resource id itself.
+
 **Who takes the completions.** Every queue raises the device's one vector,
 the control ring's. The accelerator kext maps each queue's completion-ring
 header into the kernel at its `QUEUE_CREATE`. The vector's interrupt source is
@@ -6830,8 +7134,8 @@ variants) holds back its queue's later buffers until each of those drawables
 reports its present scheduled, as Metal's queue does. Metal's base command
 buffer asks the drawable for that report (`addPresentScheduledHandler:`,
 CoreAnimation's), and its queue submits up to and including the presenting
-buffer, then waits for one report a present before it submits more (read from
-code, macOS 27). On the MBP16's AMD 5300M and Intel 630 (macOS 26.7.1), with a
+buffer, then waits for one report a present before it submits more (macOS
+27). On the MBP16's AMD 5300M and Intel 630 (macOS 26.7.1), with a
 drawable that reported 200 ms after its present, a buffer committed right
 behind the presenting one was scheduled and ran at 200.7 to 210.5 ms, against
 0.3 to 1.3 ms with an immediate report, and both commits returned in 0.03 ms.
@@ -6843,8 +7147,8 @@ unposted, as behind a buffer not yet committed, and the report posts them, on
 a thread of its own. A report that came first counts, so a drawable with no
 layer on screen, which CoreAnimation reports at once, holds nothing. A
 CAMetalDrawable reports once its layer's image queue has taken the present,
-which WindowServer paces (CoreAnimation's `layer_collectable_signal`, the
-layer's next drawable or flush, or after 1.1 s, read from code), so a GPU-bound
+which WindowServer paces (its collectable signal: the
+layer's next drawable or flush, or after 1.1 s), so a GPU-bound
 app's frames reach the GPU paced by what WindowServer takes. The report comes
 after the presenting buffer is scheduled, where its present is made, and the
 next frame waits for it. Metal schedules a buffer that waits for nothing within
@@ -7704,6 +8008,36 @@ How a Metal bundle plugs into macOS, in Apple's own terms (notes:
   nothing. The accelerator, in turn, registers only once RgfxGate has signalled
   that its install pass has ended, so it never registers against a tree
   mid-swap.
+- **The bundle's place.** A sandbox profile built on the system's base profile
+  lets its process read under `/System`, and `/Library/GPUBundles` only where
+  it also takes the system's graphics rules. Sandboxed processes without them
+  (the 3D-preview service and the attributed-string agent on arm64, the
+  attributed-string and app-lifecycle agents on x86) were refused the bundle's
+  files and found no Metal device on our GPU. So on a full system RgfxGate
+  places the installed tree in
+  `/System/Library/Caches/ai.aneesiqbal.reims-graphics`, a Data-volume
+  directory whose path is under `/System` (the system's firmlink of
+  `/System/Library/Caches`), tagged with the same storage class and restricted
+  flag, and makes `/Library/GPUBundles/reims-graphics.bundle`, where Metal
+  looks, a symbolic link to it, also tagged. Metal follows the link, maps the
+  executable by the placed path, and IOGPU trusts it there; the signature
+  pin and the install writes take the placed directory as well as
+  `/Library/GPUBundles`. An install or update first removes the link and moves
+  the placed tree back to the link's path, then swaps the new tree in there as
+  before (above), and places whichever tree is there afterwards: the new one,
+  or after a failed write the old one, which stays whole throughout. A link
+  that cannot be removed, or a tree that cannot move back, leaves the placement
+  as it was and stages nothing. The writes go below the VFS, which skips its
+  read-only check, so the steps make it themselves: where the place's path
+  resolves to a read-only volume (no firmlink to the Data volume), nothing is
+  written there and the tree stays at `/Library/GPUBundles`, and a placed tree
+  on such a volume does not move back, so the install stages nothing. A pass
+  that finds the link in place only tags it again. The steps' order is
+  `guest/rgfxgate/src/rgfx_place.h`'s, which
+  `tests/place_test.cpp` runs over real directories. A base system keeps the
+  tree in `/Library/GPUBundles`. Placement admits reads
+  only: on arm64 the 3D-preview service then reads and maps the bundle, and its
+  profile still refuses it the open of our user client.
 - **Device class.** The bundle's device subclasses Apple's private IOAccel
   Metal base class and conforms to `<MTLDevice, MTLDeviceSPI>`; entry
   `-initWithAcceleratorPort:` (may return `nil` to decline). The base fills the
@@ -7796,7 +8130,7 @@ accelerator that names an `IOGLBundleName`, and runs its kernels through the
 same renderer.
 
 **The renderer's settings.** The renderer picks a set of per-vendor settings
-for a device when it makes its first context, read from its code (macOS
+for a device when it makes its first context (macOS
 27.0.1, both slices): by the device's `vendorName`, "AMD" or "ATI" (AMD's
 settings only where the device's class is the one of AMD's older Metal driver,
 NVIDIA's otherwise), "NVIDIA" or "Intel"; for any other vendor by
@@ -7835,8 +8169,8 @@ that answers none ("Unknown GPU!!"). Among what the settings decide:
   other set.
 
 Apple7's settings and Apple5's are the same but for that point size: both
-answer each of the settings above as Apple's (read from the five settings
-records and the code that copies them, macOS 27.0.1's arm64e slice). So the
+answer each of the settings above as Apple's (macOS 27.0.1's arm64e
+slice). So the
 narrowest answers that give a device the Apple settings are a `vendorName`
 that holds none of "AMD", "ATI", "NVIDIA" and "Intel" and `supportsFamily:`
 of Apple5; "Apple" without Apple5 or Apple7 ends every process that makes a
@@ -8114,6 +8448,8 @@ Map 1:
 | 17 | `PoolGive` | 1 << 15 `Pool` | gives a pool block back: out of the process, then its `POOL_GIVE` |
 | 18 | `PrivateTake` | 1 << 17 `PrivateBlocks` | a block of GPU addresses for the Private objects of the process's context, once the host answers its `PRIVATE_TAKE`, however long that takes ("Private blocks"); one input, the bytes, and two outputs, the block's GPU address and length |
 | 22 | `PrivateGive` | 1 << 17 `PrivateBlocks` | gives a Private block back: its `PRIVATE_GIVE`, with the block's GPU address and length; 22 rather than 19, as macOS 12's web-content sandbox refuses 19 to 21 |
+| 23 | `SharedTextureExport` | 1 << 21 `SharedTextures` | names the caller's shared texture device-wide by its token IOSurface, which the caller holds; three inputs, the context, the texture's id and the token's IOSurfaceID, and one output, the device's status ("Shared textures across processes") |
+| 24 | `SharedTextureImport` | 1 << 21 `SharedTextures` | opens the texture a token the caller holds names as the caller's new texture; four inputs, the context, the new texture's id and resource id and the token's IOSurfaceID, one output, the device's status, and the texture's descriptor (`RgfxTextureDescriptor`, 48 bytes) out |
 | 0x100 | `OpenContext` | 1 << 5 `ContextSpan` (its sixth output), 1 << 12 `DoorbellPage` (its seventh) | the context and its window; five outputs, six with its GPU addresses' span, or seven with its doorbell page's address in the process, 0 for none ("BAR4: the doorbell pages") |
 | 0x101 | `Alloc` | 1 << 7 `WriteCombined` (its third input), 1 << 14 `ZeroedBlocks` (the block reads zero) | a region block; 2 inputs, or 3 with the byte its write-combined part starts at |
 | 0x102 | `Free` | | frees a block |
@@ -8132,7 +8468,7 @@ the accelerator, which the bundle opens for each event it hands out: 10 and 11
 are its own selectors, numbered apart from the accelerator's own so that a call
 on a connection of another kind finds none of that number there.
 
-The kext sets 1 << 0 `PagesBlock`, 1 << 1 `SubmitBatch`, 1 << 4 `DeferredAnswers`, 1 << 5 `ContextSpan`, 1 << 6 `SharedEvents`, 1 << 7 `WriteCombined`, 1 << 8 `PagesChunked`, 1 << 9 `SharedPipelines`, 1 << 10 `SurfaceSeeds`, 1 << 11 `QueuePublish`, 1 << 12 `DoorbellPage`, 1 << 13 `CpuPats`, 1 << 14 `ZeroedBlocks`, 1 << 15 `Pool`, 1 << 16 `PoolAddresses`, 1 << 17 `PrivateBlocks`, 1 << 18 `ImportAddresses`, 1 << 19 `UnchangingPages` and 1 << 20 `SoleHolderPages`, `SurfaceSeeds` only where the release's IOSurface exports its unlock seed, `CpuPats` only on x86-64, and `Pool` and `PoolAddresses` only where the device has a pool; no other bit yet.
+The kext sets 1 << 0 `PagesBlock`, 1 << 1 `SubmitBatch`, 1 << 4 `DeferredAnswers`, 1 << 5 `ContextSpan`, 1 << 6 `SharedEvents`, 1 << 7 `WriteCombined`, 1 << 8 `PagesChunked`, 1 << 9 `SharedPipelines`, 1 << 10 `SurfaceSeeds`, 1 << 11 `QueuePublish`, 1 << 12 `DoorbellPage`, 1 << 13 `CpuPats`, 1 << 14 `ZeroedBlocks`, 1 << 15 `Pool`, 1 << 16 `PoolAddresses`, 1 << 17 `PrivateBlocks`, 1 << 18 `ImportAddresses`, 1 << 19 `UnchangingPages`, 1 << 20 `SoleHolderPages`, 1 << 21 `SharedTextures` and 1 << 22 `AnsweredCreates` (Submit's `kRgfxSubmitAnswered`, 1 << 2), `SurfaceSeeds` only where the release's IOSurface exports its unlock seed, `CpuPats` only on x86-64, `Pool` and `PoolAddresses` only where the device has a pool, `SharedTextures` only where `FEATURES_EXT` offers `SHARED_TEXTURE_NAMES`, and `AnsweredCreates` only where the framebuffer took `SURFACE_HOLD` in `DRIVER_FEATURES_EXT` ("The surface hold"); no other bit yet.
 
 Where the device offers no `POOL` (an arm64 guest on a Windows host), the kext sets no `Pool`
 bit, selector 16 answers `kIOReturnUnsupported`, and its processes keep the
@@ -8162,8 +8498,8 @@ guest, for window-backed and layer-backed `NSOpenGLView`s alike:
   composites the window from them (screen dumps show the frames). It opens
   no user client of the accelerator for the window.
 
-The rules are IOGPU's, read from IOGPUFamily's x86_64 code in the 26.7.1
-KDK: the mode and shape checks, the request bits a drawable's mode gives,
+The rules are IOGPU's, on macOS 26.7.1:
+the mode and shape checks, the request bits a drawable's mode gives,
 the eleven buffer slots and their formats, and when buffers are made again.
 Not served, each answering `kIOReturnUnsupported`:
 - surface modes of IOGPU's shared buffers (0x700000);

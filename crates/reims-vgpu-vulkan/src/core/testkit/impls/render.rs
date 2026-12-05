@@ -2,11 +2,12 @@
 //!
 //! Every render command is ordered: each logs its selector and arguments (`fake::calllog`) and
 //! consults the script (`fake::script`); see `fake::impls` for the outcome channels. The tile
-//! size getters are free, and answer the fake's constant.
+//! size getters are free, and answer 0, as the Vulkan platform's: its pass has no tiles.
 
 use super::super::calllog::Arg;
 use super::super::objects::{Fk, kind};
 use super::super::platform::FakePlatform;
+use super::encoders::{Lengths, answered, render_kept, render_refusal, with_encoder};
 use super::res_ids;
 use crate::core::platform::Encoded;
 use crate::core::platform::render::*;
@@ -36,10 +37,17 @@ impl Fk<kind::RenderEncoder> {
 }
 
 impl RenderEncoder<FakePlatform> for Fk<kind::RenderEncoder> {
-    /// Each command is logged, then answered as the script says ([`Self::render_act`]).
+    /// Each command is logged, then answered as the script says ([`Self::render_act`]), and
+    /// refused where the Vulkan platform refuses it by what the encoder keeps
+    /// ([`super::encoders`]).
     fn encode(&self, on: OnFault, cmd: RenderCmd<'_, FakePlatform>) -> RaiseResult<Encoded> {
+        let lengths = Lengths::render(&cmd);
+        let (refusal, kept) = (
+            with_encoder(self, |m| render_refusal(m, &cmd, lengths)),
+            render_kept(&cmd),
+        );
         let sel = cmd.selector();
-        match cmd {
+        let encoded = match cmd {
             RenderCmd::DispatchThreadsPerTile { threads_per_tile } => {
         self.render_act(Policy::Caught, sel, vec![Arg::val(&threads_per_tile)])
     }
@@ -615,14 +623,17 @@ impl RenderEncoder<FakePlatform> for Fk<kind::RenderEncoder> {
             vec![Arg::obj(fence), Arg::U64(stages)],
         )
     }
-        }
+        }?;
+        Ok(answered(self, refusal, kept, encoded))
     }
 
+    /// 0, as the Vulkan platform's pass, which has no tiles (`rt_platform/render.rs`).
     fn tile_height(&self) -> u64 {
-        32
+        0
     }
 
+    /// 0, as [`Self::tile_height`].
     fn tile_width(&self) -> u64 {
-        32
+        0
     }
 }

@@ -26,9 +26,11 @@ mod prebuilt;
 mod processor;
 mod qemu;
 mod qmp;
+mod record;
 mod reims_util;
 mod restore;
 mod runtime;
+mod snapshot;
 #[cfg(test)]
 mod testenv;
 mod tui;

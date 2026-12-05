@@ -37,7 +37,21 @@
 //! to land (its copy, or a draw and the CPU's copy after it), its buffer completed already as
 //! landed, fails the session's next decode in its stead, whose buffer completes failed at its
 //! platform end: the guest is told of the failure one picture late
-//! (`super::super::video_host::CARRIED_CODE`, counted as a degradation).
+//! (`super::super::video_host::CARRIED_CODE`, counted as a degradation). Where the session ends
+//! before another decode, its last picture's among them, no command buffer is left to fail, and
+//! the guest is never told (`super::super::video_host::UNTOLD_CODE`, counted and logged).
+//!
+//! **A walk that faults after a hand-off.** Once the session has answered a decode's or an
+//! encode's value, its work runs whatever becomes of the command buffer: the landing writes the
+//! output's pages, an encode reads its source in place. A later op of the buffer that faults (the
+//! cache's note of the decode, the wait's encode, any op after them) leaves the buffer
+//! uncommitted, and its stand-in carries the guest's event ops alone; so each such work is noted
+//! as the session answers ([`HandOff`]), and the stand-in waits for its value at its place among
+//! those ops ([`GraphicsDecoder::stand_in_for_failed`]), or, where no stand-in is made, the
+//! failure's post waits for it on the CPU, up to [`HAND_OFF_WAIT`]
+//! ([`GraphicsDecoder::wait_for_hand_offs`]). The guest is told of the failure once the host's
+//! work on its surfaces is done, as it would be of the buffer's completion, and a reset's settle,
+//! which waits for the stand-in, waits for the work too.
 
 use std::mem::ManuallyDrop;
 use std::ptr::NonNull;
@@ -54,19 +68,19 @@ use reims_vgpu_graphics::wire::{
     RgfxVideoCodecCaps, RgfxVideoDecodeCaps, RgfxVideoEncodeCaps, RgfxVideoOutputLayout,
 };
 use reims_vgpu_video::codec::encode::Coded;
-#[cfg(any(target_os = "linux", windows))]
 use reims_vgpu_video::codec::encode::RateControl;
 use reims_vgpu_video::core::backend::BackendError as VideoError;
 use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryIdentity};
 #[cfg(target_os = "linux")]
 use reims_vgpu_video::core::device_memory::{DmaBufError, SurfaceDmaBuf};
 use reims_vgpu_video::core::surfaces::{SurfaceError, SurfaceLayout};
-use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, SourceFrame, Stream};
+use reims_vgpu_video::paravirt::{
+    self, Encoder, EncoderConfig, OutputAlignment, SourceFrame, Stream,
+};
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
 use reims_vgpu_vulkan::core::platform::event::EventRef;
-#[cfg(windows)]
 use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
 #[cfg(unix)]
@@ -81,11 +95,63 @@ use super::surface_order::{DecodeLanding, Landing};
 use super::worker::Worker;
 use super::{Entry, GraphicsDecoder, ObjHandle, bad_reference, op_fault};
 
+/// The longest a failure's post waits on the CPU for the work its command buffer's sessions took
+/// ([`GraphicsDecoder::wait_for_hand_offs`]): 15 s, the hardware's deadline
+/// (`reims_vgpu_video::core::device_wait::DEVICE_WAIT`) and the hold of a stalled landing after
+/// it (`super::super::video_host::STALL_HOLD`), past which the process has died.
+pub(super) const HAND_OFF_WAIT: std::time::Duration =
+    reims_vgpu_video::core::device_wait::DEVICE_WAIT
+        .saturating_add(super::super::video_host::STALL_HOLD);
+
+// A reset that comes while a failure's post waits ([`GraphicsDecoder::stand_in_or_wait`]) waits it
+// out within the reset's own bound.
+const _: () = assert!(
+    HAND_OFF_WAIT.as_nanos() < super::super::RESET_SETTLE_BOUND.as_nanos(),
+    "a failure's post waits for handed-off work within a reset's settle bound"
+);
+
+// A Windows host's landing of a picture drawn into a cache's planes over Direct3D 11 textures
+// ends within the same bound, so that a failure's post's wait for it, and a session's end
+// (`super::super::video_host::TEARDOWN_WAIT`), outlast it: its decode's sync and its draw wait by
+// its frame's one deadline, and the draw holds past it no longer than a stalled landing does
+// (`super::super::drawn::DRAWN_LANDING`).
+#[cfg(windows)]
+const _: () = assert!(
+    super::super::drawn::DRAWN_LANDING.as_nanos() <= HAND_OFF_WAIT.as_nanos()
+        && super::super::drawn::DRAWN_LANDING.as_nanos()
+            <= super::super::video_host::TEARDOWN_WAIT.as_nanos(),
+    "a Windows host's drawn landing ends within a failure's post's wait and a session's end"
+);
+
+/// Work of a video op that its session took ([`decode_op`], [`encode_op`]; the module docs, "A
+/// walk that faults after a hand-off"): from the session's answer on, the session writes the
+/// output or reads the source until its event reaches the value.
+pub(super) struct HandOff<P: Platform> {
+    /// The session, held as the walk's encoder holds it, let go of on the video worker.
+    session: SessionHold<P>,
+    /// The value the session's event reaches once the work is done.
+    pub(super) value: u64,
+    /// How many of the command buffer's event ops come before its op in stream order, as a
+    /// stand-in reads them (`super::cmdbuf`'s `event_ops`).
+    pub(super) events_before: usize,
+}
+
+impl<P: Platform> HandOff<P> {
+    /// The session's event, which reaches [`Self::value`] once the work is done.
+    pub(super) fn event(&self) -> EventRef<'_, P> {
+        self.session.session().event()
+    }
+}
+
 /// How long a video op waits on the CPU for the host's own work on its surface's device cache
 /// before the log names the wait (diagnostics only): it waits on after
 /// ([`GraphicsDecoder::wait_for_cache`]). The work is a copy of the surface's pages, a few
 /// milliseconds even across a slow bus, unless the GPU stalls.
 const CACHE_WAIT_LOGGED: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The log target of the landing record's lines ([`GraphicsDecoder::note_landing`]), logged at
+/// `debug`: off unless the library's log filter switches the target on.
+const LANDING_TARGET: &str = "reims_vgpu::graphics::video_landing";
 
 /// The host's hardware video for a graphics device: the codecs it takes, which the device's video
 /// caps answer, and its sessions.
@@ -148,6 +214,25 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
                 .then(|| "the host's video decodes no range extensions pictures".to_owned())
         }
     }
+    /// The alignments VideoToolbox's decoder sessions ask the guest's output buffers of `width`
+    /// by `height` pictures, whose luma samples are `sample_bytes` bytes, in
+    /// (`reims_vgpu_video::paravirt::Backend::output_alignment`). The default lays them as the
+    /// host's drivers write them in place, by their video processing
+    /// ([`OutputAlignment::in_place_of_drivers`]): the VA-API and NVDEC arms' answer.
+    fn guest_output_alignment(
+        &self,
+        width: u32,
+        height: u32,
+        sample_bytes: u32,
+    ) -> OutputAlignment {
+        OutputAlignment::in_place_of_drivers(width, height, sample_bytes)
+    }
+    /// The alignments of a tile session's output buffers
+    /// (`reims_vgpu_video::paravirt::Backend::tile_alignment`), as
+    /// [`Self::guest_output_alignment`]'s ([`OutputAlignment::TILES_IN_PLACE_OF_DRIVERS`]).
+    fn guest_tile_alignment(&self) -> OutputAlignment {
+        OutputAlignment::TILES_IN_PLACE_OF_DRIVERS
+    }
     /// The encoders VideoToolbox's paravirtual encoder list names, whose source frames come in
     /// surfaces the guest lends ([`GuestEncoder`]): one for each codec the arm encodes so; none
     /// where it encodes none.
@@ -197,14 +282,16 @@ pub trait GraphicsVideo<P: Platform>: Send + Sync {
 /// at a time.
 pub trait GuestDecoder<P: Platform>: Send {
     /// Decodes `au`, NAL units in Annex-B form, after `parameter_sets` (Annex-B, where they
-    /// changed; else empty), into `output`, and returns once the picture is there: `Ok(true)`, or
-    /// `Ok(false)` for an access unit the stream's random access skips, `output` left as it was.
+    /// changed; else empty), into `output`, and returns once the picture is there:
+    /// [`paravirt::Decoded::Landed`] with what wrote it there, which the session counts, or
+    /// [`paravirt::Decoded::Skipped`] for an access unit the stream's random access skips,
+    /// `output` left as it was.
     fn decode(
         &mut self,
         parameter_sets: &[u8],
         au: &[u8],
         output: &GuestOutput<'_, P>,
-    ) -> Result<bool, reims_vgpu_video::core::backend::BackendError>;
+    ) -> Result<paravirt::Decoded, reims_vgpu_video::core::backend::BackendError>;
 
     /// Whether the device's GPU writes its 4:4:4 pictures into the surface, through a buffer of
     /// the device's over the surface's pages ([`GuestOutput::buffer`]), which its caller then
@@ -236,7 +323,7 @@ pub trait GuestDecoder<P: Platform>: Send {
         au: &[u8],
         output: &GuestOutput<'_, P>,
         region: [u32; 4],
-    ) -> Result<bool, VideoError> {
+    ) -> Result<paravirt::Decoded, VideoError> {
         let _ = (parameter_sets, au, output, region);
         Err(VideoError::Unsupported(
             "the arm lands no part of a picture".to_owned(),
@@ -249,7 +336,10 @@ pub trait GuestDecoder<P: Platform>: Send {
 pub trait GuestEncoder<P: Platform>: Send {
     /// Encodes `frame` from `source`, whose top left holds the picture at the stream's size, and
     /// returns each frame that comes out, in decode order, with its own result: none while the
-    /// encoder holds it back. `Err` is a frame not taken.
+    /// encoder holds it back. `Err` is a frame not taken. It returns only once its reads of
+    /// `source` are done, the device GPU's through `source.buffer` among them: once it returns,
+    /// the session may give the surface back to the guest (`rels`), and a device reset's wait for
+    /// the session's message in hand ends (`reims_vgpu_video::paravirt::Host::sessions_left`).
     fn encode(
         &mut self,
         source: &GuestSource<'_, P>,
@@ -270,7 +360,6 @@ pub trait GuestEncoder<P: Platform>: Send {
 /// `running`. A constant QP, which a `Quality` with no `DataRateLimits` makes, and a change of
 /// mode, are left out, as an M3's encoder leaves out a `Quality` set past the first frame, and an
 /// `AverageBitRate` set over a `Quality` (macOS 27.0.1, measured).
-#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn rate_past_first_frame(running: RateControl, asked: RateControl) -> RateControl {
     match (running, asked) {
         (RateControl::ConstantQp { .. }, _) => running,
@@ -280,7 +369,6 @@ pub(crate) fn rate_past_first_frame(running: RateControl, asked: RateControl) ->
 }
 
 /// Whether `a` and `b` are of one rate control mode, between which a running encoder changes.
-#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn same_rate_mode(a: RateControl, b: RateControl) -> bool {
     std::mem::discriminant(&a) == std::mem::discriminant(&b)
 }
@@ -308,6 +396,12 @@ pub struct GuestOutput<'a, P: Platform> {
     /// ([`GuestDecoder::lands_4_4_4_by_gpu`]) and the surface is 4:4:4; `None` otherwise, and
     /// where the device made none.
     pub buffer: Option<&'a P::Buffer>,
+    /// Makes that buffer at the decoder's ask, where `buffer` is `None`: for a picture its GPU
+    /// writes into the surface only once another way declined it (VA-API's, where the driver
+    /// declined to write the surface in place), made at the surface's first such picture and
+    /// kept with its view. `Err` says why the device made none; `None` where the caller makes
+    /// none at an ask.
+    pub buffer_on_ask: Option<&'a dyn Fn() -> Result<&'a P::Buffer, String>>,
 }
 
 /// What the video crate's codec decoders refuse of `codec` beyond its entry
@@ -642,6 +736,10 @@ pub struct VideoPlane<'a, P: Platform> {
     ///
     /// [`Repitched::rows_from`]: super::surface_cache::Repitched::rows_from
     pub rows_room: Option<u64>,
+    /// The plane's image in its cache's surface, where the op is an encode that reads the
+    /// surface's planes (`surface_cache::exported`'s "Encodes"): the frame there, which the
+    /// encode reads rather than the buffer. `None` otherwise.
+    pub image: Option<P::Texture>,
     /// Where the plane's cache keeps its planes in a surface of the platform's
     /// ([`super::surface_cache`]'s `exported`) and the op is a decode that shows them whole: the
     /// plane there, which the picture lands in rather than the buffer.
@@ -923,14 +1021,15 @@ pub(super) fn decode_op<P: Platform>(
     tag: u16,
     payload: &[u8],
     objs: &GraphicsDecoder<P>,
-    session: &Arc<dyn GraphicsVideoSession<P>>,
+    hold: &SessionHold<P>,
     cb: &P::CommandBuffer,
     (landings, decodes): (&mut Vec<Arc<Landed>>, &mut Vec<Arc<dyn Landing>>),
 ) -> RaiseResult<bool> {
     if let Some(codec) = encode_codec(tag) {
-        encode_op(tag, codec, payload, objs, session, cb)?;
+        encode_op(tag, codec, payload, objs, hold, cb)?;
         return Ok(true);
     }
+    let session = hold.session();
     let Some(read) = DecodeOp::read(tag, payload) else {
         return Ok(false);
     };
@@ -954,6 +1053,8 @@ pub(super) fn decode_op<P: Platform>(
             return Err(fault);
         }
     };
+    // The session writes the output from here, whatever becomes of the buffer.
+    objs.hand_off(hold, done.value);
     // The guest's decodes in flight, this one among them, as many as the spare surfaces of the
     // caches over Direct3D 11 textures an ask keeps (`surface_cache`'s `exported`).
     #[cfg(windows)]
@@ -1049,9 +1150,10 @@ fn encode_op<P: Platform>(
     codec: u32,
     payload: &[u8],
     objs: &GraphicsDecoder<P>,
-    session: &Arc<dyn GraphicsVideoSession<P>>,
+    hold: &SessionHold<P>,
     cb: &P::CommandBuffer,
 ) -> RaiseResult<()> {
+    let session = hold.session();
     let fault =
         |what: std::fmt::Arguments<'_>| op_fault(format_args!("video op {tag:#06x}: {what}"));
     let (m, rest) = RgfxVideoOpEncode::read_from_prefix(payload)
@@ -1120,11 +1222,59 @@ fn encode_op<P: Platform>(
     // source among them.
     objs.wait_for_order_on_cpu();
     let value = session.encode(&encode)?;
+    // The session reads the source from here, whatever becomes of the buffer.
+    objs.hand_off(hold, value);
     cb.encode_wait(Some(session.event()), value)?;
     Ok(())
 }
 
 impl<P: Platform> GraphicsDecoder<P> {
+    /// Notes the work of the video op the walk is at that `session` took, whose event reaches
+    /// `value` once it is done ([`HandOff`]), at its place among the buffer's event ops.
+    fn hand_off(&self, session: &SessionHold<P>, value: u64) {
+        self.handed_off.borrow_mut().push(HandOff {
+            session: session.another(),
+            value,
+            events_before: self.events_walked.get(),
+        });
+    }
+
+    /// Waits on the CPU, up to [`HAND_OFF_WAIT`] in all, for the work the sessions took of the
+    /// message's command buffer, whose walk failed and for which no stand-in waits
+    /// ([`Self::stand_in_for_failed`]): the caller posts the buffer's failure once it returns
+    /// (the module docs, "A walk that faults after a hand-off"). Work not done by then, or whose
+    /// event is a plain one, which the CPU cannot read, is logged, and the failure goes all the
+    /// same; past the bound the stalled landing's hold has ended the process.
+    pub(super) fn wait_for_hand_offs(&self) {
+        use reims_vgpu_vulkan::core::platform::os::clock::Clock as _;
+        let handed = std::mem::take(&mut *self.handed_off.borrow_mut());
+        if handed.is_empty() {
+            return;
+        }
+        let clock = self.platform.clock();
+        let until = clock.now_mono().saturating_add(HAND_OFF_WAIT);
+        for h in &handed {
+            let left = until.saturating_duration_since(clock.now_mono());
+            let millis = u64::try_from(left.as_millis()).unwrap_or(u64::MAX);
+            let done = match h.event() {
+                EventRef::Shared(event) => event.wait_until_signaled_value(h.value, millis),
+                // Only a test fake reaches this: every session the host makes answers a shared
+                // event (`video_host`'s `HostVideoSession` and `HostEncodeSession`, whose tests
+                // pin it).
+                EventRef::Event(_) => false,
+            };
+            if !done {
+                log::warn!(
+                    target: "reims_vgpu::graphics",
+                    "a command buffer whose walk failed after its video work was taken: the \
+                     failure goes before the session's event was seen at {} (the work may still \
+                     touch its surfaces)",
+                    h.value
+                );
+            }
+        }
+    }
+
     /// The host's hardware video, which `VIDEO_SESSION_CREATE` makes its sessions on.
     pub(crate) fn set_video(&mut self, video: Arc<dyn GraphicsVideo<P>>) {
         // Set once, at the device's make.
@@ -1257,6 +1407,17 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .map_or([None, None], |targets| targets.map(Some)),
             None => [None, None],
         };
+        // An encode of both planes whole, in one cache, reads its surface's planes where the
+        // cache answers them, after the waits ([`super::surface_cache::Caches::encode_planes`]).
+        let encoded_whole = !decode
+            && luma_place.whole == Some(0)
+            && chroma_place.whole == Some(1)
+            && luma_place.buffer_obj_id == chroma_place.buffer_obj_id;
+        let [luma_image, chroma_image] = match luma_cache.filter(|_| encoded_whole) {
+            Some(block) => (self.surface_caches.encode_planes(block))
+                .map_or([None, None], |images| images.map(Some)),
+            None => [None, None],
+        };
         // A surface gone during the waits leaves the picture to the buffer.
         #[cfg(unix)]
         let landed_apart = luma_surface.is_some();
@@ -1268,6 +1429,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             for block in luma_cache.into_iter().chain(chroma_cache) {
                 self.wait_for_cache(tag, block, decode)?;
             }
+        }
+        if decode && let Some(block) = luma_cache {
+            let planes = [(luma_id, &luma_place), (chroma_id, &chroma_place)];
+            self.note_landing(tag, block, whole, landed_apart, planes);
         }
         let plane = |place: PlanePlace, buffer, cache: Option<u64>| VideoPlane {
             buffer,
@@ -1282,6 +1447,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 .flatten(),
             cache: cache.and_then(|block| self.surface_caches.identity(block)),
             rows_room: rows_room(&place, cache),
+            image: None,
             #[cfg(unix)]
             surface: None,
             #[cfg(windows)]
@@ -1291,10 +1457,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         return Ok((
             VideoPlane {
                 surface: luma_surface,
+                image: luma_image,
                 ..plane(luma_place, luma, luma_cache)
             },
             VideoPlane {
                 surface: chroma_surface,
+                image: chroma_image,
                 ..plane(chroma_place, chroma, chroma_cache)
             },
         ));
@@ -1302,13 +1470,56 @@ impl<P: Platform> GraphicsDecoder<P> {
         Ok((
             VideoPlane {
                 drawn: luma_drawn,
+                image: luma_image,
                 ..plane(luma_place, luma, luma_cache)
             },
             VideoPlane {
                 drawn: chroma_drawn,
+                image: chroma_image,
                 ..plane(chroma_place, chroma, chroma_cache)
             },
         ))
+    }
+
+    /// Counts the decode op `tag` over the block at `block`'s cache in the landing record (the
+    /// `exported` module doc of `surface_cache`, "The landing record"): its textures `planes`
+    /// (luma's and chroma's, each with its id) show both planes whole in the cache where `whole`,
+    /// and it was given the surface's planes where `apart`. Where the cache gives its side of the
+    /// record's line, the line is logged at `debug` under [`LANDING_TARGET`], with each texture's
+    /// place in the surface, its size, the plane it shows whole and whether it is a view of a
+    /// shape's image or lies over the cache's buffer itself.
+    fn note_landing(
+        &self,
+        tag: u16,
+        block: u64,
+        whole: bool,
+        apart: bool,
+        planes: [(u64, &PlanePlace); 2],
+    ) {
+        let Some(cache) = self.surface_caches.note_landing(block, whole, apart) else {
+            return;
+        };
+        if !log::log_enabled!(target: LANDING_TARGET, log::Level::Debug) {
+            return;
+        }
+        let texture = |(id, place): (u64, &PlanePlace)| {
+            let held = match self.entry(id) {
+                Some(e) if e.shape.is_some() => "a view of a shape's image",
+                Some(e) if e.unshaped.is_some() => "over the cache's buffer itself",
+                _ => "no shape's view and not over the cache's buffer",
+            };
+            format!(
+                "at {} rows of {}, {} by {}, whole plane {:?}, {held}",
+                place.in_surface.0, place.in_surface.1, place.width, place.height, place.whole
+            )
+        };
+        log::debug!(
+            target: LANDING_TARGET,
+            "video op {tag:#06x}: the IOSurface block at {block:#x}: {cache}; the decode's luma \
+             texture {}; its chroma texture {}",
+            texture(planes[0]),
+            texture(planes[1])
+        );
     }
 
     /// Waits on the calling thread, before the video op `tag` reads or writes the device cache of
@@ -1535,6 +1746,13 @@ impl<P: Platform> GraphicsDecoder<P> {
 
 #[cfg(test)]
 mod tests {
+    use reims_vgpu_graphics::wire::{
+        RGFX_CMD_BUFFER_OVER_HOST_MEMORY, RgfxBufferOverHostMemory, RgfxMsgHeader,
+    };
+    use reims_vgpu_vulkan::core::num::ToUsize as _;
+    use zerocopy::IntoBytes;
+
+    use super::super::surface_pages::tests::{BLOCK, Rig, rig};
     use super::*;
 
     /// Metal's answer for a format, its flags and its four words from +0x18, as metal2vulkan's
@@ -1639,5 +1857,57 @@ mod tests {
         assert_eq!(rate_past_first_frame(vbr(1_000), cqp(10)), vbr(1_000));
         assert!(same_rate_mode(vbr(1_000), vbr(2_000)));
         assert!(!same_rate_mode(vbr(1_000), cqp(10)));
+    }
+
+    /// The pages of a buffer over a region block, as a decode's plane takes them: the block's own
+    /// memory, of the block's size, and of the block's life ([`PlanePages`]).
+    fn block_pages(r: &mut Rig, obj_id: u64, block_size: u64) -> PlanePages {
+        r.dec.region.grant(0, BLOCK, block_size);
+        let m = RgfxBufferOverHostMemory {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_BUFFER_OVER_HOST_MEMORY,
+                size: 0,
+                seqno: 0,
+            },
+            obj_id,
+            region_offset: BLOCK,
+            length: r.page,
+            ..RgfxBufferOverHostMemory::default()
+        };
+        assert_eq!(r.dec.decode(&r.device, m.as_bytes()).unwrap(), Ok(()));
+        let Some(ObjHandle::Buffer(buffer)) = r.dec.object(obj_id) else {
+            panic!("no buffer {obj_id:#x}");
+        };
+        r.dec
+            .plane_pages(obj_id, buffer)
+            .expect("the block's pages")
+    }
+
+    /// The device's reset ends the life of each region block a decode's plane took: the kext
+    /// grants the blocks afresh, of other sizes at the same offsets, and a block granted after it
+    /// is a new mapping, of its own identity and size, for which no device's import of the old
+    /// one is taken (an NVIDIA registration of the old block's pages alone, which a plane past
+    /// them would be copied beyond).
+    #[test]
+    fn a_reset_ends_the_lives_of_the_region_s_blocks() {
+        let mut r = rig(8);
+        let page = r.page;
+        let before = block_pages(&mut r, 10, 2 * page);
+        let old = before.memory.identity();
+        assert!(old.is_live());
+        assert_eq!(before.memory.length(), (2 * page).to_usize());
+        r.dec.reset(&r.device);
+        assert!(!old.is_live(), "the reset ends the block's life");
+        // As the device's reset does, after the decoder's.
+        r.dec.region.revoke_all();
+        let after = block_pages(&mut r, 11, 4 * page);
+        let new = after.memory.identity();
+        assert!(new.is_live());
+        assert_ne!(
+            new.key(),
+            old.key(),
+            "a block granted after the reset is a new mapping"
+        );
+        assert_eq!(after.memory.length(), (4 * page).to_usize());
     }
 }

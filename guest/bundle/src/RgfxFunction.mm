@@ -21,6 +21,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -34,8 +35,9 @@ namespace {
 // Logs, the first time `cls` hands `cmd` to a shadow, that Metal's own function answered it.
 void logAnsweredByShadow(Class cls, SEL cmd)
 {
-	static std::mutex lock;
-	static std::set<std::pair<Class, SEL>> logged;
+	// Never destroyed: any thread may ask while the process exits.
+	static std::mutex &lock = *new std::mutex();
+	static std::set<std::pair<Class, SEL>> &logged = *new std::set<std::pair<Class, SEL>>();
 	{
 		std::lock_guard<std::mutex> hold(lock);
 		if (!logged.insert({cls, cmd}).second)
@@ -47,8 +49,9 @@ void logAnsweredByShadow(Class cls, SEL cmd)
 // Logs, once per reason, that a kernel's function of OpenCL mode was not made.
 void logClOnce(const std::string &why)
 {
-	static std::mutex lock;
-	static std::set<std::string> said;
+	// Never destroyed: any thread may make a function while the process exits.
+	static std::mutex &lock = *new std::mutex();
+	static std::set<std::string> &said = *new std::set<std::string>();
 	{
 		std::lock_guard<std::mutex> hold(lock);
 		if (!said.insert(why).second)
@@ -112,6 +115,7 @@ bool isRendererPluginData(NSData *data)
 	uint64_t _libraryObjId;
 	std::string _name;                          // the entry point, owned
 	std::vector<RgfxFunctionConstant> _constants; // specialisation constants, owned
+	std::vector<uint32_t> _unvalued;              // required ones given no value (0 in _constants)
 	MTLFunctionType _type;                        // the stage, from the library's table
 	BOOL _haveType;
 	RgfxBitCodeHash _hash;                        // the bitcode hash, from the library's table
@@ -203,6 +207,21 @@ bool isRendererPluginData(NSData *data)
 - (uint32_t)rgfxConstantCount
 {
 	return static_cast<uint32_t>(_constants.size());
+}
+
+- (void)rgfxSetUnvaluedConstants:(const std::vector<uint32_t> &)indices
+{
+	_unvalued = indices;
+}
+
+- (std::vector<RgfxFunctionConstant>)rgfxValuedConstants
+{
+	std::vector<RgfxFunctionConstant> out;
+	out.reserve(_constants.size());
+	for (const RgfxFunctionConstant &k : _constants)
+		if (std::find(_unvalued.begin(), _unvalued.end(), k.index) == _unvalued.end())
+			out.push_back(k);
+	return out;
 }
 
 - (void)rgfxSetFunctionType:(MTLFunctionType)type
@@ -349,8 +368,8 @@ bool isRendererPluginData(NSData *data)
 }
 
 // The MTLFunction SPI reflectionWithOptions:, which the system's GL renderer sends each kernel of
-// an OpenCL program it builds (gldBuildComputeProgram, with options 3, reading the arguments'
-// access, type, dataTypeDescription's isConstantBuffer and bufferDataSize; read from its code):
+// an OpenCL program it builds (with options 3, reading the arguments'
+// access, type, dataTypeDescription's isConstantBuffer and bufferDataSize):
 // the function's arguments, as a pipeline's reflection of it lists them, in Metal's
 // MTLFunctionReflectionInternal (RgfxFunctionReflectionOf). Metal's answers one for options 0, 1
 // and 3 alike (measured: macOS 26.7.1, the AMD 5300M and the Intel 630), whose contents for 0 and
@@ -604,7 +623,7 @@ bool isRendererPluginData(NSData *data)
 }
 
 // Metal's base function ends the process here, a failure Metal reports ("Driver needs to override
-// this"; read from code, _MTLFunction, macOS 27.0.1), which neither x86 Mac's function overrides:
+// this"; _MTLFunction, macOS 27.0.1), which neither x86 Mac's function overrides:
 // a fresh one of the AMD 5300M's and of the Intel 630's ends the process at it (measured, macOS
 // 26.7.1, oracle_spi_members answers). So does this.
 - (id)functionHandle

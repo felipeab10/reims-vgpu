@@ -4,6 +4,9 @@
 //! firmware copies, `qemu.pid` while QEMU runs, the QMP socket where the path is short enough,
 //! and `logs/`. The registry (`vms.toml` in the config directory) lists each VM by its name and
 //! directory, so a VM may live anywhere.
+//!
+//! A save writes `vm.toml` over the file as it is ([`Vm::save`]), so settings a newer reims-ctl
+//! added stay, in their place and form, when an older one saves the VM.
 
 use crate::host::Profile;
 use crate::paths;
@@ -13,6 +16,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = "vm.toml";
+
+/// The settings an older reims-ctl wrote that this one reads past, and leaves out of a VM's next
+/// save ([`Vm::save`]): apple-gfx's video acceleration, HiDPI and refresh rate, and an x86-64
+/// VM's installer kind and SMC key, which settings held before 2026-10-12.
+pub(crate) const RETIRED: [&str; 5] = [
+    "video_acceleration",
+    "display.hidpi",
+    "display.refresh",
+    "q35.installer_kind",
+    "q35.osk",
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VmConfig {
@@ -251,12 +265,14 @@ impl DiskController {
 /// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
 /// each window opens at its display's size of the resolution ([`Display::window_sizes`]) and keeps
 /// the size the person gives it, which its display follows, at the refresh rate of the host
-/// screen it is on. The guest starts a HiDPI desktop by itself on a display whose window is at
-/// least 3840 pixels wide, and offers one in its Displays settings from 2880 (the kext's HiDPI
-/// modes, whose pixels halve exactly: the guest is offered the window's pixels, the width rounded
-/// down to a multiple of 16 and the height to even). The count an older reims-ctl saved for
-/// apple-gfx's displays comes back as reims-vgpu's ([`saved_display_count`]); its HiDPI and
-/// refresh rate are read past, and left out of the next save.
+/// screen it is on, or at the VM's own refresh rate ([`Display::refresh_rate`]). The guest starts
+/// a HiDPI desktop by itself on a display whose window is at least 3840 pixels wide, and offers one
+/// in its Displays settings from 2880 (the kext's HiDPI modes, whose pixels halve exactly: the
+/// guest is offered the window's pixels, the width rounded down to a multiple of 16 and the height
+/// to even). The count an older reims-ctl saved for apple-gfx's displays comes back as
+/// reims-vgpu's ([`saved_display_count`]); its HiDPI and refresh rate are read past, and left out
+/// of the next save, as is the `capture` an older reims-ctl saved, a setting the windows no longer
+/// have.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Display {
@@ -272,16 +288,21 @@ pub struct Display {
     pub resolution: String,
     /// Borderless windows that fill their screens: every display's.
     pub borderless: bool,
-    /// Whether a click into a window captures the mouse and the keyboard, until the keys its
-    /// title names or the window losing the keyboard let them go; off, the windows never
-    /// capture them (`REIMS_VGPU_WINDOW_CAPTURE=0`, [`crate::qemu`]). Saved only where it is not
-    /// [`DEFAULT_CAPTURE`], so a VM that never chose follows the default.
-    #[serde(skip_serializing_if = "Display::is_default_capture")]
-    pub capture: bool,
+    /// The one refresh rate, in hertz, 1 to [`REFRESH_RATE_MAX_HZ`], that every display offers
+    /// the guest each of its sizes at, titled or borderless, and no other; at most the rate of
+    /// the host screen its window is on, which a higher one is lowered to (the library's
+    /// `REIMS_VGPU_WINDOW_REFRESH_RATE`). None, the default, which is not saved: a titled
+    /// window's display offers the rate of the screen it opened on, and a borderless one's the
+    /// rates of the screen it fills. Its key is `refresh_rate`, a key of its own: the `refresh`
+    /// an older reims-ctl saved for apple-gfx is retired ([`RETIRED`]), read past and left out
+    /// of the next save, and never sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_rate: Option<f64>,
 }
 
-/// Whether a VM's windows capture the mouse and the keyboard where its settings do not say.
-pub const DEFAULT_CAPTURE: bool = true;
+/// The highest refresh rate a VM's displays take, in hertz ([`Display::refresh_rate`]), the
+/// library's own top for `REIMS_VGPU_WINDOW_REFRESH_RATE`.
+pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
 
 /// The most displays reims-vgpu's device takes (the device's `RGFX_DISPLAYS_MAX`, QEMU's
 /// `displays` property's top).
@@ -306,7 +327,7 @@ impl Default for Display {
             count: 1,
             resolution: "1920x1080".into(),
             borderless: false,
-            capture: DEFAULT_CAPTURE,
+            refresh_rate: None,
         }
     }
 }
@@ -314,10 +335,6 @@ impl Default for Display {
 impl Display {
     fn is_one(count: &u32) -> bool {
         *count == 1
-    }
-
-    fn is_default_capture(capture: &bool) -> bool {
-        *capture == DEFAULT_CAPTURE
     }
 
     /// The `displays` reims-vgpu's device is given: none for one, the device's own, which a
@@ -380,8 +397,34 @@ impl Display {
         if !(1..=DISPLAYS_MAX).contains(&self.count) {
             bail!("a VM has 1 to {DISPLAYS_MAX} displays, not {}", self.count);
         }
+        if let Some(hz) = self.refresh_rate {
+            check_refresh_rate(hz)?;
+        }
         self.window_sizes().map(|_| ())
     }
+}
+
+/// A refresh rate as `--refresh-rate` and the interface take it: a number of hertz, 1 to
+/// [`REFRESH_RATE_MAX_HZ`], such as 60 or 59.94; or `auto`, none ([`Display::refresh_rate`]).
+pub fn parse_refresh_rate(s: &str) -> Result<Option<f64>> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let hz: f64 = s.parse().ok().with_context(|| {
+        format!("a refresh rate is a number of hertz, such as 60 or 59.94, or auto, not {s:?}")
+    })?;
+    check_refresh_rate(hz)?;
+    Ok(Some(hz))
+}
+
+/// An error for a refresh rate a VM does not take: 0, a negative one, one above
+/// [`REFRESH_RATE_MAX_HZ`], or no number at all (NaN or an infinity).
+fn check_refresh_rate(hz: f64) -> Result<()> {
+    if !(1.0..=REFRESH_RATE_MAX_HZ).contains(&hz) {
+        bail!("a refresh rate is 1 to {REFRESH_RATE_MAX_HZ} Hz, not {hz}");
+    }
+    Ok(())
 }
 
 pub fn parse_resolution(s: &str) -> Result<(u32, u32)> {
@@ -420,6 +463,12 @@ pub struct Gpu {
     /// ([`crate::gpu`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select: Option<String>,
+    /// The GPU's PCI address, `0000:02:00.0`, where another GPU of its vendor and device IDs is
+    /// on the host, which those IDs cannot tell from it: the GPU is then named by its address,
+    /// `DRI_PRIME=pci-0000_02_00_0`, which Mesa's device-select layer and the library read
+    /// ([`crate::gpu`], "Two GPUs of the same IDs").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pci: Option<String>,
     /// The GPU's name, for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -440,6 +489,31 @@ impl Gpu {
             .and_then(|(v, d)| Some((hex(v)?, hex(d)?)))
             .map(Some)
             .with_context(|| format!("the GPU's select is vendor:device in hex, not {s:?}"))
+    }
+
+    /// `DRI_PRIME`'s value that names the GPU at [`Gpu::pci`], `pci-0000_02_00_0`, where it has
+    /// an address: its domain, bus, device and function in hex, as `0000:02:00.0` gives them.
+    pub fn dri_prime(&self) -> Result<Option<String>> {
+        let Some(a) = self.pci.as_deref() else {
+            return Ok(None);
+        };
+        let hex = |x: &str, len: usize| {
+            let ok = x.len() == len && x.bytes().all(|b| b.is_ascii_hexdigit());
+            ok.then(|| x.to_ascii_lowercase())
+        };
+        let parts = (|| {
+            let (domain, rest) = a.split_once(':')?;
+            let (bus, rest) = rest.split_once(':')?;
+            let (device, function) = rest.split_once('.')?;
+            let p = [(domain, 4), (bus, 2), (device, 2), (function, 1)];
+            p.into_iter()
+                .map(|(x, len)| hex(x, len))
+                .collect::<Option<Vec<_>>>()
+        })();
+        let Some(parts) = parts else {
+            bail!("the GPU's pci is its PCI address, 0000:02:00.0, not {a:?}");
+        };
+        Ok(Some(format!("pci-{}", parts.join("_"))))
     }
 }
 
@@ -800,6 +874,7 @@ impl VmConfig {
         }
         self.display.check()?;
         self.gpu.selected()?;
+        self.gpu.dri_prime()?;
         for k in self.extra_env.keys() {
             check_env_name(k)?;
         }
@@ -1018,14 +1093,18 @@ impl Vm {
         })
     }
 
+    /// Writes the settings into `vm.toml`, over the file as it is: what another build of
+    /// reims-ctl wrote there and this one does not know stays in its place and form, and the
+    /// keys an older build wrote that this one retired ([`RETIRED`]) go
+    /// ([`crate::record::text_over`]). Refused, with the file left as it is, where this build
+    /// can't read it, or can't keep what it holds through the save ([`crate::record::Refused`]).
     pub fn save(&self) -> Result<()> {
         self.config.check()?;
-        let text = toml::to_string_pretty(&self.config)?;
         let file = self.dir.join(CONFIG_FILE);
-        let tmp = self.dir.join(format!(".{CONFIG_FILE}.tmp"));
-        std::fs::write(&tmp, text).with_context(|| format!("write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &file).with_context(|| format!("write {}", file.display()))?;
-        Ok(())
+        let old = crate::record::old_text(&file)?;
+        let text = crate::record::text_over(&self.config, &file, old.as_deref(), &RETIRED)?;
+        crate::record::replace(&file, text.as_bytes())
+            .with_context(|| format!("write {}", file.display()))
     }
 
     pub fn name(&self) -> &str {
@@ -1155,7 +1234,7 @@ pub fn qmp_socket_in(dir: &Path, name: &str, runtime: &Path, short: &Path) -> Pa
 
 // ---------------------------------------------------------------- the registry
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Registry {
     #[serde(default, rename = "vm")]
     pub vms: Vec<Entry>,
@@ -1187,13 +1266,16 @@ impl Registry {
         Ok(reg)
     }
 
+    /// Writes the registry over its file as it is, keeping what another build of reims-ctl wrote
+    /// there in its place and form ([`crate::record::text_over`]); refused, with the file left as
+    /// it is, where this build can't read it or keep what it holds ([`crate::record::Refused`]).
     pub fn save(&self) -> Result<()> {
         let file = paths::registry_file();
         std::fs::create_dir_all(file.parent().unwrap())?;
-        let tmp = file.with_extension("toml.tmp");
-        std::fs::write(&tmp, toml::to_string_pretty(self)?)?;
-        std::fs::rename(&tmp, &file)?;
-        Ok(())
+        let old = crate::record::old_text(&file)?;
+        let text = crate::record::text_over(self, &file, old.as_deref(), &[])?;
+        crate::record::replace(&file, text.as_bytes())
+            .with_context(|| format!("write {}", file.display()))
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
@@ -1450,6 +1532,7 @@ pub(crate) mod tests {
                 driver_file: Some("/usr/share/vulkan/icd.d/nvidia_icd.json".into()),
                 device_id: Some(0x2204),
                 select: Some("10de:2204".into()),
+                pci: None,
                 name: None,
             },
             audio: Audio::default(),
@@ -1798,6 +1881,7 @@ pub(crate) mod tests {
             let mut want = c.clone();
             want.display.count = count;
             assert_eq!(loaded, want, "{saved}");
+            assert_eq!(loaded.display.refresh_rate, None, "refresh sets no rate");
             assert!(loaded.check().is_ok(), "{saved}");
             let saved_again = toml::to_string_pretty(&loaded).unwrap();
             if count == 1 {
@@ -1809,6 +1893,304 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    /// A VM's refresh rate is a number of hertz, 1 to 1000, or auto, none; 0, a negative rate, one
+    /// above 1000 and what is no number are refused with a plain message, at set and at save.
+    /// It is saved as `refresh_rate`, and comes back as it was, a whole number written by hand
+    /// too; none is not saved. apple-gfx's retired `refresh` never sets it
+    /// ([`apple_gfx_s_settings_are_read_past`]).
+    #[test]
+    fn a_refresh_rate_is_a_number_of_hertz() {
+        assert_eq!(parse_refresh_rate("60").unwrap(), Some(60.0));
+        assert_eq!(parse_refresh_rate(" 59.94 ").unwrap(), Some(59.94));
+        assert_eq!(parse_refresh_rate("1").unwrap(), Some(1.0));
+        assert_eq!(parse_refresh_rate("1000").unwrap(), Some(1000.0));
+        assert_eq!(parse_refresh_rate("auto").unwrap(), None);
+        assert_eq!(parse_refresh_rate("Auto").unwrap(), None);
+        for (bad, says) in [
+            ("0", "a refresh rate is 1 to 1000 Hz, not 0"),
+            ("-60", "not -60"),
+            ("0.5", "not 0.5"),
+            ("1000.5", "not 1000.5"),
+            ("NaN", "not NaN"),
+            ("inf", "not inf"),
+            (
+                "60Hz",
+                "a number of hertz, such as 60 or 59.94, or auto, not \"60Hz\"",
+            ),
+            ("", "a number of hertz"),
+            ("fast", "a number of hertz"),
+        ] {
+            let e = parse_refresh_rate(bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad:?}: {e}");
+        }
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("refresh"), "none is not saved: {text}");
+        c.display.refresh_rate = Some(120.0);
+        assert!(c.check().is_ok());
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(saved.contains("refresh_rate = 120.0\n"), "{saved}");
+        assert_eq!(toml::from_str::<VmConfig>(&saved).unwrap(), c);
+        let whole = saved.replace("refresh_rate = 120.0\n", "refresh_rate = 120\n");
+        assert_eq!(toml::from_str::<VmConfig>(&whole).unwrap(), c);
+        for bad in [0.0, -60.0, 1001.0, f64::NAN] {
+            c.display.refresh_rate = Some(bad);
+            let e = c.check().unwrap_err().to_string();
+            assert!(e.contains("a refresh rate is 1 to 1000 Hz"), "{bad}: {e}");
+        }
+    }
+
+    /// A save keeps what a newer reims-ctl wrote into a VM's settings, as an interface open since
+    /// before an update, or an older build a switch of channel installed, saves them. A key of the
+    /// newer build's own, one in a table this build has, and a table of its own stay as written,
+    /// byte for byte, and only the changed setting's line differs. A save that changes nothing
+    /// writes the same bytes.
+    #[test]
+    fn a_save_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-settings");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        }
+        .save()
+        .unwrap();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let newer = ours
+            .replacen(
+                "stop_timeout_secs = 90\n",
+                "stop_timeout_secs = 90\npacing = \"smooth\"\n",
+                1,
+            )
+            .replacen("[display]\n", "[display]\nhdr = \"pq\"\n", 1)
+            .replacen(
+                "[q35]\n",
+                "[snapshots]\nkeep = 3\nnames = [\"a\", \"b\"]\n\n[q35]\n",
+                1,
+            );
+        for added in ["pacing = ", "hdr = ", "[snapshots]"] {
+            assert!(newer.contains(added), "{added}: {newer}");
+        }
+        std::fs::write(&file, &newer).unwrap();
+        let mut vm = Vm::load(&dir).unwrap();
+        assert_eq!(vm.config, x86_64_config());
+        vm.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        vm.config.memory_mib = 16384;
+        vm.save().unwrap();
+        let edited = newer.replacen("memory_mib = 8192\n", "memory_mib = 16384\n", 1);
+        assert_ne!(edited, newer);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    }
+
+    /// Every kind of change a save makes keeps what a newer build wrote: a cleared setting's key
+    /// goes, a key is added to a table, a `[[usb]]` table removed beside one kept leaves the kept
+    /// one's own keys, and a `[[host_disk]]` table is added. What an older build wrote and this
+    /// one retired goes ([`RETIRED`]).
+    #[test]
+    fn every_kind_of_change_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-settings-changes");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        let usb = |id: &str, name: &str| UsbDevice {
+            id: id.into(),
+            port: None,
+            name: name.into(),
+        };
+        let mut c = x86_64_config();
+        c.usb = vec![usb("1050:0407", "key"), usb("046d:c52b", "receiver")];
+        Vm {
+            dir: dir.clone(),
+            config: c,
+        }
+        .save()
+        .unwrap();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let newer = ours
+            .replacen(
+                "stop_timeout_secs = 90\n",
+                "stop_timeout_secs = 90\npacing = \"smooth\"\nvideo_acceleration = false\n",
+                1,
+            )
+            .replacen("[display]\n", "[display]\nhdr = \"pq\"\nhidpi = true\n", 1)
+            .replacen(
+                "id = \"046d:c52b\"\n",
+                "id = \"046d:c52b\"\nspeed = \"high\"\n",
+                1,
+            );
+        assert!(newer.contains("speed = "), "{newer}");
+        std::fs::write(&file, &newer).unwrap();
+        let mut vm = Vm::load(&dir).unwrap();
+        vm.config.q35.as_mut().unwrap().installer = None;
+        vm.config.extra_env.insert("B".into(), "c".into());
+        vm.config.usb.remove(0);
+        vm.config.host_disks.push(HostDiskChoice {
+            path: "/dev/disk/by-id/ata-disk".into(),
+            name: String::new(),
+        });
+        vm.save().unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(Vm::load(&dir).unwrap().config, vm.config);
+        for kept in [
+            "pacing = \"smooth\"\n",
+            "[display]\nhdr = \"pq\"\n",
+            "id = \"046d:c52b\"\nspeed = \"high\"\n",
+            "B = \"c\"\n",
+            "[[host_disk]]\n",
+        ] {
+            assert!(saved.contains(kept), "{kept}: {saved}");
+        }
+        for gone in ["video_acceleration", "hidpi", "installer = ", "1050:0407"] {
+            assert!(!saved.contains(gone), "{gone}: {saved}");
+        }
+    }
+
+    /// A save over settings this build can't read, here a graphics device a newer build added,
+    /// is refused, naming the file, and leaves the file as it was: a plain write would drop
+    /// what this build doesn't know.
+    #[test]
+    fn a_save_over_settings_this_build_cannot_read_leaves_them() {
+        let env = crate::testenv::Env::new("unreadable-settings");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        let vm = Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        };
+        vm.save().unwrap();
+        let newer = format!(
+            "graphics = \"a-newer-device\"\n{}",
+            std::fs::read_to_string(&file).unwrap()
+        );
+        std::fs::write(&file, &newer).unwrap();
+        let e = vm.save().unwrap_err();
+        let refused = e
+            .downcast_ref::<crate::record::Refused>()
+            .unwrap_or_else(|| panic!("not refused: {e:#}"));
+        assert_eq!(refused.file, file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        assert_eq!(crate::record::left_beside(&file), Vec::<PathBuf>::new());
+    }
+
+    /// A save over settings whose file is there and this build can't read, as one that isn't
+    /// UTF-8 or that its mode keeps from the user, is refused, naming the file, and leaves the file
+    /// byte for byte: taken for no file, it would be written over with this build's settings.
+    #[test]
+    fn a_save_over_a_settings_file_this_build_cannot_read_leaves_it() {
+        let env = crate::testenv::Env::new("unreadable-settings-file");
+        let dir = env.root.join("t");
+        let vm = Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        };
+        let file = dir.join(CONFIG_FILE);
+        crate::record::assert_unreadable_refused(&file, &|| vm.save());
+        assert_eq!(crate::record::left_beside(&file), Vec::<PathBuf>::new());
+    }
+
+    /// The registry's save over a file this build can't read, as one that isn't UTF-8 or that its
+    /// mode keeps from the user, is refused, naming the file, and leaves the file byte for byte.
+    #[test]
+    fn the_registry_s_save_over_a_file_this_build_cannot_read_leaves_it() {
+        let _env = crate::testenv::Env::new("unreadable-registry");
+        let mut reg = Registry::default();
+        reg.add("a", Path::new("/vms/a")).unwrap();
+        crate::record::assert_unreadable_refused(&paths::registry_file(), &|| reg.save());
+    }
+
+    /// Two saves of the registry at once, as two reims-ctl open make them, here from two threads,
+    /// each saving a list of its own over and over: every read of the file meanwhile is one list
+    /// whole, never a mix of the two or a cut, and every save succeeds; the last rename wins.
+    #[test]
+    fn two_saves_of_the_registry_at_once_leave_one_list_whole() {
+        let _env = crate::testenv::Env::new("registry-two-saves");
+        let list = |name: &str| {
+            let mut reg = Registry::default();
+            // Many VMs, so that a write takes a while.
+            for n in 0..200 {
+                let dir = PathBuf::from(format!("/vms/{name}{n}"));
+                reg.add(&format!("{name}{n}"), &dir).unwrap();
+            }
+            reg
+        };
+        let lists = [list("a"), list("b")];
+        lists[0].save().unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (failed, torn) = std::thread::scope(|s| {
+            let savers = lists.each_ref().map(|reg| {
+                s.spawn(move || {
+                    (0..100)
+                        .filter_map(|_| reg.save().err().map(|e| format!("{e:#}")))
+                        .collect::<Vec<String>>()
+                })
+            });
+            // How many reads were not one list whole, and the first few.
+            let reader = s.spawn(|| {
+                let mut torn = (0, Vec::new());
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let why = match Registry::load() {
+                        Ok(read) if lists.contains(&read) => continue,
+                        Ok(read) => format!("a list of {} VMs", read.vms.len()),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    torn.0 += 1;
+                    if torn.1.len() < 3 {
+                        torn.1.push(why);
+                    }
+                }
+                torn
+            });
+            let failed: Vec<String> = savers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (failed, reader.join().unwrap())
+        });
+        assert!(
+            torn.0 == 0 && failed.is_empty(),
+            "{} reads not one list whole, as {:?}; {} saves failed, as {:?}",
+            torn.0,
+            torn.1,
+            failed.len(),
+            failed.first()
+        );
+        assert_eq!(
+            crate::record::left_beside(&paths::registry_file()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    /// The registry's save keeps what a newer reims-ctl wrote into it: a key of its own, a key in
+    /// a VM's `[[vm]]` table and a table of its own stay as written, byte for byte, as a VM is
+    /// added, whose table is all that changes.
+    #[test]
+    fn the_registry_s_save_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-registry");
+        let (a, b) = (env.root.join("a"), env.root.join("b"));
+        let mut reg = Registry::default();
+        reg.add("a", &a).unwrap();
+        reg.save().unwrap();
+        let file = paths::registry_file();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let pinned = ours.replacen("name = \"a\"\n", "name = \"a\"\npinned = true\n", 1);
+        assert_ne!(pinned, ours);
+        let newer = format!("version = 2\n\n{pinned}\n[groups]\nwork = [\"a\"]\n");
+        std::fs::write(&file, &newer).unwrap();
+        let mut reg = Registry::load().unwrap();
+        reg.add("b", &b).unwrap();
+        reg.save().unwrap();
+        let mut both = Registry::default();
+        both.add("a", &a).unwrap();
+        both.add("b", &b).unwrap();
+        let both = toml::to_string_pretty(&both).unwrap();
+        let b_table = both.strip_prefix(ours.as_str()).unwrap();
+        let want = newer.replacen("\n[groups]", &format!("{b_table}\n[groups]"), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        assert_eq!(Registry::load().unwrap(), reg);
     }
 
     /// A VM has 1 to 4 displays, the device's most; any other count saved by hand is refused.
@@ -1852,22 +2234,20 @@ pub(crate) mod tests {
         assert!(c.check().is_ok());
     }
 
-    /// Capture input is saved only where it is not [`DEFAULT_CAPTURE`], so a VM whose settings
-    /// never chose follows the default, and the other value is saved and read back.
+    /// The `capture` an older reims-ctl saved, on or off, is read past with no error, and the
+    /// next save leaves it out: the windows have no such setting.
     #[test]
-    fn capture_is_saved_only_off_the_default() {
-        let mut c = x86_64_config();
-        assert_eq!(c.display.capture, DEFAULT_CAPTURE);
+    fn a_saved_capture_is_read_past_and_left_out() {
+        let c = x86_64_config();
         let text = toml::to_string_pretty(&c).unwrap();
         assert!(!text.contains("capture"), "{text}");
-        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
-        c.display.capture = !DEFAULT_CAPTURE;
-        let text = toml::to_string_pretty(&c).unwrap();
-        assert!(
-            text.contains(&format!("capture = {}", !DEFAULT_CAPTURE)),
-            "{text}"
-        );
-        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        for saved in ["capture = false", "capture = true"] {
+            let old = text.replacen("[display]\n", &format!("[display]\n{saved}\n"), 1);
+            assert!(old.contains(saved), "{old}");
+            let read = toml::from_str::<VmConfig>(&old).unwrap();
+            assert_eq!(read, c);
+            assert!(!toml::to_string_pretty(&read).unwrap().contains("capture"));
+        }
     }
 
     /// A VM an earlier create saved with an SSH port of 0 has no forward, as `set --ssh-port 0`
@@ -1955,6 +2335,32 @@ pub(crate) mod tests {
         c.q35 = None;
         let e = format!("{:#}", c.check().unwrap_err());
         assert!(e.contains("no [q35] settings"), "{e}");
+    }
+
+    /// A GPU's PCI address is `domain:bus:device.function` in hex, which names it to
+    /// `DRI_PRIME` as `pci-domain_bus_device_function`; the check refuses anything else.
+    #[test]
+    fn a_gpu_s_pci_address_names_it_to_dri_prime() {
+        let mut c = x86_64_config();
+        assert_eq!(c.gpu.dri_prime().unwrap(), None);
+        c.gpu.pci = Some("0000:02:00.0".into());
+        let prime = c.gpu.dri_prime().unwrap();
+        assert_eq!(prime.as_deref(), Some("pci-0000_02_00_0"));
+        c.gpu.pci = Some("0000:C7:1F.7".into());
+        let prime = c.gpu.dri_prime().unwrap();
+        assert_eq!(prime.as_deref(), Some("pci-0000_c7_1f_7"));
+        assert!(c.check().is_ok());
+        for bad in [
+            "",
+            "02:00.0",
+            "0000:02:00",
+            "0000:2:00.0",
+            "0000:02:00.10",
+            "0000_02_00_0",
+        ] {
+            c.gpu.pci = Some(bad.into());
+            assert!(c.check().is_err(), "{bad:?}");
+        }
     }
 
     /// A GPU's select names its vendor and device IDs in hex, as `MESA_VK_DEVICE_SELECT` takes

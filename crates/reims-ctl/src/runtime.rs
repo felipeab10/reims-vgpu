@@ -379,6 +379,8 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
         Ok(())
     };
     need(&vm.disk(), "the disk")?;
+    crate::create::check_disk_format(&vm.disk(), c.profile, crate::create::MAKE_A_VM_OF_THE_COPY)?;
+    crate::create::check_image_fits(&vm.disk(), c.disk_format)?;
     match c.profile {
         Profile::Q35X86_64 => {
             let q = c.q35.as_ref().unwrap();
@@ -446,8 +448,9 @@ fn preflight_on(vm: &Vm, host: Host, kernel: &dyn Fn() -> Option<(u32, u32)>) ->
         }
     }
     // The host's disks the VM is given: refused where the host uses one, as it may have since
-    // it was given.
+    // it was given; so are its USB devices that hold one.
     crate::disks::check_start(vm, host)?;
+    crate::usb::check_start(vm)?;
     if host.os == Os::Linux && c.profile.accel(host) == "kvm" {
         let kvm = std::fs::OpenOptions::new()
             .read(true)
@@ -1007,6 +1010,7 @@ pub fn context(vm: &Vm, host: Host) -> Result<Ctx> {
         audio_backend,
         sound: crate::os::sound_devices(),
         nested_vmx: crate::host::kvm_nested_vmx(),
+        model_without_avx2: crate::host::host_model_without_avx2(),
         avx512_xstate,
         smbios_memory_type,
         smbios_error_correction,
@@ -1106,20 +1110,15 @@ pub fn trim_aux(vm: &Vm) -> Result<()> {
             bytes.len()
         );
     }
-    let mut tmp = trimmed.as_os_str().to_os_string();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = std::path::PathBuf::from(tmp);
-    let written =
-        std::fs::write(&tmp, &bytes[AUX_HEADER..]).and_then(|()| std::fs::rename(&tmp, &trimmed));
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("write {}", trimmed.display()));
-    }
-    Ok(())
+    crate::record::replace(&trimmed, &bytes[AUX_HEADER..])
+        .with_context(|| format!("write {}", trimmed.display()))
 }
 
-/// The invocation `start` would run, with QEMU's real path where it is installed.
+/// The invocation `start` would run, with QEMU's real path where it is installed. Refused, as
+/// `start` is, where this reims-ctl was updated since it started: the command would give the
+/// installed QEMU this build's option ROM ([`crate::update::refuse_replaced`]).
 pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
+    crate::update::refuse_replaced()?;
     let ctx = context(vm, host).unwrap_or_else(|_| {
         let qemu = crate::install::qemu_binary_or_default(vm.config.profile);
         let avx512_xstate = avx512_xstate(vm, host, &qemu);
@@ -1132,6 +1131,7 @@ pub fn invocation_for_print(vm: &Vm, host: Host) -> Result<Invocation> {
             audio_backend: crate::install::default_audio_backend(&[]),
             sound: crate::os::sound_devices(),
             nested_vmx: crate::host::kvm_nested_vmx(),
+            model_without_avx2: crate::host::host_model_without_avx2(),
             avx512_xstate,
             smbios_memory_type,
             smbios_error_correction,
@@ -1160,48 +1160,74 @@ pub fn now_stamp(fmt: &str) -> String {
 
 /// Another VM that runs on any writable image `vm` uses in place. QEMU on Linux would refuse the
 /// second's start on its lock of the image; on macOS QEMU locks no image, and both would write
-/// the disk.
-fn running_on_disk(vm: &Vm) -> Option<String> {
+/// the disk. An error where that can't be told ([`other_using`]).
+fn running_on_disk(vm: &Vm) -> Result<Option<String>> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let disks = std::iter::once(vm.disk())
+    let disks: std::collections::BTreeSet<_> = std::iter::once(vm.disk())
         .chain(vm.config.additional_disks.iter().map(|d| vm.path(&d.path)))
         .map(|p| real(&p))
-        .collect::<std::collections::BTreeSet<_>>();
-    let reg = crate::vm::Registry::load().ok()?;
-    reg.vms
-        .iter()
-        .filter(|e| e.name != vm.name())
-        .filter_map(|e| Vm::load(&e.dir).ok())
-        .find(|other| {
-            if pid(other).is_none() {
-                return false;
-            }
-            std::iter::once(other.disk())
-                .chain(
-                    other
-                        .config
-                        .additional_disks
-                        .iter()
-                        .map(|d| other.path(&d.path)),
-                )
-                .any(|p| disks.contains(&real(&p)))
-        })
-        .map(|other| other.name().to_string())
+        .collect();
+    let whether = format!("another VM runs on {}'s disk", vm.name());
+    other_using(Some(vm.name()), &whether, |other| {
+        if pid(other).is_none() {
+            return false;
+        }
+        std::iter::once(other.disk())
+            .chain(other.config.additional_disks.iter().map(|d| other.path(&d.path)))
+            .any(|p| disks.contains(&real(&p)))
+    })
 }
 
 /// Another VM that runs on `vm`'s OpenCore image, which a VM's settings name by hand: a new image
-/// [`crate::opencore::renew`] makes replaces the file it boots from.
-pub fn running_on_image(vm: &Vm) -> Option<String> {
+/// [`crate::opencore::renew`] makes replaces the file it boots from. An error where that can't
+/// be told ([`other_using`]).
+pub fn running_on_image(vm: &Vm) -> Result<Option<String>> {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let image = |v: &Vm| v.config.q35.as_ref().map(|q| real(&v.path(&q.opencore)));
-    let ours = image(vm)?;
-    let reg = crate::vm::Registry::load().ok()?;
-    reg.vms
-        .iter()
-        .filter(|e| e.name != vm.name())
-        .filter_map(|e| Vm::load(&e.dir).ok())
-        .find(|other| image(other).as_ref() == Some(&ours) && pid(other).is_some())
-        .map(|other| other.name().to_string())
+    let Some(ours) = image(vm) else {
+        return Ok(None);
+    };
+    let whether = format!("another VM runs on {}'s OpenCore image", vm.name());
+    other_using(Some(vm.name()), &whether, |other| {
+        image(other).as_ref() == Some(&ours) && pid(other).is_some()
+    })
+}
+
+/// The first VM in the list of VMs, but the one named `except`, for which `uses` holds, by the
+/// list's name: what a guard over a VM's files asks, which refuses where it can't tell. An error
+/// saying it can't tell `whether` where the list can't be read (a list that isn't there names
+/// none), or where no VM it reads is one and a VM whose settings don't read runs, its pid file
+/// naming a running QEMU: what that VM uses can't be known.
+pub fn other_using(
+    except: Option<&str>,
+    whether: &str,
+    uses: impl Fn(&Vm) -> bool,
+) -> Result<Option<String>> {
+    let reg = match crate::vm::Registry::load() {
+        Ok(reg) => reg,
+        Err(e) => bail!("can't tell whether {whether}: the list of VMs can't be read ({e:#})"),
+    };
+    let mut unread = None;
+    for e in reg.vms.iter().filter(|e| Some(e.name.as_str()) != except) {
+        match Vm::load(&e.dir) {
+            Ok(other) if uses(&other) => return Ok(Some(e.name.clone())),
+            Ok(_) => {}
+            Err(err) => {
+                if unread.is_none()
+                    && let Some(p) = pid_at(&crate::vm::pidfile_in(&e.dir))
+                {
+                    unread = Some(format!(
+                        "{} runs (pid {p}), and its settings can't be read ({err:#})",
+                        e.name
+                    ));
+                }
+            }
+        }
+    }
+    match unread {
+        Some(why) => bail!("can't tell whether {whether}: {why}"),
+        None => Ok(None),
+    }
 }
 
 /// Readies the VM's directory for a run of QEMU: its logs rotated, and the QMP socket's
@@ -1244,7 +1270,14 @@ fn private_dir(d: &Path) -> Result<()> {
 /// with what the kexts left in the guest; warnings are returned, for a start that still runs.
 pub fn prepare(vm: &mut Vm, progress: &mut dyn FnMut(&str)) -> Vec<String> {
     let mut w = Vec::new();
-    if running(vm) {
+    // A reims-ctl updated since it started would make the image again with its own build's
+    // kexts, which don't match the installed QEMU: it leaves the VM as it is, and the start
+    // after this refuses (start). So does a restore cut off part way, which changes nothing more
+    // until it is finished.
+    if running(vm)
+        || crate::update::binary_replaced().is_some()
+        || crate::snapshot::cut_off(vm).is_some()
+    {
         return w;
     }
     // An update's change that waited while the VM ran (crate::migrate).
@@ -1493,6 +1526,15 @@ const WINDOW_SHOWN: &str = "reims-vgpu: window shown: ";
 /// before its reason.
 const NO_WINDOW: &str = "reims-vgpu: no window: ";
 
+/// How the library's no-window line ends where it knows the GPU the desktop is drawn on, before
+/// that GPU's DRM node, `<major>:<minor>` (docs/api.md, "The window's lines").
+const DESKTOP: &str = "; the desktop is drawn on DRM node ";
+
+/// How the library's line says a display's window has not opened yet, after the display and
+/// before its readings: it opens once a screen is on, or the GPU may not show a window on this
+/// desktop (docs/api.md, "The window's lines").
+const NOT_OPENED: &str = "'s window has not opened yet: ";
+
 /// What [`start`] started.
 #[derive(Debug)]
 pub struct Started {
@@ -1579,13 +1621,12 @@ pub fn start(
 ) -> Result<Started> {
     // An interface left open across an update would give the VM its own build's kexts and ROM,
     // and start the update's QEMU.
-    if let Some(exe) = crate::update::binary_replaced() {
-        bail!("{}", crate::update::replaced_note(&exe));
-    }
+    crate::update::refuse_replaced()?;
     if let Some(p) = pid(vm) {
         bail!("{} already runs (pid {p})", vm.name());
     }
-    if let Some(other) = running_on_disk(vm) {
+    crate::snapshot::refuse_cut_off(vm)?;
+    if let Some(other) = running_on_disk(vm)? {
         bail!(
             "{other} is running on a disk {} also uses: stop it first. Two VMs on one disk corrupt it",
             vm.name()
@@ -2041,7 +2082,19 @@ fn start_window(vm: &Vm, ctx: &Ctx, progress: &mut dyn FnMut(&str)) -> StartWind
     loop {
         let said = window_said(&tail(&vm.qemu_log(), usize::MAX), vm.config.display.count);
         if let Some(window) = said {
-            return window;
+            return match window {
+                StartWindow::None(Some(why))
+                    if why.contains(DESKTOP) || why.contains(NOT_OPENED) =>
+                {
+                    StartWindow::None(Some(desktop_named(
+                        &why,
+                        &vm.config.name,
+                        &crate::gpu::list(),
+                        drm_node_gpu,
+                    )))
+                }
+                window => window,
+            };
         }
         if Instant::now() >= until || pid(vm).is_none() {
             return StartWindow::NotShown;
@@ -2051,6 +2104,98 @@ fn start_window(vm: &Vm, ctx: &Ctx, progress: &mut dyn FnMut(&str)) -> StartWind
             told = true;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A GPU as the kernel lists its DRM node: its PCI address, `0000:00:02.0`, and its PCI vendor and
+/// device IDs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeGpu {
+    pub pci: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+/// The GPU of DRM node `major:minor`, as `/sys/dev/char` lists it (Linux): `None` where it lists
+/// none, or the node is no PCI device's.
+fn drm_node_gpu(node: (u32, u32)) -> Option<NodeGpu> {
+    let device = Path::new("/sys/dev/char")
+        .join(format!("{}:{}", node.0, node.1))
+        .join("device");
+    let id = |file: &str| {
+        let text = std::fs::read_to_string(device.join(file)).ok()?;
+        u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    };
+    Some(NodeGpu {
+        pci: std::fs::canonicalize(&device)
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+        vendor_id: id("vendor")?,
+        device_id: id("device")?,
+    })
+}
+
+/// `why`, the library's reason no window shows, for the user of VM `name`, where it ends naming
+/// the GPU the desktop is drawn on by its DRM node ([`DESKTOP`]), or says a display's window has
+/// not opened yet ([`NOT_OPENED`]): that GPU's number among `gpus`, as `reims-ctl gpus` numbers
+/// them, found by `node_gpu` (its PCI address, else its IDs where one GPU of `gpus` has them), and
+/// how to give it to the VM, since it can show a window on that desktop; where none of `gpus` is
+/// that GPU, or none is named, how to list them and give the VM one. A window not opened yet
+/// opens once a screen is on, which the start does not ask, so it is told both: that, and the GPU
+/// to pick where a screen is on and the window does not open. Any other reason stays as it is.
+pub fn desktop_named(
+    why: &str,
+    name: &str,
+    gpus: &[crate::gpu::GpuInfo],
+    node_gpu: impl Fn((u32, u32)) -> Option<NodeGpu>,
+) -> String {
+    let (reason, node) = match why.split_once(DESKTOP) {
+        Some((reason, node)) => (reason, Some(node)),
+        None => (why, None),
+    };
+    let not_opened = reason.split_once(NOT_OPENED).map(|(display, _)| display);
+    if node.is_none() && not_opened.is_none() {
+        return why.to_string();
+    }
+    let node = node.and_then(|n| {
+        let (major, minor) = n.trim().split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
+    });
+    let found = node.and_then(&node_gpu).and_then(|g| {
+        let by_pci = gpus
+            .iter()
+            .position(|o| o.pci.as_deref() == Some(g.pci.as_str()));
+        let mut by_ids = gpus
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| (o.vendor_id, o.device_id) == (g.vendor_id, g.device_id));
+        by_pci.or_else(|| match (by_ids.next(), by_ids.next()) {
+            (Some((i, _)), None) => Some(i),
+            _ => None,
+        })
+    });
+    let list = format!(
+        "`reims-ctl gpus` lists the GPUs, and `reims-ctl set {name} --gpu NUMBER` gives the VM \
+         the one your screen is plugged into"
+    );
+    let pick = match (found, node) {
+        (Some(i), _) => format!(
+            "your desktop is drawn by GPU {n}, {gpu}, which can show the window: `reims-ctl set \
+             {name} --gpu {n}` gives the VM that GPU",
+            n = i + 1,
+            gpu = gpus[i].name,
+        ),
+        (None, Some(_)) => format!("your desktop is drawn by another GPU: {list}"),
+        (None, None) => list,
+    };
+    match not_opened {
+        Some(display) => format!(
+            "{display}{NOT_OPENED}it opens once a screen is on. If a screen is on and it does not, \
+             {pick}"
+        ),
+        None => format!("{reason}. Y{}", pick.strip_prefix('y').unwrap_or(&pick)),
     }
 }
 
@@ -2186,6 +2331,82 @@ impl Drop for TestQemu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where the library's reason no window shows names the GPU the desktop is drawn on by its DRM
+    /// node, the start names that GPU by its number in `reims-ctl gpus` and says how to give it to
+    /// the VM: found by its PCI address, else by IDs one GPU alone has; where none of the GPUs is
+    /// it, it says how to list them and give the VM one. A reason without the node stays as the
+    /// library said it. A host whose desktop is drawn on its integrated GPU, the VM's discrete GPU
+    /// presenting to no window of the desktop's.
+    #[test]
+    fn a_no_window_reason_names_the_gpu_the_desktop_is_drawn_on() {
+        let gpu = |name: &str, ids: (u32, u32), pci: &str| -> crate::gpu::GpuInfo {
+            serde_json::from_value(json!({
+                "name": name, "vendor_id": ids.0, "device_id": ids.1, "kind": "integrated",
+                "driver_file": "/icd/icd.json", "pci": pci,
+            }))
+            .unwrap()
+        };
+        let gpus = [
+            gpu("NVIDIA GeForce RTX 2080", (0x10de, 0x1e87), "0000:67:00.0"),
+            gpu("AMD Radeon 780M Graphics", (0x1002, 0x1900), "0000:c5:00.0"),
+        ];
+        let reason = "this GPU cannot show a window on this desktop: it presents to neither \
+                      its Wayland compositor nor its X server";
+        let why = format!("{reason}; the desktop is drawn on DRM node 226:0");
+        let igpu = |node: (u32, u32)| {
+            (node == (226, 0)).then(|| NodeGpu {
+                pci: "0000:c5:00.0".into(),
+                vendor_id: 0x1002,
+                device_id: 0x1900,
+            })
+        };
+        let named = format!(
+            "{reason}. Your desktop is drawn by GPU 2, AMD Radeon 780M Graphics, which can show \
+             the window: `reims-ctl set mac --gpu 2` gives the VM that GPU"
+        );
+        assert_eq!(desktop_named(&why, "mac", &gpus, igpu), named);
+        let elsewhere = |node| {
+            igpu(node).map(|g| NodeGpu {
+                pci: "0000:c6:00.0".into(),
+                ..g
+            })
+        };
+        assert_eq!(
+            desktop_named(&why, "mac", &gpus, elsewhere),
+            named,
+            "by its IDs, where its address is not listed"
+        );
+        let unlisted = format!(
+            "{reason}. Your desktop is drawn by another GPU: `reims-ctl gpus` lists the GPUs, and \
+             `reims-ctl set mac --gpu NUMBER` gives the VM the one your screen is plugged into"
+        );
+        assert_eq!(desktop_named(&why, "mac", &gpus[..1], igpu), unlisted);
+        assert_eq!(desktop_named(&why, "mac", &gpus, |_| None), unlisted);
+        assert_eq!(desktop_named(reason, "mac", &gpus, igpu), reason);
+        // A window not opened yet: both readings, a screen off or a GPU to pick.
+        let library = "display 0's window has not opened yet: it opens once a screen is on; if a \
+                       screen is on and it does not, this GPU may not show a window on this \
+                       desktop";
+        assert_eq!(
+            desktop_named(&format!("{library}{DESKTOP}226:0"), "mac", &gpus, igpu),
+            "display 0's window has not opened yet: it opens once a screen is on. If a screen is \
+             on and it does not, your desktop is drawn by GPU 2, AMD Radeon 780M Graphics, which \
+             can show the window: `reims-ctl set mac --gpu 2` gives the VM that GPU"
+        );
+        assert_eq!(
+            desktop_named(library, "mac", &gpus, igpu),
+            "display 0's window has not opened yet: it opens once a screen is on. If a screen is \
+             on and it does not, `reims-ctl gpus` lists the GPUs, and `reims-ctl set mac --gpu \
+             NUMBER` gives the VM the one your screen is plugged into"
+        );
+        let head = "reims-ctl 0.1.0 started t at now\nqemu-system-x86_64 -display none\n----\n";
+        assert_eq!(
+            window_said(&format!("{head}reims-vgpu: no window: {why}\n"), 1),
+            Some(StartWindow::None(Some(why.clone()))),
+            "the library's line, its node and all"
+        );
+    }
 
     /// The window shows once the library's line says a window presented its first frame, since
     /// the start's `----`; none shows where no window opens at all, with the library's reason, or
@@ -2483,6 +2704,8 @@ mod tests {
             driver_version: 0,
             driver_name: String::new(),
             driver_info: String::new(),
+            pci: None,
+            twin: false,
         }
     }
 
@@ -3062,6 +3285,94 @@ mod tests {
         let _ = qemu.wait();
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.starts_with("a is running on a disk b also uses"), "{e}");
+    }
+
+    /// VMs a and b in the list of VMs, both on one disk and one OpenCore image, each used in
+    /// place, as loaded.
+    fn two_on_one_disk(env: &crate::testenv::Env) -> Vec<Vm> {
+        let (disk, image) = (env.root.join("disk.img"), env.root.join("opencore.qcow2"));
+        std::fs::write(&disk, "").unwrap();
+        std::fs::write(&image, "").unwrap();
+        let mut reg = crate::vm::Registry::default();
+        let mut vms = Vec::new();
+        for name in ["a", "b"] {
+            let dir = env.root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let config = format!(
+                r#"
+                name = "{name}"
+                profile = "q35-x86_64"
+                cpus = 2
+                memory_mib = 4096
+                disk = "{}"
+                [q35]
+                opencore = "{}"
+                firmware_code = "OVMF_CODE.fd"
+                firmware_vars = "OVMF_VARS.fd"
+                "#,
+                crate::testenv::toml_path(&disk),
+                crate::testenv::toml_path(&image)
+            );
+            std::fs::write(dir.join(crate::vm::CONFIG_FILE), config).unwrap();
+            reg.add(name, &dir).unwrap();
+            vms.push(Vm::load(&dir).unwrap());
+        }
+        reg.save().unwrap();
+        vms
+    }
+
+    /// The guards against two VMs on one disk or one OpenCore image refuse where the list of
+    /// VMs can't be read, naming its error, since it may name a VM that runs there; a list that
+    /// isn't there names none.
+    #[test]
+    fn the_in_use_guards_refuse_where_the_list_of_vms_can_t_be_read() {
+        let env = crate::testenv::Env::new("guards-unread-list");
+        let vms = two_on_one_disk(&env);
+        let list = crate::paths::registry_file();
+        std::fs::write(&list, b"[[vm]\n").unwrap();
+        for (r, what) in [
+            (running_on_disk(&vms[1]), "disk"),
+            (running_on_image(&vms[1]), "OpenCore image"),
+        ] {
+            let e = format!("{:#}", r.unwrap_err());
+            let said = format!(
+                "can't tell whether another VM runs on b's {what}: the list of VMs can't be read \
+                 (parse {}",
+                list.display()
+            );
+            assert!(e.starts_with(&said), "{e}");
+        }
+        std::fs::remove_file(&list).unwrap();
+        assert_eq!(running_on_disk(&vms[1]).unwrap(), None);
+        assert_eq!(running_on_image(&vms[1]).unwrap(), None);
+    }
+
+    /// A VM whose settings don't read holds the guards against two VMs on one disk or one
+    /// OpenCore image back while its pid file names a running QEMU, as its disk and image can't
+    /// be known; stopped, it holds nothing back.
+    #[test]
+    fn a_vm_whose_settings_don_t_read_holds_the_guards_back_only_while_it_runs() {
+        let env = crate::testenv::Env::new("guards-unread-vm");
+        let vms = two_on_one_disk(&env);
+        std::fs::write(vms[0].dir.join(crate::vm::CONFIG_FILE), b"name = \n").unwrap();
+        assert_eq!(running_on_disk(&vms[1]).unwrap(), None);
+        assert_eq!(running_on_image(&vms[1]).unwrap(), None);
+        let mut qemu = test_qemu(&vms[0].pidfile(), 30);
+        let found = [
+            (running_on_disk(&vms[1]), "disk"),
+            (running_on_image(&vms[1]), "OpenCore image"),
+        ];
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        for (r, what) in found {
+            let e = format!("{:#}", r.unwrap_err());
+            let said = format!(
+                "can't tell whether another VM runs on b's {what}: a runs (pid {}), and its \
+                 settings can't be read (",
+                qemu.id()
+            );
+            assert!(e.starts_with(&said), "{e}");
+        }
     }
 
     /// A stopped VM's state says why it stopped, as the last run in its QEMU log tells: the

@@ -81,7 +81,9 @@
 //!   device's `resolution`: one size for every window, or one for each, comma-separated, each
 //!   comma doubled on QEMU's line; 1920x1080 by default) and follows its window's size at the
 //!   rate of the host screen the window is on; borderless reaches every window as
-//!   `REIMS_VGPU_WINDOW_BORDERLESS`, and capture turned off as `REIMS_VGPU_WINDOW_CAPTURE=0`.
+//!   `REIMS_VGPU_WINDOW_BORDERLESS`, and the VM's refresh rate, where it has one, as
+//!   `REIMS_VGPU_WINDOW_REFRESH_RATE`, its hertz, which every display then offers each size at
+//!   alone, at most its screen's rate ([`crate::vm::Display::refresh_rate`]).
 //! - QEMU's `vmware-svga` (`graphics = "vmware-svga"`). The library then draws nothing, so the
 //!   window's and the GPU's variables are left out, and QEMU's own window, GTK's (`-display
 //!   gtk`), shows the display. Where QEMU's environment names no Wayland compositor or X server,
@@ -147,6 +149,9 @@ pub struct Ctx {
     pub sound: crate::os::SoundDevices,
     /// Whether the host's KVM offers VMX to guests ([`crate::host::kvm_nested_vmx`]).
     pub nested_vmx: bool,
+    /// What an x86-64 guest's CPU line names in place of reims-ctl's own model on a host whose
+    /// CPU lacks AVX2 ([`crate::host::host_model_without_avx2`]); None on any other host.
+    pub model_without_avx2: Option<crate::host::HostModel>,
     /// Whether the guest's CPU lists the AVX-512 state components in CPUID leaf 0xD, QEMU's
     /// `x-avx512-xstate` ([`avx512_xstate`]).
     pub avx512_xstate: bool,
@@ -248,17 +253,23 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
     if library && c.display.borderless {
         env.push(("REIMS_VGPU_WINDOW_BORDERLESS".into(), "1".into()));
     }
-    if library && !c.display.capture {
-        env.push(("REIMS_VGPU_WINDOW_CAPTURE".into(), "0".into()));
+    if let Some(hz) = c.display.refresh_rate.filter(|_| library) {
+        env.push(("REIMS_VGPU_WINDOW_REFRESH_RATE".into(), hz.to_string()));
     }
     if library && c.profile.gpu_choice(ctx.host) {
+        let dri_prime = c.gpu.dri_prime()?;
         if let Some((vendor, device)) = c.gpu.selected()? {
             // The GPU first, every other GPU and driver kept: Mesa's device-select layer reads
-            // MESA_VK_DEVICE_SELECT, the loader VK_LOADER_DEVICE_SELECT (crate::gpu).
-            env.push((
-                "MESA_VK_DEVICE_SELECT".into(),
-                format!("{vendor:04x}:{device:04x}"),
-            ));
+            // MESA_VK_DEVICE_SELECT, the loader VK_LOADER_DEVICE_SELECT (crate::gpu). A GPU
+            // whose IDs another GPU of the host has is named by its address instead, below:
+            // the library reads MESA_VK_DEVICE_SELECT before DRI_PRIME, and its IDs would name
+            // the first of the two.
+            if dri_prime.is_none() {
+                env.push((
+                    "MESA_VK_DEVICE_SELECT".into(),
+                    format!("{vendor:04x}:{device:04x}"),
+                ));
+            }
             env.push((
                 "VK_LOADER_DEVICE_SELECT".into(),
                 format!("{vendor:#06x}:{device:#06x}"),
@@ -271,6 +282,9 @@ pub fn invocation(vm: &Vm, ctx: &Ctx) -> Result<Invocation> {
             if let Some(id) = c.gpu.device_id {
                 env.push(("VK_LOADER_DEVICE_ID_FILTER".into(), format!("{id:#06x}")));
             }
+        }
+        if let Some(pci) = dri_prime {
+            env.push(("DRI_PRIME".into(), pci));
         }
     }
     for (k, v) in &c.extra_env {
@@ -332,9 +346,17 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         ]);
     }
     push(&["-accel", c.profile.accel(ctx.host), "-m", &mem]);
+    // On a host whose CPU lacks AVX2, a VM on reims-ctl's own model runs on a model the host's CPU
+    // is, and the features of reims-ctl's model that the host has and that one lacks follow
+    // reims-ctl's flags, before the VM's own, less those the host lacks
+    // (crate::host::model_without_avx2). A VM's own model stays.
+    let own = ctx
+        .model_without_avx2
+        .as_ref()
+        .filter(|_| q.cpu_model == crate::vm::default_cpu_model());
     let mut cpu = format!(
         "{},kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on",
-        q.cpu_model
+        own.map_or(q.cpu_model.as_str(), |m| m.name)
     );
     // VMX lets the guest run VMs of its own (Hypervisor.framework, Docker). It is given only where
     // KVM offers it, so `check` never drops it with a warning. It is `vmx=on`, not `+vmx`, so a
@@ -356,9 +378,20 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
         cpu.push_str(",model-id=");
         cpu.push_str(&brand.replace(',', ",,"));
     }
-    if !q.cpu_flags.trim().is_empty() {
+    for flag in own.iter().flat_map(|m| &m.flags) {
         cpu.push(',');
-        cpu.push_str(q.cpu_flags.trim());
+        cpu.push_str(flag);
+    }
+    // The VM's flags, without reims-ctl's own whose feature such a host lacks.
+    let dropped = |f: &str| own.is_some_and(|m| m.drop.iter().any(|d| d == f));
+    for flag in q
+        .cpu_flags
+        .trim()
+        .split(',')
+        .filter(|f| !f.is_empty() && !dropped(f))
+    {
+        cpu.push(',');
+        cpu.push_str(flag);
     }
     push(&["-cpu", &cpu]);
     push(&[
@@ -990,6 +1023,7 @@ pub(crate) mod tests {
                 input: true,
             },
             nested_vmx: false,
+            model_without_avx2: None,
             avx512_xstate: false,
             smbios_memory_type: true,
             smbios_error_correction: Some(3),
@@ -1824,6 +1858,73 @@ pub(crate) mod tests {
         );
     }
 
+    /// On a host whose CPU lacks AVX2 (a fake of its CPU's features, which
+    /// crate::host::model_without_avx2 reads), a VM on reims-ctl's own model names the host's
+    /// model, the features it adds come after reims-ctl's flags and the host's brand, and the
+    /// VM's flags follow without those the host lacks: on an Ivy Bridge-EP Xeon, the whole line
+    /// is the one the lane's boot ran (docs/qemu.md, "x86-64 macOS guests: the CPU model"). A VM
+    /// with a model of its own keeps it with nothing added, and a host with AVX2 changes nothing.
+    #[test]
+    fn a_host_without_avx2_names_its_own_model() {
+        let ivy_ep = [
+            "ssse3",
+            "sse4.2",
+            "popcnt",
+            "aes",
+            "pclmulqdq",
+            "arat",
+            "avx",
+            "xsave",
+            "xsaveopt",
+            "rdtscp",
+            "x2apic",
+            "tsc-deadline",
+            "f16c",
+            "rdrand",
+            "fsgsbase",
+            "smep",
+            "erms",
+            "pcid",
+            "spec-ctrl",
+        ];
+        let model = |has: &[&str]| crate::host::model_without_avx2(&|f| has.contains(&f));
+        let cpu = |vm: &Vm, model: Option<crate::host::HostModel>| {
+            let c = Ctx {
+                model_without_avx2: model,
+                cpu_brand: Some("Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz".into()),
+                ..ctx(linux())
+            };
+            let inv = invocation(vm, &c).unwrap();
+            let i = inv.args.iter().position(|x| x == "-cpu").unwrap();
+            inv.args[i + 1].clone()
+        };
+        let vm = q35_vm();
+        assert_eq!(
+            cpu(&vm, model(&ivy_ep)),
+            "IvyBridge-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,\
+             model-id=Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz,+pcid,+ssse3,+sse4.2,+popcnt,\
+             +avx,+aes,+xsave,+xsaveopt,check"
+        );
+        // No AVX: reims-ctl's +avx is left out.
+        let no_avx: Vec<&str> = ivy_ep.into_iter().filter(|&f| f != "avx").collect();
+        let line = cpu(&vm, model(&no_avx));
+        assert!(line.starts_with("Westmere-IBRS,"), "{line}");
+        assert!(!line.contains("avx"), "{line}");
+        let tail = "kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,\
+                    model-id=Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz";
+        let flags = default_cpu_flags();
+        assert_eq!(
+            cpu(&vm, None),
+            format!("{},{tail},{flags}", default_cpu_model())
+        );
+        let mut own = q35_vm();
+        own.config.q35.as_mut().unwrap().cpu_model = "Haswell-noTSX".into();
+        assert_eq!(
+            cpu(&own, model(&ivy_ep)),
+            format!("Haswell-noTSX,{tail},{flags}")
+        );
+    }
+
     /// QEMU's `x-avx512-xstate` only where each fact holds, asked in their order: KVM, the host's
     /// AVX-512 state at any layout, AMD's or Intel's, the guest's kexts in the image, then a QEMU
     /// that knows the property; neither the image nor QEMU is read where a fact before fails.
@@ -2282,6 +2383,7 @@ pub(crate) mod tests {
             driver_file: Some("/icd/nvidia.json".into()),
             device_id: Some(0x2204),
             select: Some("10de:2204".into()),
+            pci: None,
             name: Some("NVIDIA GeForce RTX 3090".into()),
         };
         vm.config
@@ -2291,6 +2393,15 @@ pub(crate) mod tests {
         let env: BTreeMap<_, _> = inv.env.iter().cloned().collect();
         assert_eq!(env["REIMS_VGPU_LOG"], "trace");
         assert_eq!(env["REIMS_VGPU_WINDOW_BORDERLESS"], "1");
+        // No refresh rate set: none given, and the display offers its screen's.
+        assert!(!env.contains_key("REIMS_VGPU_WINDOW_REFRESH_RATE"));
+        for (hz, given) in [(60.0, "60"), (59.94, "59.94"), (120.0, "120")] {
+            let mut rated = q35_vm();
+            rated.config.display.refresh_rate = Some(hz);
+            let inv = invocation(&rated, &ctx(linux())).unwrap();
+            let env: BTreeMap<_, _> = inv.env.iter().cloned().collect();
+            assert_eq!(env["REIMS_VGPU_WINDOW_REFRESH_RATE"], given);
+        }
         // The GPU first, by its IDs, the loader limited to no driver.
         assert_eq!(env["MESA_VK_DEVICE_SELECT"], "10de:2204");
         assert_eq!(env["VK_LOADER_DEVICE_SELECT"], "0x10de:0x2204");
@@ -2306,6 +2417,38 @@ pub(crate) mod tests {
         assert!(!inv.unset.contains(&"REIMS_VGPU_LOG".to_string()));
     }
 
+    /// A GPU whose IDs another GPU of the host has is named by its PCI address, `DRI_PRIME`'s
+    /// `pci-` form, with its IDs to the loader and no `MESA_VK_DEVICE_SELECT`, which the library
+    /// reads first and whose IDs would name the first of the two (crate::gpu).
+    #[test]
+    fn a_gpu_another_of_its_ids_shares_the_host_with_is_named_by_its_address() {
+        let mut vm = q35_vm();
+        vm.config.gpu = Gpu {
+            driver_file: Some("/icd/radeon_icd.x86_64.json".into()),
+            device_id: Some(0x6798),
+            select: Some("1002:6798".into()),
+            pci: Some("0000:06:00.0".into()),
+            name: Some("AMD Radeon R9 200 / HD 7900 Series (RADV TAHITI)".into()),
+        };
+        let env: BTreeMap<_, _> = invocation(&vm, &ctx(linux()))
+            .unwrap()
+            .env
+            .into_iter()
+            .collect();
+        assert_eq!(env["DRI_PRIME"], "pci-0000_06_00_0");
+        assert_eq!(env["VK_LOADER_DEVICE_SELECT"], "0x1002:0x6798");
+        assert!(!env.contains_key("MESA_VK_DEVICE_SELECT"), "{env:?}");
+        assert!(!env.contains_key("VK_DRIVER_FILES"), "{env:?}");
+        vm.config.gpu.pci = None;
+        let env: BTreeMap<_, _> = invocation(&vm, &ctx(linux()))
+            .unwrap()
+            .env
+            .into_iter()
+            .collect();
+        assert_eq!(env["MESA_VK_DEVICE_SELECT"], "1002:6798");
+        assert!(!env.contains_key("DRI_PRIME"), "{env:?}");
+    }
+
     /// A GPU its settings name by its driver's manifest alone (a CPU implementation, a GPU
     /// another manifest reaches too, or a manifest given by its path; crate::gpu) limits the
     /// loader to that driver, keeping the GPU's device ID where the driver drives several. A
@@ -2317,6 +2460,7 @@ pub(crate) mod tests {
             driver_file: Some("/icd/radeon.json".into()),
             device_id: Some(0x744c),
             select: None,
+            pci: None,
             name: Some("AMD Radeon RX 7900 XTX (RADV NAVI31)".into()),
         };
         let env: BTreeMap<_, _> = invocation(&vm, &ctx(linux()))
@@ -2536,33 +2680,6 @@ pub(crate) mod tests {
             gfx(&arm, &arm64_ctx(mac())),
             "reims-graphics-pci,id=gfx,displays=2,resolution=1920x1080,,1280x800"
         );
-    }
-
-    /// A VM whose capture setting is off gives the library's windows
-    /// `REIMS_VGPU_WINDOW_CAPTURE=0`, x86-64 and arm64 alike; with capture on, the default, the
-    /// variable is left out, and so it is on VMware SVGA, whose window is QEMU's.
-    #[test]
-    fn capture_off_reaches_the_library_s_windows() {
-        let capture = |vm: &Vm, c: &Ctx| {
-            invocation(vm, c)
-                .unwrap()
-                .env
-                .into_iter()
-                .find(|(k, _)| k == "REIMS_VGPU_WINDOW_CAPTURE")
-                .map(|(_, v)| v)
-        };
-        let mut vm = q35_vm();
-        assert!(vm.config.display.capture);
-        assert_eq!(capture(&vm, &ctx(linux())), None);
-        vm.config.display.capture = false;
-        assert_eq!(capture(&vm, &ctx(linux())).as_deref(), Some("0"));
-        assert_eq!(capture(&vm, &ctx(mac())).as_deref(), Some("0"));
-        vm.config.graphics = Some(Graphics::VmwareSvga);
-        assert_eq!(capture(&vm, &ctx(linux())), None);
-        let mut vm = arm64_vm();
-        assert_eq!(capture(&vm, &arm64_ctx(mac())), None);
-        vm.config.display.capture = false;
-        assert_eq!(capture(&vm, &arm64_ctx(mac())).as_deref(), Some("0"));
     }
 
     /// A VM of several displays gives reims-vgpu's device their count, and nothing else of the

@@ -40,6 +40,7 @@ use super::clock::VirtualClock;
 use super::guest_ram::{PAGE_SIZE, RawRegion};
 use super::impls::descriptor::{PassModel, TextureDescriptorModel};
 use super::impls::device::DeviceModel;
+use super::impls::encoders::EncoderModel;
 use super::impls::function_table::FunctionTableModel;
 use super::impls::icb::{IcbCommandModel, IcbModel};
 use super::impls::rate_map::{RateMapDescriptorModel, RateMapModel};
@@ -308,10 +309,36 @@ pub struct TextureModel {
     pub desc: TexDesc,
     /// The texture or buffer it is a view of (retained, as Metal's views retain their parent).
     pub parent: Option<AnyHandle>,
+    /// The texture a retarget made its views views of (`Texture::retarget_views`), where one did:
+    /// a view made of it since is a view of that one, or of the texture a retarget of that one
+    /// names in turn; and it is retargeted no more.
+    pub onto: Option<ObjId>,
     /// Made shareable (`newSharedTexture…`).
     pub shareable: bool,
+    /// Where its memory lies that other resources may share, a texture placed in a heap's or in
+    /// place over a buffer's; `None` for any other texture, a view among them.
+    pub lies: Option<TextureLies>,
     /// Common resource state.
     pub common: ResourceCommon,
+}
+
+/// Where a texture's memory lies that other resources may share ([`TextureModel::lies`]), as
+/// the Vulkan platform's runtime keeps it (its `TextureObject::bound`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextureLies {
+    /// Placed in its heap, its `parent`, at `offset` (`newTextureWithDescriptor:offset:`).
+    InHeap {
+        /// The texture's offset in the heap.
+        offset: u64,
+    },
+    /// In place over its buffer, its `parent`, from `offset`, rows `bytes_per_row` apart
+    /// (`newTextureWithDescriptor:offset:bytesPerRow:` and its tiled form).
+    OverBuffer {
+        /// The texture's first byte in the buffer.
+        offset: u64,
+        /// Its rows' pitch.
+        bytes_per_row: u64,
+    },
 }
 
 /// A heap's model.
@@ -319,6 +346,9 @@ pub struct TextureModel {
 pub struct HeapModel {
     /// `size`.
     pub size: u64,
+    /// `type` (`MTLHeapType`): a placement heap (1) places a resource at the offset its make
+    /// names; an automatic one (0) places none there.
+    pub heap_type: i64,
     /// `resourceOptions`.
     pub options: u64,
     /// `gpuAddress`.
@@ -335,6 +365,7 @@ impl std::fmt::Debug for HeapModel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HeapModel")
             .field("size", &self.size)
+            .field("heap_type", &self.heap_type)
             .field("options", &self.options)
             .field("gpu_address", &self.gpu_address)
             .field("mem", &self.mem)
@@ -362,6 +393,9 @@ pub struct CommandBufferModel {
     pub submission: Vec<ScheduledHandler>,
     /// `encodeSignalEvent:value:`s, applied at completion.
     pub signal_on_complete: Vec<(AnyHandle, u64)>,
+    /// The dispatches of its compute encoders that a stand-in runs at its completion, in the
+    /// order recorded ([`super::stand_in`]).
+    pub(crate) stand_ins: Vec<super::stand_in::Pending>,
     /// `encodeSignalEventScheduled:value:`s, applied at commit.
     pub signal_on_schedule: Vec<(AnyHandle, u64)>,
     /// The detail of the death the platform's read of the buffer dies with as each completed
@@ -382,6 +416,10 @@ pub struct CommandBufferModel {
     /// skipped, as the rt platform fails its command buffer with `Internal` (1). A completion
     /// with no error of its own ends with this one, its status an error ([`complete_obj`]).
     pub failed: Option<NsErrorText>,
+    /// The encoder it made last: one of its encoders is open while that one lives and has not
+    /// ended, and the Vulkan platform then refuses its next encoder, signal and wait
+    /// (`impls::command`).
+    pub encoder: Option<Weak<FakeObj>>,
 }
 
 impl std::fmt::Debug for CommandBufferModel {
@@ -425,8 +463,13 @@ pub enum Model {
     Heap(HeapModel),
     /// A command buffer.
     CommandBuffer(CommandBufferModel),
-    /// A compute encoder: the command buffer that made it.
-    ComputeEncoder(ObjId),
+    /// A compute encoder: the command buffer that made it, and what its commands' refusals read
+    /// (`impls::encoders`).
+    ComputeEncoder(EncoderModel),
+    /// A render encoder: as a compute encoder's.
+    RenderEncoder(EncoderModel),
+    /// A blit encoder: the command buffer that made it, and whether it ended (`impls::command`).
+    BlitEncoder(EncoderModel),
     /// An `MTLEvent` or `MTLSharedEvent`: its signalled value.
     Event {
         /// The signalled value.
@@ -923,6 +966,10 @@ struct Settles {
     holds: bool,
     /// How many settles were asked for.
     asked: u64,
+    /// How many times a settle waited on the clock, and the deadline of the last such wait
+    /// ([`World::settle_waits`]).
+    waits: u64,
+    until: Option<crate::core::platform::os::MonoTime>,
 }
 
 /// Resource indices in use, per space.
@@ -1018,6 +1065,11 @@ pub struct World {
     ///
     /// [`GpuDevice::copies_guest_ram`]: crate::core::platform::device::GpuDevice::copies_guest_ram
     guest_ram_copies: AtomicBool,
+    /// The kernels' stand-ins, by function name ([`World::stand_in`]).
+    stand_ins: Mutex<Vec<(String, super::stand_in::StandIn)>>,
+    /// Whether the devices' dma-buf buffers hold memory their export hands out
+    /// ([`World::give_dma_buf_memory`]).
+    dma_buf_memory: AtomicBool,
     /// Whether the devices' `GpuDevice::new_exported_surface` makes a surface
     /// ([`World::give_exported_surfaces`]).
     exported_surfaces: AtomicBool,
@@ -1176,6 +1228,8 @@ impl World {
             notifications: Mutex::new(Vec::new()),
             splits: AtomicBool::new(false),
             guest_ram_copies: AtomicBool::new(false),
+            stand_ins: Mutex::new(Vec::new()),
+            dma_buf_memory: AtomicBool::new(false),
             exported_surfaces: AtomicBool::new(false),
             exported_surfaces_copied: AtomicBool::new(false),
             recoveries: AtomicU64::new(0),
@@ -1412,6 +1466,55 @@ impl World {
     /// [`GpuDevice::copies_guest_ram`]: crate::core::platform::device::GpuDevice::copies_guest_ram
     pub fn copies_guest_ram(&self) -> bool {
         self.guest_ram_copies.load(Ordering::SeqCst)
+    }
+
+    /// Has each dispatch of a pipeline of the function named `function` run `run` on the CPU
+    /// when its command buffer completes ([`super::stand_in`]), in place of any stand-in the
+    /// function had. None at first: a dispatch writes nothing.
+    pub fn stand_in(
+        &self,
+        function: &str,
+        run: impl Fn(&super::stand_in::Dispatch) + Send + Sync + 'static,
+    ) {
+        let mut stand_ins = self.stand_ins.lock();
+        stand_ins.retain(|(name, _)| name != function);
+        stand_ins.push((function.to_owned(), Arc::new(run)));
+    }
+
+    /// The stand-in of the function named `function`, where a test registered one.
+    pub(crate) fn stand_in_of(&self, function: &str) -> Option<super::stand_in::StandIn> {
+        self.stand_ins
+            .lock()
+            .iter()
+            .find(|(name, _)| name == function)
+            .map(|(_, run)| Arc::clone(run))
+    }
+
+    /// Whether the committed command buffer `id` holds a dispatch a stand-in runs at its
+    /// completion ([`World::stand_in`]); `false` for no such live buffer.
+    pub fn runs_stand_in(&self, id: ObjId) -> bool {
+        let Some(h) = self.find(id) else {
+            return false;
+        };
+        match &h.obj().state.lock().model {
+            Model::CommandBuffer(m) => !m.stand_ins.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Has the devices' later dma-buf buffers
+    /// (`GpuDevice::new_dma_buf_buffer_of_length_padding_unobserved`) hold memory whatever their
+    /// storage, on Linux a memfd's shared mapping of their own, which their export
+    /// (`Buffer::export_dma_buf`) hands out, so that a write through the export lands in the
+    /// bytes the device's work reads (a stand-in's, [`World::stand_in`]); or, off, as at first,
+    /// each a buffer as `newBufferWithLength:options:` makes, which exports nothing.
+    pub fn give_dma_buf_memory(&self, on: bool) {
+        self.dma_buf_memory.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether the devices' dma-buf buffers hold memory ([`World::give_dma_buf_memory`]).
+    pub fn gives_dma_buf_memory(&self) -> bool {
+        self.dma_buf_memory.load(Ordering::SeqCst)
     }
 
     /// Has the devices make an exported surface (`GpuDevice::new_exported_surface`, on Unix
@@ -1792,6 +1895,16 @@ impl World {
         self.settles.lock().asked
     }
 
+    /// How many times the devices' settles have waited on the clock so far, and until when the
+    /// last of them waits or waited ([`World::settle`]). A settle holds the list's lock from its
+    /// count to its park, so a settle that is under way waits in the wait counted: a test reads
+    /// this before it acts, and waits for the count to grow to know the settle took up what it
+    /// did (a completion, or an advance past that deadline) and waits again, or ended.
+    pub fn settle_waits(&self) -> (u64, Option<crate::core::platform::os::MonoTime>) {
+        let settles = self.settles.lock();
+        (settles.waits, settles.until)
+    }
+
     /// The devices' `GpuDevice::settle`: where the world holds settles ([`World::hold_settles`]),
     /// waits on virtual time until every command buffer committed before the call has run its
     /// completed handlers, while they do, each within `bounds.quiet` of the one before or of the
@@ -1860,6 +1973,8 @@ impl World {
                 true => quiet_end.min(ceiling),
                 false => quiet_end.min(ceiling).min(notice),
             };
+            settles.waits += 1;
+            settles.until = Some(until);
             let _ = (self.clock).wait_until(&self.settled, &mut settles, Deadline::Mono(until));
         }
     }
@@ -2073,6 +2188,24 @@ pub fn complete_obj(
     error: Option<NsErrorText>,
     on: CompleteOn,
 ) {
+    // The stand-ins' writes land before anything can learn of the completion: its status, its
+    // events, its waiters and its completed handlers; none where it ends in an error.
+    let (stand_ins, ends_completed) = {
+        let mut s = cb.state.lock();
+        let Model::CommandBuffer(m) = &mut s.model else {
+            return;
+        };
+        let fails = m.failed.is_some() && error.is_none();
+        (
+            std::mem::take(&mut m.stand_ins),
+            status == CommandBufferStatus::COMPLETED && !fails,
+        )
+    };
+    if ends_completed {
+        for pending in stand_ins {
+            pending.run();
+        }
+    }
     let (handlers, signals, read_dies, gpu_times_ns, status, error) = {
         let mut s = cb.state.lock();
         let Model::CommandBuffer(m) = &mut s.model else {

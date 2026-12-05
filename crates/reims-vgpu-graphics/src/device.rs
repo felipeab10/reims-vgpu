@@ -27,12 +27,15 @@
 //! Every other ring is a command queue's own (below), so each ring keeps a single producer and
 //! one consumer at a time, one thread sleeps on each, and their `consumer_idle` handshakes never
 //! race.
-//! `reims-vgpu.graphics-refresh` runs at the display's refresh rate ([`Screen::mode`]): at each
+//! `reims-vgpu.graphics-refresh` runs at the display's refresh rate (`Shared::refresh_period_ns`:
+//! its screen's, [`Screen::mode`], or the lower one the guest set where it took
+//! `RGFX_FEATURE_EXT_DISPLAY_RATE` and the display offers it): at each
 //! refresh it has the screen show the scanout again while the guest has one
 //! ([`Screen::present`]), sends `VBLANK` while the guest has it on, stamped with the refresh's
 //! time on its grid (`RefreshGrid`) as a panel's hardware stamps its vblank (dropping one the
 //! completion ring has no room for), sends
-//! `DISPLAY_CHANGED` once the display's mode is not the one the guest was last told, and then
+//! `DISPLAY_CHANGED` once the display's modes are not those the guest was last told (its size,
+//! scale or rate, or the screen's other rates, `Shared::offered_modes`), and then
 //! tells the host of the refresh ([`Host::refreshed`]), which answers there the presents the
 //! display first shows at it. A device of several displays has a refresh thread for each, on a
 //! grid of its own at its own screen's rate (`reims-vgpu.graphics-refresh-<i>` for display `i`
@@ -247,7 +250,8 @@ use crate::device::gate::{Gate, Look, Offer, Waited};
 use crate::device::lanes::{Hand, Key, Lanes};
 use crate::display::cursor_color::CursorColor;
 use crate::display::{
-    CursorImage, Mode, Scanout, Screen, offered_in_room, scanout_room, scanout_room_at,
+    CursorImage, Mode, Scanout, Screen, fixed_rate_mode, offered_modes, scanout_room,
+    scanout_room_at,
 };
 use crate::ops::RgfxCommandBuffer;
 use crate::region::Region;
@@ -266,7 +270,9 @@ mod lanes;
 mod vt;
 
 pub use vt::{VtAnswer, VtLink, VtMessage, VtSurface};
-pub(crate) use vt::{read_message as vt_read, vt_status};
+pub(crate) use vt::{
+    read_message as vt_read, unread_lends_release as vt_unread_release, vt_status,
+};
 
 /// How many of ring 0's messages a doorbell's take reads ([`Backlog::read`]) before it leaves the
 /// buffer to its queue's thread.
@@ -354,6 +360,11 @@ impl Room {
 /// completion record with room to spare. A `QUEUE_CREATE` with a smaller ring gets no per-queue
 /// ring.
 const MIN_QUEUE_RING_DATA: u64 = 4096;
+
+/// The feature bits 64 to 95 a `DRIVER_FEATURES_EXT` write may take, of those `FEATURES_EXT`
+/// offers: the `RGFX_FEATURE_EXT_*` that are taken, where the others are used with no take.
+pub(crate) const TAKEN_EXT_FEATURES: u32 =
+    RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EXT_DISPLAY_RATE;
 
 /// The feature bits whose meaning the host knows, which a `DRIVER_FEATURES` write may take:
 /// `RGFX_FEATURE_*`, bits 0 to 9 and 11 to 63.
@@ -528,13 +539,14 @@ pub trait Host: Send + Sync + 'static {
     fn pool_taken(&self) {}
 
     /// The guest's driver wrote `STATUS` `DRIVER_READY`: `taken` is the feature bits it took
-    /// (`DRIVER_FEATURES`), which hold from now to the next reset, for the host's decoder to
-    /// carry out those whose messages it reads differently where they are taken
-    /// ([`RGFX_FEATURE_MANAGED_AT_COPY`]). Called on the writing thread, inside the write, before
+    /// (`DRIVER_FEATURES`), and `taken_ext` those of bits 64 to 95 (`DRIVER_FEATURES_EXT`), which
+    /// hold from now to the next reset, for the host's decoder to carry out those whose messages
+    /// it reads differently where they are taken ([`RGFX_FEATURE_MANAGED_AT_COPY`],
+    /// [`RGFX_FEATURE_EXT_SURFACE_HOLD`]). Called on the writing thread, inside the write, before
     /// the device takes any message after it, at each write that makes the driver ready: once a
     /// boot, and again after a reset. It waits for nothing. The default does nothing.
-    fn driver_ready(&self, taken: u64) {
-        let _ = taken;
+    fn driver_ready(&self, taken: u64, taken_ext: u32) {
+        let _ = (taken, taken_ext);
     }
 
     /// `POOL_TAKE`, where the guest took [`RGFX_FEATURE_POOL`]: context `take.context` asks for a
@@ -623,6 +635,14 @@ pub trait Host: Send + Sync + 'static {
     /// `RGFX_FEATURE_*` the host carries out. The default is none, for a host with no stage-3
     /// decoder.
     fn features(&self) -> u64 {
+        0
+    }
+
+    /// The feature bits 64 to 95 the host carries out, which `FEATURES_EXT` reads: the
+    /// `RGFX_FEATURE_EXT_*` a guest uses with no take, and those it takes in
+    /// `DRIVER_FEATURES_EXT` ([`TAKEN_EXT_FEATURES`]). The default is none, for a host with no
+    /// stage-3 decoder.
+    fn features_ext(&self) -> u32 {
         0
     }
 
@@ -1133,6 +1153,9 @@ pub(crate) struct Shared {
     /// `DRIVER_FEATURES`: the feature bits the guest's driver took, each one the host offers and
     /// knows ([`KNOWN_FEATURES`]); 0 from a reset to the driver's write.
     driver_features: AtomicU64,
+    /// `DRIVER_FEATURES_EXT`: the feature bits 64 to 95 the guest's driver took, each one the host
+    /// offers that is taken ([`TAKEN_EXT_FEATURES`]); 0 from a reset to the driver's write.
+    driver_features_ext: AtomicU32,
     /// Moved on at each reset: work begun before one drops what it would send.
     epoch: AtomicU64,
     /// A reset the host has not been told of yet ([`Host::device_reset`]): set with the control
@@ -1332,7 +1355,7 @@ const MOTION_OWED_MAX: usize = 64;
 
 /// What `POINTER_OVER` follows ([`Shared::pointer_at`]): the display the guest's cursor last
 /// showed on, what the guest was told, the displays' places in the guest's desktop, and where a
-/// captured pointer that went past its window's edge is ([`Away`]), each of one reset count. A
+/// drag's pointer that went past its window's edge is ([`Away`]), each of one reset count. A
 /// reset makes it new: the cursor on display 0, the guest told nothing, no display placed.
 #[derive(Default)]
 struct Pointer {
@@ -1355,7 +1378,7 @@ struct Pointer {
     buttons: u32,
     /// Each display's rectangle in the guest's desktop, as its last `DISPLAY_BOUNDS` gave it.
     bounds: [Option<Bounds>; RGFX_DISPLAYS_MAX as usize],
-    /// The captured pointer gone past its window's edge, while it is.
+    /// A drag's pointer gone past its window's edge, while it is.
     away: Option<Away>,
     /// Each display's cursor as the guest's last `MOVE_CURSOR` of it left it: shown, hidden, or
     /// `None` before the guest moved it ([`Shared::cursor_hidden_for`]).
@@ -1435,7 +1458,7 @@ impl CursorShape {
     }
 }
 
-/// A window's captured pointer gone past the image's edge onto the guest's desktop
+/// A window's pointer, in a drag, gone past the image's edge onto the guest's desktop
 /// ([`PointerLink::leave`]): where it is, and how its moves are scaled.
 #[derive(Clone, Copy, Debug)]
 struct Away {
@@ -1448,7 +1471,7 @@ struct Away {
     on: u32,
 }
 
-/// Where a window's captured pointer is on the guest's desktop ([`PointerLink::away_moved`]): a
+/// Where a drag's pointer is on the guest's desktop ([`PointerLink::away_moved`]): a
 /// display, and the pixel of its scanout, which is `width` by `height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spot {
@@ -1524,7 +1547,7 @@ impl PointerLink {
 
     /// Whether the guest's desktop puts another display past display `display`'s edge toward
     /// `outward` (each of across and down -1, 0 or 1; both for the corner), at the row or column
-    /// of its pixel `at` of the window's `mode`: where the window's captured pointer, moving
+    /// of its pixel `at` of the window's `mode`: where the window's pointer, in a drag moving
     /// toward its image's edge there, goes on onto that display ([`Self::leave`]). False where the
     /// guest did not take [`RGFX_FEATURE_POINTER_OVER`] and [`RGFX_FEATURE_DISPLAY_BOUNDS`] or
     /// gave no rectangle of the displays, and on a device of one display.
@@ -1540,7 +1563,7 @@ impl PointerLink {
             .is_some_and(|shared| shared.adjoins(display, at, mode, outward))
     }
 
-    /// The captured pointer of display `display`'s window, at its pixel `at` of the window's
+    /// The pointer, in a drag, of display `display`'s window, at its pixel `at` of the window's
     /// `mode`, leaves the window for the guest's desktop, from that pixel: its moves go on there
     /// ([`Self::away_moved`]) until [`Self::come_back`]. False, and nothing done, where the
     /// desktop has no place for the display ([`Self::adjoins`]).
@@ -1568,7 +1591,7 @@ impl PointerLink {
 
     /// How long, in nanoseconds, the guest has hidden its cursor on every display it sees (its
     /// last `MOVE_CURSOR` of each that it moved said hidden), where it took
-    /// [`RGFX_FEATURE_POINTER_MOTION`]: a window's captured pointer then drives the guest's
+    /// [`RGFX_FEATURE_POINTER_MOTION`]: a window's pointer then drives the guest's
     /// relative pointing device ([`Self::motion`]), as a game that hides the cursor reads its
     /// motion. While a `POINTER_OVER` has yet to show the cursor on the pointer's display, it is
     /// counted from a second after that at the earliest: the guest hides it on the display it
@@ -1879,6 +1902,9 @@ pub(crate) struct Display {
     pub(crate) screen: Box<dyn Screen>,
     /// What the guest set of it, and what the device told it.
     pub(crate) state: Mutex<DisplayState>,
+    /// The screen's rate, in thousandths of a hertz, that the display's set rate
+    /// ([`Screen::fixed_rate`]) was last logged lowered to; 0 while it is not lowered.
+    pub(crate) lowered_mhz: AtomicU32,
 }
 
 /// A display, as the guest has set it, and what the device has told it.
@@ -1892,8 +1918,12 @@ pub(crate) struct DisplayState {
     pub(crate) asleep: bool,
     /// Refreshes since the last reset.
     refreshes: u64,
-    /// The mode the guest was last told, in a `DISPLAYS` or a `DISPLAY_CHANGED`'s wake.
-    pub(crate) told: Option<Mode>,
+    /// The modes the guest was last told, in a `DISPLAYS` or a `DISPLAY_CHANGED`'s wake.
+    pub(crate) told: Option<Vec<Mode>>,
+    /// The rate of the mode the guest set, in thousandths of a hertz, as its last
+    /// `SET_DISPLAY_RATE` named it: the display's refreshes run at it while it offers a mode at
+    /// it (`Shared::refresh_period_ns`).
+    pub(crate) rate_mhz: Option<u32>,
     /// A `DISPLAY_CHANGED` is owed.
     changed: bool,
     /// The cursor's image as the guest's last `SET_CURSOR` set it, straight RGBA, before its
@@ -1901,6 +1931,16 @@ pub(crate) struct DisplayState {
     pub(crate) cursor_image: Option<CursorImage>,
     /// The cursor's colour chain (`CURSOR_COLOR`), `None` while it is off.
     pub(crate) cursor_color: Option<CursorColor>,
+}
+
+/// A rate in thousandths of a hertz, in hertz: whole, or with as many decimals as it needs.
+fn hz(mhz: u32) -> String {
+    if mhz.is_multiple_of(1000) {
+        (mhz / 1000).to_string()
+    } else {
+        let decimals = format!("{:03}", mhz % 1000);
+        format!("{}.{}", mhz / 1000, decimals.trim_end_matches('0'))
+    }
 }
 
 impl Device {
@@ -1948,6 +1988,7 @@ impl Device {
             .map(|screen| Display {
                 screen,
                 state: Mutex::new(DisplayState::default()),
+                lowered_mhz: AtomicU32::new(0),
             })
             .collect();
         let mut consumer = Consumer::new(SUBMIT);
@@ -1962,6 +2003,7 @@ impl Device {
             region,
             status: AtomicU32::new(RGFX_STATUS_RESET),
             driver_features: AtomicU64::new(0),
+            driver_features_ext: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
             reset_owed: AtomicBool::new(false),
             version_watch: guest_drivers::VersionWatch::default(),
@@ -2138,6 +2180,8 @@ impl Device {
             RGFX_REG_POOL_BASE_HI => (pool().0 >> 32) as u32,
             RGFX_REG_POOL_LENGTH_LO => (pool().1 & 0xffff_ffff) as u32,
             RGFX_REG_POOL_LENGTH_HI => (pool().1 >> 32) as u32,
+            RGFX_REG_FEATURES_EXT => self.shared.host.features_ext(),
+            RGFX_REG_DRIVER_FEATURES_EXT => self.shared.driver_features_ext.load(Ordering::Acquire),
             _ => 0,
         }
     }
@@ -2161,12 +2205,14 @@ impl Device {
                 .guest_bundle(GuestBundle::from_register(value)),
             RGFX_REG_DRIVER_FEATURES_LO => self.shared.take_driver_features(0, value),
             RGFX_REG_DRIVER_FEATURES_HI => self.shared.take_driver_features(32, value),
+            RGFX_REG_DRIVER_FEATURES_EXT => self.shared.take_driver_features_ext(value),
             RGFX_REG_STATUS if value == RGFX_STATUS_DRIVER_READY => {
                 // The features are fixed from here (`take_driver_features`): the host has them
                 // before the first message the device takes.
                 if !self.shared.started() {
                     let taken = self.shared.driver_features.load(Ordering::Acquire);
-                    self.shared.host.driver_ready(taken);
+                    let taken_ext = self.shared.driver_features_ext.load(Ordering::Acquire);
+                    self.shared.host.driver_ready(taken, taken_ext);
                 }
                 self.shared
                     .status
@@ -2230,6 +2276,14 @@ impl Device {
         true
     }
 
+    /// The handle the host wakes the guest's CPU locks waiting on a surface's hold word through
+    /// ([`HoldWaker::lowered`]).
+    pub fn hold_waker(&self) -> HoldWaker {
+        HoldWaker {
+            shared: Arc::downgrade(&self.shared),
+        }
+    }
+
     /// The handle a display's window tells the guest of the host's pointer through
     /// ([`PointerLink::pointer_at`]).
     pub fn pointer_link(&self) -> PointerLink {
@@ -2241,6 +2295,32 @@ impl Device {
     /// The host's reset of the device, as `STATUS` 0 (the module doc).
     pub fn reset(&self) {
         self.shared.reset();
+    }
+}
+
+/// What tells the guest's CPU locks that the host lowered a cached surface's hold word they wait
+/// on ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]), from any library thread that makes an image in place.
+#[derive(Clone)]
+pub struct HoldWaker {
+    shared: Weak<Shared>,
+}
+
+impl HoldWaker {
+    /// Posts a [`RGFX_EVT_SURFACE_HOLD_LOWERED`] of the block at `block_offset` onto the control
+    /// completion ring, which raises its vector, waiting for nothing: where another thread posts
+    /// onto the ring, an answer is handed over before it, or the ring has no room, nothing is
+    /// posted, and the lock looks at the word again within 1 ms. Nothing where the device has
+    /// ended or is not started.
+    pub fn lowered(&self, block_offset: u64) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let event = RgfxSurfaceHoldLowered {
+            header: event_header(RGFX_EVT_SURFACE_HOLD_LOWERED),
+            block_offset,
+        };
+        let epoch = shared.epoch.load(Ordering::Acquire);
+        let _ = shared.post_on(&sized(&event), epoch, false);
     }
 }
 
@@ -2784,6 +2864,7 @@ impl Shared {
     fn reset(&self) {
         self.status.store(RGFX_STATUS_RESET, Ordering::Release);
         self.driver_features.store(0, Ordering::Release);
+        self.driver_features_ext.store(0, Ordering::Release);
         self.version_watch.reset();
         // No page is any context's: the kext binds them again as its contexts open.
         for page in &self.pages {
@@ -2900,6 +2981,12 @@ impl Shared {
         self.driver_features.load(Ordering::Acquire) & feature != 0
     }
 
+    /// Whether the guest's driver took `feature`, a taken bit of `FEATURES_EXT`
+    /// ([`TAKEN_EXT_FEATURES`]), since the last reset.
+    pub(crate) fn driver_took_ext(&self, feature: u32) -> bool {
+        self.driver_features_ext.load(Ordering::Acquire) & feature != 0
+    }
+
     /// How many displays the device has: 1 to [`RGFX_DISPLAYS_MAX`], fixed at its make.
     pub(crate) fn display_count(&self) -> u32 {
         u32::try_from(self.displays.len()).unwrap_or(RGFX_DISPLAYS_MAX)
@@ -2986,7 +3073,7 @@ impl Shared {
         }
     }
 
-    /// Whether the window's captured pointer may go past its image's edge onto the guest's
+    /// Whether the window's pointer, in a drag, may go past its image's edge onto the guest's
     /// desktop: the guest sees several displays, took `POINTER_OVER`, which moves its cursor
     /// there, and `DISPLAY_BOUNDS`, which places them, and runs the device.
     fn carries_beyond(&self) -> bool {
@@ -3443,10 +3530,61 @@ impl Shared {
         }
     }
 
-    /// The mode `display` offers its guest now: its screen's ([`Screen::mode`]), sized to its
-    /// scanout room on a device of more than one display ([`offered_in_room`]).
-    pub(crate) fn offered_mode(&self, display: &Display) -> Mode {
-        offered_in_room(display.screen.mode(), self.display_count())
+    /// The modes `display` offers its guest now ([`offered_modes`]): first its screen's
+    /// ([`Screen::mode`]), sized to its scanout room on a device of more than one display, then
+    /// its smaller sizes, then, where the guest took `RGFX_FEATURE_EXT_DISPLAY_RATE`, each size
+    /// again at the screen's other rates ([`Screen::rates`]). Where such a guest's display has a
+    /// rate set ([`Screen::fixed_rate`]), every size is at that one rate alone, at most the
+    /// screen's ([`fixed_rate_mode`]), which the guest's `SET_DISPLAY_RATE` then has its
+    /// refreshes run at; a rate lowered to the screen's is logged as a warning, which a host
+    /// that keeps warnings alone shows, once for each screen rate it is lowered to. A guest that
+    /// did not take the bit sends no rate, and its display offers the screen's alone, set rate
+    /// or none, as its refreshes run at the screen's.
+    pub(crate) fn offered_modes(&self, display: &Display) -> Vec<Mode> {
+        let screen = &display.screen;
+        let count = self.display_count();
+        if !self.driver_took_ext(RGFX_FEATURE_EXT_DISPLAY_RATE) {
+            return offered_modes(screen.mode(), &[], count);
+        }
+        let Some(fixed) = screen.fixed_rate() else {
+            return offered_modes(screen.mode(), &screen.rates(), count);
+        };
+        let (mode, lowered) = fixed_rate_mode(screen.mode(), fixed);
+        let to = if lowered { mode.refresh_mhz } else { 0 };
+        if display.lowered_mhz.swap(to, Ordering::Relaxed) != to && lowered {
+            let id = (self.displays.iter())
+                .position(|d| std::ptr::eq(d, display))
+                .unwrap_or(0);
+            log::warn!(
+                "display {id}: the refresh rate set for it, {} Hz, is above its screen's, {} Hz: \
+                 it offers {} Hz",
+                hz(fixed),
+                hz(mode.refresh_mhz),
+                hz(mode.refresh_mhz)
+            );
+        }
+        offered_modes(mode, &[], count)
+    }
+
+    /// The time between `display`'s refreshes, in nanoseconds: the period of the rate the guest
+    /// set (`SET_DISPLAY_RATE`) while the display offers a mode at it, the modes the guest was
+    /// last told among them, and otherwise of its screen's mode ([`Screen::mode`]). A rate the
+    /// display no longer offers (the window moved to a screen that lists it not) gives way to
+    /// the screen's at the refresh that finds the change.
+    pub(crate) fn refresh_period_ns(&self, display: &Display) -> u64 {
+        let screen = display.screen.mode();
+        let state = display.state.lock();
+        let offered = |rate: u32| {
+            (state.told.as_ref()).is_some_and(|told| told.iter().any(|m| m.refresh_mhz == rate))
+        };
+        match state.rate_mhz {
+            Some(rate) if offered(rate) => Mode {
+                refresh_mhz: rate,
+                ..screen
+            }
+            .period_ns(),
+            _ => screen.period_ns(),
+        }
     }
 
     /// Whether `len` bytes at `offset` lie in display `id`'s scanout room
@@ -3502,6 +3640,17 @@ impl Shared {
         {
             self.host.pool_taken();
         }
+    }
+
+    /// `DRIVER_FEATURES_EXT` written `value`: the bits of it the host offers in `FEATURES_EXT`
+    /// that are taken ([`TAKEN_EXT_FEATURES`]), in place of those taken before. Ignored once the
+    /// driver is ready, as [`Self::take_driver_features`] is.
+    fn take_driver_features_ext(&self, value: u32) {
+        if self.status.load(Ordering::Acquire) == RGFX_STATUS_DRIVER_READY {
+            return;
+        }
+        let taken = value & self.host.features_ext() & TAKEN_EXT_FEATURES;
+        self.driver_features_ext.store(taken, Ordering::Release);
     }
 
     /// The `RGFX_QUEUE_*` flags a `QUEUE_CREATE` may ask for: those the host carries out
@@ -5361,14 +5510,14 @@ impl Shared {
     /// Display `display`'s refresh thread (the module doc): a refresh at each tick of its grid
     /// ([`RefreshGrid`]), stamped with the tick's time however late the thread woke for it.
     fn refresh_thread(&self, display: u32) {
-        let Some(screen) = self.displays.get(display as usize).map(|d| &d.screen) else {
+        let Some(shown) = self.displays.get(display as usize) else {
             return;
         };
         let mut grid = RefreshGrid::new(now_ns());
         let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
         while !self.ending() {
             let now = now_ns();
-            let tick = grid.next(screen.mode().period_ns(), now);
+            let tick = grid.next(self.refresh_period_ns(shown), now);
             let mut left = tick.saturating_sub(now);
             while left > part {
                 std::thread::sleep(REFRESH_SLEEP_PART);
@@ -5398,13 +5547,13 @@ impl Shared {
             self.watch_version_leave(now);
         }
         let epoch = self.epoch.load(Ordering::Acquire);
-        let mode = self.offered_mode(display);
+        let modes = self.offered_modes(display);
         let seen = id < self.displays_seen();
         let (scanout, vblank, changed) = {
             let mut display = display.state.lock();
             display.refreshes = display.refreshes.wrapping_add(1);
-            if display.told.is_some_and(|told| told != mode) {
-                display.told = Some(mode);
+            if display.told.as_ref().is_some_and(|told| *told != modes) {
+                display.told = Some(modes);
                 display.changed = true;
             }
             (

@@ -30,24 +30,39 @@
 //! surface of SDL's window (`super::render`), so SDL's window goes only once that thread has let
 //! its swapchain and surface go ([`close()`], `crate::sdl::shell::released`).
 //!
-//! **Input** is SDL's events ([`input_event`], `super::input`). While captured, the window grabs
-//! the keyboard (`SDL_SetWindowKeyboardGrab`), so the compositor's own shortcuts reach the guest:
-//! on Wayland through the compositor's shortcuts inhibitor (keyboard-shortcuts-inhibit), under
-//! XWayland through an X keyboard grab, which XWayland hands the compositor
-//! (xwayland-keyboard-grab). SDL holds the grab only while the window has the keyboard, and takes
-//! it when the window gains it. SDL 3.4.18 opens windows through XWayland on a Wayland compositor
-//! without fifo-v1 (read from its code), and cosmic-comp has none. Measured 2026-10-13 on
-//! cosmic-comp 1.9.0, nested: through either route, while captured, its shortcuts (Super alone,
-//! Super+Q, Super+A, Alt+Tab) stay unused and their keys reach the guest, a click that focuses the
-//! window included; not captured, Super+Q closes the window. Each capture and release is logged
-//! with whether SDL holds the grab ([`grab_keyboard`]). On Windows the grab is a low-level keyboard
-//! hook on this thread, which takes the system's shortcuts while the window has the keyboard
-//! (`super::super::windows`).
+//! **Input** is SDL's events ([`input_event`], `super::input`). The window asks SDL for the
+//! keyboard grab as it opens (`SDL_SetWindowKeyboardGrab`, [`grab_keyboard`]), so the compositor's
+//! own shortcuts reach the guest while the window has the keyboard: on Wayland through the
+//! compositor's shortcuts inhibitor (keyboard-shortcuts-inhibit), under XWayland through an X
+//! keyboard grab, which XWayland hands the compositor (xwayland-keyboard-grab). SDL holds the grab
+//! only while the window has the keyboard: it takes it each time the window gains the keyboard,
+//! and lets it go as the window loses it. No click is needed, and nothing holds the pointer, so a
+//! click on another window leaves. The release chord lets the grab go until the window next gains
+//! the keyboard (`crate::grab`), and the display's end lets it go; each is logged with whether SDL
+//! then holds the grab. SDL 3.4.18 opens windows through XWayland on a Wayland compositor without
+//! fifo-v1 (read from its code), and cosmic-comp has none. Measured 2026-10-13 on cosmic-comp
+//! 1.9.0, nested: through either route, with the grab, its shortcuts (Super alone, Super+Q,
+//! Super+A, Alt+Tab) stay unused and their keys reach the guest, a click that focuses the window
+//! included; without it, Super+Q closes the window. Measured 2026-12-03 on KWin 6.8.3 (potluck
+//! jobs m3-max-85442 on Wayland and m3-max-85443 through XWayland, titled and borderless): with
+//! the grab, Super+C, V, Z, Q, W, A, Tab and Space, a bare Super, Ctrl+C, Alt+Tab and Alt+F4 each
+//! reach the guest in full, and KWin asks for no permission; without it KWin takes Super+V, Q, W,
+//! A and Tab, a bare Super, Alt+Tab and Alt+F4, and the guest gets the modifier alone. On Windows
+//! the grab is a low-level keyboard hook on this thread, which takes the system's shortcuts while
+//! the window has the keyboard (`super::super::windows`).
+//!
+//! **The keyboard taken past the window's focus.** On X11 another client's grab of the keyboard
+//! reaches the window as `FocusOut` in `NotifyGrab` mode, which SDL 3.4.18 passes over as a global
+//! hot key's (read from its code, `X11_DispatchEvent`): SDL keeps the window focused and never
+//! sends the ups of the keys the grab took. `super::ui` hooks SDL's X11 events for it, and the
+//! window's input lifts every key and button held (`Input::keyboard_taken`). KWin's Overview
+//! under XWayland sends no such event: after the release chord, Super+W left the guest's ⌘ down
+//! without the hook (potluck job m3-max-85443) and with it, until the Overview closed 3.8 s later
+//! (m3-max-85904). On Wayland the compositor's keyboard leave, and on Windows `WM_KILLFOCUS`, are
+//! SDL's focus loss, which lifts them too.
 
 use std::ffi::{CStr, c_int};
 use std::sync::Arc;
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use sdl3_sys::everything::*;
 
@@ -55,9 +70,8 @@ use super::input::{self, At, Wheel};
 use super::keymap;
 use super::render::Target;
 use crate::beyond::Hold;
-use crate::capture::Capture;
 use crate::close::{self, Answer};
-use crate::geometry::{Insets, Rect};
+use crate::geometry::Insets;
 use crate::handle::Window;
 use crate::screens;
 use crate::sdl::shell::{self, DEFAULT_MODE, Opened, Shell};
@@ -98,25 +112,32 @@ pub(crate) struct State {
 pub(crate) struct Input(input::Input);
 
 impl Input {
-    /// The window is closing: every key and button held is lifted, and capture ends.
+    /// The window is closing: every key and button held is lifted.
     pub(crate) fn closing(&mut self) {
         self.0.closing();
     }
 
-    /// The person closed the window: every key and button held goes up, and capture ends, before
-    /// the person is asked whether to turn the VM off, as on macOS.
+    /// The person closed the window: every key and button held goes up before the person is asked
+    /// whether to turn the VM off, as on macOS.
     pub(crate) fn close_requested(&mut self) {
         self.0.closing();
     }
 
-    /// The window gained the keyboard at `timestamp` (SDL's event clock).
-    pub(crate) fn focus_gained(&mut self, timestamp: u64) {
-        self.0.focus_gained(timestamp);
+    /// The window gained the keyboard: whether the keyboard's grab or the title follows.
+    pub(crate) fn focus_gained(&mut self) -> bool {
+        self.0.focus_gained().held_changed
     }
 
-    /// The window lost the keyboard: whether capture changed.
+    /// The window lost the keyboard: whether the title follows.
     pub(crate) fn focus_lost(&mut self) -> bool {
-        self.0.focus_lost().capture_changed
+        self.0.focus_lost().held_changed
+    }
+
+    /// The compositor took the keyboard while the window keeps its focus (the module doc): every
+    /// key and button held is lifted.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn keyboard_taken(&mut self) {
+        self.0.keyboard_taken();
     }
 
     /// A modal loop of Windows' started over the window ([`modal_loop_started`]): every key and
@@ -126,17 +147,13 @@ impl Input {
         self.0.modal_loop_started();
     }
 
-    /// Whether input, the keyboard and the pointer, is captured.
-    pub(crate) fn is_captured(&self) -> bool {
-        self.0.is_captured()
+    /// Whether the window asks for the keyboard grab ([`input::Input::holds_keyboard`]).
+    pub(crate) fn holds_keyboard(&self) -> bool {
+        self.0.holds_keyboard()
     }
 
-    /// Where the pointer is held over `image`, in the window's points: the image while captured.
-    pub(crate) fn pointer_confinement(&self, image: Rect) -> Option<Rect> {
-        self.0.pointer_confinement(image)
-    }
-
-    /// What the title ends with in the current capture state.
+    /// What the title ends with: the release chord while something holds
+    /// ([`input::Input::title_suffix`]).
     pub(crate) fn title_suffix(&self) -> &'static str {
         self.0.title_suffix()
     }
@@ -242,15 +259,12 @@ pub(crate) fn open(window: &Arc<Window>, borderless: bool, _taken: &[Frame]) -> 
     Some(Opened {
         sdl,
         asked: size,
-        input: Input(
-            input::Input::with_links(
-                callbacks
-                    .as_ref()
-                    .and_then(|callbacks| callbacks.beyond.clone()),
-                callbacks.and_then(|callbacks| callbacks.motion),
-            )
-            .with_capture(Capture::with_setting(crate::env::settings().capture)),
-        ),
+        input: Input(input::Input::with_links(
+            callbacks
+                .as_ref()
+                .and_then(|callbacks| callbacks.beyond.clone()),
+            callbacks.and_then(|callbacks| callbacks.motion),
+        )),
         state: State {
             display,
             #[cfg(target_os = "linux")]
@@ -306,6 +320,35 @@ pub(crate) fn resized(shell: &mut Shell, size: (i32, i32)) -> bool {
     let was = shell.os.placed.map(|(position, _)| position);
     shell.os.placed = place(shell.sdl);
     !shell.follows_guest && fit_offered(shell, size, was)
+}
+
+/// The host screen `shell`'s window is on, as SDL places it (`SDL_GetDisplayForWindow`): for a
+/// borderless window, the screen the compositor shows it full screen on, with its DRM connector's
+/// rates on Linux (`with_connector_rates`, Linux only). `None` where SDL names none or gives it no
+/// current mode.
+pub(crate) fn filled_screen(shell: &Shell) -> Option<screens::HostScreen> {
+    // SAFETY: the window is SDL's, on this thread.
+    let display = unsafe { SDL_GetDisplayForWindow(shell.sdl) };
+    if display.0 == 0 {
+        return None;
+    }
+    let screen = super::ui::host_screen(display)?;
+    #[cfg(target_os = "linux")]
+    let screen = with_connector_rates(screen);
+    Some(screen)
+}
+
+/// `screen`, where SDL lists no rate of it but its own, as on Wayland, with the rates its DRM
+/// connector lists at its size, where one connector is plainly its
+/// (`super::super::linux::connector_rates`); else `screen` as SDL lists it.
+#[cfg(target_os = "linux")]
+fn with_connector_rates(mut screen: screens::HostScreen) -> screens::HostScreen {
+    if screen.rates_hz.len() <= 1
+        && let Some(rates) = super::super::connector_rates(screen.pixels, screen.refresh_hz)
+    {
+        screen.rates_hz = rates;
+    }
+    screen
 }
 
 /// After the person's resize to `size` from position `was` (SDL's sizes), makes the window the
@@ -420,7 +463,8 @@ pub(crate) fn cursor_changed(shell: &mut Shell) {
 }
 
 /// An input event of type `kind` for the window: the pointer, a button, the wheel or a key, to
-/// the window's input, or to the question open in the window ([`ask`]). Whether capture changed.
+/// the window's input, or to the question open in the window ([`ask`]). Whether the keyboard's grab
+/// or the title follows (the release chord).
 pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bool {
     #[cfg(target_os = "linux")]
     if shell.os.question.is_some() {
@@ -449,15 +493,11 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
             let at = at(shell, (b.x, b.y));
             let bit = input::button_bit(b.button);
             if b.down {
-                shell
-                    .input
-                    .0
-                    .button_down(bit, b.timestamp, &at)
-                    .capture_changed
+                shell.input.0.button_down(bit, &at);
             } else {
                 shell.input.0.button_up(bit, &at);
-                false
             }
+            false
         }
         k if k == SDL_EVENT_MOUSE_WHEEL.0 => {
             // SAFETY: a wheel event.
@@ -474,25 +514,21 @@ pub(crate) fn input_event(shell: &mut Shell, kind: u32, event: &SDL_Event) -> bo
         k if k == SDL_EVENT_KEY_DOWN.0 || k == SDL_EVENT_KEY_UP.0 => {
             // SAFETY: a key event.
             let key = unsafe { event.key };
-            keymap::usb_usage(key.scancode.0).is_some_and(|usage| {
-                shell
-                    .input
-                    .0
-                    .key(usage, key.down, key.repeat)
-                    .capture_changed
-            })
+            keymap::usb_usage(key.scancode.0)
+                .is_some_and(|usage| shell.input.0.key(usage, key.down, key.repeat).held_changed)
         }
         _ => false,
     }
 }
 
-/// Locks the host's pointer as the captured pointer goes past the image's edge, or lets it go
-/// where the pointer came back, as the input asks ([`input::Input::take_hold`]): SDL's relative
+/// Locks the host's pointer as a drag goes past the image's edge, or as it drives the guest's
+/// mouse, or lets it go, as the input asks ([`input::Input::take_hold`]): SDL's relative
 /// mode, which on Wayland locks the pointer (pointer-constraints' lock) and reports its motion
 /// (relative-pointer), hiding it; on X11 it holds it in the window, hidden, and reports its raw
 /// motion. Letting go warps the pointer to the point first, so SDL puts it there as the lock
 /// ends (on Wayland the lock's cursor position hint, or pointer-warp). A lock SDL refuses gives
-/// the pointer back to the window, where it was held.
+/// the pointer back to the window, where it was held. The title follows, naming the release chord
+/// while a game's lock holds.
 ///
 /// Gone past the edge, the motion is the host's pointer's, in the window's points, scaled as
 /// the host moves its pointer (`SDL_MOUSE_RELATIVE_SYSTEM_SCALE` 1); driving the guest's mouse,
@@ -514,7 +550,7 @@ pub(crate) fn apply_hold(shell: &mut Shell) {
             };
             log::debug!(
                 target: "reims_vgpu_window",
-                "window {:?}: the captured pointer {} (locked: {locked})",
+                "window {:?}: the pointer {} (locked: {locked})",
                 shell.window.title(),
                 if raw {
                     "drives the guest's mouse"
@@ -548,58 +584,152 @@ pub(crate) fn apply_hold(shell: &mut Shell) {
             );
             shell.refresh_cursor();
         }
+        Hold::Free => {
+            // SAFETY: as above. No warp here: the window of the display the guest's cursor is on
+            // puts the pointer over it next ([`put_pointer`]), posted behind this.
+            unsafe {
+                SDL_SetWindowRelativeMouseMode(shell.sdl, false);
+            }
+            log::debug!(
+                target: "reims_vgpu_window",
+                "window {:?}: the drag past the image's edge ended, the pointer let go where it is",
+                shell.window.title()
+            );
+            shell.refresh_cursor();
+        }
+    }
+    shell.refresh_title();
+}
+
+/// Puts the host's pointer at `point`, in the window's points, where a drag gone past another
+/// window's image's edge ended over this window's display, so that the host's pointer and the
+/// guest's cursor agree (`crate::sdl::shell::pointer_dropped`): SDL's warp, which on an X server
+/// moves the pointer there (`XWarpPointer`) and on Windows (`SetCursorPos`). The window the drag
+/// left let the pointer go first, on this thread ([`Hold::Free`]). Not in a Wayland session
+/// ([`warp_moves_the_pointer`]): on Wayland a client places the pointer only inside the surface it
+/// is over (the pointer lock's cursor position hint as the lock ends, or pointer-warp with the
+/// pointer's enter on that surface), and it is over the window the drag left, so the compositor
+/// leaves it where that window let it go; through XWayland the warp moves XWayland's own pointer
+/// and not the compositor's.
+pub(crate) fn put_pointer(shell: &mut Shell, point: (f64, f64)) {
+    if !warp_moves_the_pointer(
+        &video_driver(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+    ) {
+        log::debug!(
+            target: "reims_vgpu_window",
+            "window {:?}: the drag past another image's edge ended here; in a Wayland session the pointer stays where the other window let it go",
+            shell.window.title()
+        );
+        return;
+    }
+    // SAFETY: the window is SDL's, on this thread.
+    unsafe { SDL_WarpMouseInWindow(shell.sdl, point.0 as f32, point.1 as f32) };
+    log::debug!(
+        target: "reims_vgpu_window",
+        "window {:?}: the drag past another image's edge ended here: the pointer goes to {point:?}",
+        shell.window.title()
+    );
+    shell.refresh_cursor();
+}
+
+/// SDL's video driver's name: `wayland` or `x11` on Linux, `windows` on Windows.
+fn video_driver() -> String {
+    // SAFETY: SDL's video runs on this thread; the driver's name is a string SDL keeps.
+    let name = unsafe { SDL_GetCurrentVideoDriver() };
+    if name.is_null() {
+        return String::new();
+    }
+    // SAFETY: a NUL-terminated string SDL keeps.
+    unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether SDL's warp moves the host's pointer, with SDL's `driver` and a Wayland compositor
+/// running or not (`wayland_session`): on an X server and on Windows. Not on Wayland, and not
+/// through XWayland, whose warp moves only XWayland's own pointer: the compositor's, the one the
+/// person sees, stays where it was (measured on KWin 6.8.3 with Xwayland 24.1.15, potluck job
+/// m3-max-86210: each of two drops' warps put XWayland's pointer over the guest's cursor and left
+/// KWin's apart from it; after one, 50 points short, the next move of the mouse took XWayland's
+/// back to KWin's; after the other, 168 points away, XWayland's moved on from the warp's point,
+/// and the guest's cursor with it, away from the pointer the person sees).
+fn warp_moves_the_pointer(driver: &str, wayland_session: bool) -> bool {
+    match driver {
+        "wayland" => false,
+        "x11" => !wayland_session,
+        _ => true,
     }
 }
 
-/// Grabs the keyboard while captured, and lets it go (the module doc), logging what that left.
-pub(crate) fn grab_keyboard(shell: &Shell, captured: bool) {
+/// Asks SDL for the keyboard grab (`wanted`), or lets it go (the module doc), logging what that
+/// left.
+pub(crate) fn grab_keyboard(shell: &Shell, wanted: bool) {
     // SAFETY: the window is SDL's, on this thread.
-    let asked = unsafe { SDL_SetWindowKeyboardGrab(shell.sdl, captured) };
+    let asked = unsafe { SDL_SetWindowKeyboardGrab(shell.sdl, wanted) };
     let refused = (!asked).then(crate::sdl::sdl_error);
     // SAFETY: as above.
     let held = unsafe { SDL_GetWindowKeyboardGrab(shell.sdl) };
-    // SAFETY: as above.
-    let flags = unsafe { SDL_GetWindowFlags(shell.sdl) };
     log::info!(
         target: "reims_vgpu_window",
         "window {:?}: {}",
         shell.window.title(),
-        grab_outcome(
-            captured,
-            (flags & SDL_WINDOW_INPUT_FOCUS).0 != 0,
-            held,
-            refused.as_deref()
-        )
+        grab_outcome(wanted, held, refused.as_deref())
     );
 }
 
-/// Nothing: the window stays resizable while captured. The hold keeps the pointer on the window's
-/// own surface, and the window's resize edges lie outside it, the compositor's (xdg-decoration's
-/// decorations, libdecor's frame, an X11 window manager's frame window, Windows's non-client
-/// frame), where the pointer held over the image cannot go. A window SDL made not resizable would also be held on X11 at its
-/// size from before it was maximized or tiled (`X11_SetWindowMinMax`, read from SDL 3.4.18's
-/// code).
-pub(crate) fn hold_size(_shell: &Shell) {}
+/// Whether SDL turns Alt+F4 into a close request (`SDL_WINDOWS_CLOSE_ON_ALT_F4`) in the window
+/// that has the keyboard, `grabbed` whether it holds the keyboard grab: not while it does, so
+/// Alt+F4 reaches the guest as the shell's other shortcuts do; once the release chord gives the
+/// shell its keys, Alt+F4 closes the window, as the shell's own would. SDL answers a key message
+/// itself and never hands it to `DefWindowProc`, so Windows' own Alt+F4 never closes the window,
+/// and with the hint at its default SDL closes it at Alt+F4 even through its hook, F4 never
+/// reaching the guest (read from SDL 3.4.18's code, `WIN_WindowProc`; measured on Windows 11 with
+/// the grab, potluck job m3-max-85459: the guest got Alt alone, and the close's question opened).
+#[cfg_attr(
+    not(any(target_os = "windows", test)),
+    expect(dead_code, reason = "only SDL's Windows driver reads the hint")
+)]
+fn close_on_alt_f4(grabbed: bool) -> &'static CStr {
+    if grabbed { c"0" } else { c"1" }
+}
 
-/// What a change of capture left: whether `captured`, whether the window has the keyboard
-/// (`focused`), whether SDL then holds the keyboard grab (`held`), and the error where SDL refused
-/// it.
-fn grab_outcome(captured: bool, focused: bool, held: bool, refused: Option<&str>) -> String {
-    match (captured, held, refused) {
-        (true, true, _) => "keyboard captured; SDL holds the keyboard grab, so the compositor's \
+/// The keys SDL acts on itself follow the keyboard's grab of the window that has the keyboard: on
+/// Windows Alt+F4 ([`close_on_alt_f4`]). SDL reads the hint at each key, and the hint is the
+/// process's, so it is set for the window with the keyboard, as it gains it and at the release
+/// chord (`crate::sdl::shell::Shell::held_changed`).
+#[cfg(target_os = "windows")]
+pub(crate) fn keys_follow(shell: &Shell) {
+    // SAFETY: the window is SDL's, on this thread.
+    let flags = unsafe { SDL_GetWindowFlags(shell.sdl) };
+    if (flags & SDL_WINDOW_INPUT_FOCUS).0 == 0 {
+        return;
+    }
+    let close = close_on_alt_f4(shell.input.holds_keyboard());
+    // SAFETY: both are NUL-terminated strings SDL copies.
+    unsafe { SDL_SetHint(c"SDL_WINDOWS_CLOSE_ON_ALT_F4".as_ptr(), close.as_ptr()) };
+}
+
+/// Nothing: SDL acts on no key of its own on Linux.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn keys_follow(_shell: &Shell) {}
+
+/// What asking for the keyboard grab (`wanted`) or letting it go left: whether SDL then holds it
+/// (`held`), and the error where SDL refused it.
+fn grab_outcome(wanted: bool, held: bool, refused: Option<&str>) -> String {
+    match (wanted, held, refused) {
+        (true, true, _) => "keyboard grabbed: SDL holds the keyboard grab, so the compositor's \
                             shortcuts go to the guest"
             .into(),
         (true, false, Some(error)) => format!(
-            "keyboard captured, but SDL cannot grab the keyboard ({error}): the compositor keeps \
-             its own shortcuts"
+            "SDL cannot grab the keyboard ({error}): the compositor keeps its own shortcuts"
         ),
         (true, false, None) => {
-            "keyboard captured; SDL grabs the keyboard once the window has it".into()
+            "keyboard grab asked: SDL takes it each time the window gains the keyboard".into()
         }
-        (false, _, _) if !focused => "keyboard released: the window lost the keyboard, and the \
-                                      compositor's shortcuts are its own again"
-            .into(),
-        (false, _, _) => "keyboard released: the compositor's shortcuts are its own again".into(),
+        (false, _, _) => {
+            "keyboard grab let go: the compositor's shortcuts are its own again".into()
+        }
     }
 }
 
@@ -611,13 +741,13 @@ const CANCEL_ID: c_int = 0;
 
 /// Asks the person whether to turn the VM off, for windows `ids` (`crate::close`), over `shell`'s
 /// window: on Linux in the window itself, which the library draws (`ask_in_the_window`), and in
-/// SDL's message box where the window cannot draw it; on Windows in SDL's message box, a task
-/// dialog the window owns ([`ask_in_a_dialog`]).
+/// a dialog where the window cannot draw it; on Windows in a dialog, the system's message box,
+/// which the window owns ([`ask_in_a_dialog`]). Neither holds the UI thread.
 ///
 /// From the close to the answer, nothing of the window's input reaches the guest
 /// ([`input::Input::question_opened`]): the events at hand before the question shows, a key that
 /// went down after the close's lift among them, the keys and clicks the question takes, and the
-/// ups of the keys a dialog takes, which come once it is answered.
+/// ups of the keys a dialog takes.
 pub(crate) fn ask(shell: &mut Shell, ids: Vec<u64>) {
     shell.input.0.question_opened();
     #[cfg(target_os = "linux")]
@@ -631,7 +761,7 @@ pub(crate) fn ask(shell: &mut Shell, ids: Vec<u64>) {
 /// thread, the window's keys and clicks going to it ([`question_event`]), the host's arrow over it
 /// ([`asks`]); the window restored where it is minimized, and raised. `ids` back where the window
 /// has no drawable to draw it in yet. A render thread that can draw no more hands the question to
-/// SDL's message box ([`overlay_unshown`]).
+/// a dialog ([`overlay_unshown`]).
 #[cfg(target_os = "linux")]
 fn ask_in_the_window(shell: &mut Shell, ids: Vec<u64>) -> Result<(), Vec<u64>> {
     let layout = shell.layout;
@@ -709,7 +839,7 @@ fn answered_in_the_window(shell: &mut Shell, answer: Answer) {
 }
 
 /// Window `id`'s render thread can draw no more (its GPU device lost, or no swapchain), so the
-/// question open in it does not show (`super::render`): it is asked in SDL's message box instead
+/// question open in it does not show (`super::render`): it is asked in a dialog instead
 /// ([`ask_in_a_dialog`]), the input held as it was.
 #[cfg(target_os = "linux")]
 pub(super) fn overlay_unshown(id: u64) {
@@ -723,8 +853,7 @@ pub(super) fn overlay_unshown(id: u64) {
     if let Some(ids) = ids {
         log::warn!(
             target: "reims_vgpu_window",
-            "the window draws no more: the question before turning the VM off shows in SDL's \
-             message box"
+            "the window draws no more: the question before turning the VM off shows in a dialog"
         );
         ask_in_a_dialog(id, ids);
     }
@@ -757,122 +886,49 @@ pub(crate) fn laid_out(shell: &mut Shell) {
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn laid_out(_shell: &mut Shell) {}
 
-/// Asks the question for windows `ids` in SDL's message box over window `id`: on Linux zenity's
-/// question where zenity is installed, else SDL's own X11 dialog, which the window owns on X11 and
-/// under XWayland; on Windows a task dialog the window owns. Read from SDL 3.4.18's code: zenity's
-/// question is a window of its own, which SDL waits for, and on Wayland SDL tries nothing else.
-/// SDL's message box holds the thread it runs on until it is answered, the UI thread here, which
-/// made the window, as SDL asks: the other windows' events and the work posted wait meanwhile,
-/// while the render threads draw on. So it is posted, to run after the events at hand with no
-/// window borrowed; the answer goes to [`shell::answered`], after the window's input goes on. A
-/// window whose display ended before the question showed asks nothing, and one whose display ends
-/// while zenity shows it ends zenity's question (`end_dialog_of`, on Linux).
+/// Asks the question for windows `ids` in a dialog over window `id`, posted to run after the
+/// events at hand with no window borrowed: the OS's own on a thread of its own (`super::dialog`),
+/// so the UI thread runs on while it is up, its answer posted back to [`finish`]. A window whose
+/// display ended before the question showed asks nothing.
 fn ask_in_a_dialog(id: u64, ids: Vec<u64>) {
     super::ui::post(move || {
-        let parent = shell::with_shell(id, |s| (!s.closed).then_some(s.sdl)).flatten();
-        let answer = match parent {
-            Some(parent) => {
-                #[cfg(target_os = "linux")]
-                DIALOG_OF.store(id, Ordering::Release);
-                let (shown, answer) = question(parent);
-                // The display's end ended the question (`end_dialog_of`): its window ended.
-                #[cfg(target_os = "linux")]
-                let ended = DIALOG_OF.swap(0, Ordering::AcqRel) != id;
-                #[cfg(not(target_os = "linux"))]
-                let ended = false;
-                if ended {
-                    Answer::Cancel
-                } else {
-                    if !shown {
-                        log::warn!(
-                            target: "reims_vgpu_window",
-                            "the question before turning the VM off does not show ({}): the VM \
-                             runs on",
-                            sdl_error()
-                        );
-                    }
-                    answer
-                }
-            }
-            None => Answer::Cancel,
-        };
-        shell::with_shell(id, |s| s.input.0.question_answered());
-        shell::answered(&ids, answer);
+        match shell::with_shell(id, |s| (!s.closed).then_some(s.sdl)).flatten() {
+            Some(parent) => super::dialog::ask(id, parent, ids),
+            None => finish(id, &ids, Answer::Cancel),
+        }
     });
 }
 
-/// The window whose question shows in SDL's message box, while it shows: 0 where none does
-/// (window ids start at 1), and [`DIALOG_ENDED`] once its display's end ended it
-/// ([`end_dialog_of`]).
-#[cfg(target_os = "linux")]
-static DIALOG_OF: AtomicU64 = AtomicU64::new(0);
-
-/// [`DIALOG_OF`] once the display's end ended the question.
-#[cfg(target_os = "linux")]
-const DIALOG_ENDED: u64 = u64::MAX;
-
-/// Window `id`'s display ended, on the thread that ended it (`super::close`), with its question
-/// showing in SDL's message box: where that is zenity's, a process of its own, which no window of
-/// ours owns and which would stay on the screen past the VM's end, zenity is ended. SDL's wait for
-/// it then ends, the question's answer is Cancel (its window ended), and the window closes as the
-/// display ends. SDL's own X11 dialog is the
-/// process's own and goes with it. Nothing where no question of the window's shows in a dialog.
-#[cfg(target_os = "linux")]
-pub(crate) fn end_dialog_of(id: u64) {
-    if DIALOG_OF
-        .compare_exchange(id, DIALOG_ENDED, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let ended = end_children_named("zenity");
-        log::info!(
-            target: "reims_vgpu_window",
-            "the display ended with the question before turning the VM off up: {ended} zenity \
-             question(s) ended"
-        );
-    }
+/// The question for windows `ids`, asked over window `id`, has `answer`: the window's input goes
+/// on, and the answer goes to [`shell::answered`], on the UI thread.
+pub(super) fn finish(id: u64, ids: &[u64], answer: Answer) {
+    shell::with_shell(id, |s| s.input.0.question_answered());
+    shell::answered(ids, answer);
 }
 
-/// Sends SIGTERM to each child process of this one whose name (its `/proc/PID/stat` comm) is
-/// `name`: how many it sent it to.
-#[cfg(target_os = "linux")]
-fn end_children_named(name: &str) -> usize {
-    let me = std::process::id();
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return 0;
-    };
-    let mut ended = 0;
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<i32>().ok())
-        else {
-            continue;
-        };
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // SAFETY: a signal to a child process of this one, which it reads as alive just now.
-        if child_named(&stat, me, name) && unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
-            ended += 1;
+/// Asks the question for windows `ids` in SDL's message box over window `id`, where the OS's dialog
+/// did not show (`super::dialog`): on Linux SDL tries zenity's question, then its own X11 dialog,
+/// which the window owns on X11 and under XWayland, and on Wayland nothing else; on Windows its own
+/// dialog, which the window owns. Read from SDL 3.4.18's code. SDL's message box holds the thread it
+/// runs on until it is answered, the UI thread here, which made the window, as SDL asks: the other
+/// windows' events and the work posted wait meanwhile, while the render threads draw on. A window
+/// whose display ended meanwhile asks nothing.
+pub(super) fn ask_in_sdls_box(id: u64, ids: Vec<u64>) {
+    let answer = match shell::with_shell(id, |s| (!s.closed).then_some(s.sdl)).flatten() {
+        Some(parent) => {
+            let (shown, answer) = question(parent);
+            if !shown {
+                log::warn!(
+                    target: "reims_vgpu_window",
+                    "the question before turning the VM off does not show ({}): the VM runs on",
+                    sdl_error()
+                );
+            }
+            answer
         }
-    }
-    ended
-}
-
-/// Whether `stat`, a `/proc/PID/stat` line, is a process whose parent is `parent` and whose name
-/// is `name`: "PID (COMM) STATE PPID ...", where COMM may hold spaces and parentheses, so it ends
-/// at the line's last ')'.
-#[cfg(target_os = "linux")]
-fn child_named(stat: &str, parent: u32, name: &str) -> bool {
-    let (Some(open), Some(close)) = (stat.find('('), stat.rfind(')')) else {
-        return false;
+        None => Answer::Cancel,
     };
-    let ppid = stat[close + 1..]
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u32>().ok());
-    &stat[open + 1..close] == name && ppid == Some(parent)
+    finish(id, &ids, answer);
 }
 
 /// Shows the question over `parent`, and waits for its answer ([`answer_of`]): whether SDL showed
@@ -923,7 +979,7 @@ fn question_buttons(turn_off: &CStr, cancel: &CStr) -> [SDL_MessageBoxButtonData
 
 /// The answer of SDL's message box, `shown` or not, whose chosen button is `chosen`: Turn Off
 /// only by its button; any other, the question dismissed included (`chosen` left as it was, or
-/// -1 from Windows' task dialog), is Cancel.
+/// -1 from SDL's Windows dialog), is Cancel.
 fn answer_of(shown: bool, chosen: c_int) -> Answer {
     match (shown, chosen) {
         (false, _) => Answer::Unshown,
@@ -961,11 +1017,11 @@ mod tests {
 
     /// The person's close lets the input go before the shell tells the host
     /// (`shell::Shell::close_requested`): a held key and button go up, queued for the host, and
-    /// capture ends
+    /// the keyboard's grab stays asked for, so the input goes on as before after a cancel
     #[test]
-    fn a_close_the_person_asks_for_lifts_every_key_and_ends_capture() {
+    fn a_close_the_person_asks_for_lifts_every_key_and_keeps_the_grab() {
         let mut input = Input(input::Input::new());
-        input.focus_gained(0);
+        input.focus_gained();
         let at = At {
             point: Some((10.0, 10.0)),
             image: Rect {
@@ -977,14 +1033,12 @@ mod tests {
             guest: Some((200, 100)),
             cursor: None,
         };
-        input
-            .0
-            .button_down(crate::config::BUTTON_LEFT, 1_000_000_000, &at);
+        input.0.button_down(crate::config::BUTTON_LEFT, &at);
         input.0.key(0x04, true, false);
         input.0.take();
-        assert!(input.is_captured());
+        let grabbed = input.holds_keyboard();
         input.close_requested();
-        assert!(!input.is_captured());
+        assert_eq!(input.holds_keyboard(), grabbed);
         let pointer = ToHost::Pointer {
             at: (20, 20),
             mode: (200, 100),
@@ -994,78 +1048,6 @@ mod tests {
             input.0.take(),
             vec![ToHost::Key(KeyEvent::up(0x04)), pointer]
         );
-    }
-
-    /// A `/proc/PID/stat` line names a child by its parent and its name, a name with spaces and
-    /// parentheses in it included
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_child_is_told_by_its_parent_and_its_name() {
-        assert!(child_named("41 (zenity) S 7 41 41 0 -1", 7, "zenity"));
-        assert!(!child_named("41 (zenity) S 8 41 41 0 -1", 7, "zenity"));
-        assert!(!child_named("41 (zenity-x) S 7 41 41 0 -1", 7, "zenity"));
-        assert!(child_named("41 (a (b) c) S 7 41", 7, "a (b) c"));
-        assert!(!child_named("41 zenity S 7", 7, "zenity"));
-    }
-
-    /// The display's end, with its window's question up in zenity, ends zenity (SIGTERM), so the
-    /// UI thread's wait for it ends, and the question's end reads that the display took it;
-    /// another window's end leaves it. zenity here is a shell of this process's that names
-    /// itself so
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_display_s_end_ends_its_question_s_zenity() {
-        use std::os::unix::process::ExitStatusExt;
-        use std::time::Duration;
-
-        /// The child, killed and reaped whatever the test's end.
-        struct Child(std::process::Child);
-        impl Drop for Child {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        /// Whether `f` holds within 500 tries 10 ms apart, about 5 s.
-        fn within(mut f: impl FnMut() -> bool) -> bool {
-            for _ in 0..500 {
-                if f() {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            false
-        }
-
-        let Ok(child) = std::process::Command::new("sh")
-            .args([
-                "-c",
-                "printf zenity > /proc/$$/comm; while :; do sleep 0.1; done",
-            ])
-            .spawn()
-        else {
-            panic!("no sh to stand for zenity");
-        };
-        let mut zenity = Child(child);
-        let pid = zenity.0.id();
-        assert!(within(|| {
-            std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "zenity")
-        }));
-        DIALOG_OF.store(7, Ordering::Release);
-        end_dialog_of(8);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            matches!(zenity.0.try_wait(), Ok(None)),
-            "another window's end leaves it"
-        );
-        end_dialog_of(7);
-        let mut status = None;
-        assert!(within(|| {
-            status = zenity.0.try_wait().ok().flatten();
-            status.is_some()
-        }));
-        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTERM));
-        assert_eq!(DIALOG_OF.swap(0, Ordering::AcqRel), DIALOG_ENDED);
     }
 
     /// The question's default, for Return and for Escape, is Cancel, and Turn Off is no default
@@ -1095,32 +1077,43 @@ mod tests {
         assert_eq!(answer_of(false, CANCEL_ID), Answer::Unshown);
     }
 
-    /// Each capture and release is logged with whether SDL holds the keyboard grab, and a release
-    /// with whether the window lost the keyboard
+    /// A drop's warp places the host's pointer on an X server and on Windows, and in a Wayland
+    /// session not at all, XWayland's windows included
     #[test]
-    fn a_change_of_capture_says_whether_sdl_holds_the_grab() {
+    fn a_drop_places_the_pointer_only_outside_a_wayland_session() {
+        assert!(warp_moves_the_pointer("x11", false));
+        assert!(warp_moves_the_pointer("windows", false));
+        assert!(!warp_moves_the_pointer("x11", true));
+        assert!(!warp_moves_the_pointer("wayland", true));
+    }
+
+    /// Alt+F4 is the guest's while the window holds the keyboard grab, and closes the window once
+    /// the release chord has let it go
+    #[test]
+    fn alt_f4_closes_the_window_only_without_the_grab() {
+        assert_eq!(close_on_alt_f4(true), c"0");
+        assert_eq!(close_on_alt_f4(false), c"1");
+    }
+
+    /// Each ask for the keyboard grab and each letting go is logged with whether SDL holds it
+    #[test]
+    fn each_change_of_the_grab_says_whether_sdl_holds_it() {
         assert_eq!(
-            grab_outcome(true, true, true, None),
-            "keyboard captured; SDL holds the keyboard grab, so the compositor's shortcuts go to \
+            grab_outcome(true, true, None),
+            "keyboard grabbed: SDL holds the keyboard grab, so the compositor's shortcuts go to \
              the guest"
         );
         assert_eq!(
-            grab_outcome(true, false, false, None),
-            "keyboard captured; SDL grabs the keyboard once the window has it"
+            grab_outcome(true, false, None),
+            "keyboard grab asked: SDL takes it each time the window gains the keyboard"
         );
         assert_eq!(
-            grab_outcome(true, true, false, Some("no inhibitor")),
-            "keyboard captured, but SDL cannot grab the keyboard (no inhibitor): the compositor \
-             keeps its own shortcuts"
+            grab_outcome(true, false, Some("no inhibitor")),
+            "SDL cannot grab the keyboard (no inhibitor): the compositor keeps its own shortcuts"
         );
         assert_eq!(
-            grab_outcome(false, false, false, None),
-            "keyboard released: the window lost the keyboard, and the compositor's shortcuts are \
-             its own again"
-        );
-        assert_eq!(
-            grab_outcome(false, true, false, None),
-            "keyboard released: the compositor's shortcuts are its own again"
+            grab_outcome(false, false, None),
+            "keyboard grab let go: the compositor's shortcuts are its own again"
         );
     }
 }

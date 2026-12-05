@@ -1846,6 +1846,102 @@
 // it, and a host then says nothing of the bundle.
 #define RGFX_REG_GUEST_BUNDLE 84
 
+// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take,
+// but those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]): a guest that sees one of the others may send the messages
+// it names, and the host carries out nothing else for a guest that does, so a guest that never
+// reads it gets the wire it had before. It reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`],
+// [`RGFX_FEATURE_EXT_SURFACE_HOLD`] and [`RGFX_FEATURE_EXT_DISPLAY_RATE`] where the host offers
+// them; 0 from a host older than it, as at any offset a host does not know. A write
+// is ignored. Bit 1 is offered by no host: hosts built before the hold word left the block's
+// header offered `SURFACE_HOLD` there, with the word in the header, and kexts built before it
+// take it; a write of it takes nothing, so such a kext and this host, or this kext and such a
+// host, take no hold.
+#define RGFX_REG_FEATURES_EXT 88
+
+// `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
+// `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]). A write takes the
+// bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
+// As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
+// ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
+// before it) gets the wire it had before; a host older than it reads 0 there and ignores a
+// write, as at any offset it does not know.
+#define RGFX_REG_DRIVER_FEATURES_EXT 92
+
+// `FEATURES_EXT` bit 0, feature bit 64, `SHARED_TEXTURE_NAMES`: ring 0 carries
+// [`RGFX_CMD_SHARED_TEXTURE_CREATE`], a process's texture another process may open
+// (`newSharedTextureWithDescriptor:`), and the messages the accelerator kext posts for its handle:
+// [`RGFX_CMD_SHARED_TEXTURE_NAME`], which names it device-wide, [`RGFX_CMD_SHARED_TEXTURE_IMPORT`],
+// by which another process's new texture is the same host texture, and
+// [`RGFX_CMD_SHARED_TEXTURE_UNNAME`]. Every host offers it.
+#define RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES (1 << 0)
+
+// `FEATURES_EXT` bit 2, feature bit 66, `SURFACE_HOLD`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. A host whose GPU's memory is its own (a device of one
+// memory) may make an image in place over guest pages it imports by their pointer by copying the
+// bytes under the image out and back around the image's first layout move, so a CPU write of
+// those bytes between the two copies is lost. Where the guest took it:
+// - **A cached surface's hold word.** The block of a surface with a device cache
+//   ([`RGFX_SURFACE_PAGES_CACHED`]) holds a 32-bit word in its own part, which no process maps:
+//   the first of the [`RGFX_SURFACE_HOLD_ROOM`] bytes right before its runs, at region offset
+//   `runs_offset - RGFX_SURFACE_HOLD_ROOM`, which the kext stores 0 into as it caches the block.
+//   So only the kext and the host write it. Before such a make over the block's pages the host
+//   raises it ([`RGFX_SURFACE_HOLD_RAISED`]), and after a full fence reads the surface's CPU
+//   generation in the block's header again: where it moved since the host decided on the make,
+//   the host lowers the word and makes nothing in place. Once the bytes are back it stores 0
+//   there. A block whose word would lie in its first [`RGFX_SURFACE_HOLD_ROOM`] bytes, where
+//   its header lies (its runs less than twice that past its start), has none, and gets no image
+//   made so over its pages. A read-write CPU lock stores the new generation, and after a full
+//   fence reads the word: while it is raised, the lock sets [`RGFX_SURFACE_HOLD_WAITED`] beside
+//   it and waits, looking again at the device's next vector or within 1 ms. So either the host
+//   reads the lock's generation and makes nothing in place, or the lock goes on once the bytes
+//   are back. A read-only lock waits for nothing.
+// - **Answered creates over pages.** A [`RGFX_CMD_TEXTURE_FROM_BUFFER`] or
+//   [`RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER`] over a buffer a [`RGFX_CMD_BUFFER_OVER_PAGES`]
+//   made (the host's refusal of it among them) is answered by an [`RGFX_EVT_COMPLETE`] of
+//   [`RGFX_STATUS_OK`] once carried out, the texture made or refused, and the guest's create
+//   waits for that answer, so the creating thread writes the buffer only after the make. Every
+//   such create is answered: the host answers a pages block before it imports the block's
+//   pages, and on Linux the import alone finds whether it goes by the pages' pointer, the kind
+//   of import a make copies out and back.
+//
+// A guest that does not take it gets no image made so over a cached surface's pages, and no
+// answer. The host offers it where its GPU's memory is its own. The x86-64 and arm64e kexts
+// take it.
+#define RGFX_FEATURE_EXT_SURFACE_HOLD (1 << 2)
+
+// The bytes of a cached surface's block right before its runs that hold its hold word
+// ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]), a `u32` at their start: a page of the block's own part,
+// past the part its processes map, which no process maps.
+#define RGFX_SURFACE_HOLD_ROOM 4096
+
+// The hold word's bit the host raises around a make that copies the pages' bytes out and back
+// ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]).
+#define RGFX_SURFACE_HOLD_RAISED (1 << 0)
+
+// The hold word's bit a read-write CPU lock sets beside [`RGFX_SURFACE_HOLD_RAISED`] while it
+// waits ([`RGFX_FEATURE_EXT_SURFACE_HOLD`]), which the host counts.
+#define RGFX_SURFACE_HOLD_WAITED (1 << 1)
+
+// `FEATURES_EXT` bit 3, feature bit 67, `DISPLAY_RATE`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+// - **Other rates.** A display whose host screen lists other refresh rates at its size (a
+//   borderless window's screen) offers its sizes again at those below the screen's own, after
+//   its modes at the screen's rate, each more than 0.5 Hz from the screen's rate and from the
+//   others (`display::offered_modes`), and tells the guest with `DISPLAY_CHANGED` when they
+//   change, as for a change of its size.
+// - **The rate set.** Ring 0 carries [`RGFX_CMD_SET_DISPLAY_RATE`], the rate of the mode the
+//   guest set, which it sends after each `SET_SCANOUT` of a mode. The host paces the display's
+//   refreshes at that rate, its `VBLANK`s and the presents it answers at them among them, while
+//   the display offers a mode at that rate, and at its first mode's rate otherwise, at once
+//   when the display stops offering it.
+//
+// A guest that does not take it is offered each size at the first mode's rate alone, and its
+// display runs at that rate, as before. Every host offers it; the x86-64 and arm64e kexts take
+// it.
+#define RGFX_FEATURE_EXT_DISPLAY_RATE (1 << 3)
+
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
 #define RGFX_GUEST_BUNDLE_OURS 1
@@ -2105,6 +2201,10 @@
 // Command `HIDDEN_PLACES` ([`RgfxHiddenPlaces`]), where the guest took
 // [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
 #define RGFX_CMD_HIDDEN_PLACES 12
+
+// Command `SET_DISPLAY_RATE` ([`RgfxSetDisplayRate`]), where the guest took
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]: answered by [`RGFX_EVT_COMPLETE`].
+#define RGFX_CMD_SET_DISPLAY_RATE 13
 
 // Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 #define RGFX_EVT_COMPLETE 256
@@ -2549,6 +2649,48 @@
 // buffer lies there. Makes nothing.
 #define RGFX_CMD_PAGES_BUFFER_ADDRESS 573
 
+// Command `SHARED_TEXTURE_CREATE` ([`RgfxSharedTextureCreate`]), where the host offers
+// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: a texture of shape `desc` that other processes may
+// open (`newSharedTextureWithDescriptor:`), with the guest-picked `resource_id`. The host makes
+// the texture's storage itself, at an address and a resource index of its own, which no context
+// holds, and the sender's texture `obj_id` over all of it at `resource_id`; each process that
+// opens it later has its own texture over the same storage at its own index
+// ([`RGFX_CMD_SHARED_TEXTURE_IMPORT`]). So the storage outlives the context that made it while
+// another process's texture or a name holds it, and no context's addresses or indices are held
+// past its close. Its storage mode is Private: a create of any other is refused. Not answered;
+// a create the host refuses stands for a refused object, as a `TEXTURE_CREATE`'s does.
+// `OBJECT_DESTROY` drops the sender's texture; the storage goes with its last texture and its
+// last name.
+#define RGFX_CMD_SHARED_TEXTURE_CREATE 574
+
+// Command `SHARED_TEXTURE_NAME` ([`RgfxSharedTextureName`]), which the accelerator kext posts for
+// a process's handle of its shared texture `obj_id` (`newSharedTextureHandle`), where the host
+// offers [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: the texture's storage is named `name`
+// device-wide, so another process may open it ([`RGFX_CMD_SHARED_TEXTURE_IMPORT`]), until the kext
+// lets go of the name ([`RGFX_CMD_SHARED_TEXTURE_UNNAME`]). A name holds the storage as a texture
+// over it does. Answered by [`RGFX_EVT_COMPLETE`]: [`RGFX_STATUS_OK`], or
+// [`RGFX_STATUS_NOT_FOUND`] where the sender holds no shared texture of that id (one whose
+// create the host refused among them), and [`RGFX_STATUS_INVALID_ARGUMENT`] for a name of 0. The
+// kext builds the message: `name` is the kext's, never the process's.
+#define RGFX_CMD_SHARED_TEXTURE_NAME 575
+
+// Command `SHARED_TEXTURE_IMPORT` ([`RgfxSharedTextureImport`]), which the accelerator kext posts
+// for a process that opens a handle another process's `SHARED_TEXTURE_NAME` named
+// (`newSharedTextureWithHandle:`), where the host offers
+// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: the process's new texture `obj_id` lies over all of
+// the storage `name` names, in the shape it was made in, at the guest-picked `resource_id`.
+// Answered by [`RGFX_EVT_SHARED_TEXTURE`] with the shape, which the process's texture answers,
+// or [`RGFX_STATUS_NOT_FOUND`] where the name was let go of or never given, and
+// [`RGFX_STATUS_INVALID_ARGUMENT`] for another context's id or a resource index the sender does
+// not hold; nothing is made then. `OBJECT_DESTROY` drops it, as any texture.
+#define RGFX_CMD_SHARED_TEXTURE_IMPORT 576
+
+// Command `SHARED_TEXTURE_UNNAME` ([`RgfxSharedTextureUnname`]), which the accelerator kext posts
+// once nothing but the kext holds the handle a `SHARED_TEXTURE_NAME` named, where the host offers
+// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: no process can open the name from then on, and the
+// storage goes once no texture lies over it. Context 0's, which no process is. Not answered.
+#define RGFX_CMD_SHARED_TEXTURE_UNNAME 577
+
 // `CONTEXT_CLOSE` ([`RgfxContextClose`]), on ring 0 from the accelerator kext: the process that
 // held context `context` closed the device or died. The host ends the context's command queues
 // and drops every object whose id lies in its range ([`RGFX_CONTEXT_OBJ_ID_SHIFT`]), then answers
@@ -2917,6 +3059,18 @@
 // [`RGFX_CMD_PRIVATE_TAKE`]'s `seqno`: its answer. `status` [`RGFX_STATUS_OK`] with the block's
 // `gpu_address` and `length`; otherwise each 0.
 #define RGFX_EVT_PRIVATE_BLOCK 1041
+
+// Event `SHARED_TEXTURE` ([`RgfxSharedTexture`], on the control completion ring), with a
+// [`RGFX_CMD_SHARED_TEXTURE_IMPORT`]'s `seqno`: its answer. `status` [`RGFX_STATUS_OK`] with the
+// shape the storage was made in; otherwise the shape is zeros.
+#define RGFX_EVT_SHARED_TEXTURE 1042
+
+// Event `SURFACE_HOLD_LOWERED` ([`RgfxSurfaceHoldLowered`], on the control completion ring,
+// `seqno` 0), where the guest took [`RGFX_FEATURE_EXT_SURFACE_HOLD`]: the host lowered the hold
+// word of the cached surface's block at `block_offset` after a read-write CPU lock set
+// [`RGFX_SURFACE_HOLD_WAITED`] beside it, so the lock looks at the word again. Posted with no
+// wait: one the ring has no room for is dropped, and the lock looks again within 1 ms.
+#define RGFX_EVT_SURFACE_HOLD_LOWERED 1043
 
 // A command buffer's status in [`RgfxCbComplete`]: finished with no error.
 #define RGFX_CB_OK 0
@@ -8218,6 +8372,20 @@ typedef struct {
   uint32_t on;
 } RgfxSetDisplayPower;
 
+// `SET_DISPLAY_RATE`: the mode the guest set on display `display` runs at `refresh_mhz`
+// thousandths of a hertz, a rate of a mode the display offered it
+// ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). The guest sends it after each `SET_SCANOUT` of a mode.
+// The host paces the display's refreshes at that rate while the display offers a mode at it, and
+// at its first mode's rate otherwise; a reset forgets it.
+typedef struct {
+  // [`RGFX_CMD_SET_DISPLAY_RATE`].
+  RgfxMsgHeader header;
+  // The display's id.
+  uint32_t display;
+  // The rate of the mode set, in thousandths of a hertz.
+  uint32_t refresh_mhz;
+} RgfxSetDisplayRate;
+
 // `SET_SCANOUT`: the display shows `height` rows of `width` BGRA8 pixels, each row `stride`
 // bytes after the one before, from `offset` in the region. A `width` of 0 blanks the display.
 typedef struct {
@@ -8322,6 +8490,67 @@ typedef struct {
   uint64_t value;
 } RgfxSharedEventValue;
 
+// `SHARED_TEXTURE`: a `SHARED_TEXTURE_IMPORT`'s answer, with its `seqno`: the shape the storage
+// was made in, which the new texture answers.
+typedef struct {
+  // [`RGFX_EVT_SHARED_TEXTURE`], with the import's `seqno`.
+  RgfxMsgHeader header;
+  // An `RGFX_STATUS_*`: [`RGFX_STATUS_OK`] where the texture is made.
+  uint32_t status;
+  // Pads to a multiple of 8; 0.
+  uint32_t reserved_14;
+  // The storage's shape; zeros where the texture was not made.
+  RgfxTextureDescriptor desc;
+} RgfxSharedTexture;
+
+// `SHARED_TEXTURE_CREATE`: the sender's texture `obj_id`, of shape `desc`, over storage the host
+// makes for it, which other processes may open.
+typedef struct {
+  // [`RGFX_CMD_SHARED_TEXTURE_CREATE`].
+  RgfxMsgHeader header;
+  // The new texture's guest-picked id.
+  uint64_t obj_id;
+  // The texture's guest-picked resource id.
+  uint64_t resource_id;
+  // The texture's shape: Private storage.
+  RgfxTextureDescriptor desc;
+} RgfxSharedTextureCreate;
+
+// `SHARED_TEXTURE_IMPORT`: the sender's new texture `obj_id` over the storage named `name`, at
+// `resource_id`. The kext builds the message from the handle the process holds.
+typedef struct {
+  // [`RGFX_CMD_SHARED_TEXTURE_IMPORT`].
+  RgfxMsgHeader header;
+  // The sender's new texture's guest-picked id.
+  uint64_t obj_id;
+  // The name the storage was given ([`RgfxSharedTextureName::name`]).
+  uint64_t name;
+  // The new texture's guest-picked resource id.
+  uint64_t resource_id;
+} RgfxSharedTextureImport;
+
+// `SHARED_TEXTURE_NAME`: the storage of the sender's shared texture `obj_id` named `name`
+// device-wide. The kext builds the message: `name` is the kext's, never the process's.
+typedef struct {
+  // [`RGFX_CMD_SHARED_TEXTURE_NAME`].
+  RgfxMsgHeader header;
+  // The sender's shared texture, or a texture it opened from another's name.
+  uint64_t obj_id;
+  // Its name, unique to the device from the kext's start: never 0.
+  uint64_t name;
+} RgfxSharedTextureName;
+
+// `SHARED_TEXTURE_UNNAME`: the name `name` is no longer the kext's to give out.
+typedef struct {
+  // [`RGFX_CMD_SHARED_TEXTURE_UNNAME`].
+  RgfxMsgHeader header;
+  // 0: the message is context 0's, which no process is, so it waits for no process's
+  // messages.
+  uint64_t reserved_10;
+  // The name ([`RgfxSharedTextureName::name`]).
+  uint64_t name;
+} RgfxSharedTextureUnname;
+
 // `SIZE_AND_ALIGN`: a `HEAP_TEXTURE_SIZE_AND_ALIGN`'s answer. `status` is [`RGFX_STATUS_OK`]
 // with the device's `size` and `align` (a size of 0 for a shape no texture has, as Metal answers
 // it), or [`RGFX_STATUS_REFUSED`], with both 0, where the device gave no answer.
@@ -8377,6 +8606,15 @@ typedef struct {
   // Zero.
   uint32_t reserved_24;
 } RgfxSurfaceFacts;
+
+// `SURFACE_HOLD_LOWERED`: the host lowered a cached surface's hold word that a lock waited on
+// ([`RGFX_EVT_SURFACE_HOLD_LOWERED`]).
+typedef struct {
+  // [`RGFX_EVT_SURFACE_HOLD_LOWERED`], `seqno` 0.
+  RgfxMsgHeader header;
+  // The region offset of the surface's block.
+  uint64_t block_offset;
+} RgfxSurfaceHoldLowered;
 
 // One command buffer an [`RGFX_OP_SURFACE_ORDER`]'s buffer runs after, or an
 // [`RGFX_OP_COMMIT_ORDER`]'s is committed after: the one at `seqno` on the submission ring of

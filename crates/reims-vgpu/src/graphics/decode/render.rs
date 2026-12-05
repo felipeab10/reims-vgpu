@@ -2305,8 +2305,8 @@ mod tests {
     };
     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue};
     use reims_vgpu_vulkan::core::platform::device::GpuDevice;
-    use reims_vgpu_vulkan::core::platform::values::IcbDesc;
     use reims_vgpu_vulkan::core::platform::{Handle, Platform};
+    use reims_vgpu_vulkan::core::testkit::impls::icb::made_desc;
     use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
     use zerocopy::IntoBytes;
 
@@ -2447,7 +2447,7 @@ mod tests {
         // The control ring cannot yet create an indirect command buffer; place one
         // in the table directly so the execute and useResources ops can name it.
         let icb = device
-            .new_indirect_command_buffer(&IcbDesc::default(), 4, 0)
+            .new_indirect_command_buffer(&made_desc(1, 1), 4, 0)
             .unwrap()
             .unwrap();
         dec.insert(ICB, ObjHandle::Icb(icb)).unwrap().unwrap();
@@ -2465,7 +2465,7 @@ mod tests {
     ) {
         let q = p.device().new_command_queue().unwrap();
         let cb = q.command_buffer(ON).unwrap().unwrap();
-        let pass = p.new_render_pass_descriptor();
+        let pass = p.new_sized_pass();
         let enc = cb.render_encoder(ON, &pass).unwrap().unwrap();
         (cb, enc)
     }

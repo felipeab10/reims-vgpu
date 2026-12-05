@@ -358,11 +358,20 @@ object of two planes, `DRM_FORMAT_MOD_LINEAR`), as the import check
 imports its memory. The import is kept by the mapping's identity until the
 mapping goes (at most 96 at once, `MOST_IMPORTS`, the one used longest ago
 dropped first), and runs on its frame size's video-processing context, made
-on no surface with the size's first import and destroyed with its last: every
-import of a size shares it, as a driver's first run on a new context costs a
-few milliseconds (5.3 ms at the median on the Radeon 780M, Mesa 26.2.6,
+on no surface with the size's first import and kept past its last while the
+size is among the four imported last (`KEPT_CONTEXTS`), at most four at once
+beside those imports hold: a size imported past them pushes out the one
+imported longest ago, and the rest go with the arm's imports, at its teardown,
+with no time bound, as the decoder cache's idle epoch is Windows' alone, where
+no import is made. Four kept contexts, each run once, freed none of the
+process's GPU memory as they went by radeonsi's fdinfo (Radeon 780M, Mesa
+26.2.6), and 7,244 KiB of i915's `drm-total-system0`, 28 KiB of it resident,
+by iHD's (Iris Xe, intel-media-driver 26.3.5), both 2026-12-03. Every import
+of a size shares it, as a driver's first run on a new context costs a few
+milliseconds (5.3 ms at the median on the Radeon 780M, Mesa 26.2.6,
 2026-11-19, against 94 us on a shared one), and a guest's decoder makes new
-buffers for each stream. One import's runs are issued on it at a time.
+buffers for each stream, as its previews make a short session of one size
+after another. One import's runs are issued on it at a time.
 Each frame is then one run a strip, from the decode surface's rows into
 the strip, BT.709 on both sides as the staged run's, a wait for the runs'
 writes ("The driver's lock", below), and their syncs. The runs are issued
@@ -526,8 +535,14 @@ answers for its device, `rt_platform::HostGpu`). The arm
      or pitch is off a word. Each picture copied so counts
      `video-pictures-gpu-copied`, and its crop's KiB
      `video-gpu-copied-kib`, and its session counts it landed `in a device
-     cache, staged by the hardware and copied`. On Windows the platform's
-     copier declines every picture, each counted as
+     cache, staged by the hardware and copied`. A copy that failed once
+     submitted fails its picture; where its wait failed, its scratch and
+     arguments are kept out of use while the session lives, and at a
+     second such copy the session's GPU copies end, counted once as
+     `video-gpu-copies-ended`, its later pictures landing the third way.
+     rt's wait never fails (it returns once the copy finished, a lost
+     device ending the copy in an error), so on rt this bound is a guard.
+     On Windows the platform's copier declines every picture, each counted as
      `rt-video-gpu-copy-declined` (reims-vgpu's
      `src/graphics/vaapi/rt_windows.rs`): rt imports no image of the shared
      texture yet, so each lands the third way ([bugs.md](bugs.md), B94);
@@ -573,7 +588,11 @@ answers for its device, `rt_platform::HostGpu`). The arm
   IOSurface do. A stall's work, which may still write, is waited for first:
   the landing waits for the work it kept (the stalled pool, the frame's
   target, a stalled write into the cache) to be let go, up to
-  `video_host::STALL_HOLD` (10 s), and the process dies past it.
+  `video_host::STALL_HOLD` (10 s), and the process dies past it. A picture
+  whose video processing into its output's pages, where they lie, stalled
+  is held the same way before the session signals its failure
+  (`video_host`'s `hold_stalled_landing`), so the guest's command buffer
+  completes only once nothing of the host's writes the pages.
 - **Surfaces.** A picture holds its decode surface until it lands, and
   the session holds no more pictures unlanded than the decoder's spare
   frames (`SPARE_FRAMES`, 2). The decoder's pool makes a surface only for
@@ -644,7 +663,14 @@ the RX 550 (3.94 before) and 2.85 ms on the 780M (3.02 before). In cold
 boots the same day, Safari playing 1366x768 and 854x480 clips, every
 picture landed by the hardware in its cache's exported surface, on the
 RX 550 in the copy form and on the 780M in place, so the copier ran in
-neither.
+neither. **Measured** on the Iris Xe of an i9-13900H (iHD 26.3.5,
+2026-12-03, m3-max-85799): 297 pictures of the suite's 93 streams, 8 and
+10 bits at 640x360 to 3840x2160, equal into a device cache and into a lent
+surface alike, none declined, 12 pictures at 1366x766 among them, which
+the scratch takes since its rows' padding is read by no one
+(`GuestTarget::with_padding_unobserved`); before, the copier declined
+them for their rows of 1366 bytes (m3-max-85609). A 1366x766 NV12
+picture's copy took 1.92 ms on average there, a 1080p one's 2.84 ms.
 
 ## Waiting for the GPU
 
@@ -1238,7 +1264,12 @@ said:
   graphics arm writes the frame so into a scratch of its device's, whose
   GPU then splits it into the guest's surface (`graphics::vaapi::xyuv`).
   On iHD, which writes rows of whole 64 bytes alone, a picture whose row of
-  pixels is not (1366 wide: 5464 bytes) is declined and split by the CPU.
+  pixels is not (1366 wide: 5464 bytes) is written out to the next 64
+  bytes, inside the scratch's pitch, whose padding no one reads
+  (`PackedTarget::with_padding_unobserved`); a guest's buffer is declined
+  such rows. **Measured** on the Iris Xe (2026-12-03, m3-max-85799): 70
+  4:4:4 pictures of the suite's streams, the 1366-wide stream's among
+  them, written by the GPU as the CPU splits them, none declined.
   What it saves (**measured**, the Iris Xe of an i9-13900H, iHD 26.3.5,
   2026-11-23, `xyuv`'s ignored test over 40 pictures of x265's main444-360p
   and main444-720p-fade, each byte-equal to the CPU's split): the calling
@@ -1480,6 +1511,21 @@ hardware's in one stream and reading both with ffmpeg's `trace_headers`
   the driver reports a depth of 0; `bitstream_restriction_flag` became 0.
 - HEVC at 96x64: our 136x128 became 192x128, with a wider window.
 
+radeonsi's UVD encoder (an RX 550, Polaris 12, Mesa 26.2.6) writes an SPS of
+its own too, from the one packed: the frontend parses ours into the
+sequence's description (`picture_hevc_enc.c`), and `radeon_uvd_enc_write_sps`
+writes the picture's size rounded up to a width of 64 and a height of 16,
+with the conformance window ours carried (**read**). So a 1080-row SPS with
+no window came out as 1088 rows with none, and 1368 columns with a window of
+2 as 1408 with the same 2: 1920x1088 and 1406x768 shown, where VCN (a Radeon
+780M) adds the window and iHD (an Iris Xe) writes ours as it is (**measured**,
+2026-12-03, m3-max-85404, m3-max-85407, m3-max-85406 and m3-max-85439 to
+85441). ffmpeg n9.0.2's `hevc_vaapi` showed 1920x1080 and 1366x768 on all
+three: it codes at the alignment the driver states (above, "Small and odd
+sizes"), as ours now does, and the window the driver keeps covers the
+rounding. `the_sps_the_driver_writes_shows_the_asked_rectangle`, a card test,
+reads back the SPS each driver writes.
+
 The colour, range and timing that the VUI carries came through: ffprobe
 reads them back. Whether the driver parses our packed sets or builds its
 own from the parameter buffers is not measured. So the configuration
@@ -1531,10 +1577,21 @@ picture: the first sample carries the record it belongs with, and
   guest's stream is coded as it asked in every other way.
 - **Small and odd sizes.** Below the driver's minimum (128x128, HEVC
   130x128) the picture is padded up to it. Every size is padded to the
-  coded size (16 for H.264, the minimum CB for HEVC) by repeating the last
-  column and row, and the SPS crops back to the picture (frame cropping, or
-  the conformance window). Odd widths and heights are refused, since 4:2:0
-  cannot crop by one; 4:2:2's are refused alike.
+  coded size by repeating the last column and row, and the SPS crops back
+  to the picture (frame cropping, or the conformance window). The coded
+  size is a multiple of the codec's block (16 for H.264, the minimum CB
+  for HEVC) and of the alignment the driver states for the config's
+  surfaces (`VASurfaceAttribAlignmentSize`, which va.h calls "an add-on
+  requirement to surface_width and surface_height"), the wider of the two
+  in each dimension. radeonsi states 64x16 for HEVC and 16x16 for H.264 on
+  an RX 550 and a Radeon 780M, and iHD none on an Iris Xe (**measured**,
+  2026-12-03, m3-max-85418, m3-max-85437 and m3-max-85417), so 1920x1080
+  HEVC is coded at 1920x1088 there with a window of 8 rows, and 1366x766 at
+  1408x768. The surfaces the encoder makes, and the inputs it imports, are
+  of the coded size, and an upload or the GPU's fill repeats the last
+  column and row into the margin (`surfaces.rs`; `super::fill` in
+  reims-vgpu), so no undefined byte is coded. Odd widths and heights are
+  refused, since 4:2:0 cannot crop by one; 4:2:2's are refused alike.
 - **Upload.** The first frame tries `vaDeriveImage`, then falls back to
   `vaPutImage` through an image. radeonsi derives NV12 and P010 encode
   surfaces on both nodes. On 1080p H.264 CQP, Derive ran 231.5 fps on Navi

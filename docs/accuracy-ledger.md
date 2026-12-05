@@ -23,6 +23,15 @@ Where the device computes a value, the value is the device's. The bounds below w
 before the platform ran on rt, on the drivers each names, against Metal's answers; none has been
 measured again on rt, except a row that names its rt run.
 
+rt records where what it makes can answer otherwise than Metal, as precision notes fixed at the
+make: a pipeline state's (of its functions' operations), a sampler's, a depth-stencil state's, a
+texture's and a pass's. The platform counts each note at each make that carries it, under rt's
+code of the note, `metal2vulkan-degrade-<note>`, and logs each code's first
+(`rt_platform::precision`, docs/conventions.md), so a boot's counts line names every note its
+objects carried. rt's notes of commands (a draw's lines, depth bias and visibility counts, a blit's
+mipmaps, an upload of float depth) are not counted. metal2vulkan's `docs/API.md` describes each
+code.
+
 | The device's answer | Bound against Metal's |
 |---|---|
 | The device's sampler (filter, footprint, level, anisotropy, sRGB, comparisons) | linear filter 1 code, sRGB 1.83; the rest unmeasured |
@@ -52,7 +61,7 @@ many times. The pieces, by code:
 |---|---|
 | `rt-unbuilt-buffer` | a Private buffer made with contents (`newBufferWithDescriptor:` with bytes): nil |
 | `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil |
-| `rt-unbuilt-shared-texture` | shared textures and their handles (`newSharedTextureWithDescriptor:`): nil |
+| `rt-unbuilt-shared-texture` | the platform's own shared textures and their handles (`newSharedTextureWithDescriptor:`, `newSharedTextureWithHandle:withResourceIndex:`): nil. The guest's shared textures take neither: the device makes one texture, and a view of it in each process that opens it ([design.md](graphics-kext/design.md), "Shared textures across processes") |
 | `rt-unbuilt-heap` | sparse heaps: nil |
 | `rt-unbuilt-mesh-pipeline` | mesh render pipeline states: nil and an `NSError` |
 | `rt-unbuilt-render-command` | mesh draws, tile dispatches, resolve textures, and private settings other than Metal's default: nothing encoded, a line width other than 1 drawing later lines 1 pixel wide |
@@ -79,13 +88,14 @@ code instead, `rt-refused-texture-format-<n>`; a pipeline state's imageblock len
 declares for each (`Error::basis`, metal2vulkan-runtime's `error/basis.rs`;
 `RtRefusal::of_basis`): `rt-refused-metal` counts those of Metal's own rules, documented or
 measured, with the platform's own refusals of Metal's, and a heap texture's place that Metal's
-own rule refuses too. No refusal of rt's declares the device's basis, and rt's limits and gaps
+own rule refuses too, as a pass attachment's slice past its texture's (`Refusal::AttachmentPlace`,
+which Metal's validation layer refuses on an M3 Max, as metal2vulkan measured). No refusal of rt's
+declares the device's basis, and rt's limits and gaps
 keep their own codes whatever their basis. `rt-refused-ours` counts those rt declares its own
 (a gap, cap or deadline of rt's, or the misuse of an extension of rt's): among them an indirect
 argument offset without the arguments' bytes after it (`Refusal::IndirectArgumentsPastEnd`; an
 offset off a multiple of 4 is Metal's documented refusal, `Refusal::IndirectOffset`, counted as
-Metal's), a pass attachment's slice past its texture's
-(`Refusal::AttachmentPlace`), a buffer offset set on an empty slot (`Refusal::NoBufferAtIndex`),
+Metal's), a buffer offset set on an empty slot (`Refusal::NoBufferAtIndex`),
 a Managed buffer's modified range past its end (`Refusal::ModifiedRange`), a wait in a
 scheduled handler or on rt's own thread (`Refusal::InScheduledHandler`,
 `Refusal::WaitOnOwnThread`), a sampler state placed at an index the guest did not reserve
@@ -111,16 +121,18 @@ sample and slice, or a texture buffer (`Gap::TextureOverBuffer`), so a linear te
 (`newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`) of any other shape, a 2D
 array among them, answers nil without asking rt, counted nowhere (`rt_platform/buffer.rs`,
 "Linear textures"): a `Managed` 2D array on unified memory is two copies there, logged once
-(`graphics/decode/managed.rs`). Three forms of a kernel's `[[stage_in]]` are gaps too, each
-named by its form in the boot diagnostics' gaps line (`reims-vgpu: rt-diag gaps:`, written
-beside every counts line) and in its first refusal's line: a stage-in region read from a buffer
+(`graphics/decode/managed.rs`). One form of a kernel's `[[stage_in]]` is a gap too, named by
+its form in the boot diagnostics' gaps line (`reims-vgpu: rt-diag gaps:`, written beside every
+counts line) and in its first refusal's line: a stage-in region read from a buffer
 (`setStageInRegionWithIndirectBuffer:indirectBufferOffset:`, `StageIn-IndirectRegion`), which
-encodes nothing and leaves the encoder's region the one set before it, or none; and, as the
-compute pipeline state is made, nil and an `NSError`, a `[[stage_in]]` attribute the kernel reads
-by thread position through a layout of `MTLBufferLayoutStrideDynamic` (`StageIn-DynamicStride`),
-and one it reads through an indexed step at a step rate past 1 (`StageIn-IndexedStepRate`),
-whose Metal answer is not measured (`rt_platform/compute.rs`, `rt_platform/diag.rs`,
-`refusal_name`). A render pipeline of a maximum vertex amplification count above one
+encodes nothing and leaves the encoder's region the one set before it, or none
+(`rt_platform/compute.rs`, `rt_platform/diag.rs`, `refusal_name`). A `[[stage_in]]` attribute
+the kernel reads by thread position through a layout of `MTLBufferLayoutStrideDynamic` is
+fetched at the stride its buffer's bind gives; a bind without a stride binds rt's stride of 0,
+as an M3 Max read it (measured: metal2vulkan's probe `dynamic_stride_plain_binds`), where Metal
+documents no answer. An indexed step is fetched
+at any step rate as an M3 Max reads it (measured: metal2vulkan's case `stage-in-region-clamps`).
+A render pipeline of a maximum vertex amplification count above one
 is a gap too: nil and an `NSError`. The device answers `maxVertexAmplificationCount` 1
 (`rt_platform::answers::VERTEX_AMPLIFICATION_COUNT`; Metal answers 2 on the M3 Max), so
 `supportsVertexAmplificationCount:` answers no above one, and a guest that asks first reaches no

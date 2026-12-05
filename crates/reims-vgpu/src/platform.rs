@@ -21,6 +21,7 @@ use reims_vgpu_vulkan::core::platform::values::{PagesAccess, TextureDesc};
 use reims_vgpu_vulkan::core::raise::OnFault;
 use reims_vgpu_vulkan::core::rt::{Executor, Job, SerialQueue};
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::rt_platform::RestoreFence;
 
 use crate::memory::MemoryMap;
 
@@ -42,6 +43,34 @@ pub type ViewImports<P> = Arc<
         + Send
         + Sync,
 >;
+
+/// Why the platform made no shape's image in place over its surface's pages
+/// ([`ApiPlatform::shape_image_in_place`]), and where the refusal holds for every buffer of a kind
+/// of memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InPlaceRefused {
+    /// A short name, lowercase words joined by hyphens, which the caches count the refusal under
+    /// (`rt-shape-in-place-refused-<why>`). The rt platform's are rt's own causes of a texture
+    /// over host memory that is not in place.
+    pub why: &'static str,
+    /// The kind of memory the refused buffer's bytes lie in, as
+    /// [`ApiPlatform::pages_memory_kind`] names it, where the refusal comes from the descriptor
+    /// and that kind alone, so it holds for a texture of the same descriptor over any buffer of
+    /// that kind at any place: the caches then ask no further import of it
+    /// (`graphics::decode::surface_cache`'s `shapes`, "In place"). `None` where it depends on
+    /// the buffer or its place, or the kind is not known.
+    pub memory: Option<&'static str>,
+}
+
+impl InPlaceRefused {
+    /// The platform makes no image in place: the default.
+    pub const UNBUILT: InPlaceRefused = InPlaceRefused::of("unbuilt");
+
+    /// A refusal for `why` that depends on the buffer or its place.
+    pub const fn of(why: &'static str) -> InPlaceRefused {
+        InPlaceRefused { why, memory: None }
+    }
+}
 
 /// What the API asks of a platform beyond core's: the process's instance, its GPU device, a
 /// texture's pixels, what it holds of the guest's RAM, a graphics device's region and its video.
@@ -119,6 +148,50 @@ pub trait ApiPlatform: Platform {
     ) -> Option<Self::Texture> {
         let _ = (device, desc);
         None
+    }
+
+    /// Whether a shape's image may lie in place over its surface's pages on `device`
+    /// ([`ApiPlatform::shape_image_in_place`]): where true, a graphics device on `device` asks for
+    /// one at each new shape of a surface whose pages it can import
+    /// (`graphics::decode::surface_cache`'s `shapes`, "In place"). False where the device makes
+    /// no image in place over the host's memory at all, so that no shape imports its surface's
+    /// pages only to be refused. False by default.
+    fn shapes_in_place(&self, device: &Self::Device) -> bool {
+        let _ = device;
+        false
+    }
+
+    /// The kind of memory every import of a surface's pages the platform makes on `device` lies
+    /// in, known before the import, where it makes them all one way: the kind a refusal of a
+    /// shape's image in place names ([`InPlaceRefused::memory`]), which the caches keep a
+    /// refusal of a descriptor by, so that a later shape of that descriptor imports no pages only
+    /// to be refused. `None` where the kind is chosen at each import, as by default: no refusal is
+    /// kept.
+    fn pages_memory_kind(&self, device: &Self::Device) -> Option<&'static str> {
+        let _ = device;
+        None
+    }
+
+    /// A shape's image of `desc` on `device` in place over its surface's pages
+    /// ([`ApiPlatform::shapes_in_place`]): a texture over `over`, a buffer over the host's import
+    /// of the pages, whose texels are the pages' bytes from `offset`, rows `bytes_per_row` apart,
+    /// read and written there by every use with no copy, the bytes the guest's CPU wrote there
+    /// before the make and after its return kept. A make that copies the bytes out and back
+    /// around the image's first layout move runs `fence` around that span, in which a write of
+    /// them is lost, and is refused with the fence's why where it refuses
+    /// (`reims_vgpu_vulkan::rt_platform::RestoreFence`). Refused where the platform would make it
+    /// any other way, with its why ([`InPlaceRefused`]): the caller then makes the shape's image
+    /// as before. Refused as [`InPlaceRefused::UNBUILT`] by default.
+    fn shape_image_in_place(
+        &self,
+        device: &Self::Device,
+        over: &Self::Buffer,
+        desc: &TextureDesc,
+        (offset, bytes_per_row): (u64, u64),
+        fence: &mut dyn RestoreFence,
+    ) -> Result<Self::Texture, InPlaceRefused> {
+        let _ = (device, over, desc, offset, bytes_per_row, fence);
+        Err(InPlaceRefused::UNBUILT)
     }
 
     /// What the platform holds of the guest's RAM while a graphics device made over `map` lives:

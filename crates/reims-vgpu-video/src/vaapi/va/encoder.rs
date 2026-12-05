@@ -238,6 +238,11 @@ fn limits(
         min_height: surfaces.min_height.unwrap_or(1),
         max_width: caps.max_width.or(surfaces.max_width).unwrap_or(u32::MAX),
         max_height: caps.max_height.or(surfaces.max_height).unwrap_or(u32::MAX),
+        // va.h's add-on requirement on the surface size. radeonsi's UVD
+        // encoder codes the size rounded up to it and keeps the SPS's
+        // window, so the window must already cover the rounding.
+        width_alignment: surfaces.alignment.map_or(1, |(width, _)| width),
+        height_alignment: surfaces.alignment.map_or(1, |(_, height)| height),
         hevc_tools: match codec {
             Codec::Hevc => Some(hevc_tools(caps)?),
             Codec::H264 => None,
@@ -694,6 +699,98 @@ mod tests {
                 .unwrap_or_else(|e| panic!("encoder {made} ({profile:?}): {e:?}"));
             assert_eq!(samples.len(), 4, "encoder {made} ({profile:?})");
         }
+    }
+
+    /// On the driver, each profile it encodes from uploads, at 1920x1080 and at 1366x766: the
+    /// SPS the driver wrote, as the samples' configuration record carries it, shows the asked
+    /// rectangle to a decoder's parser, whatever coded size the driver rounds the picture to.
+    /// radeonsi's UVD encoder (an RX 550) writes its own SPS of the size rounded up to what it
+    /// states as `VASurfaceAttribAlignmentSize`, with the window it was given (docs/video,
+    /// bugs.md, U3). Passes with a note where the driver lists no encode entrypoint for such a
+    /// profile.
+    #[test]
+    #[ignore = "needs a VA-API GPU: run on the VA-API host"]
+    fn the_sps_the_driver_writes_shows_the_asked_rectangle() {
+        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let display = Display::open(&node, Arc::new(GatedRuntime)).expect("a VA display");
+        let profiles = uploaded_profiles(&display);
+        if profiles.is_empty() {
+            eprintln!(
+                "{node}: not run: the driver lists no encode entrypoint for an uploaded profile"
+            );
+            return;
+        }
+        let mut wrong = Vec::new();
+        for profile in profiles {
+            for (width, height) in [(1920u32, 1080u32), (1366, 766)] {
+                let at = format!("{profile:?} at {width}x{height}");
+                let settings = EncoderSettings::new(profile, width, height);
+                let mut encoder = VideoEncoder::new(&display, settings)
+                    .unwrap_or_else(|e| panic!("{at}: an encoder: {e}"));
+                let row = width as usize * profile.input_format().bytes_per_sample();
+                let luma = vec![0x40; row * height as usize];
+                let chroma = vec![0x80; row * height as usize / 2];
+                let mut coded = Vec::new();
+                for id in 0..2 {
+                    let frame = InputFrame {
+                        planes: [
+                            Plane {
+                                data: &luma,
+                                bytes_per_row: row,
+                            },
+                            Plane {
+                                data: &chroma,
+                                bytes_per_row: row,
+                            },
+                        ],
+                        pts: 3000 * id as i64,
+                        duration: 3000,
+                        force_key_frame: false,
+                        id,
+                    };
+                    coded.extend(
+                        (encoder.encode(&frame))
+                            .unwrap_or_else(|e| panic!("{at}: frame {id}: {e}")),
+                    );
+                }
+                coded.extend(encoder.flush());
+                for c in coded {
+                    if let Err(f) = c {
+                        panic!("{at}: frame {}: {:?}", f.id, f.error.map(|e| e.to_string()));
+                    }
+                }
+                let record = encoder.configuration();
+                let shown = match profile.codec() {
+                    Codec::Hevc => {
+                        let config = crate::codec::hevc::hvcc::DecoderConfiguration::parse(&record)
+                            .unwrap_or_else(|e| panic!("{at}: the record: {e}"));
+                        let sps = (config.nal_units.iter())
+                            .find(|unit| unit.first().is_some_and(|b| (b >> 1) & 0x3f == 33))
+                            .unwrap_or_else(|| panic!("{at}: no SPS in the record"));
+                        crate::codec::hevc::sps::Sps::parse(sps)
+                            .unwrap_or_else(|e| panic!("{at}: the SPS: {e}"))
+                            .crop_rect()
+                    }
+                    Codec::H264 => {
+                        let config = crate::codec::h264::avcc::DecoderConfiguration::parse(&record)
+                            .unwrap_or_else(|e| panic!("{at}: the record: {e}"));
+                        let sps = (config.sequence_parameter_sets.first())
+                            .unwrap_or_else(|| panic!("{at}: no SPS in the record"));
+                        crate::codec::h264::sps::Sps::parse(sps)
+                            .unwrap_or_else(|e| panic!("{at}: the SPS: {e}"))
+                            .crop_rect()
+                    }
+                };
+                eprintln!(
+                    "{node}: {at}: coded {:?}, the driver's SPS shows {shown:?}",
+                    encoder.coded_size()
+                );
+                if shown != (0, 0, width, height) {
+                    wrong.push(format!("{at}: the driver's SPS shows {shown:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Writes `plane`, `rows` rows of `row` bytes, into `bytes` from `at`, laid out as `layout`

@@ -70,17 +70,20 @@ use reims_vgpu_graphics::wire::{
     RGFX_CMD_FUNCTION_HANDLE_CREATE, RGFX_CMD_FUNCTION_TABLE_CREATE, RGFX_CMD_HEAP_OVER_PAGES,
     RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN, RGFX_CMD_ICB_CREATE, RGFX_CMD_ICB_SLOTS,
     RGFX_CMD_ICB_SLOTS_IN_PAGES, RGFX_CMD_ICB_WRITE, RGFX_CMD_LIBRARY_CREATE,
-    RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
-    RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_PAGES_BUFFER_ADDRESS, RGFX_CMD_PIPELINE_ANSWERS,
-    RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_QUERY, RGFX_CMD_RATE_MAP_RESET,
-    RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT,
-    RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CONTEXT_OBJ_ID_SHIFT,
-    RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH, RGFX_DEVICE_INFO_OFFSET, RGFX_DISPLAYS_MAX,
-    RGFX_EVT_FUNCTION_POINTER_STATE, RGFX_EVT_ICB_STATE, RGFX_EVT_RATE_MAP_ANSWER,
-    RGFX_EVT_RATE_MAP_STATE, RGFX_EVT_SAMPLER_STATE, RGFX_FEATURE_BUFFER_ESCAPED,
-    RGFX_FEATURE_CB_SUBMITTED, RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR,
-    RGFX_FEATURE_DISPLAY_COLOR, RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE,
-    RGFX_FEATURE_DOORBELL_ASKS, RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES,
+    RGFX_CMD_LIBRARY_FROM_REGION, RGFX_CMD_LIBRARY_LOOKUP, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER,
+    RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_PAGES_BUFFER_ADDRESS,
+    RGFX_CMD_PIPELINE_ANSWERS, RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_QUERY,
+    RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE,
+    RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME, RGFX_CMD_SHARED_EVENT_UNNAME,
+    RGFX_CMD_SHARED_TEXTURE_IMPORT, RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME,
+    RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_DEVICE_INFO_MAX_BUFFER_LENGTH,
+    RGFX_DEVICE_INFO_OFFSET, RGFX_DISPLAYS_MAX, RGFX_EVT_COMPLETE, RGFX_EVT_FUNCTION_POINTER_STATE,
+    RGFX_EVT_ICB_STATE, RGFX_EVT_RATE_MAP_ANSWER, RGFX_EVT_RATE_MAP_STATE, RGFX_EVT_SAMPLER_STATE,
+    RGFX_EVT_SHARED_TEXTURE, RGFX_FEATURE_BUFFER_ESCAPED, RGFX_FEATURE_CB_SUBMITTED,
+    RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR, RGFX_FEATURE_DISPLAY_COLOR,
+    RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE, RGFX_FEATURE_DOORBELL_ASKS,
+    RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES, RGFX_FEATURE_EXT_DISPLAY_RATE,
+    RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES, RGFX_FEATURE_EXT_SURFACE_HOLD,
     RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HEAP_OVER_PAGES,
     RGFX_FEATURE_HOST_TIME, RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES,
     RGFX_FEATURE_IMPORT_ADDRESSES, RGFX_FEATURE_IMPORT_ADDRESSES_LATER,
@@ -105,12 +108,12 @@ use reims_vgpu_graphics::wire::{
     RGFX_VIDEO_H264_BASELINE, RGFX_VIDEO_H264_HIGH, RGFX_VIDEO_H264_MAIN, RGFX_VIDEO_HEVC_MAIN,
     RGFX_VIDEO_HEVC_MAIN_10, RGFX_VIDEO_VP9_PROFILE_0, RGFX_VIDEO_VP9_PROFILE_2,
     RGFX_VT_STATUS_MALFORMED, RgfxBlockGrant, RgfxBlockRelease, RgfxBufferOverPages,
-    RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted, RgfxColorEntry, RgfxDisplayColor,
-    RgfxEventSignalled, RgfxFunctionPointerState, RgfxHeapOverPages, RgfxIcbState,
-    RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun, RgfxPipelineAnswersQuery, RgfxPoolGive,
-    RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake, RgfxRateMapAnswer, RgfxRateMapState,
-    RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName, RgfxSurfacePages,
-    RgfxSurfacePagesLayout, RgfxVideoCaps,
+    RgfxCbComplete, RgfxCbScheduled, RgfxCbSubmitted, RgfxColorEntry, RgfxComplete,
+    RgfxDisplayColor, RgfxEventSignalled, RgfxFunctionPointerState, RgfxHeapOverPages,
+    RgfxIcbState, RgfxLibraryLookup, RgfxMsgHeader, RgfxPageRun, RgfxPipelineAnswersQuery,
+    RgfxPoolGive, RgfxPoolTake, RgfxPrivateGive, RgfxPrivateTake, RgfxRateMapAnswer,
+    RgfxRateMapState, RgfxSamplerState, RgfxScheduledAsk, RgfxSharedEventName, RgfxSharedTexture,
+    RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxVideoCaps,
 };
 use reims_vgpu_graphics::{
     CompleteAnswer, CompletionPoster, CursorImage, DoorbellAt, Host, Mode, PoolAnswer,
@@ -130,6 +133,7 @@ use reims_vgpu_vulkan::core::platform::values::TextureDesc;
 use reims_vgpu_vulkan::core::platform::{Handle, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult};
 use reims_vgpu_vulkan::core::sync::Mutex;
+use reims_vgpu_vulkan::rt_platform::RestoreFence;
 use reims_vgpu_vulkan::rt_platform::fault::Role;
 use reims_vgpu_window::{FrameSink, Window, WindowConfig, geometry};
 use zerocopy::{FromBytes, IntoBytes};
@@ -203,11 +207,12 @@ mod trip;
 #[cfg(any(target_os = "linux", windows))]
 mod vaapi;
 mod video_choice;
+#[cfg(test)]
+mod video_harness;
 mod video_host;
 #[cfg(target_os = "macos")]
 mod videotoolbox;
 mod vt;
-#[cfg(any(target_os = "linux", windows))]
 mod vt_encode;
 mod walks;
 
@@ -388,6 +393,11 @@ pub struct GraphicsConfig {
     /// without one, [`Error::InvalidArgument`] where it holds another count of modes than the
     /// device has displays.
     pub headless_modes: Option<Vec<(u16, u16)>>,
+    /// For the tests: the refresh rate of each display where the device has no window, in
+    /// thousandths of a hertz, in place of the headless modes' 60 Hz; `None` is 60 Hz. Each
+    /// display's refresh thread paces its refreshes by it from its start.
+    #[cfg(test)]
+    pub(crate) headless_refresh_mhz: Option<u32>,
 }
 
 /// The architecture of the macOS guest a graphics device serves ([`GraphicsConfig::guest_arch`]).
@@ -684,6 +694,15 @@ pub(crate) const RESET_SETTLE_BOUND: std::time::Duration = std::time::Duration::
 /// runs, its time cap (`reims-vgpu-vulkan`'s `os::compile_helper`).
 pub(crate) const RESET_SETTLE_MOST: std::time::Duration =
     reims_vgpu_vulkan::os::COMPILE_HELPER_TIME_MOST;
+
+/// How long the device's reset waits for VideoToolbox's paravirtual sessions at a time, between
+/// its reads of the platform's clock ([`GraphicsControl::sessions_ended`]).
+const RESET_SESSIONS_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// What the tests' reset reads as the VideoToolbox sessions left
+/// ([`GraphicsControl::sessions_ended`]).
+#[cfg(test)]
+type SessionsLeft = Arc<dyn Fn(std::time::Duration) -> usize + Send + Sync>;
 
 /// How long the device's reset waits for the GPU work committed before it before it writes
 /// [`RESET_WAITING`]'s line, once: the guest is held meanwhile, as QEMU holds its lock around the
@@ -1010,7 +1029,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 // The pages blocks' views' addresses, the host's picks too
                 // (`decode::surface_pages`, "Addresses the host gives").
                 | RGFX_FEATURE_IMPORT_ADDRESSES
-                // A window's captured pointer drives the guest's own mouse while a game hides
+                // A window's pointer drives the guest's own mouse while a game hides
                 // the cursor ([`crate::window`]); a device with no window has no pointer to.
                 | if config.window.is_some() {
                     RGFX_FEATURE_POINTER_MOTION
@@ -1072,6 +1091,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // its shape's image, the platform's (`ApiPlatform::shape_image`,
             // `decode::surface_shapes`).
             if P::SURFACE_SHAPES {
+                let in_place = Arc::clone(&platform);
                 let platform = Arc::clone(&platform);
                 decoder.set_surface_shapes(
                     Arc::new(
@@ -1082,6 +1102,25 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     ),
                     P::PLACED_SHAPE_IMAGES,
                 );
+                // A platform whose device makes a shape's image in place over its surface's pages
+                // has each new shape ask for one first (`ApiPlatform::shapes_in_place`,
+                // `decode::surface_cache::shapes`, "In place").
+                if in_place.shapes_in_place(&gpu_device) {
+                    let memory = in_place.pages_memory_kind(&gpu_device);
+                    let platform = in_place;
+                    decoder.set_surface_in_place(
+                        Arc::new(
+                            move |device: &P::Device,
+                                  over: &P::Buffer,
+                                  desc: &TextureDesc,
+                                  rows: (u64, u64),
+                                  fence: &mut dyn RestoreFence| {
+                                platform.shape_image_in_place(device, over, desc, rows, fence)
+                            },
+                        ),
+                        memory,
+                    );
+                }
                 // Their age rule runs on a timer too, so the shapes no texture references go
                 // while the guest uses no surface (`decode::surface_cache::shapes`, "The bound").
                 decoder.start_shape_age_timer();
@@ -1151,21 +1190,19 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 // surfaces the guest lends: each session decodes on the arm.
                 // Its encoders, where the arm encodes the source frames the guest lends.
                 if video.guest_decodes() {
+                    let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
                     let backend = vt::VtBackend::new(
                         Arc::clone(&video),
                         decoder.lent_views(),
                         gpu_device.clone_ref(),
+                        Arc::clone(&runtime),
                     );
                     let mut decoders =
                         (video.guest_decoder_list()).unwrap_or_else(|| vt_decoders(&caps));
                     decoders.extend(video.guest_av1().map(|_| av1::vt_decoder()));
                     let (decoders, encoders) =
                         vt_lists(config.guest_arch, decoders, video.guest_encoders());
-                    vt = paravirt::Host::with_backend(
-                        decoders,
-                        Arc::new(backend),
-                        crate::video::runtime::PlatformRuntime::of(&platform),
-                    );
+                    vt = paravirt::Host::with_backend(decoders, Arc::new(backend), runtime);
                     if !encoders.is_empty() {
                         let backend = vt::VtEncoderBackend::new(
                             Arc::clone(&video),
@@ -1227,6 +1264,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 settles_begun: AtomicUsize::new(0),
                 #[cfg(test)]
                 reset_said: Mutex::default(),
+                #[cfg(test)]
+                sessions_left: Mutex::default(),
                 inline_walk_max: AtomicUsize::new(INLINE_WALK_MAX),
                 inline_walk_alone_max: AtomicUsize::new(INLINE_WALK_ALONE_MAX),
                 shared_pool: pool_ledger,
@@ -1245,9 +1284,23 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     Arc::new(HostCursor::new(&platform, glyph, show, moved))
                 })
                 .collect();
+            // A host whose GPU's memory is its own may make an image in place over guest pages it
+            // imports by their pointer by copying the bytes out and back, so it offers the hold
+            // that orders a guest's CPU writes around such a make (`SURFACE_HOLD`,
+            // `decode::surface_cache`'s `shapes`, "The hold"), where it maps the pages at all. Every
+            // host offers a display's other rates and paces it at the one the guest sets
+            // (`DISPLAY_RATE`).
+            let features_ext = RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES
+                | RGFX_FEATURE_EXT_DISPLAY_RATE
+                | if unified_memory && decoder.surface_pages_available() {
+                    RGFX_FEATURE_EXT_SURFACE_HOLD
+                } else {
+                    0
+                };
             let host = Box::new(CallbackHost {
                 callbacks: config.callbacks,
                 features: features | vt_features(&vt),
+                features_ext,
                 features_16k,
                 deferred_budget,
                 control: Arc::clone(&control),
@@ -1265,6 +1318,16 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     })
                 })
                 .collect();
+            #[cfg(test)]
+            let headless: Vec<Mode> = match config.headless_refresh_mhz {
+                Some(refresh_mhz) => (headless.into_iter())
+                    .map(|mode| Mode {
+                        refresh_mhz,
+                        ..mode
+                    })
+                    .collect(),
+                None => headless,
+            };
             let window_configs: Vec<Option<WindowConfig>> = match config.window {
                 Some(first) => std::iter::once(first)
                     .chain(config.display_windows)
@@ -1274,8 +1337,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             };
             let displays = u32::try_from(count).unwrap_or(u32::MAX);
             // Where each window's pointer tells the guest it moved the tablet, several displays'
-            // windows tell the guest which one the pointer is over and carry a captured pointer
-            // past their edges, and each window's captured pointer drives the guest's mouse: the
+            // windows tell the guest which one the pointer is over and carry a drag's pointer
+            // past their edges, and each window's pointer drives the guest's mouse: the
             // device's link, once it is made.
             let pointer = Arc::new(OnceLock::new());
             let desktop = crate::window::Desktop::new(Arc::clone(&pointer));
@@ -1336,6 +1399,10 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             drop(first_shown);
             let device = reims_vgpu_graphics::Device::with_screens(region, host, screens)
                 .ok_or(Error::HostResources)?;
+            // A make in place that lowers a surface's hold word a lock waits on wakes the lock
+            // through the control ring's vector (`decode::surface_cache`'s `shapes`, "The hold").
+            let waker = device.hold_waker();
+            (control.decoder()).set_surface_hold_wake(Arc::new(move |block| waker.lowered(block)));
             desktop.set_windows(by_display);
             let _ = pointer.set(device.pointer_link());
             LIVE.fetch_add(1, Ordering::SeqCst);
@@ -1763,6 +1830,11 @@ struct GraphicsControl<P: ApiPlatform> {
     /// The reset's lines its settles wrote on stderr (for the tests).
     #[cfg(test)]
     reset_said: Mutex<Vec<String>>,
+    /// What the reset's settle reads as the VideoToolbox sessions left, in place of the paravirtual
+    /// host's ([`Self::sessions_ended`]): the tests' sessions, whose messages in hand end when the
+    /// tests say.
+    #[cfg(test)]
+    sessions_left: Mutex<Option<SessionsLeft>>,
     /// The longest `COMMAND_BUFFER` message, in bytes, carried out on its queue's service thread
     /// where it would wait for nothing ([`Self::carry_out`]): [`INLINE_WALK_MAX`]; the tests that
     /// hold a walk to stand for a long one set it to 0, as a long buffer goes to its lane.
@@ -2526,6 +2598,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     ///   completed handlers ([`GpuDevice::settle`]), and ends its cut-shorts, which nest with the
     ///   control thread's reset's.
     ///
+    /// Before all of it, it waits for the threads of VideoToolbox's paravirtual sessions, which the
+    /// reset ended (`paravirt::Host::end_sessions`): `sessions_left` answers how many have not
+    /// ended, waiting up to the time it is given ([`Self::sessions_ended`]). A session's message
+    /// in hand may still write a surface the guest lent, in pages the rebooted guest may use, and
+    /// its GPU work then committed is the GPU's settle's.
+    ///
     /// The decoder's locks it takes and the walks it waits for within [`RESET_SETTLE_BOUND`] of
     /// its start, on the platform's clock. The GPU work it waits for while that work completes,
     /// each command buffer within [`RESET_SETTLE_BOUND`] of the one before, and
@@ -2538,8 +2616,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     /// time, how many walks and command buffers it waited for and the longest it waited with none
     /// of those completing are logged. A lock held or a walk under way past the bound, or a GPU
     /// that completes none of that work for that long, or runs it past the most, is one no driver
-    /// recovered, and the process ends there, naming the lock or the oldest walk or command buffer.
-    fn settle_for_reset(&self) {
+    /// recovered, and the process ends there, naming the lock or the oldest walk or command buffer;
+    /// so does a session whose message in hand has not ended within the bound.
+    fn settle_for_reset(&self, sessions_left: &dyn Fn(std::time::Duration) -> usize) {
         entry::run(|_| {
             let began = reims_vgpu_graphics::trip::now_ns();
             let clock = self.platform.clock();
@@ -2565,7 +2644,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     .map_err(|lock| format!("after {RESET_SETTLE_BOUND:?}, {lock} was not taken"))
             };
             let mut walks_ns = 0;
-            let settled = release().and_then(|()| {
+            let sessions = self.sessions_ended(sessions_left, &left);
+            let settled = sessions.and_then(|()| release()).and_then(|()| {
                 let walks = (self.walks.wait_begun_before(clock, until))
                     .map_err(|why| format!("after {RESET_SETTLE_BOUND:?}, {why}"))?;
                 walks_ns = reims_vgpu_graphics::trip::now_ns().saturating_sub(began);
@@ -2615,6 +2695,39 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 ),
             }
         });
+    }
+
+    /// Waits, while `left` of the reset's bound is left, for the threads of VideoToolbox's
+    /// paravirtual sessions the reset ended (`sessions_left`, which waits up to the time it is
+    /// given: `paravirt::Host::sessions_left`), [`RESET_SESSIONS_POLL`] at a time, so a bound on
+    /// the platform's clock ends it. Err past the bound, naming how many are left, which the reset
+    /// dies of, as of GPU work that outlives it: a session's message in hand may be a hardware
+    /// decoder's write into a surface the guest lent, or the GPU's copy into it, which nothing
+    /// takes back once begun, and past the reset its pages may be the rebooted guest's.
+    fn sessions_ended(
+        &self,
+        sessions_left: &dyn Fn(std::time::Duration) -> usize,
+        left: &dyn Fn() -> std::time::Duration,
+    ) -> Result<(), String> {
+        #[cfg(test)]
+        let stand_in = self.sessions_left.lock().clone();
+        #[cfg(test)]
+        let sessions_left: &dyn Fn(std::time::Duration) -> usize = match &stand_in {
+            Some(stand_in) => &**stand_in,
+            None => sessions_left,
+        };
+        loop {
+            let ending = sessions_left(left().min(RESET_SESSIONS_POLL));
+            if ending == 0 {
+                return Ok(());
+            }
+            if left().is_zero() {
+                return Err(format!(
+                    "after {RESET_SETTLE_BOUND:?}, {ending} VideoToolbox sessions had not ended \
+                     their messages in hand"
+                ));
+            }
+        }
     }
 
     /// Writes `line`, one of the reset's lines ([`RESET_WAITING`], [`RESET_WAITED`]), on stderr
@@ -3147,6 +3260,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
     ) {
         let message: &[u8] = &bytes;
         let r#type = RgfxMsgHeader::read_from_prefix(message).map_or(0, |(h, _)| h.r#type);
+        // A texture over a buffer, which may be answered once made (`answers_create`): its wait
+        // counted from here.
+        let taken_at = matches!(
+            r#type,
+            RGFX_CMD_TEXTURE_FROM_BUFFER | RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER
+        )
+        .then(|| self.pool.now());
         // A queue's command buffer taken from its ring: the presents' late-show lines keep when
         // the host first saw it (`present`).
         if r#type == RGFX_CMD_COMMAND_BUFFER
@@ -3229,6 +3349,12 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 self.share_event(poster, message);
                 return;
             }
+            RGFX_CMD_SHARED_TEXTURE_NAME
+            | RGFX_CMD_SHARED_TEXTURE_IMPORT
+            | RGFX_CMD_SHARED_TEXTURE_UNNAME => {
+                self.share_texture(poster, message);
+                return;
+            }
             RGFX_CMD_COMMAND_BUFFER => {
                 if !foreign_queue(poster, message) {
                     self.begin_command_buffer(poster, bytes.into_owned(), claim);
@@ -3266,6 +3392,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 }
                 let mut decoder =
                     (self.decoders).sender(Some(sender_context(poster, message)), sinks);
+                // A texture over a pages buffer whose create the guest waits for, where it took
+                // the hold: answered once carried out, made or refused.
+                let answers = taken_at.is_some() && decoder.answers_create(message);
                 if r#type == RGFX_CMD_OBJECT_DESTROY {
                     let (_, _, obj_id) = message_identity(message);
                     self.pending.cancel(obj_id);
@@ -3303,18 +3432,33 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                 }
                 // A command buffer of the process's own queue that was not carried out is stood
                 // in for on that queue, which posts its failure in the queue's order, its shared
-                // event values ahead of it; else its failure is posted below, at once.
-                let stood_in = !matches!(outcome, Ok(Ok(())))
-                    && r#type == RGFX_CMD_COMMAND_BUFFER
-                    && !foreign
-                    && matches!(
-                        refusing(|| decoder.stand_in_for_failed(&self.device, message)),
-                        Ok(true)
-                    );
-                (outcome, stood_in)
+                // event values ahead of it; else its failure is posted below, at once, after the
+                // video work its walk handed off, which writes or reads the guest's surfaces.
+                let failed = !matches!(outcome, Ok(Ok(())));
+                let may = r#type == RGFX_CMD_COMMAND_BUFFER && !foreign;
+                let stood_in = decoder.stand_in_or_wait(&self.device, message, failed, may);
+                (outcome, stood_in, answers)
             };
-            let (outcome, stood_in) = outcome;
+            let (outcome, stood_in, answers) = outcome;
             self.report(poster, message, outcome, stood_in);
+            if answers {
+                let (_, seqno, _) = message_identity(message);
+                let complete = RgfxComplete {
+                    header: RgfxMsgHeader {
+                        r#type: RGFX_EVT_COMPLETE,
+                        size: size_of::<RgfxComplete>() as u32,
+                        seqno,
+                    },
+                    status: RGFX_STATUS_OK,
+                    ..RgfxComplete::default()
+                };
+                poster.post(complete.as_bytes());
+                let ns = taken_at.map_or(0, |at| {
+                    let waited = self.pool.now().saturating_duration_since(at).as_nanos();
+                    u64::try_from(waited).unwrap_or(u64::MAX)
+                });
+                decode::count_create_answered(ns);
+            }
         });
     }
 
@@ -3683,13 +3827,13 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                     prepass.close(WalkEnd::of(&outcome), || control.pool.now());
                 }
                 // A buffer of a context closed before it came is owed nothing: its queue ended.
-                let stood_in = !matches!(outcome, Ok(Ok(()) | Err(DecodeError::ContextClosed)))
-                    && matches!(
-                        refusing(|| decoder.stand_in_for_failed(&control.device, &message)),
-                        Ok(true)
-                    );
-                // A failure posted below comes after the commits of the buffers before it.
-                if !matches!(outcome, Ok(Ok(()))) && !stood_in {
+                // A failure posted below comes after the video work its walk handed off, which
+                // writes or reads the guest's surfaces, and after the commits of the buffers
+                // before it.
+                let failed = !matches!(outcome, Ok(Ok(())));
+                let may = !matches!(outcome, Ok(Err(DecodeError::ContextClosed)));
+                let stood_in = decoder.stand_in_or_wait(&control.device, &message, failed, may);
+                if failed && !stood_in {
                     decoder.wait_turn();
                 }
                 let turn = decoder.take_turn();
@@ -4109,6 +4253,57 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         }
     }
 
+    /// A shared texture's name, import or unname from ring 0, the kext's for a process that hands
+    /// its texture to another or opens one another process handed it, and for the handle it named
+    /// gone (`decode::shared_textures`), a name and an import answered at once through `poster`:
+    /// a name's `COMPLETE`, an import's `SHARED_TEXTURE`. An import the platform raises or dies at
+    /// is answered `NOT_FOUND`, as one it refuses, and makes nothing.
+    fn share_texture(&self, poster: &CompletionPoster, message: &[u8]) {
+        let (ty, seqno, obj_id) = message_identity(message);
+        if ty == RGFX_CMD_SHARED_TEXTURE_UNNAME {
+            let decoder = (self.decoders).sender(Some(0), Sinks::default());
+            entry::run(|_| decoder.unname_shared_texture(message));
+            return;
+        }
+        let decoder =
+            (self.decoders).sender(Some(sender_context(poster, message)), Sinks::default());
+        if ty == RGFX_CMD_SHARED_TEXTURE_NAME {
+            let (seqno, status) = entry::run(|_| decoder.name_shared_texture(message));
+            log::debug!(
+                target: "reims_vgpu::graphics",
+                "shared texture {obj_id:#x} named for other processes: status {status}"
+            );
+            if let Some(seqno) = seqno {
+                poster.post(complete(seqno, status).as_bytes());
+            }
+            return;
+        }
+        let answer = entry::run(|_| refusing(|| decoder.import_shared_texture(message)));
+        let answer = answer.unwrap_or_else(|raise| {
+            log::warn!(
+                target: "reims_vgpu::graphics", kind:% = raise;
+                "a shared texture's import (seqno {seqno}, object {obj_id:#x}) faulted: {raise}"
+            );
+            Some(RgfxSharedTexture {
+                header: RgfxMsgHeader {
+                    r#type: RGFX_EVT_SHARED_TEXTURE,
+                    size: size_of::<RgfxSharedTexture>() as u32,
+                    seqno,
+                },
+                status: RGFX_STATUS_NOT_FOUND,
+                ..RgfxSharedTexture::default()
+            })
+        });
+        if let Some(answer) = answer {
+            log::debug!(
+                target: "reims_vgpu::graphics",
+                "shared texture {obj_id:#x} opened from another process's: status {}",
+                answer.status
+            );
+            poster.post(answer.as_bytes());
+        }
+    }
+
     /// A rasterization rate map's create or reset from ring 0, answered at once through `poster`
     /// with the map's state (`RATE_MAP_STATE`), the map stored under its id before the answer
     /// (`decode::rate_map`). A create or reset the platform raises or dies at is answered refused,
@@ -4224,11 +4419,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
             return;
         };
         if status != RGFX_STATUS_OK {
-            log::warn!(
-                target: "reims_vgpu::graphics",
-                "a dynamic library create (type {ty:#x}, seqno {seqno}, object {obj_id:#x}) was \
-                 answered status {status}"
-            );
+            dynamic_library_failed(ty, seqno, obj_id, status);
         }
         poster.post(complete(seqno, status).as_bytes());
     }
@@ -4729,6 +4920,8 @@ struct CallbackHost<P: ApiPlatform> {
     /// The `RGFX_FEATURE_*` the decoder carries out, fixed at the device's make: the guest reads
     /// them on a vCPU, which takes no lock of the decoder's.
     features: u64,
+    /// The `RGFX_FEATURE_EXT_*` it carries out, fixed at the device's make.
+    features_ext: u32,
     /// Those it carries out only for a guest that takes `RGFX_FEATURE_PAGES_16K`, also fixed at
     /// the make: the guest RAM's on a host of 16 KiB pages, else none.
     features_16k: u64,
@@ -4868,8 +5061,10 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         }
     }
 
-    fn driver_ready(&self, taken: u64) {
-        (self.control.decoder()).set_managed_at_copy(taken & RGFX_FEATURE_MANAGED_AT_COPY != 0);
+    fn driver_ready(&self, taken: u64, taken_ext: u32) {
+        let decoder = self.control.decoder();
+        decoder.set_managed_at_copy(taken & RGFX_FEATURE_MANAGED_AT_COPY != 0);
+        decoder.set_surface_hold(taken_ext & RGFX_FEATURE_EXT_SURFACE_HOLD != 0);
     }
 
     fn pool_take(&self, take: &RgfxPoolTake, answer: PoolAnswer) {
@@ -4888,12 +5083,19 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         stepped(|| self.control.give_private_block(give, answer));
     }
 
+    /// VideoToolbox's paravirtual sessions end first, as at `-all`: the guest's kext let go of
+    /// every lend at its stop, and the rebooted guest may use the pages a lent surface named.
     fn device_reset(&self) {
+        self.vt.end_sessions();
         stepped(|| self.control.reset());
     }
 
+    /// The sessions end here too, the reset's settle waiting for their threads, whichever of the
+    /// two comes first.
     fn reset_settles(&self) {
-        stepped(|| self.control.settle_for_reset());
+        self.vt.end_sessions();
+        let sessions_left = |within| self.vt.sessions_left(within);
+        stepped(|| self.control.settle_for_reset(&sessions_left));
     }
 
     fn features(&self) -> u64 {
@@ -4902,6 +5104,12 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
 
     fn features_with_16k_pages(&self) -> u64 {
         self.features_16k
+    }
+
+    /// Shared textures' names (`decode::shared_textures`), which every host carries out, and the
+    /// hold of a surface's pages where the GPU's memory is the host's (`SURFACE_HOLD`).
+    fn features_ext(&self) -> u32 {
+        self.features_ext
     }
 
     fn deferred_budget(&self) -> u64 {
@@ -4971,11 +5179,15 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         let lends: Vec<u64> = (message.surfaces.iter())
             .map(|surface| surface.surface.lend)
             .collect();
+        count_lent(lends.len());
         // Refused: the lends go back, as for a message the device could not read.
         let refuse = |why: &str, answer: VtAnswer| {
-            log::warn!(target: "reims_vgpu::graphics", "a VT_MESSAGE of {length} bytes: {why}");
+            vt_message_refused(length, why);
             if !lends.is_empty() {
-                link.send(&paravirt::surface_release(&lends));
+                let release = paravirt::surface_release(&lends);
+                if link.send(&release) {
+                    count_given_back(&release);
+                }
             }
             answer.answer(RGFX_VT_STATUS_MALFORMED);
         };
@@ -4990,15 +5202,15 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
                 answer,
             );
         };
-        let lent: Vec<Arc<dyn paravirt::LentSurface>> = surfaces
-            .into_iter()
-            .map(|surface| Arc::new(GuestSurface(surface)) as Arc<dyn paravirt::LentSurface>)
-            .collect();
-        let guest: Arc<dyn paravirt::Link> =
-            Arc::new(GuestLink(link.clone(), Arc::clone(&self.vt_seen)));
         let Some(bytes) = decoder.guest_bytes(&message.runs, length) else {
             return refuse("its runs lie outside the guest RAM the host maps", answer);
         };
+        let lent: Vec<Arc<dyn paravirt::LentSurface>> = surfaces
+            .into_iter()
+            .map(|surface| Arc::new(GuestSurface::new(surface)) as Arc<dyn paravirt::LentSurface>)
+            .collect();
+        let guest: Arc<dyn paravirt::Link> =
+            Arc::new(GuestLink(link.clone(), Arc::clone(&self.vt_seen)));
         let answered = self.vt.deliver_lending(&bytes, lent, Some(guest));
         vt_first(
             &self.vt_seen,
@@ -5100,9 +5312,18 @@ fn runs_from(runs: &[(u64, u64)], mut from: u64) -> Vec<(u64, u64)> {
 }
 
 /// A surface a `VT_MESSAGE` lent, as the device read it: its record and its runs of guest RAM,
-/// which the host may write until it lets go of the lend.
+/// which the host may write until it lets go of the lend, and whether the host let go of it.
+/// Dropped before that, it is a lend the host lost hold of with no `rels`, which the guest's kext
+/// holds to its stop: counted ([`VT_LENDS_DROPPED_HELD`]), each kind's first logged.
 #[derive(Debug)]
-struct GuestSurface(VtSurface);
+struct GuestSurface(VtSurface, AtomicBool);
+
+impl GuestSurface {
+    /// The surface `surface`, not let go of.
+    fn new(surface: VtSurface) -> Self {
+        Self(surface, AtomicBool::new(false))
+    }
+}
 
 impl paravirt::LentSurface for GuestSurface {
     fn id(&self) -> u64 {
@@ -5112,17 +5333,113 @@ impl paravirt::LentSurface for GuestSurface {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn letting_go(&self) {
+        self.1.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for GuestSurface {
+    fn drop(&mut self) {
+        if !self.1.load(Ordering::Relaxed) {
+            reims_vgpu_vulkan::answer::count_kind(VT_LENDS_DROPPED_HELD);
+            log::warn!(
+                target: "reims_vgpu::graphics", kind:% = VT_LENDS_DROPPED_HELD;
+                "VideoToolbox: the host dropped lend {} of the guest's surfaces with no rels: the \
+                 kext holds it to its stop ({VT_LENDS_DROPPED_HELD})",
+                self.0.surface.lend
+            );
+        }
+    }
 }
 
 /// The device's link, as VideoToolbox's paravirtual host sends on it, and the kinds of message
-/// the log named.
+/// the log named. A `rels` it sent counts its lends given back ([`count_given_back`]).
 struct GuestLink(VtLink, VtSeen);
 
 impl paravirt::Link for GuestLink {
     fn send(&self, message: &[u8]) -> bool {
         vt_first(&self.1, true, message, None);
-        self.0.send(message)
+        let sent = self.0.send(message);
+        if sent {
+            count_given_back(message);
+        }
+        sent
     }
+
+    fn count(&self, code: &'static str) {
+        reims_vgpu_vulkan::answer::count_kind(code);
+    }
+
+    fn trace(&self, kind: &'static str, values: &[u64]) {
+        reims_vgpu_vulkan::core::trace::event(kind, values);
+    }
+}
+
+/// The lends of the guest's surfaces that `VT_MESSAGE`s gave the host, counted in the degradation
+/// counts as each message comes (`vt-lends`), with the most the host held at once
+/// (`vt-lends-live-most`), and each lend the host's `rels` gave back once sent
+/// ([`VT_LENDS_GIVEN_BACK`]): no degradation. The guest's kext holds at most 64 lends at once and
+/// answers a message past them `kVTParameterErr`, posting nothing (`RgfxVtRoutes.hpp`'s
+/// `kRgfxVtLendsMax`), so a lend the host never gives back takes room the guest's hardware video
+/// does not get back before the kext's stop. `vt-lends` less `vt-lends-given-back` is what the host
+/// holds of the lends, with those whose `rels` went on a link a reset or the device's end had
+/// closed, which the kext let go of at its stop.
+const VT_LENDS: reims_vgpu_vulkan::answer::MadeCodes = reims_vgpu_vulkan::answer::MadeCodes {
+    made: "vt-lends",
+    live_most: "vt-lends-live-most",
+};
+
+/// The lends the host's `rels` gave back, sent ([`VT_LENDS`]).
+const VT_LENDS_GIVEN_BACK: &str = "vt-lends-given-back";
+
+/// The lends the host dropped without letting go of them ([`GuestSurface`]): no `rels` named
+/// them, sent or not, so the guest's kext holds each to its stop, and a walk's counts line with
+/// one is a leak of the kext's 64, whatever sessions were open as it was written.
+const VT_LENDS_DROPPED_HELD: &str = "vt-lends-dropped-held";
+
+/// The `VT_MESSAGE`s the device refused, whose bytes or surfaces lie outside the guest RAM the
+/// host maps, each answered `RGFX_VT_STATUS_MALFORMED` ([`vt_message_refused`]).
+const VT_MESSAGE_REFUSED: &str = "vt-message-refused";
+
+/// Counts a `VT_MESSAGE` of `length` bytes the device refused for `why`
+/// ([`VT_MESSAGE_REFUSED`]), and logs it once a boot for each kind of reason
+/// (docs/conventions.md).
+fn vt_message_refused(length: u64, why: &str) {
+    reims_vgpu_vulkan::answer::count_kind(VT_MESSAGE_REFUSED);
+    log::warn!(
+        target: "reims_vgpu::graphics", kind:% = why;
+        "a VT_MESSAGE of {length} bytes: {why} ({VT_MESSAGE_REFUSED}; the rest are counted)"
+    );
+}
+
+/// Counts `lends` lends a `VT_MESSAGE` gave the host ([`VT_LENDS`]).
+fn count_lent(lends: usize) {
+    for _ in 0..lends {
+        reims_vgpu_vulkan::answer::count_made(VT_LENDS);
+    }
+}
+
+/// Counts each lend the `rels` box `message` names given back, where it is one, once the link
+/// sent it ([`VT_LENDS_GIVEN_BACK`]); any other message counts nothing.
+fn count_given_back(message: &[u8]) {
+    let Some(lends) = released_lends(message) else {
+        return;
+    };
+    for _ in 0..lends {
+        reims_vgpu_vulkan::answer::count_gone(VT_LENDS);
+    }
+    reims_vgpu_vulkan::answer::count_kind_by(VT_LENDS_GIVEN_BACK, lends.to_u64());
+}
+
+/// How many lends the `rels` box `message` names (`paravirt::surface_release`): its big-endian
+/// size, which is its length, `rels`, then 8 bytes a lend. `None` for any other message.
+fn released_lends(message: &[u8]) -> Option<usize> {
+    let size = u32::from_be_bytes(message.get(..4)?.try_into().ok()?);
+    let length = message.len();
+    let rels = message.get(4..8)? == b"rels";
+    let whole = u64::from(size) == length.to_u64() && length.is_multiple_of(8);
+    (rels && whole).then_some(length.saturating_sub(8) / 8)
 }
 
 /// The kinds of VideoToolbox message the log named, each with whether it went to the guest.
@@ -5400,7 +5717,9 @@ pub(crate) struct WindowScreen {
     shown: Arc<Shown>,
     /// Whether it shows a presented surface in place of the scanout ([`Presented`]).
     shows_surface: Box<dyn Fn() -> bool + Send + Sync>,
-    /// The refresh rate of the host screen it opened on, in thousandths of a hertz.
+    /// The refresh rate of the host screen it opened on, in thousandths of a hertz: a titled
+    /// window's rate. A borderless window's is that of the screen it fills
+    /// (`Window::filled_screen`), once its OS's side has found it.
     refresh_mhz: u32,
     /// The guest's cursor, as last told.
     cursor: Mutex<CursorState>,
@@ -5656,6 +5975,14 @@ impl Screen for SharedScreen {
         self.screen.mode()
     }
 
+    fn rates(&self) -> Vec<u32> {
+        self.screen.rates()
+    }
+
+    fn fixed_rate(&self) -> Option<u32> {
+        self.screen.fixed_rate()
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         let (offset, span) = scanout.map(|s| (s.offset, s.span())).unzip();
         let (span, at) = (span.unwrap_or(0), trail::Held::at(None, offset));
@@ -5812,8 +6139,9 @@ fn hz_to_mhz(hz: f64) -> u32 {
 impl Screen for WindowScreen {
     /// The window's size in pixels as last drawn into, else the mode it opened for, its width
     /// rounded down to a multiple of 16 and its height to even ([`geometry::offered_mode`]), at
-    /// its host screen's rate, with the backing scale it was last drawn at (none before its first
-    /// draw): the display's first mode, which its smaller modes follow.
+    /// its host screen's rate (for a borderless window, the screen it fills now), with the
+    /// backing scale it was last drawn at (none before its first draw): the display's first
+    /// mode, which its smaller modes follow.
     fn mode(&self) -> Mode {
         let drawn = *self.shown.drawable.lock();
         let (width, height) = geometry::offered_mode(drawn.map_or_else(
@@ -5824,12 +6152,28 @@ impl Screen for WindowScreen {
             |d| d.pixels,
         ));
         let clamp = |v: u64| u32::try_from(v.max(1)).unwrap_or(u32::MAX);
+        let filled = self.window.filled_screen();
         Mode {
             width: clamp(width),
             height: clamp(height),
-            refresh_mhz: self.refresh_mhz,
+            refresh_mhz: filled.map_or(self.refresh_mhz, |s| hz_to_mhz(s.refresh_hz)),
             scale_120ths: drawn.map_or(0, |d| scale_in_120ths(d.scale)),
         }
+    }
+
+    /// For a borderless window, the rates the screen it fills lists at its size
+    /// (`HostScreen::rates_hz`), which the display offers below the screen's own; none for a
+    /// titled window, whose display offers its screen's rate alone.
+    fn rates(&self) -> Vec<u32> {
+        self.window.filled_screen().map_or_else(Vec::new, |s| {
+            s.rates_hz.iter().map(|&hz| hz_to_mhz(hz)).collect()
+        })
+    }
+
+    /// The VM's refresh rate where one is set (`REIMS_VGPU_WINDOW_REFRESH_RATE`), titled or
+    /// borderless: the display offers every size at it alone, at most the screen's rate.
+    fn fixed_rate(&self) -> Option<u32> {
+        reims_vgpu_window::env::settings().refresh_mhz
     }
 
     /// The window takes the scanout's size as the guest's mode, and draws it.
@@ -6075,6 +6419,35 @@ fn pipeline_create_kind(ty: u32) -> &'static str {
         RGFX_CMD_RENDER_PIPELINE_CREATE => "render",
         RGFX_CMD_MESH_RENDER_PIPELINE_CREATE => "mesh render",
         _ => "compute",
+    }
+}
+
+/// The dynamic libraries' creates answered other than `RGFX_STATUS_OK`
+/// ([`dynamic_library_failed`]).
+const DYNAMIC_LIBRARY_CREATE_FAILED: &str = "dynamic-library-create-failed";
+
+/// Counts a dynamic library's create, of message type `ty`, `seqno` and object `obj_id`, answered
+/// `status`, not `RGFX_STATUS_OK` ([`DYNAMIC_LIBRARY_CREATE_FAILED`]), and logs it once a boot
+/// for each status (docs/conventions.md).
+fn dynamic_library_failed(ty: u32, seqno: u64, obj_id: u64, status: u32) {
+    reims_vgpu_vulkan::answer::count_kind(DYNAMIC_LIBRARY_CREATE_FAILED);
+    let name = status_name(status);
+    log::warn!(
+        target: "reims_vgpu::graphics", kind:% = name;
+        "a dynamic library create (type {ty:#x}, seqno {seqno}, object {obj_id:#x}) was answered \
+         {name} ({status}) ({DYNAMIC_LIBRARY_CREATE_FAILED}; the rest are counted)"
+    );
+}
+
+/// The name of `COMPLETE`'s status `status` (`RGFX_STATUS_*`) where it is one a create is
+/// answered with, for a line's kind.
+fn status_name(status: u32) -> &'static str {
+    match status {
+        RGFX_STATUS_OK => "OK",
+        RGFX_STATUS_INVALID_ARGUMENT => "INVALID_ARGUMENT",
+        RGFX_STATUS_NOT_FOUND => "NOT_FOUND",
+        RGFX_STATUS_REFUSED => "REFUSED",
+        _ => "another status",
     }
 }
 

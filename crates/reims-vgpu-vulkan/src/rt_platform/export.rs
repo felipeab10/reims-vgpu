@@ -53,13 +53,12 @@
 //!
 //! **Refusals.** Where rt makes no exported block (a device that exports no opaque fd, a dma-buf
 //! without the foreign queue family, a limit) or no buffer in it, the call answers `None` and the
-//! caller makes the buffer as any other: counted ([`EXPORT_REFUSED_CODE`]), the process's first
-//! with a line naming rt's error. rt copies no frame for it. Options of a storage mode other than
-//! Private are declined uncounted (rt exports Private memory alone), the caller's make counting
-//! what Metal refuses of them.
+//! caller makes the buffer as any other: counted ([`EXPORT_REFUSED_CODE`]), the first of each
+//! kind of rt's error with a line naming it (docs/conventions.md). rt copies no frame for it.
+//! Options of a storage mode other than Private are declined uncounted (rt exports Private memory
+//! alone), the caller's make counting what Metal refuses of them.
 
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use metal2vulkan_runtime as rt;
 
@@ -68,6 +67,7 @@ use crate::core::platform::resource::ExportedMemory;
 use super::RtObj;
 use super::buffer::{self, RtBuffer};
 use super::device::RtDevice;
+use super::unbuilt::classed;
 
 /// The log target of the exports' lines.
 const TARGET: &str = "reims_vgpu_vulkan::rt_platform";
@@ -93,22 +93,24 @@ pub(super) struct Exported {
     offset: u64,
 }
 
-/// Whether the process refused an exportable buffer yet.
-static REFUSED_SAID: AtomicBool = AtomicBool::new(false);
-
 /// Counts rt's refusal `why` of an exportable buffer for `sel` ([`EXPORT_REFUSED_CODE`]); the
-/// process's first writes its line.
+/// first of each kind of `why` writes its line, the rest at debug (docs/conventions.md).
 fn refused(sel: &'static str, why: &dyn std::fmt::Display) {
     crate::answer::count_kind(EXPORT_REFUSED_CODE);
-    if !REFUSED_SAID.swap(true, Ordering::Relaxed) {
-        log::warn!(
-            target: TARGET,
-            kind:% = EXPORT_REFUSED_CODE;
-            "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
-             any other, and the host's video lands its pictures another way \
-             ({EXPORT_REFUSED_CODE}), counted from here"
-        );
-    }
+    log::warn!(
+        target: TARGET,
+        kind:% = why;
+        "{sel}: metal2vulkan-runtime makes no exportable buffer ({why}); the buffer is made as \
+         any other, and the host's video lands its pictures another way \
+         ({EXPORT_REFUSED_CODE}), counted from here"
+    );
+}
+
+/// Counts rt's refusal `error` of an exportable buffer for `sel` as [`refused`] does, the error
+/// said with its class first, which is then its line's kind ([`classed`]): two errors of one class
+/// that differ by a value are one kind.
+fn refused_by_rt(sel: &'static str, error: &rt::Error) {
+    refused(sel, &classed(error));
 }
 
 /// The offset in a block at which a buffer starts whose byte `aligned_byte` lies on a multiple
@@ -215,14 +217,14 @@ fn memory(
     let (block, export) = match made {
         Ok(made) => made,
         Err(error) => {
-            refused(sel, &error);
+            refused_by_rt(sel, &error);
             return None;
         }
     };
     let made = match device.rt().new_buffer(block.id, offset, length, Some(0)) {
         Ok(made) => made,
         Err(error) => {
-            refused(sel, &error);
+            refused_by_rt(sel, &error);
             return None;
         }
     };
@@ -253,7 +255,7 @@ impl Exported {
             ));
         }
         (self.block.wait_until_ready())
-            .map_err(|error| format!("the exported block's ready wait: {error}"))?;
+            .map_err(|error| format!("the exported block's ready wait: {}", classed(&error)))?;
         let fd =
             (self.fd.try_clone()).map_err(|error| format!("a new fd of the export: {error}"))?;
         Ok(ExportedMemory {
@@ -296,6 +298,70 @@ mod tests {
         (crate::answer::degradation_counts().into_iter())
             .find(|(c, _)| c == code)
             .map_or(0, |(_, n)| n)
+    }
+
+    /// Each refused exportable buffer is counted ([`EXPORT_REFUSED_CODE`]), and the first of each
+    /// kind of rt's why is logged at WARN, the rest at debug (docs/conventions.md): two whys of
+    /// two kinds twice each make two lines.
+    #[test]
+    fn each_refused_export_is_counted_and_logged_once_a_kind() {
+        use std::sync::Arc;
+
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(EXPORT_REFUSED_CODE);
+        let sel = "newBufferWithLength:options:";
+        for _ in 0..2 {
+            refused(sel, &"the device exports no opaque fd");
+            refused(sel, &"no memory type holds the buffer");
+        }
+        logging::clear_hook();
+        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 4);
+        let lines = lines.lock().clone();
+        let said = (lines.iter())
+            .filter(|line| line.contains("makes no exportable buffer ("))
+            .count();
+        assert_eq!(said, 2, "{lines:?}");
+    }
+
+    /// rt's refusals of one class that differ by a value, the handle asked for, are one kind: the
+    /// first logged at WARN, the next at debug, both counted
+    #[test]
+    fn rt_s_refusals_of_one_class_are_one_kind() {
+        use std::sync::Arc;
+
+        use crate::core::logging;
+        use crate::core::sync::Mutex;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Warn,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let before = counted(EXPORT_REFUSED_CODE);
+        let sel = "newBufferWithLength:options:";
+        let no_export = |handle| rt::Error::Limit(rt::Limit::NoExport { handle });
+        refused_by_rt(sel, &no_export(rt::ExportHandle::OpaqueFd));
+        refused_by_rt(sel, &no_export(rt::ExportHandle::DmaBuf));
+        logging::clear_hook();
+        assert_eq!(counted(EXPORT_REFUSED_CODE) - before, 2);
+        let lines = lines.lock().clone();
+        let said: Vec<_> = (lines.iter())
+            .filter(|line| line.contains("makes no exportable buffer ("))
+            .collect();
+        assert_eq!(said.len(), 1, "{lines:?}");
+        assert!(
+            said[0].contains("(Limit-NoExport; the device exports no OpaqueFd)"),
+            "{said:?}"
+        );
     }
 
     /// An exported buffer of `length` bytes is kept by a lost device's walk by its block's number

@@ -56,12 +56,31 @@ fn read_frame(picture: &AnnexBPicture, bit_depth: u8) -> Result<ReadFrame, Error
 /// Decodes `stream`, its film grain altered by `alter` where it is given: its frames read
 /// back, or reported failed where NVDEC answers a picture's status Error or Error_Concealed
 /// ([`Error::DecodeFailed`]), which the decoder delivers as no frame; or what else failed.
+/// With `kept_larger`, on a kept 1920x1088 decoder of the stream's bit depth, taken rather than
+/// made (`nvdec::decoder`).
 fn decode(
     gpu: &Arc<Gpu>,
     stream: &Stream,
     limits: Av1Limits,
     alter: Option<fn(&mut FilmGrainParams)>,
+    kept_larger: bool,
 ) -> Result<Vec<CardFrame>, Vec<String>> {
+    use std::sync::atomic::Ordering;
+
+    use crate::nvidia::nvdec::decoder::{Decoder, DecoderSpec, MAX_SURFACES, TAKEN};
+
+    let taken = kept_larger.then(|| {
+        let spec = DecoderSpec {
+            codec: NvdecCodec::Av1,
+            chroma: ChromaFormat::Yuv420,
+            bit_depth: u32::from(stream.bit_depth),
+            width: 1920,
+            height: 1088,
+            surfaces: MAX_SURFACES,
+        };
+        drop(Decoder::new(Arc::clone(gpu), &spec).expect("a decoder"));
+        TAKEN.load(Ordering::Relaxed)
+    });
     let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
     let mut decoder = AnnexBDecoder::new(gpu, AnnexBCodec::Av1(limits), &runtime);
     if let Some(alter) = alter {
@@ -87,6 +106,13 @@ fn decode(
             Err(Error::DecodeFailed(why)) => read.push(Err(why)),
             Err(e) => failed.push(format!("{} sample {n}: {e}", stream.name)),
         }
+    }
+    if let Some(taken) = taken {
+        assert!(
+            TAKEN.load(Ordering::Relaxed) > taken,
+            "{}: the kept decoder taken",
+            stream.name
+        );
     }
     if failed.is_empty() {
         Ok(read)
@@ -114,6 +140,69 @@ fn refusal(gpu: &Arc<Gpu>, stream: &Stream, limits: Av1Limits) -> Option<String>
 #[test]
 #[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
 fn our_av1_streams_decode_to_their_reference_frames() {
+    our_streams_decode_to_their_reference_frames(false);
+}
+
+/// As above, each stream on a kept 1920x1088 decoder of its bit depth, taken rather than made:
+/// reconfigured to the stream's size as it is taken, its smaller frames mapped as on a decoder
+/// made for the stream.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn our_av1_streams_on_a_kept_larger_decoder_decode_to_their_reference_frames() {
+    our_streams_decode_to_their_reference_frames(true);
+}
+
+/// Each stream at 8 and 10 bits, every picture held until no surface is free, decodes on a kept
+/// 1024x1024 decoder of its bit depth made with 2 surfaces, taken and given as many as the
+/// stream asks (`nvdec::decoder`), as on a decoder made for it: more pictures held than 2 where
+/// it shows more than 2 frames.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn our_av1_streams_on_a_kept_decoder_short_of_surfaces_decode_as_on_one_made() {
+    use super::tests::{held_md5s, held_on_a_kept_decoder_of_2_surfaces};
+    use crate::codec::av1::tests::md5s;
+
+    let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
+    let Some(limits) = limits(&gpu) else {
+        return;
+    };
+    let runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime);
+    let mut depths = Vec::new();
+    for stream in card_streams() {
+        let (width, height) = stream.size;
+        if width < limits.min_width || height < limits.min_height {
+            continue;
+        }
+        let held = || {
+            let mut decoder = AnnexBDecoder::new(&gpu, AnnexBCodec::Av1(limits), &runtime);
+            let units = samples(stream.ivf);
+            held_md5s(
+                &mut decoder,
+                units.into_iter().map(without_temporal_delimiters),
+            )
+        };
+        let bit_depth = u32::from(stream.bit_depth);
+        let pictures = held_on_a_kept_decoder_of_2_surfaces(
+            &gpu,
+            NvdecCodec::Av1,
+            bit_depth,
+            &held,
+            stream.name,
+        );
+        if md5s(stream.md5).len() > 2 {
+            assert!(pictures > 2, "{}: {pictures} pictures held", stream.name);
+            depths.push(bit_depth);
+        }
+        eprintln!("{}: {pictures} pictures held", stream.name);
+    }
+    assert!(
+        depths.contains(&8) && depths.contains(&10),
+        "streams at 8 and 10 bits held more pictures than 2"
+    );
+}
+
+/// The two tests above, each stream's decoders taken from a kept larger one with `kept_larger`.
+fn our_streams_decode_to_their_reference_frames(kept_larger: bool) {
     let gpu = Arc::new(Gpu::open(&GpuSelector::First).expect("an NVIDIA GPU"));
     let Some(limits) = limits(&gpu) else {
         return;
@@ -135,9 +224,9 @@ fn our_av1_streams_decode_to_their_reference_frames() {
             }
             continue;
         }
-        let judged = decode(&gpu, stream, limits, None).and_then(|grained| {
+        let judged = decode(&gpu, stream, limits, None, kept_larger).and_then(|grained| {
             let plain = match stream.md5_without_grain {
-                Some(_) => Some(decode(&gpu, stream, limits, Some(NO_GRAIN))?),
+                Some(_) => Some(decode(&gpu, stream, limits, Some(NO_GRAIN), kept_larger)?),
                 None => None,
             };
             judge(stream, &grained, plain.as_deref())
@@ -167,9 +256,10 @@ fn grain_of_other_parameters_is_refused_by_the_grain_check() {
         .iter()
         .find(|s| s.grain.is_some())
         .expect("a grain stream");
-    let plain = decode(&gpu, stream, limits, Some(NO_GRAIN)).expect("the frames before grain");
+    let plain =
+        decode(&gpu, stream, limits, Some(NO_GRAIN), false).expect("the frames before grain");
     for (what, alter) in WRONG_GRAIN {
-        let grained = decode(&gpu, stream, limits, Some(alter)).expect("the frames");
+        let grained = decode(&gpu, stream, limits, Some(alter), false).expect("the frames");
         let (refused, judged, fit) = grain_refused(stream, &grained, &plain);
         eprintln!("grain {what}: {refused} of {judged} frames refused, worst {fit:?}");
         assert!(judged > 0, "grain {what}: no frame judged");

@@ -6,6 +6,8 @@
 use super::super::calllog::Arg;
 use super::super::objects::{Fk, Model, kind};
 use super::super::platform::FakePlatform;
+use super::super::stand_in::Change;
+use super::encoders::{Lengths, answered, compute_kept, compute_refusal, with_encoder};
 use super::res_ids;
 use crate::core::platform::compute::*;
 use crate::core::platform::stage::{FillEnd, held};
@@ -42,10 +44,11 @@ impl Fk<kind::ComputeEncoder> {
     /// refused, encoding nothing
     /// ([`FakeStages::refused`](crate::core::testkit::stages::FakeStages::refused)), and after a
     /// fill that failed or breached its command buffer fails, as the rt platform's
-    /// ([`Self::fail_its_command_buffer`]).
-    fn dispatch(&self, sel: &'static str, args: Vec<Arg>) -> RaiseResult<Encoded> {
+    /// ([`Self::fail_its_command_buffer`]). One the platform refuses by what the encoder keeps
+    /// (`refused`, [`super::encoders`]) waits for no fill, as the rt platform's.
+    fn dispatch(&self, sel: &'static str, args: Vec<Arg>, refused: bool) -> RaiseResult<Encoded> {
         let stage = match self.call(sel, args) {
-            Step::Stage(stage) => stage,
+            Step::Stage(stage) if !refused => stage,
             step => {
                 step.throws(Policy::Caught, sel)?;
                 return Ok(if step.is_nil() {
@@ -77,9 +80,28 @@ impl Fk<kind::ComputeEncoder> {
     /// that one ([`CommandBufferModel::failed`]).
     ///
     /// [`CommandBufferModel::failed`]: super::super::objects::CommandBufferModel::failed
+    /// Keeps what a recorded command changes of its dispatches' stand-ins' bindings, and a
+    /// dispatch of a function a stand-in names for its command buffer to run at its completion
+    /// ([`super::super::stand_in`]).
+    fn stand_in_change(&self, change: Change) {
+        let world = self.world();
+        let (pending, made_by) = match &mut self.state().model {
+            Model::ComputeEncoder(m) => (change.apply(&mut m.stand_in, world), m.made_by),
+            _ => return,
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        if let Some(cb) = world.find(made_by)
+            && let Model::CommandBuffer(m) = &mut cb.obj().state().model
+        {
+            m.stand_ins.push(pending);
+        }
+    }
+
     fn fail_its_command_buffer(&self) {
         let made_by = match &self.state().model {
-            Model::ComputeEncoder(made_by) => *made_by,
+            Model::ComputeEncoder(m) => m.made_by,
             _ => return,
         };
         let Some(cb) = self.world().find(made_by) else {
@@ -107,19 +129,34 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
         fence: &<FakePlatform as Platform>::Fence,
     ) -> RaiseResult<Encoded> {
         let _ = on;
+        let cmd = ComputeCmd::UpdateFence { fence };
+        let lengths = Lengths::compute(&cmd);
+        let (refusal, kept) = (
+            with_encoder(self, |m| compute_refusal(m, &cmd, lengths)),
+            compute_kept(&cmd),
+        );
         let step = self.call("updateFence:", vec![Arg::obj(fence)]);
         step.throws(Policy::Caught, "updateFence:")?;
-        Ok(if step.is_nil() {
+        let encoded = if step.is_nil() {
             Encoded::REFUSED
         } else {
             Encoded::RECORDED
-        })
+        };
+        Ok(answered(self, refusal, kept, encoded))
     }
 
-    /// Each command is logged, then answered as the script says ([`Self::compute_act`]).
+    /// Each command is logged, then answered as the script says ([`Self::compute_act`]), and
+    /// refused where the Vulkan platform refuses it by what the encoder keeps
+    /// ([`super::encoders`]).
     fn encode(&self, on: OnFault, cmd: ComputeCmd<'_, FakePlatform>) -> RaiseResult<Encoded> {
+        let change = Change::of(&cmd);
+        let lengths = Lengths::compute(&cmd);
+        let (refusal, kept) = (
+            with_encoder(self, |m| compute_refusal(m, &cmd, lengths)),
+            compute_kept(&cmd),
+        );
         let sel = cmd.selector();
-        match cmd {
+        let encoded = match cmd {
             ComputeCmd::DispatchThreadgroups {
                 threadgroups_per_grid,
                 threads_per_threadgroup,
@@ -129,6 +166,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                     Arg::val(&threadgroups_per_grid),
                     Arg::val(&threads_per_threadgroup),
                 ],
+                refusal.is_some(),
             ),
             ComputeCmd::DispatchThreadgroupsIndirect {
                 indirect_buffer,
@@ -141,6 +179,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                     Arg::U64(indirect_buffer_offset),
                     Arg::val(&threads_per_threadgroup),
                 ],
+                refusal.is_some(),
             ),
             ComputeCmd::DispatchThreads {
                 threads_per_grid,
@@ -151,6 +190,7 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                     Arg::val(&threads_per_grid),
                     Arg::val(&threads_per_threadgroup),
                 ],
+                refusal.is_some(),
             ),
             ComputeCmd::DispatchThreadsIndirect {
                 indirect_buffer,
@@ -348,9 +388,18 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
             ComputeCmd::WaitForFence { fence } => {
                 self.compute_act(Policy::Caught, "waitForFence:", vec![Arg::obj(fence)])
             }
+        }?;
+        let encoded = answered(self, refusal, kept, encoded);
+        if encoded.recorded()
+            && let Some(change) = change
+        {
+            self.stand_in_change(change);
         }
+        Ok(encoded)
     }
 
+    /// NO, as the Vulkan platform answers: it builds no command predication, so none is open
+    /// (`rt_platform/compute.rs`).
     fn encode_end_do_while(
         &self,
         buffer: Option<&<FakePlatform as Platform>::Buffer>,
@@ -367,15 +416,17 @@ impl ComputeEncoder<FakePlatform> for Fk<kind::ComputeEncoder> {
                 Arg::U64(comparison),
                 Arg::U32(reference_value),
             ],
-            || true,
+            || false,
         )
     }
 
+    /// NO, as [`Self::encode_end_do_while`].
     fn encode_end_if(&self) -> RaiseResult<bool> {
-        self.thr(Policy::Caught, "encodeEndIf", vec![], || true)
+        self.thr(Policy::Caught, "encodeEndIf", vec![], || false)
     }
 
+    /// NO, as [`Self::encode_end_do_while`].
     fn encode_end_while(&self) -> RaiseResult<bool> {
-        self.thr(Policy::Caught, "encodeEndWhile", vec![], || true)
+        self.thr(Policy::Caught, "encodeEndWhile", vec![], || false)
     }
 }

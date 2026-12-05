@@ -582,9 +582,11 @@ private:
 	void answer(UInt64 seqno, UInt32 status);
 	bool answerLifecycle(UInt32 type, UInt64 seqno, const volatile UInt8 *payload, UInt32 size);
 
-	// Ending: no more work loop actions, then the device and mappings go.
+	// Ending: no more work loop actions, then the device is reset; its mappings go only at the
+	// free (releaseMappings), once nothing holds the framebuffer.
 	void quiesce();
 	void teardown();
+	void releaseMappings();
 
 	// The boot framebuffer the OS had at the start, published (RgfxBootConsole.hpp).
 	void publishBootConsole();
@@ -671,6 +673,9 @@ private:
 	// The host took DISPLAY_SCALE: its DISPLAYS answers carry each display's scale
 	// (parseDisplays), set before `ready`.
 	bool displayScaleTaken;
+	// The host took DISPLAY_RATE (DRIVER_FEATURES_EXT): each mode set tells it the mode's rate
+	// (setScanout), set before `ready`.
+	bool displayRateTaken;
 	// The host took HOST_TIME: each VBLANK reads the host's clock for the refreshes' times
 	// (vblankClock), set before `ready`.
 	bool hostTime;
