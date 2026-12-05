@@ -47,6 +47,19 @@ pub const REPO: &str = "https://github.com/steelbrain/reims-util";
 /// The commit [`install`] installs.
 pub const REV: &str = "7867384c0ab703b4c6aae36cbbb1a35fcffc8321";
 
+/// The Mac models the companion reims-util (at [`REV`]) makes an OpenCore image for: its
+/// `src/opencore/smbios.rs`'s `MODELS` (iMac20,1 and iMacPro1,1). A VM presenting another
+/// model (e.g. one moved from the Control, which makes MacPro7,1) cannot have its image made
+/// presenting that model, so reims-ctl makes it presenting [`NEUTRAL_OPENCORE_MODEL`] and
+/// writes the model the VM presents into the new image's config.plist before it replaces the
+/// old one (opencore.rs, `renew`).
+pub const SUPPORTED_GENERATOR_MODELS: &[&str] = &["iMac20,1", "iMacPro1,1"];
+
+/// The model an OpenCore image is made with where the Mac the VM presents is not in
+/// [`SUPPORTED_GENERATOR_MODELS`]: reims-util's default, which every x86-64 macOS a guest
+/// runs knows.
+pub const NEUTRAL_OPENCORE_MODEL: &str = "iMac20,1";
+
 /// The reims-util binary: `REIMS_CTL_UTIL`, else the one beside reims-ctl, where both are
 /// installed, else the first on PATH.
 pub fn binary() -> Result<PathBuf> {

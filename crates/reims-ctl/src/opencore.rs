@@ -235,6 +235,111 @@ fn with_processor_type(bytes: &[u8], value: u16) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The config.plist `bytes` with PlatformInfo > Generic > SystemProductName `model`, of the same
+/// length, so a write of it changes no cluster of the volume's but its own: the name replaced,
+/// and the whitespace between its element and its neighbours shortened or lengthened by as many
+/// characters as the name adds or takes away, which a property list's reader ignores. It is read
+/// back whole and must hold what `bytes` holds with that one name changed.
+fn with_product_name(bytes: &[u8], model: &str) -> Result<Vec<u8>> {
+    let find = |from: usize, what: &[u8]| {
+        bytes[from..]
+            .windows(what.len())
+            .position(|w| w == what)
+            .map(|i| from + i)
+    };
+    let is_space = |b: &u8| b.is_ascii_whitespace();
+    let absent =
+        || anyhow::anyhow!("its config.plist has no PlatformInfo > Generic > SystemProductName");
+    let platform = find(0, b"<key>PlatformInfo</key>").ok_or_else(absent)?;
+    let generic = find(platform, b"<key>Generic</key>").ok_or_else(absent)?;
+    let end = find(generic, b"</dict>").ok_or_else(absent)?;
+    let key = find(generic, b"<key>SystemProductName</key>")
+        .filter(|&k| k < end)
+        .ok_or_else(absent)?;
+    let after_key = key + b"<key>SystemProductName</key>".len();
+    let open = after_key
+        + bytes[after_key..]
+            .iter()
+            .take_while(|b| is_space(b))
+            .count();
+    ensure!(
+        bytes[open..].starts_with(b"<string>"),
+        "its config.plist's SystemProductName is not a string"
+    );
+    let text = open + b"<string>".len();
+    let close =
+        find(text, b"</string>").context("its config.plist's SystemProductName is cut short")?;
+    let after = close + b"</string>".len();
+    let next = after + bytes[after..].iter().take_while(|b| is_space(b)).count();
+    let name = model.as_bytes();
+    let (mut before_ws, mut after_ws) = (&bytes[after_key..open], &bytes[after..next]);
+    let longer = name.len() as isize - (close - text) as isize;
+    let mut pad = Vec::new();
+    if longer > 0 {
+        let n = longer as usize;
+        ensure!(
+            before_ws.len() + after_ws.len() >= n,
+            "its config.plist's SystemProductName has too little room around it"
+        );
+        let from_before = n.min(before_ws.len());
+        before_ws = &before_ws[from_before..];
+        after_ws = &after_ws[n - from_before..];
+    } else {
+        pad = vec![b' '; longer.unsigned_abs()];
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..after_key]);
+    out.extend_from_slice(&pad);
+    out.extend_from_slice(before_ws);
+    out.extend_from_slice(b"<string>");
+    out.extend_from_slice(name);
+    out.extend_from_slice(b"</string>");
+    out.extend_from_slice(after_ws);
+    out.extend_from_slice(&bytes[next..]);
+    ensure!(
+        out.len() == bytes.len(),
+        "the new config.plist is of another length"
+    );
+    let mut wanted = Config::parse(bytes)?;
+    if let Some(g) = wanted
+        .0
+        .get_mut("PlatformInfo")
+        .and_then(plist::Value::as_dictionary_mut)
+        .and_then(|p| p.get_mut("Generic"))
+        .and_then(plist::Value::as_dictionary_mut)
+    {
+        g.insert(
+            "SystemProductName".into(),
+            plist::Value::String(model.into()),
+        );
+    }
+    ensure!(
+        Config::parse(&out)?.0 == wanted.0,
+        "the new config.plist does not read as the old one with SystemProductName {model}"
+    );
+    Ok(out)
+}
+
+/// Writes the Mac `id` presents into the OpenCore image at `image`, which reims-util has just
+/// made presenting another model (renew, [`reims_util::NEUTRAL_OPENCORE_MODEL`]): only its
+/// config.plist's PlatformInfo > Generic > SystemProductName differs, written with its length
+/// kept ([`with_product_name`]). The image is read back and must present `id`, every field of
+/// it, or an error leaves the image as reims-util made it.
+fn write_product_name(image: &Path, id: &Identity) -> Result<()> {
+    let config = read_file(image, ImageFormat::Qcow2, CONFIG_PLIST)
+        .context("read the new OpenCore image's config.plist")?
+        .context("the new OpenCore image has no EFI/OC/config.plist")?;
+    let edited = with_product_name(&config, &id.model)?;
+    let disk = Disk::open_rw(image, ImageFormat::Qcow2)?;
+    Fat32::open(&disk, esp_start(&disk)?)?.overwrite(CONFIG_PLIST, &edited)?;
+    disk.sync()?;
+    ensure!(
+        Config::read(image, ImageFormat::Qcow2)?.identity()? == *id,
+        "the new OpenCore image does not read back presenting the Mac the VM was"
+    );
+    Ok(())
+}
+
 /// What [`match_processor_type`] did.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProcessorTypeChange {
@@ -637,7 +742,33 @@ pub fn renew(
     let new = vm.dir.join("opencore.new.qcow2");
     let dropped = holds_unused_guest_kexts(vm);
     let kexts = reims_util::kext_args(vm.config.graphics())?;
-    let made = reims_util::opencore_as(&new, &id, picker, &kexts, progress).and_then(|()| {
+    // A Mac reims-util does not make an OpenCore image for (reims_util::SUPPORTED_GENERATOR_MODELS):
+    // as the Control does, the image is made presenting reims_util::NEUTRAL_OPENCORE_MODEL, with
+    // the Mac the VM presents kept in every other field, and that model is written into the new
+    // image's config.plist before it replaces the old one (write_product_name), so the Mac macOS
+    // sees stays the one the VM has always presented.
+    let neutral = Identity {
+        model: reims_util::NEUTRAL_OPENCORE_MODEL.into(),
+        ..id.clone()
+    };
+    let reinject = !reims_util::SUPPORTED_GENERATOR_MODELS.contains(&id.model.as_str());
+    if reinject {
+        progress(&format!(
+            "reims-util makes no OpenCore image presenting {}: making one presenting {}, and \
+             writing {} into it",
+            id.model,
+            reims_util::NEUTRAL_OPENCORE_MODEL,
+            id.model
+        ));
+    }
+    let made = reims_util::opencore_as(
+        &new,
+        if reinject { &neutral } else { &id },
+        picker,
+        &kexts,
+        progress,
+    )
+    .and_then(|()| {
         let config = Config::read(&new, ImageFormat::Qcow2)
             .context("read the new OpenCore image before replacing the old one")?;
         ensure!(
@@ -660,6 +791,16 @@ pub fn renew(
     if let Err(e) = made {
         let _ = std::fs::remove_file(&new);
         return Err(e);
+    }
+    if reinject {
+        // The new image, not yet the VM's, presents the neutral model: write the Mac the VM was
+        // into its config.plist (its product name alone differs), verified by reading it back, so
+        // a write stopped at any point leaves the old image as it was, and one that succeeds
+        // leaves the new image presenting the same Mac. No rename of the VM's image has happened.
+        if let Err(e) = write_product_name(&new, &id) {
+            let _ = std::fs::remove_file(&new);
+            return Err(e);
+        }
     }
     // The file the old image's path names, where it is in the VM's directory and not the image
     // made: compared with links, '.' and '..' resolved, so a path given as "../x" or
@@ -1542,6 +1683,89 @@ pub(crate) mod tests {
         assert!(!dir.join("opencore.img").exists());
     }
 
+    /// A VM presenting a Mac reims-util makes no OpenCore image for (MacPro7,1, as one moved
+    /// from the Control presents): the image is made presenting iMac20,1 with the Mac's other
+    /// fields, and the model the VM was is written into the new image, which reads back
+    /// presenting it whole, before the old image is replaced. reims-util is never asked for
+    /// MacPro7,1, which it refuses.
+    #[test]
+    fn renew_keeps_a_model_reims_util_makes_no_image_for() {
+        let env = crate::testenv::Env::new("renew-macpro7");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = Identity {
+            model: "MacPro7,1".into(),
+            serial: "F5KCR1ZPP7QM".into(),
+            mlb: "F5K021701GUK3F7FB".into(),
+            uuid: "4A2B8C1D-0E3F-4A5B-8C6D-7E8F9A0B1C2D".into(),
+            rom: "525400010203".into(),
+        };
+        let plist_of = |model: &str| {
+            plist("")
+                .replacen(
+                    "<string>iMac20,1</string>",
+                    &format!("<string>{model}</string>"),
+                    1,
+                )
+                .replacen(
+                    "<string>C02D40VEPN5T</string>",
+                    &format!("<string>{}</string>", id.serial),
+                    1,
+                )
+                .replacen(
+                    "<string>C02029100GU0000JA</string>",
+                    &format!("<string>{}</string>", id.mlb),
+                    1,
+                )
+        };
+        let made = env.root.join("made.qcow2");
+        std::fs::write(&made, qcow2(&image(plist_of("iMac20,1").as_bytes()))).unwrap();
+        std::fs::write(
+            dir.join("opencore.img"),
+            image(plist_of("MacPro7,1").as_bytes()),
+        )
+        .unwrap();
+        let config = r#"
+                name = "t"
+                profile = "q35-x86_64"
+                cpus = 2
+                memory_mib = 4096
+                disk = "disk.qcow2"
+                [q35]
+                opencore = "opencore.img"
+                opencore_format = "raw"
+                firmware_code = "OVMF_CODE.fd"
+                firmware_vars = "OVMF_VARS.fd"
+                "#;
+        std::fs::write(dir.join(crate::vm::CONFIG_FILE), config).unwrap();
+        // reims-util, as the one installed: a model but iMac20,1's and iMacPro1,1's is refused,
+        // and the image made carries the identity it was given.
+        let util = env.root.join("reims-util");
+        let script = format!(
+            "#!/bin/sh\nm=\nout=\nwhile [ $# -gt 0 ]; do case \"$1\" in --model) m=\"$2\"; shift 2;; -o) out=\"$2\"; shift 2;; *) shift;; esac; done\nif [ \"$m\" != iMac20,1 ] && [ \"$m\" != iMacPro1,1 ]; then\n  echo \"unknown \
+             model \\\"$m\\\": iMac20,1 and iMacPro1,1 are known\" >&2\n  exit 1\nfi\ncp '{made}' \"$out\"\necho \
+             '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+            made = made.display()
+        );
+        let util = crate::testenv::program(&util, &script);
+        env.set("REIMS_CTL_UTIL", &util);
+
+        let mut vm = Vm::load(&dir).unwrap();
+        let said = renew(&mut vm, None, &mut |_| {}).unwrap();
+        assert!(
+            said.contains("the same MacPro7,1 (serial F5KCR1ZPP7QM)"),
+            "{said}"
+        );
+        // reims-ctl knows no releases of another model, so no ", which runs" is said.
+        assert!(!said.contains("which runs"), "{said}");
+        let c = Config::read(&dir.join("opencore.qcow2"), ImageFormat::Qcow2).unwrap();
+        assert_eq!(c.identity().unwrap(), id);
+        assert!(
+            !dir.join("opencore.new.qcow2").exists(),
+            "no new image left"
+        );
+    }
+
     /// The old image goes only where its path, resolved, names a file in the VM's directory
     /// other than the new image: an OpenCore path edited to `../other/oc.img` leaves that file
     /// be, and one spelling the new image's place another way, `sub/../opencore.qcow2`, leaves
@@ -2345,6 +2569,46 @@ pub(crate) mod tests {
             &format!("\t\t\t<key>ProcessorType</key>\n\t\t\t<integer>{value}</integer>\n{at}"),
             1,
         )
+    }
+
+    /// A new SystemProductName keeps config.plist's length, whatever its length, and changes
+    /// nothing else it holds; one whose element has too little whitespace around it for the
+    /// name it gains, and one without the key, are refused.
+    #[test]
+    fn a_product_name_keeps_config_plists_length() {
+        let zero = plist("");
+        let zero_bytes = zero.as_bytes();
+        for model in ["MacPro7,1", "iMac20,1", "iMacPro1,1", "Macmini9,1"] {
+            let out = with_product_name(zero_bytes, model).unwrap();
+            assert_eq!(out.len(), zero_bytes.len(), "{model}");
+            let c = Config::parse(&out).unwrap();
+            assert_eq!(c.identity().unwrap().model, model);
+            let mut expected = Config::parse(zero_bytes)
+                .unwrap()
+                .identity()
+                .unwrap()
+                .clone();
+            expected.model = model.to_string();
+            assert_eq!(c.identity().unwrap(), expected);
+        }
+        let tight = plist("").replacen(
+            "      <key>ROM</key>",
+            "<key>SystemProductName</key><string>iMac20,1</string><key>ROM</key>",
+            1,
+        );
+        let refused = with_product_name(tight.as_bytes(), "MacPro7,1").unwrap_err();
+        assert!(refused.to_string().contains("too little room"), "{refused}");
+        let absent = plist("").replacen(
+            "      <key>SystemProductName</key><string>iMac20,1</string>\n",
+            "",
+            1,
+        );
+        let refused = with_product_name(absent.as_bytes(), "MacPro7,1").unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("no PlatformInfo > Generic > SystemProductName")
+        );
     }
 
     /// A new ProcessorType keeps config.plist's length, whatever its digits, and changes
