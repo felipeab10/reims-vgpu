@@ -53,6 +53,7 @@ pub use crate::present::FrameSink;
 
 use crate::config::{WindowCallbacks, WindowConfig};
 use crate::native::{self, Surface};
+use crate::screens::HostScreen;
 
 /// The next window's id.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -135,8 +136,8 @@ impl CursorLead {
         std::mem::replace(&mut self.guest_leads, false)
     }
 
-    /// A pointer that is not the window's own moved the guest's cursor (another window's captured
-    /// pointer gone past its image's edge, `crate::beyond`): the host's pointer is not over the
+    /// A pointer that is not the window's own moved the guest's cursor (a drag in another window
+    /// gone past its image's edge, `crate::beyond`): the host's pointer is not over the
     /// image, so the guest leads, and the window draws the cursor. Whether that changed who does.
     pub(crate) fn pointer_beyond(&mut self) -> bool {
         self.pointer_sent = None;
@@ -213,6 +214,9 @@ pub(crate) struct UiPosts {
     guest_mode_changed: fn(u64),
     /// Posts a cursor refresh of window `id`.
     cursor_changed: fn(u64),
+    /// Posts that window `id` puts the host's pointer over the guest's pixel `at` of `mode`, where
+    /// a drag gone past another window's image's edge ended over its display.
+    pointer_dropped: fn(u64, (u16, u16), (u16, u16)),
     /// Posts the close of window `id`.
     close: fn(u64),
 }
@@ -222,6 +226,7 @@ static NATIVE_POSTS: UiPosts = UiPosts {
     open: native::open,
     guest_mode_changed: native::guest_mode_changed,
     cursor_changed: native::cursor_changed,
+    pointer_dropped: native::pointer_dropped,
     close: native::close,
 };
 
@@ -241,6 +246,9 @@ pub struct Window {
     guest: Mutex<GuestState>,
     /// The first mode the display offers the guest, once it offers one.
     offered: Mutex<Option<(u16, u16)>>,
+    /// The host screen a borderless window fills, as the OS's side last found it
+    /// ([`Window::filled_screen`]); `None` for a titled window.
+    filled: Mutex<Option<HostScreen>>,
     /// What draws the display's frames, once the display exists.
     sink: Mutex<Option<Arc<dyn FrameSink>>>,
     /// Set at the window's end.
@@ -294,6 +302,7 @@ impl Window {
             callbacks: Mutex::new(Some(config.callbacks)),
             guest: Mutex::new(GuestState::default()),
             offered: Mutex::new(None),
+            filled: Mutex::new(None),
             sink: Mutex::new(None),
             closed: AtomicBool::new(false),
             attached: AtomicBool::new(false),
@@ -444,7 +453,7 @@ impl Window {
         }
     }
 
-    /// A captured pointer gone past an image's edge onto the guest's desktop is over this
+    /// A drag gone past an image's edge onto the guest's desktop is over this
     /// window's display at (`x`, `y`) of a `width` by `height` mode, with the `BUTTON_*`
     /// `buttons` held (`crate::beyond`, [`crate::PointerBeyond`]): the host's pointer callback
     /// gets it, while the window lives, as from the window's own pointer. The host's pointer is
@@ -464,6 +473,20 @@ impl Window {
             self.surface.request_draw();
         }
         pointer(x, y, width, height, buttons);
+    }
+
+    /// A drag gone past an image's edge onto the guest's desktop ended, its last button up, with
+    /// the guest's cursor over this window's display at (`x`, `y`) of a `width` by `height` mode
+    /// (`crate::beyond`, [`crate::PointerBeyond::dropped`]): the window puts the host's pointer
+    /// over that pixel of its image, where its OS lets it (`crate::beyond`'s module doc), so that
+    /// the host's pointer and the guest's cursor agree. The window the drag left let the host's
+    /// pointer go where it was held, moving it nowhere ([`crate::beyond::Hold::Free`]), on the
+    /// same UI thread, before this runs. Posted to the UI thread; nothing while the window is not
+    /// open.
+    pub fn pointer_dropped_from_beyond(&self, x: u16, y: u16, width: u16, height: u16) {
+        if self.is_open() && width > 0 && height > 0 {
+            (self.posts.pointer_dropped)(self.id, (x, y), (width, height));
+        }
     }
 
     /// Posts a cursor refresh to the UI thread, unless one is posted and has not run yet: it
@@ -510,6 +533,22 @@ impl Window {
     /// Whether the window never resizes for the guest's mode (`WindowConfig::keeps_its_size`).
     pub fn keeps_its_size(&self) -> bool {
         self.keeps_its_size
+    }
+
+    /// The host screen the window fills where it is borderless, as the OS's side last found it:
+    /// at its opening, and each time the screens change or it moves to another screen. Its rate
+    /// and the other rates it lists are those the display offers its guest; `None` for a titled
+    /// window, whose display offers the rate of the screen it opened on alone, and before a
+    /// borderless one opens.
+    pub fn filled_screen(&self) -> Option<HostScreen> {
+        self.filled.lock().clone()
+    }
+
+    /// The OS's side found the borderless window filling `screen` (or no screen it knows), as it
+    /// tells at the window's opening and when the window fills another screen; a test of the
+    /// display stands in for it.
+    pub fn fills(&self, screen: Option<HostScreen>) {
+        *self.filled.lock() = screen;
     }
 }
 
@@ -650,6 +689,7 @@ mod tests {
         Open(std::sync::Weak<Window>),
         Mode(u64),
         Cursor(u64),
+        Dropped(u64, (u16, u16), (u16, u16)),
     }
 
     /// A test's UI thread: what is posted to it, run when the test says, and what the window
@@ -664,6 +704,8 @@ mod tests {
         mode: Option<(u16, u16)>,
         /// The guest's cursor glyph as the window last read it.
         cursor: Option<Arc<Glyph>>,
+        /// Where the open window was asked to put the host's pointer after a drop, in order.
+        dropped: Vec<((u16, u16), (u16, u16))>,
         /// What the display thread does while the opening is posted: before it is queued, and
         /// once the UI thread has run it, before the attach returns.
         meanwhile: Option<(Act, Act)>,
@@ -702,6 +744,11 @@ mod tests {
                         UI.with(|ui| ui.borrow_mut().cursor = window.guest().cursor);
                     }
                 }
+                Job::Dropped(id, at, mode) => {
+                    if open(id).is_some() {
+                        UI.with(|ui| ui.borrow_mut().dropped.push((at, mode)));
+                    }
+                }
             }
         }
     }
@@ -726,6 +773,7 @@ mod tests {
         },
         guest_mode_changed: |id| post(Job::Mode(id)),
         cursor_changed: |id| post(Job::Cursor(id)),
+        pointer_dropped: |id, at, mode| post(Job::Dropped(id, at, mode)),
         close: |_| {},
     };
 
@@ -773,6 +821,27 @@ mod tests {
         run_ui();
         assert_eq!(read(), (Some((1024, 768)), Some(3)));
         window.close();
+    }
+
+    /// A drag's drop over the window's display is posted to its UI thread, there to put the host's
+    /// pointer over the guest's pixel, only while the window is open and for a mode with pixels
+    #[test]
+    fn a_drop_from_beyond_is_posted_to_the_open_window_alone() {
+        let window = Window::posting_to(WindowConfig::default(), 7, title(7), &TEST_POSTS);
+        let dropped = || UI.with(|ui| std::mem::take(&mut ui.borrow_mut().dropped));
+        window.pointer_dropped_from_beyond(3, 4, 1920, 1080);
+        run_ui();
+        assert!(dropped().is_empty(), "not open yet");
+        window.open();
+        run_ui();
+        window.pointer_dropped_from_beyond(0, 500, 1920, 1080);
+        window.pointer_dropped_from_beyond(1, 1, 0, 1080);
+        run_ui();
+        assert_eq!(dropped(), [((0, 500), (1920, 1080))]);
+        window.close();
+        window.pointer_dropped_from_beyond(5, 6, 1920, 1080);
+        run_ui();
+        assert!(dropped().is_empty(), "closed");
     }
 
     /// The guest leads its cursor when it moves it with no pointer event of the window's in the
@@ -855,7 +924,7 @@ mod tests {
         window.close();
     }
 
-    /// A captured pointer gone past another window's image's edge goes to this window's host
+    /// A drag gone past another window's image's edge goes to this window's host
     /// callback while the window lives, and the window draws the guest's cursor there, as the
     /// host's pointer is not over its image; its own pointer event gives the cursor back to the
     /// host's

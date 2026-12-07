@@ -4,9 +4,8 @@
 //!
 //! - **Gaps by kind.** Each refusal of rt's `Gap`, by the gap's kind, a draw's by its draw kind,
 //!   a linear plane pass's by its shape, an indirect command buffer's by its kind and a kernel's
-//!   stage input by its form (`StageIn-IndirectRegion`, `StageIn-DynamicStride`,
-//!   `StageIn-IndexedStepRate`) ([`refusal`]), which the counts line holds as one
-//!   `rt-refused-gap`.
+//!   stage input by its form (`StageIn-IndirectRegion`) ([`refusal`]),
+//!   which the counts line holds as one `rt-refused-gap`.
 //! - **Refusals by variant.** Each refusal rt answers (`Error::Refused`) and each of its limits
 //!   (`Error::Limit`), by its variant, `Refused-<variant>` and `Limit-<variant>` ([`refusal`]),
 //!   which the counts line holds as `rt-refused-metal` or `rt-refused-ours`, by the basis rt
@@ -135,6 +134,10 @@
 //!   total, in one line written on the rt platform. An index given back is taken again only once
 //!   every command buffer its device committed before the give-back has completed, by the
 //!   device's commit order, so none is taken while work committed before its release reads it.
+//! - **Plane imports' answers**, on Windows: the driver's answers to the import queries a
+//!   video plane's image over a Direct3D 11 texture rests on, and to the same of a Direct3D 12
+//!   resource, asked at the device's make, a line a plane format (`super::d3d11_surface`, "The
+//!   import's answers").
 //!
 //! Totals, numbers, formats, sizes and usages only: no name, label or byte of the guest's leaves
 //! the process, but through the switch below. A diagnostic, which the contract leaves free:
@@ -1058,7 +1061,7 @@ pub fn refusal(error: &rt::Error) {
 /// The kind [`refusal`] counts rt's `error` under: a gap's kind, a kernel's past the stage bound
 /// that no helper has compiled `StageUnfilled`, a draw's `Draw-<kind>`, an indirect command
 /// buffer's `IndirectCommandBuffers-<kind>`, a kernel's stage input's `StageIn-<kind>` (its form:
-/// a stage-in region read from a buffer, a dynamic stride, or an indexed step's rate), a refusal
+/// a stage-in region read from a buffer or a dynamic stride), a refusal
 /// of Metal's `Refused-<variant>`, a limit `Limit-<variant>`, and the translator's
 /// `Translation-<feature>`, the variant of the feature it refused, or of its error where it
 /// refused no feature (`Translation-InvalidInput`); `None` for any other error. Each is a
@@ -1100,7 +1103,7 @@ pub fn refusal_name(error: &rt::Error) -> Option<String> {
 
 /// The variant `debug` names, the `{:?}` of an enum's value: up to its first character that is not
 /// alphanumeric.
-fn variant(debug: &str) -> &str {
+pub(super) fn variant(debug: &str) -> &str {
     let end = debug.find(|c: char| !c.is_alphanumeric());
     &debug[..end.unwrap_or(debug.len())]
 }
@@ -2708,6 +2711,8 @@ pub fn write() {
             "reims-vgpu: rt-diag presenters: contexts {presenters:?}"
         );
     }
+    #[cfg(windows)]
+    super::d3d11_surface::write_import_answers(&mut out);
     if !out.is_empty() {
         say(&out);
     }
@@ -3069,31 +3074,17 @@ mod tests {
         refusal(&rt::Error::Unsupported(rt::Gap::Draw {
             kind: rt::DrawKind::AttachmentRead,
         }));
-        refusal(&rt::Error::Unsupported(rt::Gap::CubicSampler));
         refusal(&rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
             kind: rt::IndirectCommandsKind::Tokens,
         }));
-        let forms = [
-            rt::StageInKind::IndirectRegion,
-            rt::StageInKind::DynamicStride,
-            rt::StageInKind::IndexedStepRate,
-        ];
         let stage_in = |kind| rt::Error::Unsupported(rt::Gap::StageIn { kind });
-        let named = forms.map(|kind| refusal_name(&stage_in(kind)).expect("a gap's name"));
-        assert_eq!(
-            named,
-            [
-                "StageIn-IndirectRegion",
-                "StageIn-DynamicStride",
-                "StageIn-IndexedStepRate"
-            ]
-        );
-        let before = named.clone().map(|name| gaps_named(&name));
+        let named = refusal_name(&stage_in(rt::StageInKind::IndirectRegion));
+        let named = named.expect("a gap's name");
+        assert_eq!(named, "StageIn-IndirectRegion");
+        let before = gaps_named(&named);
         refusal(&stage_in(rt::StageInKind::IndirectRegion));
         refusal(&stage_in(rt::StageInKind::IndirectRegion));
-        refusal(&stage_in(rt::StageInKind::IndexedStepRate));
-        let after = named.map(|name| gaps_named(&name));
-        assert_eq!(after, [before[0] + 2, before[1], before[2] + 1]);
+        assert_eq!(gaps_named(&named), before + 2);
         refusal(&rt::Error::Refused(rt::Refusal::BufferTooLong {
             length: 8,
             max: 4,
@@ -3115,7 +3106,6 @@ mod tests {
         refusal(&rt::Error::Quiesced);
         let gaps = GAPS.lock();
         assert!(gaps.get("Draw-AttachmentRead").is_some_and(|&n| n >= 1));
-        assert!(gaps.get("CubicSampler").is_some_and(|&n| n >= 1));
         assert!(
             gaps.get("IndirectCommandBuffers-Tokens")
                 .is_some_and(|&n| n >= 1)
@@ -3526,7 +3516,7 @@ mod tests {
             },
         });
         let dispatch = rt::Error::Unsupported(rt::Gap::KernelInput {
-            kind: rt::KernelInputKind::PointerTranslation,
+            kind: rt::KernelInputKind::Slot,
         });
         let other = rt::Error::Refused(rt::Refusal::TextureBufferNotOverBuffer);
         let kept = [&translation, &draw, &dispatch, &other].map(air_kept_of);

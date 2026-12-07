@@ -50,6 +50,8 @@
 #import "RgfxLibraryFile.h"
 #import "RgfxMetalError.h"
 #import "RgfxPipelineReflection.h"
+#import "RgfxProtectionAsks.h"
+#import "RgfxUnverifiedQueries.h"
 #import "RgfxRasterizationRateMap.h"
 #import "RgfxRenderPipelineState.h"
 #include <set>
@@ -1061,6 +1063,194 @@ void test_device_heaps_answer_as_metal()
 		CHECK(ringEmpty(fx.ring));
 	}
 	drainRing(fx.ring);
+}
+
+// A make whose descriptor asks for protection options is noted, a diagnostic
+// (RgfxProtectionAsks.h): each ask counted by its kind of make, none where the descriptor asks for
+// none, and the make answering as it does without them: a heap made and created on the wire as one
+// without them, and a texture placed in an automatic heap nil, as without them.
+static void test_protection_asks_are_noted_and_change_nothing()
+{
+	Fixture fx;
+	const SEL set = NSSelectorFromString(@"setProtectionOptions:");
+	auto protect = [&](id d, uint64_t options) {
+		CHECK([d respondsToSelector:set]);
+		if ([d respondsToSelector:set])
+			((void (*)(id, SEL, uint64_t))objc_msgSend)(d, set, options);
+	};
+	const uint64_t textures = rgfxProtectionAsks(RgfxProtectionMake::texture);
+	const uint64_t heaps = rgfxProtectionAsks(RgfxProtectionMake::heap);
+	const uint64_t surfaces = rgfxProtectionAsks(RgfxProtectionMake::surfaceTexture);
+	@autoreleasepool {
+		MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+		hd.size = 0x1000;
+		hd.storageMode = MTLStorageModePrivate;
+		hd.type = MTLHeapTypeAutomatic;
+		auto make = [&]() {
+			return [RgfxHeap heapForDeviceWithDescriptor:hd
+			                                   maxLength:0x10000
+			                                      region:nullptr
+			                                        pool:nullptr
+			                                      device:nil
+			                                  serializer:&fx.ser];
+		};
+		RgfxHeap *plain = make();
+		CHECK(plain != nil);
+		const RgfxHeapCreate plainCreate =
+		    expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		CHECK(rgfxProtectionAskedOf(hd) == 0);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps);
+		protect(hd, 2);
+		CHECK(rgfxProtectionAskedOf(hd) == 2);
+		RgfxHeap *asked = make();
+		CHECK(asked != nil);
+		const RgfxHeapCreate askedCreate =
+		    expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		CHECK(askedCreate.size_bytes == plainCreate.size_bytes);
+		CHECK(askedCreate.options == plainCreate.options);
+		CHECK(askedCreate.heap_type == plainCreate.heap_type);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 1);
+		RgfxHeap *again = make();
+		CHECK(again != nil);
+		(void)expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 2);
+
+		MTLTextureDescriptor *td =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		td.storageMode = MTLStorageModePrivate;
+		CHECK([plain newTextureWithDescriptor:td offset:0] == nil);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::texture) == textures);
+		protect(td, 0x10);
+		CHECK([plain newTextureWithDescriptor:td offset:0] == nil);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::texture) == textures + 1);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::heap) == heaps + 2);
+		CHECK(rgfxProtectionAsks(RgfxProtectionMake::surfaceTexture) == surfaces);
+		CHECK(ringEmpty(fx.ring));
+	}
+	drainRing(fx.ring);
+}
+
+static BOOL unverifiedYes(id, SEL)
+{
+	return YES;
+}
+
+static BOOL unverifiedNo(id, SEL)
+{
+	return NO;
+}
+
+static NSUInteger unverifiedSeven(id, SEL)
+{
+	return 7;
+}
+
+static BOOL unverifiedOfCount(id, SEL, NSUInteger)
+{
+	return YES;
+}
+
+// The %spi-unverified queries are noted, a diagnostic (RgfxUnverifiedQueries.h): over a base class
+// standing for the device's IOGPU base, each of the 21 the base answers with no argument and a
+// BOOL joins the class it is installed on, with the base's type encoding, answering the base's
+// answer and counted at each ask, a subclass's ask too; a query the base answers otherwise (a
+// count, an argument), one the class answers itself, one the base lacks and a name outside the 21
+// are left as they were, answering, responding and counting nothing as before; a second install
+// adds nothing.
+static void test_unverified_queries_are_noted_and_change_nothing()
+{
+	CHECK(kRgfxUnverifiedQueryCount == 21);
+	std::set<std::string> names(std::begin(kRgfxUnverifiedQueryNames),
+	                            std::end(kRgfxUnverifiedQueryNames));
+	CHECK(names.size() == kRgfxUnverifiedQueryCount);
+
+	const std::string boolType = std::string(@encode(BOOL)) + "@:";
+	const std::string countType = std::string(@encode(NSUInteger)) + "@:";
+	const std::string ofCountType = boolType + @encode(NSUInteger);
+	Class base = objc_allocateClassPair([NSObject class], "UnverifiedQueriesTestBase", 0);
+	CHECK(base != Nil);
+	if (base == Nil)
+		return;
+	const SEL quad = sel_registerName("supportsQuadReduction");
+	const SEL binary = sel_registerName("supportsBinaryLibraries");
+	const SEL bfloat = sel_registerName("supportsBfloat16Buffers");
+	const SEL indirect = sel_registerName("supportsIndirectTextures");
+	const SEL outOfBounds = sel_registerName("supportsTextureOutOfBoundsReads");
+	const SEL seams = sel_registerName("supportsForceSeamsOnCubemaps");
+	const SEL other = sel_registerName("supportsRaytracing");
+	class_addMethod(base, quad, (IMP)unverifiedYes, boolType.c_str());
+	class_addMethod(base, binary, (IMP)unverifiedNo, boolType.c_str());
+	class_addMethod(base, bfloat, (IMP)unverifiedYes, boolType.c_str());
+	class_addMethod(base, indirect, (IMP)unverifiedSeven, countType.c_str());
+	class_addMethod(base, outOfBounds, (IMP)unverifiedOfCount, ofCountType.c_str());
+	class_addMethod(base, other, (IMP)unverifiedYes, boolType.c_str());
+	objc_registerClassPair(base);
+	Class device = objc_allocateClassPair(base, "UnverifiedQueriesTestDevice", 0);
+	CHECK(device != Nil);
+	if (device == Nil)
+		return;
+	// The class's own answer, which stays.
+	class_addMethod(device, bfloat, (IMP)unverifiedNo, boolType.c_str());
+	objc_registerClassPair(device);
+	Class sub = objc_allocateClassPair(device, "UnverifiedQueriesTestSub", 0);
+	CHECK(sub != Nil);
+	if (sub == Nil)
+		return;
+	objc_registerClassPair(sub);
+
+	auto asks = [](SEL sel) { return rgfxUnverifiedQueryAsks(sel_getName(sel)); };
+	auto ownMethod = [](Class cls, SEL sel) {
+		unsigned n = 0;
+		Method *ms = class_copyMethodList(cls, &n);
+		bool found = false;
+		for (unsigned i = 0; i < n && !found; i++)
+			found = method_getName(ms[i]) == sel;
+		free(ms);
+		return found;
+	};
+	const uint64_t quadAsks = asks(quad);
+	const uint64_t binaryAsks = asks(binary);
+	const uint64_t bfloatAsks = asks(bfloat);
+	const uint64_t indirectAsks = asks(indirect);
+	const uint64_t outOfBoundsAsks = asks(outOfBounds);
+	CHECK(rgfxUnverifiedQueryAsks("supportsRaytracing") == 0);
+
+	CHECK(rgfxInstallUnverifiedQueries(device) == 2);
+	CHECK(rgfxInstallUnverifiedQueries(device) == 0);
+	CHECK(ownMethod(device, quad) && ownMethod(device, binary) && ownMethod(device, bfloat));
+	CHECK(!ownMethod(device, indirect) && !ownMethod(device, outOfBounds));
+	CHECK(!ownMethod(device, seams) && !ownMethod(device, other));
+	CHECK(strcmp(method_getTypeEncoding(class_getInstanceMethod(device, quad)),
+	             method_getTypeEncoding(class_getInstanceMethod(base, quad))) == 0);
+	CHECK(class_getMethodImplementation(device, bfloat) == (IMP)unverifiedNo);
+
+	@autoreleasepool {
+		id obj = [device new];
+		id subObj = [sub new];
+		auto answer = [](id o, SEL sel) { return ((BOOL(*)(id, SEL))objc_msgSend)(o, sel); };
+		CHECK([obj respondsToSelector:quad] && [obj respondsToSelector:binary]);
+		CHECK(![obj respondsToSelector:seams]);
+		CHECK(answer(obj, quad) == YES);
+		CHECK(asks(quad) == quadAsks + 1);
+		CHECK(answer(obj, quad) == YES);
+		CHECK(asks(quad) == quadAsks + 2);
+		CHECK(answer(subObj, quad) == YES);
+		CHECK(asks(quad) == quadAsks + 3);
+		CHECK(answer(obj, binary) == NO);
+		CHECK(asks(binary) == binaryAsks + 1);
+		CHECK(answer(obj, bfloat) == NO);
+		CHECK(asks(bfloat) == bfloatAsks);
+		CHECK(((NSUInteger(*)(id, SEL))objc_msgSend)(obj, indirect) == 7);
+		CHECK(asks(indirect) == indirectAsks);
+		CHECK(((BOOL(*)(id, SEL, NSUInteger))objc_msgSend)(obj, outOfBounds, 4) == YES);
+		CHECK(asks(outOfBounds) == outOfBoundsAsks);
+		CHECK(answer(obj, other) == YES);
+		CHECK(rgfxUnverifiedQueryAsks("supportsRaytracing") == 0);
+		CHECK(asks(quad) == quadAsks + 3);
+	}
 }
 
 // The device's newTextureWithDescriptor: makes no texture of more bytes than maxBufferLength,
@@ -4496,6 +4686,38 @@ void test_texture_descriptor_validation_as_the_x86_macs()
 		checkDies(c.name, c.words);
 }
 
+// The device's texture creator answers nil for RGBA16Float_XR (556) past the validation, which
+// lets it through, as the AMD 5300M answers at 1, 4 and 8 samples and the M3 Max at 1 and 4
+// (oracle_shtex formats): on the x86 Macs' rules and on an Apple GPU's alike, for no other format.
+void test_device_makes_no_rgba16float_xr_texture()
+{
+	auto ofSamples = [](NSUInteger samples) {
+		MTLTextureDescriptor *d = [MTLTextureDescriptor new];
+		d.pixelFormat = static_cast<MTLPixelFormat>(556);
+		d.textureType = samples > 1 ? MTLTextureType2DMultisample : MTLTextureType2D;
+		d.sampleCount = samples;
+		d.width = 64;
+		d.height = 64;
+		d.storageMode = MTLStorageModePrivate;
+		d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+		return d;
+	};
+	id<MTLDevice> apple = (id<MTLDevice>)[RgfxAppleFamilyDevice new];
+	for (NSUInteger samples : {1, 4, 8}) {
+		rgfxEndAtInvalidTextureDescriptor(ofSamples(samples));
+		g_checks++;
+	}
+	for (NSUInteger samples : {1, 4}) {
+		rgfxEndAtInvalidTextureDescriptor(ofSamples(samples), apple);
+		g_checks++;
+	}
+	CHECK(rgfxDeviceMakesNoTextureOfFormat(556));
+	CHECK(!rgfxDeviceMakesNoTextureOf(ofSamples(1), nil) &&
+	      !rgfxDeviceMakesNoTextureOf(ofSamples(1), apple));
+	for (uint64_t f : {0, 1, 80, 115, 550, 551, 552, 553, 554, 555, 557, 263, 65535})
+		CHECK(!rgfxDeviceMakesNoTextureOfFormat(f));
+}
+
 // gpuCoreCount is answered by an Apple GPU's device alone, as the M3 Max answers it: an arm64
 // guest's device (its Apple GPU rules) responds to it, and an x86-64 guest's, which answers no Apple
 // family, does not, as the AMD 5300M's and the Intel 630's devices do not (oracle_caps, macOS
@@ -6364,6 +6586,72 @@ void test_dynamic_library_routing()
 	[[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
 }
 
+// The members of Metal's dynamic-library SPI a dynamic library answers as both x86 Macs' do
+// (measured: macOS 26.7.1, the AMD 5300M and the Intel 630): its description at an indent, its
+// label, install name and the path of the file it was read from on lines of their own, "<none>"
+// for a label or path it has none of; serializeToURL:options:error: with options 0 as
+// serializeToURL:error:, the same file and the same "Invalid URL"; shaderValidationEnabled NO.
+void test_dynamic_library_spi()
+{
+	Answering &a = *new Answering();
+	a.ser.setCarriesDynamicLibraries(true);
+	const std::vector<uint8_t> bytes = linkedMetallib("@executable_path/liba.metallib", {});
+	uint32_t status = 0;
+	RgfxDynamicLibrary *made = [RgfxDynamicLibrary dynamicLibraryOfLibrary:linkedLibrary(a.ser, bytes)
+	                                                                device:nil
+	                                                            serializer:&a.ser
+	                                                                status:&status];
+	RgfxLibrary *fromFile = linkedLibrary(a.ser, bytes);
+	[fromFile rgfxSetMadeFromURL:[NSURL fileURLWithPath:@"/var/tmp/rgfx-dylib/liba.metallib"]];
+	RgfxDynamicLibrary *read = [RgfxDynamicLibrary dynamicLibraryOfLibrary:fromFile
+	                                                                device:nil
+	                                                            serializer:&a.ser
+	                                                                status:&status];
+	CHECK(made != nil && read != nil);
+	auto described = [](id library, NSUInteger indent) {
+		return reinterpret_cast<NSString *(*)(id, SEL, NSUInteger)>(objc_msgSend)(
+		    library, sel_registerName("formattedDescription:"), indent);
+	};
+	NSString *madeAt0 = [made.description stringByAppendingString:@"\n    label = <none> \n    installName = "
+	                                                               @"@executable_path/liba.metallib \n    loadPath = <none>"];
+	NSString *madeAt4 = [made.description stringByAppendingString:@"\n        label = <none> \n        installName = "
+	                                                               @"@executable_path/liba.metallib \n        loadPath = <none>"];
+	NSString *labelled = [made.description stringByAppendingString:@"\n    label = a label \n    installName = "
+	                                                                @"@executable_path/liba.metallib \n    loadPath = <none>"];
+	NSString *readAt0 = [read.description stringByAppendingString:@"\n    label = <none> \n    installName = "
+	                                                               @"@executable_path/liba.metallib \n    loadPath = "
+	                                                               @"/var/tmp/rgfx-dylib/liba.metallib"];
+	CHECK([described(made, 0) isEqualToString:madeAt0]);
+	CHECK([described(made, 4) isEqualToString:madeAt4]);
+	made.label = @"a label";
+	CHECK([described(made, 0) isEqualToString:labelled]);
+	CHECK([described(read, 0) isEqualToString:readAt0]);
+
+	auto serialize = [](id library, NSURL *url, NSError **error) {
+		return reinterpret_cast<BOOL (*)(id, SEL, NSURL *, NSUInteger, NSError **)>(objc_msgSend)(
+		    library, sel_registerName("serializeToURL:options:error:"), url, 0, error);
+	};
+	NSString *dir = [NSTemporaryDirectory()
+	    stringByAppendingPathComponent:[NSString stringWithFormat:@"rgfx-dylib-spi-%d", getpid()]];
+	CHECK([[NSFileManager defaultManager] createDirectoryAtPath:dir
+	                                withIntermediateDirectories:YES
+	                                                 attributes:nil
+	                                                      error:nil]);
+	NSURL *plain = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"plain.metallib"]];
+	NSURL *withOptions = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"options.metallib"]];
+	NSError *error = nil;
+	CHECK([made serializeToURL:plain error:&error] && error == nil);
+	CHECK(serialize(made, withOptions, &error) && error == nil);
+	CHECK([[NSData dataWithContentsOfURL:withOptions] isEqualToData:[NSData dataWithContentsOfURL:plain]]);
+	NSURL *gone = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:@"gone/lib.metallib"]];
+	CHECK(!serialize(made, gone, &error));
+	CHECK([error.domain isEqualToString:MTLDynamicLibraryDomain] && error.code == MTLDynamicLibraryErrorInvalidFile &&
+	      [error.localizedDescription isEqualToString:@"Invalid URL"]);
+	[[NSFileManager defaultManager] removeItemAtPath:dir error:nil];
+
+	CHECK(!reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(made, sel_registerName("shaderValidationEnabled")));
+}
+
 // A compute pipeline names the dynamic libraries its kernel links: the descriptor's preloaded
 // ones first, then the library each install name its libraries name loads, which the device reads
 // from the file it names (from the executable's directory, or the directory of the file of the
@@ -8223,6 +8511,145 @@ void test_pipeline_reflection_from_air()
 	CHECK(number(mesh, @"postVertexDumpStride") == 0 && [ask(mesh, @"vertexBindings") count] == 0);
 }
 
+// A function's own reflection (reflectionWithOptions:, which RealityKit's usdz preview asks of its
+// functions on macOS 11) and its pipelines' where arguments are under function constants it has no
+// value of, made by name and with values that lack some constants (tests/predicated_arguments.metal,
+// RGFX_PREDICATED_ARGUMENTS): the arguments Metal lists, in order, of their types and at their
+// indices (measured: oracle predref, macbook-pro-2019 on macOS 26.7.1, the AMD Radeon Pro 5300M,
+// over these functions compiled at run time and built for macOS 11 and for 26 alike). Made by name,
+// a function lists no argument under a predicate, `is_function_constant_defined(kA) ? kA : true`'s
+// among them, and one at an index a constant computes at 0xFFFFFFFF, every one used. With values
+// that lack kA (a required constant left without a value, whose 0 the host's compile takes) a
+// predicate is evaluated with kA unknown: an argument is kept where it is true all the same (kA ||
+// kB with kB true, the default above) and left out where it is not (kA, !kA, kA && kB, kA || kB
+// with kB false). Which arguments the values leave unused is not checked: Metal's compiler removes
+// code that branches on a constant of no value (positions unused there), which the bundle's reader
+// does not (it answers them used).
+void test_function_reflection_of_predicated_arguments()
+{
+	Fixture fx(0x80000); // the library's bytes fit
+	const char *path = getenv("RGFX_PREDICATED_ARGUMENTS");
+	CHECK(path != nullptr);
+	if (path == nullptr)
+		return;
+	NSData *bytes = [NSData dataWithContentsOfFile:@(path)];
+	CHECK(bytes != nil);
+	uint32_t status = 0;
+	RgfxLibrary *lib = [RgfxLibrary libraryWithData:bytes.bytes
+	                                         length:bytes.length
+	                                            key:nullptr
+	                                         device:nil
+	                                     serializer:&fx.ser
+	                                         status:&status];
+	CHECK(lib != nil);
+	[lib rgfxSetSource:dispatch_data_create(bytes.bytes, bytes.length, nil, ^{
+		     (void)bytes;
+	     })
+	       shadowMaker:^id<MTLLibrary>(dispatch_data_t) {
+		       return nil;
+	       }];
+	auto ask = [](id object, NSString *member) -> id {
+		return ((id (*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(member));
+	};
+	auto number = [](id object, NSString *member) {
+		return ((NSUInteger(*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(member));
+	};
+	auto flag = [](id object, NSString *member) {
+		return ((BOOL (*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(member));
+	};
+	// Each binding's name, type and index, in order; "nil" for no reflection.
+	auto listed = [&](id reflection, NSString *member) -> std::string {
+		if (reflection == nil)
+			return "nil";
+		std::string out;
+		for (id b in (NSArray *)ask(reflection, member))
+			out += std::string([ask(b, @"name") UTF8String]) + ":" + std::to_string(number(b, @"type")) + "@" +
+			       std::to_string(number(b, @"index")) + " ";
+		return out;
+	};
+	auto own = [&](id<MTLFunction> f) -> id {
+		if (f == nil)
+			return nil;
+		return ((id (*)(id, SEL, NSUInteger))objc_msgSend)(f, NSSelectorFromString(@"reflectionWithOptions:"), 3);
+	};
+	// The values of a taking: kA and kB, 1 true, 0 false, -1 none.
+	auto valuesOf = [](int a, int b) {
+		MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+		const bool yes = true, no = false;
+		if (a >= 0)
+			[v setConstantValue:a ? &yes : &no type:MTLDataTypeBool withName:@"kA"];
+		if (b >= 0)
+			[v setConstantValue:b ? &yes : &no type:MTLDataTypeBool withName:@"kB"];
+		return v;
+	};
+	auto expect = [&](const char *what, const std::string &got, const char *want) {
+		if (got != want)
+			fprintf(stderr, "test_function_reflection_of_predicated_arguments: %s: %s, Metal lists %s\n", what,
+			        got.c_str(), want);
+		return got == want;
+	};
+
+	// Made by name.
+	const std::string kMax = std::to_string(0xFFFFFFFFu);
+	const struct {
+		const char *function, *want;
+	} kByName[] = {{"v_pred", "positions:0@0 "}, {"f_pred", "base:0@0 "}, {"k_pred", "out:0@0 "},
+	               {"v_dflt", "positions:0@0 "}, {"k_expr", "out:0@0 "}};
+	for (const auto &c : kByName)
+		CHECK(expect(c.function, listed(own([lib newFunctionWithName:@(c.function)]), @"bindings"), c.want));
+	id index = own([lib newFunctionWithName:@"k_index"]);
+	CHECK(expect("k_index", listed(index, @"bindings"), ("out:0@0 at:0@" + kMax + " after:0@" + kMax + " ").c_str()));
+	for (id b in (NSArray *)ask(index, @"bindings"))
+		CHECK(flag(b, @"isUsed") && flag(b, @"isActive"));
+
+	// With values that lack some constants: (kA, kB) as valuesOf takes them.
+	const struct {
+		int a, b;
+		const char *function, *want;
+	} kLacking[] = {
+	    {-1, -1, "v_pred", "positions:0@0 "},
+	    {-1, -1, "f_pred", "base:0@0 "},
+	    {-1, -1, "k_pred", "out:0@0 "},
+	    {-1, -1, "v_dflt", "positions:0@0 extra:0@1 "},
+	    {-1, -1, "k_expr", "out:0@0 "},
+	    {-1, 1, "v_pred", "positions:0@0 tint:0@2 "},
+	    {-1, 1, "f_pred", "base:0@0 tint:0@1 "},
+	    {-1, 1, "k_pred", "out:0@0 more:0@2 "},
+	    {-1, 1, "v_dflt", "positions:0@0 extra:0@1 "},
+	    {-1, 1, "k_expr", "out:0@0 either:0@1 "},
+	    {-1, 0, "k_expr", "out:0@0 "},
+	    {1, -1, "v_pred", "positions:0@0 extra:0@1 tex:2@0 "},
+	    {1, -1, "f_pred", "base:0@0 detail:2@0 smp:3@0 "},
+	    {1, -1, "k_pred", "out:0@0 in:0@1 "},
+	    {1, -1, "v_dflt", "positions:0@0 extra:0@1 "},
+	    {1, -1, "k_expr", "out:0@0 either:0@1 "},
+	    {0, -1, "k_expr", "out:0@0 notA:0@3 "},
+	    // And with both: kA alone false, both true.
+	    {0, 1, "v_pred", "positions:0@0 tint:0@2 "},
+	    {1, 1, "k_expr", "out:0@0 either:0@1 both:0@2 "},
+	};
+	for (const auto &c : kLacking) {
+		NSError *err = nil;
+		id<MTLFunction> f = [lib newFunctionWithName:@(c.function) constantValues:valuesOf(c.a, c.b) error:&err];
+		CHECK(f != nil && err == nil);
+		const std::string what = std::string(c.function) + " kA=" + std::to_string(c.a) + " kB=" + std::to_string(c.b);
+		CHECK(expect(what.c_str(), listed(own(f), @"bindings"), c.want));
+	}
+	// A pipeline of such values lists the same arguments (the oracle made each one).
+	const MTLPipelineOption both = MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo;
+	NSError *err = nil;
+	id compute = RgfxComputePipelineReflectionOf(
+	    [lib newFunctionWithName:@"k_pred" constantValues:valuesOf(-1, 1) error:&err], nil, both);
+	CHECK(expect("k_pred's pipeline kB=1", listed(compute, @"bindings"), "out:0@0 more:0@2 "));
+	id render = RgfxRenderPipelineReflectionOf([lib newFunctionWithName:@"v_pred" constantValues:valuesOf(1, -1) error:&err],
+	                                           nil,
+	                                           [lib newFunctionWithName:@"f_pred" constantValues:valuesOf(1, -1) error:&err],
+	                                           both);
+	CHECK(expect("v_pred's pipeline kA=1", listed(render, @"vertexBindings"), "positions:0@0 extra:0@1 tex:2@0 "));
+	CHECK(expect("f_pred's pipeline kA=1", listed(render, @"fragmentBindings"), "base:0@0 detail:2@0 smp:3@0 "));
+	drainRing(fx.ring);
+}
+
 } // namespace
 
 // Stand-ins of macOS 11.7.11's reflection classes that differ from macOS 13's and later, each of
@@ -9827,8 +10254,211 @@ void test_overlapping_arguments_refused_as_metal()
 	CHECK(refused > 0);
 }
 
+// What making a function of tests/undecided_locations.metal answers, for each of the oracle probe's
+// takings: values that lack the constants its arguments' binding indices read, set them, put two
+// arguments at one location, or mix those; values set by name, by index and in a descriptor. Each
+// answer, the function or nil and the error's domain, code and words, is Metal's own for the same
+// bytes on this Mac, and the oracle's (measured: the probe of these functions on the AMD Radeon Pro
+// 5300M of macbook-pro-2019, macOS 26.7.1 (25G241), and on the M3 Max, macOS 27.0.1, the same
+// answers): an argument whose index the values leave undecided is refused, its line naming the
+// global the module stores its index in and taking no location, beside the lines of arguments that
+// overlap, in their order; one whose predicate they leave undecided is left out. Before, the
+// bundle took a required constant given no value as 0, and made such a function with the argument
+// at index 0, beside another there or alone.
+void test_undecided_locations_refused_as_metal()
+{
+	Fixture fx(0x20000); // the library's bytes fit
+	const char *path = getenv("RGFX_UNDECIDED_LOCATIONS");
+	CHECK(path != nullptr);
+	if (path == nullptr)
+		return;
+	NSData *bytes = [NSData dataWithContentsOfFile:@(path)];
+	CHECK(bytes.length > 0);
+	uint32_t status = 0;
+	RgfxLibrary *ours = [RgfxLibrary libraryWithData:bytes.bytes
+	                                          length:bytes.length
+	                                             key:nullptr
+	                                          device:nil
+	                                      serializer:&fx.ser
+	                                          status:&status];
+	CHECK(ours != nil);
+	dispatch_data_t data = dispatch_data_create(bytes.bytes, bytes.length, nil, ^{
+		(void)bytes;
+	});
+	[ours rgfxSetSource:data
+	        shadowMaker:^id<MTLLibrary>(dispatch_data_t) {
+		        return nil;
+	        }];
+	id<MTLLibrary> theirs = [MTLCreateSystemDefaultDevice() newLibraryWithData:data error:nil];
+	CHECK(theirs != nil);
+	if (ours == nil || theirs == nil)
+		return;
+	// The probe's takings: the constants each sets (kB a bool at index 1; kIdx, kT, kS and kJ ints at
+	// 2, 3, 4 and 6).
+	struct Set {
+		const char *name;
+		uint32_t index;
+		int value;
+	};
+	struct Taking {
+		const char *name;
+		std::vector<Set> sets;
+	};
+	const std::vector<Taking> takings = {
+	    {"none", {}},
+	    {"idx", {{"kIdx", 2, 5}}},
+	    {"t", {{"kT", 3, 1}}},
+	    {"s", {{"kS", 4, 1}}},
+	    {"bfalse", {{"kB", 1, 0}}},
+	    {"btrue", {{"kB", 1, 1}}},
+	    {"all", {{"kIdx", 2, 5}, {"kT", 3, 1}, {"kS", 4, 1}, {"kB", 1, 1}}},
+	    {"two0", {{"kIdx", 2, 0}}},
+	    {"j1", {{"kJ", 6, 1}}},
+	    {"idxj1", {{"kIdx", 2, 5}, {"kJ", 6, 1}}},
+	};
+	auto values = [](const Taking &t, bool byIndex) {
+		MTLFunctionConstantValues *v = [MTLFunctionConstantValues new];
+		for (const Set &s : t.sets) {
+			NSString *name = @(s.name);
+			if (s.index == 1) {
+				const bool b = s.value != 0;
+				if (byIndex)
+					[v setConstantValue:&b type:MTLDataTypeBool atIndex:s.index];
+				else
+					[v setConstantValue:&b type:MTLDataTypeBool withName:name];
+			} else {
+				const int i = s.value;
+				if (byIndex)
+					[v setConstantValue:&i type:MTLDataTypeInt atIndex:s.index];
+				else
+					[v setConstantValue:&i type:MTLDataTypeInt withName:name];
+			}
+		}
+		return v;
+	};
+	// The function `name` of `lib` under `t`, by way `way` (0 values by name, 1 by index, 2 a
+	// descriptor), and the error with it.
+	auto make = [&](id<MTLLibrary> lib, NSString *name, const Taking &t, int way,
+	                NSError *__strong *error) -> id<MTLFunction> {
+		*error = nil;
+		NSError *e = nil;
+		id<MTLFunction> made = nil;
+		if (way <= 1) {
+			made = [lib newFunctionWithName:name constantValues:values(t, way == 1) error:&e];
+		} else {
+			MTLFunctionDescriptor *fd = [MTLFunctionDescriptor functionDescriptor];
+			fd.name = name;
+			fd.constantValues = values(t, false);
+			made = [lib newFunctionWithDescriptor:fd error:&e];
+		}
+		*error = e;
+		return made;
+	};
+	// The oracle's words, first: two arguments at one index the values leave undecided, which the
+	// bundle put at index 0 beside the kernel's buffer 0.
+	auto taking = [&](const char *n) -> const Taking & {
+		for (const Taking &t : takings)
+			if (strcmp(t.name, n) == 0)
+				return t;
+		return takings.front();
+	};
+	auto refusedWith = [&](NSString *name, const char *t, NSString *words) {
+		NSError *e = nil;
+		id<MTLFunction> f = make(ours, name, taking(t), 0, &e);
+		const bool ok = f == nil && [e.domain isEqual:MTLLibraryErrorDomain] &&
+		                e.code == MTLLibraryErrorCompileFailure && e.userInfo.count == 1 &&
+		                [e.localizedDescription isEqual:words];
+		if (!ok)
+			NSLog(@"FAIL detail: %@ %s: ours %@ %@, the oracle's %@", name, t, f ? @"fn" : @"nil", e, words);
+		CHECK(ok);
+	};
+	auto madeWith = [&](NSString *name, const char *t) {
+		NSError *e = nil;
+		CHECK(make(ours, name, taking(t), 0, &e) != nil && e == nil);
+	};
+	refusedWith(@"k_two", "none",
+	            @"error: buffer argument a has invalid location (<_ZL32__metal_implicit_attr_int_expr_4,1>) in k_two\n"
+	            @"error: buffer argument b has invalid location "
+	            @"(<_ZL32__metal_implicit_attr_int_expr_5,1>) in k_two\n");
+	refusedWith(@"k_two", "idx", @"error: buffer argument b has invalid location (<5,1>) in k_two\n");
+	refusedWith(@"k_two", "two0",
+	            @"error: buffer argument a has invalid location (<0,1>) in k_two\n"
+	            @"error: buffer argument b has invalid location (<0,1>) in k_two\n");
+	refusedWith(@"k_tex", "none",
+	            @"error: texture argument t has invalid location "
+	            @"(<_ZL32__metal_implicit_attr_int_expr_0,1>) in k_tex\n");
+	refusedWith(@"k_smp", "none",
+	            @"error: sampler argument s has invalid location "
+	            @"(<_ZL32__metal_implicit_attr_int_expr_1,1>) in k_smp\n");
+	refusedWith(
+	    @"k_texarr", "none",
+	    @"error: texture argument ts has invalid location (<_ZL32__metal_implicit_attr_int_expr_2,2>) in k_texarr\n");
+	refusedWith(@"k_tg", "none",
+	            @"error: buffer argument tg has invalid location "
+	            @"(<_ZL32__metal_implicit_attr_int_expr_3,1>) in k_tg\n");
+	refusedWith(
+	    @"k_unused", "none",
+	    @"error: buffer argument a has invalid location (<_ZL32__metal_implicit_attr_int_expr_8,1>) in k_unused\n");
+	refusedWith(@"v_idx", "none",
+	            @"error: buffer argument p has invalid location "
+	            @"(<_ZL33__metal_implicit_attr_int_expr_11,1>) in v_idx\n");
+	refusedWith(@"f_tex", "idx",
+	            @"error: texture argument t has invalid location "
+	            @"(<_ZL33__metal_implicit_attr_int_expr_12,1>) in f_tex\n");
+	refusedWith(
+	    @"k_predidx", "btrue",
+	    @"error: buffer argument a has invalid location (<_ZL33__metal_implicit_attr_int_expr_10,1>) in k_predidx\n");
+	// Undecided and overlapping arguments together, in their order.
+	refusedWith(@"k_mixed", "two0",
+	            @"error: buffer argument a has invalid location (<0,1>) in k_mixed\n"
+	            @"error: buffer argument b has invalid location "
+	            @"(<_ZL32__metal_implicit_attr_int_expr_7,1>) in k_mixed\n");
+	refusedWith(@"k_mixed", "j1",
+	            @"error: buffer argument a has invalid location "
+	            @"(<_ZL32__metal_implicit_attr_int_expr_6,1>) in k_mixed\n"
+	            @"error: buffer argument c has invalid location (<1,1>) in k_mixed\n");
+	// Made: an index of a default where its constant has no value, an argument whose predicate the
+	// values leave undecided or false, and every index decided.
+	madeWith(@"k_opt", "none");
+	madeWith(@"k_predidx", "none");
+	madeWith(@"k_predidx", "bfalse");
+	madeWith(@"k_predidx", "idx");
+	madeWith(@"k_tg", "idx");
+	madeWith(@"v_idx", "idx");
+	for (NSString *name in @[ @"k_tex", @"k_smp", @"k_texarr", @"k_tg", @"k_unused", @"v_idx", @"f_tex" ])
+		madeWith(name, "all");
+	// Every function under every taking, by each way, as this Mac's Metal answers.
+	NSArray *functions = @[
+		@"k_tex", @"k_smp", @"k_texarr", @"k_tg", @"k_two", @"k_mixed", @"k_unused", @"k_opt", @"k_predidx",
+		@"v_idx", @"f_tex"
+	];
+	int refused = 0;
+	for (const Taking &t : takings) {
+		for (NSString *name in functions) {
+			for (int way = 0; way < 3; way++) {
+				NSError *ourError = nil, *theirError = nil;
+				id<MTLFunction> f = make(ours, name, t, way, &ourError);
+				id<MTLFunction> g = make(theirs, name, t, way, &theirError);
+				const bool same = (f == nil) == (g == nil) && (ourError == nil) == (theirError == nil) &&
+				                  (ourError == nil || ([ourError.domain isEqual:theirError.domain] &&
+				                                       ourError.code == theirError.code &&
+				                                       [ourError.userInfo.allKeys
+				                                           isEqual:theirError.userInfo.allKeys] &&
+				                                       [ourError.localizedDescription
+				                                           isEqual:theirError.localizedDescription]));
+				if (!same)
+					NSLog(@"FAIL detail: %@ %s way %d: ours %@ %@, Metal's %@ %@", name, t.name, way,
+					      f ? @"fn" : @"nil", ourError, g ? @"fn" : @"nil", theirError);
+				CHECK(same);
+				refused += f == nil;
+			}
+		}
+	}
+	CHECK(refused > 0);
+}
+
 // Making a function with constant values answers whether they put its arguments at overlapping
-// locations (RgfxOverlappingArgumentError) from its module's initialisers alone, and follows no
+// locations (RgfxInvalidLocationError) from its module's initialisers alone, and follows no
 // entry point's body, which costs many times them (rgfxAirConstantGlobals): sixteen makes each of
 // oracle_overlap's k_idx, made, and k_overlap, refused, with the same values follow none, and run
 // the initialisers at most twice a make.
@@ -15402,6 +16032,14 @@ void test_no_copy_buffers_past_max_buffer_length_are_nil()
 // the host alone; read-only Managed memory, a null pointer and bytes in the region never ask for
 // a block, and a block not given (for read-only memory, by a kext without READ_ONLY_PAGES), or
 // one the region does not hold, falls back to the shadow.
+//
+// A texture over such a buffer is posted to wait for the device's answer (RgfxTexture's
+// rgfxTextureWithDescriptor:buffer:, where the kext took the hold) exactly where the buffer is
+// the one its BUFFER_OVER_PAGES made (rgfxOverPagesItself), Shared or read-only, and over no
+// Managed one, its shadow's or one over a BUFFER_OVER_PAGES' buffer, nor one never over pages: the
+// host answers exactly those (the_creates_answered_are_those_over_a_buffer_over_pages_alone in
+// crates/reims-vgpu/src/graphics/decode/managed.rs), and the kext waits for the answer with no
+// deadline, so were the two rules to differ, the creating thread would wait for good.
 void test_no_copy_buffers_in_place()
 {
 	@autoreleasepool {
@@ -15463,6 +16101,8 @@ void test_no_copy_buffers_in_place()
 		CHECK(blocks.allocated.empty()); // no block of its own
 		auto create = expectMessage<RgfxBufferOverPages>(f.control, RGFX_CMD_BUFFER_OVER_PAGES);
 		CHECK(create.obj_id == b.rgfxObjId && create.length == 0x14000);
+		// The buffer its BUFFER_OVER_PAGES made: a texture over it is posted to wait for its answer.
+		CHECK([b rgfxOverPagesItself]);
 		CHECK(create.block_offset == pages.offset && create.block_size == pages.size);
 		CHECK(create.offset == 0x123 && create.gpu_address == b.gpuAddress);
 		CHECK(b.gpuAddress % 0x1000 == 0x123 && b.gpuAddress >= RGFX_CONTEXT_VA_BASE);
@@ -15505,6 +16145,9 @@ void test_no_copy_buffers_in_place()
 		auto madeWhole =
 		    expectMessage<RgfxManagedBufferCreateWhole>(f.control, RGFX_CMD_MANAGED_BUFFER_CREATE);
 		const RgfxManagedBufferCreate &made = madeWhole.create;
+		// A Managed buffer over the BUFFER_OVER_PAGES' buffer, of its own id: no texture over it
+		// waits for an answer, which the host gives for none.
+		CHECK(![managed rgfxOverPagesItself]);
 		CHECK(made.obj_id == managed.rgfxObjId && made.cpu_buffer_obj_id == over.obj_id &&
 		      made.length == 0x2000);
 		// The app's own bytes: nothing said of them.
@@ -15615,6 +16258,7 @@ void test_no_copy_buffers_in_place()
 			auto mm = expectMessage<RgfxManagedBufferCreateWhole>(f.control,
 			                                                      RGFX_CMD_MANAGED_BUFFER_CREATE);
 			CHECK(mm.create.obj_id == m.rgfxObjId && mm.create.cpu_buffer_obj_id == copy);
+			CHECK(![m rgfxOverPagesItself]);
 			CHECK(mm.zero.zero_from == 0x1000);
 			buffer = m.rgfxObjId;
 		}
@@ -15645,6 +16289,7 @@ void test_no_copy_buffers_in_place()
 			auto mm = expectMessage<RgfxManagedBufferCreateWhole>(f.control,
 			                                                      RGFX_CMD_MANAGED_BUFFER_CREATE);
 			CHECK(mm.create.obj_id == m.rgfxObjId && mm.create.cpu_buffer_obj_id == over.obj_id);
+			CHECK(![m rgfxOverPagesItself]);
 			CHECK(mm.create.gpu_address == over.gpu_address && m.gpuAddress == over.gpu_address &&
 			      m.gpuAddress % 0x1000 == 0x123);
 			CHECK(f.ids.privatePicksLive() == picksBefore);
@@ -15668,6 +16313,7 @@ void test_no_copy_buffers_in_place()
 			                                                  device:nil
 			                                              serializer:&f.ser];
 			CHECK(shadowed != nil && [shadowed rgfxShadow] != nullptr && pages.asked.size() == 1);
+			CHECK(![shadowed rgfxOverPagesItself]);
 			drainRing(f.control);
 		}
 		drainRing(f.control);
@@ -15681,6 +16327,7 @@ void test_no_copy_buffers_in_place()
 		RgfxBuffer *placed = noCopy(const_cast<uint8_t *>(inRegion.ptr), 0x1000, shared);
 		CHECK(placed != nil && [placed rgfxShadow] == nullptr);
 		CHECK(pages.asked.empty());
+		CHECK(![own rgfxOverPagesItself] && ![placed rgfxOverPagesItself]);
 		drainRing(f.control);
 
 		// Read-only Shared memory: a read-only block of exactly its bytes, and a BUFFER_OVER_PAGES
@@ -15697,6 +16344,7 @@ void test_no_copy_buffers_in_place()
 		      std::get<1>(pages.asked[0]) == 0x2000 && !std::get<2>(pages.asked[0]));
 		auto over = expectMessage<RgfxBufferOverPages>(f.control, RGFX_CMD_BUFFER_OVER_PAGES);
 		CHECK(over.obj_id == readOnly.rgfxObjId && over.length == 0x2000 && over.offset == 0x40);
+		CHECK([readOnly rgfxOverPagesItself]);
 		CHECK(over.block_offset == pages.offset && over.gpu_address == readOnly.gpuAddress);
 		CHECK(over.options == (roOptions | (1u << 24)));
 		CHECK(readOnly.storageMode == MTLStorageModeShared &&
@@ -23173,6 +23821,8 @@ int main(int argc, char **argv)
 		test_device_buffers_take_pages_of_slabs();
 		test_managed_buffers_place_their_cpu_copies_in_heaps();
 		test_device_heaps_answer_as_metal();
+		test_protection_asks_are_noted_and_change_nothing();
+		test_unverified_queries_are_noted_and_change_nothing();
 		test_textures_past_max_buffer_length_are_nil();
 		test_shared_heaps_and_cpu_depth_textures_end_the_process();
 		test_shared_heaps_on_an_apple_gpu();
@@ -23197,6 +23847,7 @@ int main(int argc, char **argv)
 		test_invalid_texture_descriptors_end_the_process();
 		test_texture_descriptor_validation_as_the_x86_macs();
 		test_texture_descriptor_validation_as_an_apple_gpu();
+		test_device_makes_no_rgba16float_xr_texture();
 		test_gpu_core_count_is_an_apple_gpus();
 		test_invalid_surface_textures_end_the_process();
 		test_surface_textures_as_an_apple_gpu();
@@ -23230,6 +23881,7 @@ int main(int argc, char **argv)
 		test_compute_pipeline_routing();
 		test_metallib_linkage();
 		test_dynamic_library_routing();
+		test_dynamic_library_spi();
 		test_compute_pipeline_libraries();
 		test_function_constants_resolve_as_metal();
 		test_unspecialised_linked_functions_refuse_the_pipeline();
@@ -23242,6 +23894,7 @@ int main(int argc, char **argv)
 		test_function_stage_attributes_from_the_shadow();
 		test_imageblock_sample_length_on_apple_gpus_alone();
 		test_overlapping_arguments_refused_as_metal();
+		test_undecided_locations_refused_as_metal();
 		test_function_constants_make_follows_no_body();
 		test_stitched_library_over_shadows();
 		test_stitch_over_specialised_functions();
@@ -23259,6 +23912,7 @@ int main(int argc, char **argv)
 		test_constants_carried_where_air_constants_do_not_read();
 		test_stitchable_reflection_from_air();
 		test_pipeline_reflection_from_air();
+		test_function_reflection_of_predicated_arguments();
 		test_pipeline_reflection_before_macos13();
 		test_library_members_as_metal();
 		test_library_type_and_install_name();

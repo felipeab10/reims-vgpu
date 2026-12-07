@@ -296,7 +296,7 @@ impl Picture {
 }
 
 /// An IOSurface of VideoToolbox's pool, held until this goes.
-pub struct Surface(Cf);
+pub struct Surface(pub(super) Cf);
 
 /// Where one plane of a [`Surface`] lies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -361,33 +361,31 @@ impl Surface {
 
     /// Locks it for reading, until the lock goes.
     pub fn lock_read(&self) -> Result<SurfaceLock<'_>, VtError> {
+        self.lock(ffi::kIOSurfaceLockReadOnly)
+    }
+
+    /// Locks it for writing, until the lock goes: its unlock tells the surface's other users
+    /// that its bytes changed (its seed moves).
+    pub fn lock_write(&self) -> Result<SurfaceLock<'_>, VtError> {
+        self.lock(0)
+    }
+
+    fn lock(&self, options: u32) -> Result<SurfaceLock<'_>, VtError> {
         // SAFETY: a live surface; no seed asked.
-        let status = unsafe {
-            ffi::IOSurfaceLock(
-                self.0.as_ptr(),
-                ffi::kIOSurfaceLockReadOnly,
-                ptr::null_mut(),
-            )
-        };
+        let status = unsafe { ffi::IOSurfaceLock(self.0.as_ptr(), options, ptr::null_mut()) };
         checked("IOSurfaceLock", status)?;
-        Ok(SurfaceLock(self))
+        Ok(SurfaceLock(self, options))
     }
 }
 
-/// A read lock of a [`Surface`], released as it goes.
-pub struct SurfaceLock<'a>(&'a Surface);
+/// A lock of a [`Surface`], for reading or for writing, released as it goes.
+pub struct SurfaceLock<'a>(&'a Surface, u32);
 
 impl Drop for SurfaceLock<'_> {
     fn drop(&mut self) {
-        // SAFETY: the surface this locked for reading, unlocked once. An unlock's failure leaves
-        // nothing to do.
-        let _ = unsafe {
-            ffi::IOSurfaceUnlock(
-                self.0.0.as_ptr(),
-                ffi::kIOSurfaceLockReadOnly,
-                ptr::null_mut(),
-            )
-        };
+        // SAFETY: the surface this locked with these options, unlocked once. An unlock's failure
+        // leaves nothing to do.
+        let _ = unsafe { ffi::IOSurfaceUnlock(self.0.0.as_ptr(), self.1, ptr::null_mut()) };
     }
 }
 
@@ -439,6 +437,43 @@ mod tests {
             }
         }
         md5.hex()
+    }
+
+    /// CoreMedia makes the format description of an HEVC stream whose parameter sets carry a
+    /// prefix SEI unit beside its VPS, SPS and PPS, as an hvcC's arrays may (`paravirt` hands a
+    /// guest's record's arrays to the arm whole), and VideoToolbox a session of it: the probe's
+    /// sets of a 64x64 Main stream, and an SEI of one `user_data_unregistered` message.
+    #[test]
+    fn a_format_description_takes_a_prefix_sei_beside_the_parameter_sets() {
+        let main = super::super::Offer {
+            codec: Codec::Hevc,
+            profile_idc: 1,
+            chroma_format_idc: 1,
+            bit_depth: 8,
+        };
+        let sets = super::super::probe::parameter_sets(&main).expect("the probe's sets");
+        // A prefix SEI (type 39, layer 0, temporal ID 0) of a `user_data_unregistered` message
+        // (payloadType 5) of 20 bytes, a UUID and four more, none zero, then the stop bit.
+        let mut sei = vec![0x4e, 0x01, 0x05, 0x14];
+        sei.extend((1..=20u8).map(|b| b.wrapping_mul(13) | 1));
+        sei.push(0x80);
+        let mut units: Vec<&[u8]> = sets.iter().map(Vec::as_slice).collect();
+        let without = format_description(Codec::Hevc, &units).map(|_| ());
+        units.push(&sei);
+        let with = format_description(Codec::Hevc, &units).map(|_| ());
+        eprintln!("format description: VPS, SPS and PPS {without:?}; with the SEI {with:?}");
+        assert_eq!(without, Ok(()), "the VPS, SPS and PPS alone");
+        assert_eq!(with, Ok(()), "CoreMedia took no prefix SEI beside them");
+        let destination = Destination {
+            pixel_format: FourCc::new(*b"420v"),
+            width: 0,
+            height: 0,
+            bytes_per_row_alignment: 64,
+            plane_alignment: 256,
+        };
+        let session = Decoder::new(Codec::Hevc, &units, &destination, false).map(|_| ());
+        eprintln!("a session of them: {session:?}");
+        assert_eq!(session, Ok(()), "VideoToolbox made no session of them");
     }
 
     /// The stream `RVG_VT_STREAM` names (Annex B: H.264 for a name ending `.264`, else HEVC),

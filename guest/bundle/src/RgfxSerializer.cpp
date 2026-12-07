@@ -953,7 +953,8 @@ bool RgfxSerializer::textureReplaceRegion(RgfxObjId texture, uint32_t level, uin
 
 RgfxCreated RgfxSerializer::createTextureFromBuffer(RgfxObjId buffer, uint64_t offset,
                                                     uint64_t bytes_per_row,
-                                                    const RgfxTextureDescriptor &desc)
+                                                    const RgfxTextureDescriptor &desc,
+                                                    bool answered)
 {
 	RgfxCreated out = {};
 	out.resource_id = m_ids.allocResourceId();
@@ -969,14 +970,41 @@ RgfxCreated RgfxSerializer::createTextureFromBuffer(RgfxObjId buffer, uint64_t o
 	msg.bytes_per_row = bytes_per_row;
 	msg.desc = desc;
 	out.posted =
-	    m_control.tryPost(RGFX_CMD_TEXTURE_FROM_BUFFER, &msg, sizeof(msg), &out.seqno);
+	    answered
+	        ? m_control.tryPostAnswered(RGFX_CMD_TEXTURE_FROM_BUFFER, &msg, sizeof(msg), &out.seqno)
+	        : m_control.tryPost(RGFX_CMD_TEXTURE_FROM_BUFFER, &msg, sizeof(msg), &out.seqno);
+	return out;
+}
+
+RgfxCreated RgfxSerializer::createSharedTexture(const RgfxTextureDescriptor &desc)
+{
+	RgfxCreated out = takeTextureIds();
+	if (out.resource_id == 0)
+		return out;
+	RgfxSharedTextureCreate msg = {};
+	msg.obj_id = out.obj_id;
+	msg.resource_id = out.resource_id;
+	msg.desc = desc;
+	out.posted =
+	    m_control.tryPost(RGFX_CMD_SHARED_TEXTURE_CREATE, &msg, sizeof(msg), &out.seqno);
+	return out;
+}
+
+RgfxCreated RgfxSerializer::takeTextureIds()
+{
+	RgfxCreated out = {};
+	out.resource_id = m_ids.allocResourceId();
+	if (out.resource_id == 0)
+		return out;
+	out.obj_id = m_ids.allocObjId();
 	return out;
 }
 
 RgfxCreated RgfxSerializer::createLinearTextureFromBuffer(RgfxObjId buffer, uint64_t offset,
                                                           uint64_t bytes_per_row,
                                                           uint64_t bytes_per_image,
-                                                          const RgfxTextureDescriptor &desc)
+                                                          const RgfxTextureDescriptor &desc,
+                                                          bool answered)
 {
 	RgfxCreated out = {};
 	out.resource_id = m_ids.allocResourceId();
@@ -992,8 +1020,10 @@ RgfxCreated RgfxSerializer::createLinearTextureFromBuffer(RgfxObjId buffer, uint
 	msg.bytes_per_row = bytes_per_row;
 	msg.bytes_per_image = bytes_per_image;
 	msg.desc = desc;
-	out.posted =
-	    m_control.tryPost(RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, &msg, sizeof(msg), &out.seqno);
+	out.posted = answered ? m_control.tryPostAnswered(RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, &msg,
+	                                                  sizeof(msg), &out.seqno)
+	                      : m_control.tryPost(RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, &msg,
+	                                          sizeof(msg), &out.seqno);
 	return out;
 }
 

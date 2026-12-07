@@ -160,6 +160,13 @@ pub enum Cmd {
         #[arg(long, value_name = "DISK")]
         remove: Vec<String>,
     },
+    /// Keep a VM's disks, firmware variables and settings under a name, and go back to them
+    /// later
+    #[command(after_help = SNAPSHOT_HELP)]
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCmd,
+    },
     /// List what's downloaded for new VMs (macOS installers and IPSWs) and the space each
     /// takes, or delete one
     Downloads {
@@ -269,15 +276,25 @@ fn report_help() -> String {
     )
 }
 
-/// What `reims-ctl update --help` ends with: when it builds, then [`UPDATE_MIGRATIONS`].
+/// What `reims-ctl update --help` ends with: when it builds, [`UPDATE_STALE`], then
+/// [`UPDATE_MIGRATIONS`].
 fn update_help() -> String {
     format!(
         "Where the checkout is already at the latest commit of the branch it follows, and \
          reims-ctl and its QEMU were installed from that commit, update builds nothing and says \
-         so; {} in the checkout builds them again anyway.\n\n{UPDATE_MIGRATIONS}",
+         so; {} in the checkout builds them again anyway.\n\n{UPDATE_STALE}\n\n\
+         {UPDATE_MIGRATIONS}",
         install::INSTALL_SCRIPT
     )
 }
+
+/// What a reims-ctl open since before an update refuses until it restarts
+/// ([`crate::update::refuse_replaced`]).
+const UPDATE_STALE: &str = "\
+A reims-ctl that was already open before the update, such as the interface in another terminal, \
+won't start a VM, create one or make its OpenCore image until you restart it. It still carries \
+the macOS drivers of its own build, and they don't match the new QEMU. The interface offers to \
+restart it for you.";
 
 const UPDATE_MIGRATIONS: &str = "\
 After an update, the new reims-ctl's first run (its restart from the interface, or the next \
@@ -448,6 +465,174 @@ fn create_examples_on(host: Host) -> String {
 }
 
 #[derive(Subcommand)]
+pub enum SnapshotCmd {
+    /// List a VM's snapshots: when each was taken, and the space it takes
+    List { name: String },
+    /// Take a snapshot of a VM that's shut down
+    Take {
+        name: String,
+        /// The snapshot's name (by default, the date and time it's taken)
+        snapshot: Option<String>,
+    },
+    /// Put a VM that's shut down back the way it was in a snapshot; everything since is lost
+    Restore {
+        name: String,
+        snapshot: String,
+        /// Do not ask
+        #[arg(long, short)]
+        yes: bool,
+    },
+    /// Give a snapshot another name
+    Rename {
+        name: String,
+        snapshot: String,
+        new_name: String,
+    },
+    /// Delete a snapshot, freeing the space it takes
+    Delete {
+        name: String,
+        snapshot: String,
+        /// Do not ask
+        #[arg(long, short)]
+        yes: bool,
+    },
+}
+
+/// What `reims-ctl snapshot --help` ends with.
+const SNAPSHOT_HELP: &str = "\
+A snapshot keeps everything a VM has on disk at one moment: its disks, its firmware's \
+variables (where its boot entries live) and its settings. It doesn't keep what's in the VM's \
+memory, so you take and restore snapshots with the VM shut down.
+
+Taking one is instant. A qcow2 disk keeps the snapshot inside itself, and only what changes \
+after it takes new space. A raw disk, which every arm64 VM has, is cloned instead, which is \
+instant too on APFS, btrfs, XFS and ReFS. On a file system that can't clone, such as ext4 or \
+NTFS, the disk's data is copied in full: reims-ctl checks there's room first and tells you how \
+much it copies before it starts. Ctrl-C stops a take or restore and leaves the VM as it was.
+
+Restoring puts the VM back exactly as it was in the snapshot, except for its installer, which \
+stays as it is now. Whatever changed since is lost, so take another snapshot first if you want \
+to keep it. The snapshot stays, so you can go back to it again, and so do the others. If a \
+restore is cut off part way, by a power cut say, the VM won't start and the other snapshot \
+commands wait until you run that same restore again, which finishes it.
+
+A disk used in place from outside the VM's directory, and a whole disk of this host's, aren't \
+in snapshots; reims-ctl snapshot list NAME says which. Deleting a VM deletes its snapshots too.
+
+Examples:
+  reims-ctl snapshot take mac \"before the update\"
+  reims-ctl snapshot list mac
+  reims-ctl snapshot restore mac \"before the update\"";
+
+/// `snapshot`'s commands.
+fn snapshot_cmd(action: SnapshotCmd) -> Result<()> {
+    use crate::snapshot;
+    let open = |name: &str| Registry::load()?.open(name);
+    match action {
+        SnapshotCmd::List { name } => {
+            let vm = open(&name)?;
+            snapshot::refuse_cut_off(&vm)?;
+            let list = snapshot::list(&vm)?;
+            if list.is_empty() {
+                println!("{name} has no snapshots: reims-ctl snapshot take {name} takes one");
+            } else {
+                let w = list
+                    .iter()
+                    .map(|s| s.name.chars().count())
+                    .max()
+                    .unwrap_or(0);
+                println!("{:<w$}  {:<19}  space", "name", "taken");
+                for s in &list {
+                    println!(
+                        "{:<w$}  {:<19}  {}",
+                        s.name,
+                        s.taken,
+                        snapshot::held(&vm, s).describe()
+                    );
+                }
+            }
+            for o in snapshot::left_out(&vm) {
+                println!("not in snapshots: {} ({})", paths::tilde(&o.path), o.why);
+            }
+        }
+        SnapshotCmd::Take { name, snapshot: s } => {
+            let vm = open(&name)?;
+            snapshot::stop_at_interrupt();
+            let taken = snapshot::take(
+                &vm,
+                s.as_deref(),
+                &mut |p| println!("{name}: {p}"),
+                snapshot::cancel_flag(),
+            )?;
+            println!(
+                "{name}: took the snapshot {:?}, which takes {}",
+                taken.name,
+                snapshot::held(&vm, &taken).describe()
+            );
+        }
+        SnapshotCmd::Restore {
+            name,
+            snapshot: s,
+            yes,
+        } => {
+            let vm = open(&name)?;
+            let found = snapshot::find(&vm, &s)?;
+            if !yes {
+                let copy = snapshot::restore_copy(&vm, &found)
+                    .map(|c| format!(" It's slow: {}.", c.line))
+                    .unwrap_or_default();
+                if !confirm(&format!(
+                    "Put {name} back the way it was in {:?}, taken {}? Whatever changed on its \
+                     disks and in its settings since then is lost; take a snapshot first to \
+                     keep it.{copy}",
+                    found.name, found.taken
+                )) {
+                    println!("nothing restored");
+                    return Ok(());
+                }
+            }
+            snapshot::stop_at_interrupt();
+            println!(
+                "{}",
+                snapshot::restore(
+                    &vm,
+                    &s,
+                    &mut |p| println!("{name}: {p}"),
+                    snapshot::cancel_flag()
+                )?
+            );
+        }
+        SnapshotCmd::Rename {
+            name,
+            snapshot: s,
+            new_name,
+        } => println!("{}", snapshot::rename(&open(&name)?, &s, &new_name)?),
+        SnapshotCmd::Delete {
+            name,
+            snapshot: s,
+            yes,
+        } => {
+            let vm = open(&name)?;
+            let found = snapshot::find(&vm, &s)?;
+            if !yes
+                && !confirm(&format!(
+                    "Delete {name}'s snapshot {:?}, taken {}?",
+                    found.name, found.taken
+                ))
+            {
+                println!("nothing deleted");
+                return Ok(());
+            }
+            println!(
+                "{}",
+                snapshot::delete(&vm, &s, &mut |p| println!("{name}: {p}"))?
+            );
+        }
+    }
+    Ok(())
+}
+
+#[derive(Subcommand)]
 pub enum DownloadsCmd {
     /// Delete downloads, by the names the list shows: a later VM of their macOS downloads them
     /// again
@@ -533,7 +718,9 @@ pub struct CreateArgs {
     /// A new disk of this size, such as 128G
     #[arg(long)]
     pub disk_size: Option<String>,
-    /// An existing disk image
+    /// An existing disk image: qcow2 or raw, or another format qemu-img reads (VDI, VMDK, VHD),
+    /// which is converted to qcow2 in the VM's directory and left as it is; one encrypted, over a
+    /// backing file or holding snapshots is refused
     #[arg(long, conflicts_with = "disk_size")]
     pub disk: Option<PathBuf>,
     /// How an existing disk is used: copy (instant, a reflink, where the disk and the VM's
@@ -587,6 +774,13 @@ pub struct CreateArgs {
     /// Borderless windows that fill their screens, one for each display
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub borderless: Option<bool>,
+    /// The one refresh rate, in Hz, such as 60 or 59.94, that each of reims-vgpu's displays
+    /// offers the guest every size at, titled or borderless (default: auto, the rate of the
+    /// screen a titled window opens on, and the rates of the screen a borderless window fills);
+    /// a rate above the screen's is lowered to the screen's, which the VM's logs/qemu.log says;
+    /// on a headless start (start --headless), 60 Hz
+    #[arg(long, value_name = "HZ|auto")]
+    pub refresh_rate: Option<String>,
     /// The GPU: auto, a number or name from `reims-ctl gpus`, or a Vulkan ICD JSON file
     #[arg(long)]
     pub gpu: Option<String>,
@@ -641,10 +835,13 @@ pub struct SetArgs {
     /// Borderless windows that fill their screens, one for each display
     #[arg(long, num_args = 0..=1, default_missing_value = "true")]
     pub borderless: Option<bool>,
-    /// Whether a click into the VM's windows captures the mouse and the keyboard (on by
-    /// default); false: the windows never capture them
-    #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-    pub capture: Option<bool>,
+    /// The one refresh rate, in Hz, such as 60 or 59.94, that each of reims-vgpu's displays
+    /// offers the guest every size at, titled or borderless, or auto, the rate of the screen a
+    /// titled window opens on, and the rates of the screen a borderless window fills; a rate
+    /// above the screen's is lowered to the screen's, which the VM's logs/qemu.log says; on a
+    /// headless start (start --headless), 60 Hz
+    #[arg(long, value_name = "HZ|auto")]
+    pub refresh_rate: Option<String>,
     /// auto, a number or name from `reims-ctl gpus`, or a Vulkan ICD JSON file
     #[arg(long)]
     pub gpu: Option<String>,
@@ -783,6 +980,7 @@ pub fn main(cli: Cli) -> Result<i32> {
             );
         }
         Cmd::Gpus => gpus(host),
+        Cmd::Snapshot { action } => snapshot_cmd(action)?,
         Cmd::Downloads { action } => match action {
             None => downloads(),
             Some(DownloadsCmd::Delete { names, yes }) => delete_downloads(&names, yes)?,
@@ -1013,6 +1211,7 @@ pub fn resolve_gpu(arg: &str) -> Result<vm::Gpu> {
             driver_file: Some(paths::absolute(a)),
             device_id: None,
             select: None,
+            pci: None,
             name: None,
         });
     }
@@ -1090,6 +1289,9 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
         s.display.resolution = r.clone();
     }
     s.display.borderless = a.borderless.unwrap_or(false);
+    if let Some(r) = &a.refresh_rate {
+        s.display.refresh_rate = vm::parse_refresh_rate(r)?;
+    }
     s.display.check()?;
     if let Some(g) = &a.gpu {
         s.gpu = resolve_gpu(g)?;
@@ -1098,8 +1300,13 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     s.audio = a.audio.unwrap_or(true);
     s.network = a.network.unwrap_or(true);
     s.ssh_port = a.ssh_port;
-    if arm64 {
-        // Ctrl-C stops the restore, which removes what it made.
+    // A disk of another format than qcow2 or raw is converted to qcow2 (create::foreign_disk).
+    let converts = match (&s.disk, host.default_profile()) {
+        (Some(DiskSource::Existing { path, .. }), Some(p)) if !arm64 => create::is_foreign(path, p),
+        _ => false,
+    };
+    if arm64 || converts {
+        // Ctrl-C stops the restore or the conversion, which removes what it made.
         crate::restore::stop_at_interrupt();
     }
     let vm = create::create(s, host, &mut |p| println!("{name}: {p}")).map_err(|e| {
@@ -1250,7 +1457,14 @@ fn delete(name: &str, keep_files: bool, yes: bool) -> Result<()> {
         } else {
             format!("and {} with its disks", paths::tilde(&entry.dir))
         };
-        if !confirm(&format!("Delete {name}, {what}?")) {
+        // Deleting its files throws away the way back of a restore cut off part way.
+        let cut = (!keep_files)
+            .then(|| Vm::load(&entry.dir).ok())
+            .flatten()
+            .and_then(|vm| crate::snapshot::cut_off(&vm))
+            .map(|m| format!("{m}. Deleting {name}'s files loses the VM as it was before it. "))
+            .unwrap_or_default();
+        if !confirm(&format!("{cut}Delete {name}, {what}?")) {
             println!("nothing deleted");
             return Ok(());
         }
@@ -1305,6 +1519,19 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
         add("aux", paths::tilde(&vm.path(&a.aux)));
         add("ecid", format!("{:#018x}", a.ecid));
     }
+    let snapshots = crate::snapshot::list(vm).unwrap_or_default();
+    add(
+        "snapshots",
+        match snapshots.last() {
+            None => "none".into(),
+            Some(last) => format!(
+                "{} (the last {:?}, taken {})",
+                snapshots.len(),
+                last.name,
+                last.taken
+            ),
+        },
+    );
     let graphics = c.graphics();
     match graphics {
         vm::Graphics::VmwareSvga => add(
@@ -1314,7 +1541,7 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
         g => add("graphics", g.describe().into()),
     }
     // reims-vgpu's displays follow their windows: of the settings, only their count, the
-    // windows' first sizes and borderless reach them.
+    // windows' first sizes, borderless and the refresh rate reach them.
     if graphics == vm::Graphics::ReimsVgpu {
         let n = c.display.count;
         let at = window_sizes_named(&c.display);
@@ -1333,10 +1560,10 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
                 format!("{n}, in {n} windows opening at {at}, whose sizes the guest follows"),
             ),
         }
-        if !c.display.capture {
+        if let Some(hz) = c.display.refresh_rate {
             add(
-                "capture",
-                "off: the windows never capture the mouse or the keyboard".into(),
+                "refresh rate",
+                format!("{hz} Hz, or its screen's where that is lower"),
             );
         }
     }
@@ -1558,8 +1785,8 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     if let Some(b) = a.borderless {
         c.display.borderless = b;
     }
-    if let Some(b) = a.capture {
-        c.display.capture = b;
+    if let Some(r) = &a.refresh_rate {
+        c.display.refresh_rate = vm::parse_refresh_rate(r)?;
     }
     if let Some(g) = &a.gpu {
         c.gpu = resolve_gpu(g)?;
@@ -1674,8 +1901,13 @@ fn gpus(host: Host) {
         } else {
             format!("  {}", g.driver_file.display())
         };
+        // Two GPUs of the same IDs are told apart by their PCI addresses (crate::gpu).
+        let at = match (g.twin, &g.pci) {
+            (true, Some(pci)) => format!(" at {pci}"),
+            _ => String::new(),
+        };
         println!(
-            "{:>2}. {}  [{:04x}:{:04x}]{file}",
+            "{:>2}. {}  [{:04x}:{:04x}]{at}{file}",
             i + 1,
             g.name,
             g.vendor_id,
@@ -1988,6 +2220,16 @@ fn doctor_on(
         ),
     );
     let Some(profile) = profile else { return Ok(1) };
+    // The host's CPU, where it runs x86-64 VMs: one without AVX2 runs no macOS from 13 in them
+    // (crate::host::AVX2_FROM_MACOS), which a create refuses.
+    if Profile::supported_on(host).contains(&Profile::Q35X86_64)
+        && let Some(avx2) = crate::host::has_avx2()
+    {
+        let cpu = crate::host::cpu_brand().unwrap_or_else(|| "the host's CPU".into());
+        let detail =
+            crate::host::without_avx2_from().unwrap_or_else(|| format!("{cpu}, with AVX2"));
+        line(avx2, "cpu", detail);
+    }
     for &p in Profile::supported_on(host) {
         // The default profile's QEMU is "qemu", as it was before a host ran two.
         let what = if p == profile {
@@ -2054,7 +2296,7 @@ fn doctor_on(
         );
     }
     match install::Install::load() {
-        Some(i) => line(
+        Ok(Some(i)) => line(
             true,
             "checkout",
             format!(
@@ -2064,7 +2306,7 @@ fn doctor_on(
                 update::following(&i.repo)
             ),
         ),
-        None => line(
+        Ok(None) => line(
             false,
             "checkout",
             format!(
@@ -2072,6 +2314,7 @@ fn doctor_on(
                 install::INSTALL_SCRIPT
             ),
         ),
+        Err(e) => line(false, "checkout", format!("{e:#}")),
     }
     // The kernel a VM on reims-vgpu's GPU needs, under any accelerator; then KVM and the
     // library's needs, for the x86-64 VMs Linux runs; KVM alone for the arm64 VMs arm64 Linux
@@ -2443,6 +2686,40 @@ mod tests {
         );
     }
 
+    /// On an x86-64 host without AVX2 (a fake of its CPU's features), doctor fails its cpu line,
+    /// naming AVX2, every macOS from 13 and the CPU; with AVX2 the line is ok.
+    #[test]
+    fn doctor_fails_a_cpu_without_avx2_on_its_cpu_line() {
+        let _env = Env::new("doctor-avx2");
+        let host = Host {
+            os: crate::host::Os::Linux,
+            arch: crate::host::Arch::X86_64,
+        };
+        let ivy = "Intel(R) Xeon(R) CPU E5-2697 v2 @ 2.70GHz";
+        let cpu_line = |avx2| {
+            let mut lines = Vec::new();
+            crate::host::tests::with_cpu_brand(Some(ivy), || {
+                crate::host::tests::with_avx2(Some(avx2), || {
+                    doctor_on(host, &|| Some((7, 3)), &mut |l| lines.push(l)).unwrap()
+                })
+            });
+            lines
+                .into_iter()
+                .find(|l| l.contains(" cpu: "))
+                .unwrap_or_default()
+        };
+        let without = cpu_line(false);
+        assert!(
+            without.starts_with("FAIL cpu: x86-64 macOS 13 and later need"),
+            "{without}"
+        );
+        assert!(
+            without.contains(ivy) && without.contains("AVX2"),
+            "{without}"
+        );
+        assert_eq!(cpu_line(true), format!("ok   cpu: {ivy}, with AVX2"));
+    }
+
     /// `create --help`'s examples head the x86-64 guest's by the host's own system where it
     /// makes that guest, Windows on Windows, and by the hosts that do elsewhere; on Windows their
     /// paths have `\` alone. The examples are the same on every host.
@@ -2653,47 +2930,38 @@ mod tests {
         assert_eq!(count(), 1);
     }
 
-    /// `set --capture false` turns a VM's capture input off, and its summary says so;
-    /// `--capture`, alone or `true`, turns it on again, and the summary says nothing of it.
+    /// `set --refresh-rate` takes a number of hertz, which the VM's settings keep and its summary
+    /// names, and auto clears it, saving none; 0, a negative rate and what is no number are
+    /// refused with a plain message, saving nothing.
     #[test]
-    fn set_turns_capture_input_off_and_on() {
-        let env = Env::new("set-capture");
+    fn set_takes_a_refresh_rate_and_auto_clears_it() {
+        let env = Env::new("set-refresh-rate");
         let dir = env.root.join("vms/t");
         register("t", &dir, &config(""));
-        let capture = || Vm::load(&dir).unwrap().config.display.capture;
-        let line = || {
-            describe(&Vm::load(&dir).unwrap(), Host::current(), None)
-                .into_iter()
-                .find(|(k, _)| k == "capture")
-                .map(|(_, v)| v)
-        };
+        let rate = || Vm::load(&dir).unwrap().config.display.refresh_rate;
         let host = Host::current();
-        assert_eq!(capture(), vm::DEFAULT_CAPTURE);
-        set(
-            set_args(&["reims-ctl", "set", "t", "--capture", "false"]),
-            host,
-        )
-        .unwrap();
-        assert!(!capture());
-        assert_eq!(
-            line().as_deref(),
-            Some("off: the windows never capture the mouse or the keyboard")
+        let set_rate = |r: &str| {
+            let given = format!("--refresh-rate={r}");
+            set(set_args(&["reims-ctl", "set", "t", &given]), host)
+        };
+        assert_eq!(rate(), None);
+        set_rate("60").unwrap();
+        assert_eq!(rate(), Some(60.0));
+        let said = describe(&Vm::load(&dir).unwrap(), host, None);
+        let line = (
+            "refresh rate".to_string(),
+            "60 Hz, or its screen's where that is lower".to_string(),
         );
-        set(set_args(&["reims-ctl", "set", "t", "--capture"]), host).unwrap();
-        assert!(capture());
-        assert_eq!(line(), None);
-        set(
-            set_args(&["reims-ctl", "set", "t", "--capture=false"]),
-            host,
-        )
-        .unwrap();
-        assert!(!capture());
-        set(
-            set_args(&["reims-ctl", "set", "t", "--capture", "true"]),
-            host,
-        )
-        .unwrap();
-        assert!(capture());
+        assert!(said.contains(&line), "{said:?}");
+        for bad in ["0", "-60", "fast", "NaN", "2000"] {
+            let e = format!("{:#}", set_rate(bad).unwrap_err());
+            assert!(e.contains("a refresh rate is "), "{bad}: {e}");
+            assert_eq!(rate(), Some(60.0), "{bad}");
+        }
+        set_rate("auto").unwrap();
+        assert_eq!(rate(), None);
+        let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
+        assert!(!file.contains("refresh"), "{file}");
     }
 
     /// A VM's summary and its printed command say how many windows it opens: one, as before

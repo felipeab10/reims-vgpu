@@ -45,18 +45,22 @@
 //! format's and swizzle's word) stay as they were, and so do its answers. An [`RtTexture`]
 //! reads its rt texture by one plain atomic load, with no lock and no read-modify-write, and
 //! keeps the one a retarget replaced until it goes, so a reference read before the retarget
-//! stays good: the old image's memory is held while the view lives, as it was before. Views
-//! made with the image's views' lock held, so none is made of the image while a retarget moves
-//! them, and one made of the image after it is made of the other image. A retarget is made once
-//! of an image; it is refused, every view left as it was, where a view's texture went before
-//! its views, where rt refuses a view, counted, and while the process records
-//! ([`crate::recorder`]), whose stream holds no retarget. The caller makes it where no work in
-//! flight reads a view: rt leaves that to it at an index another texture took.
+//! stays good: the old image's memory is held while the view lives, as it was before. The views
+//! are the other image's from then on, kept with its own: a retarget of that image moves them on
+//! again, so a shape moved in place and then widened or promoted (`reims_vgpu`'s surface caches)
+//! takes along the views made before its move. Views made with the image's views' lock held, so
+//! none is made of the image while a retarget moves them, and one made of the image after it is
+//! made of the last image its views were moved to, and kept with those. A retarget is made once
+//! of an image, onto an image whose views no retarget moved; it is refused, every view left as it
+//! was, where a view's texture went before its views, where rt refuses a view, counted, and while
+//! the process records ([`crate::recorder`]), whose stream holds no retarget. The caller makes it
+//! where no work in flight reads a view: rt leaves that to it at an index another texture took.
 //!
-//! **Indices.** rt places a texture that shaders reach (shader-read or shader-write usage,
-//! `Unknown`, which Metal takes as both, or render-target usage of a pixel format with no depth or
-//! stencil aspect, a colour target, which a fragment function reads through its attachment;
-//! [`reaches`]) at an index of a live texture grant, and no other. A texture the guest places (the
+//! **Indices.** rt places a texture that shaders reach (shader-read or shader-write usage, the
+//! private bit `BlockWritesOnly` (0x10000), which rt takes as a shader write, `Unknown`, which
+//! Metal takes as both, or render-target usage of a pixel format with no depth or stencil aspect,
+//! a colour target, which a fragment function reads through its attachment; [`reaches`]) at an
+//! index of a live texture grant, and no other. A texture the guest places (the
 //! descriptor's `resourceIndex`, a view's `resourceIndex:`) takes the guest's index, from the
 //! guest's reservation (`reserveResourceIndicesForResourceType:`). One it does not place takes one
 //! of the platform's own ([`OwnIndices`]): the highest index of the class that no reservation holds
@@ -377,9 +381,11 @@ struct Viewed {
     index: Option<u32>,
 }
 
-/// The views of an image for views and of its views, in the order they were made, and the
-/// image a retarget made them views of, where one did: a view made of the image after that is
-/// made of the retarget's image instead (the module's docs, "Retargets").
+/// The views of an image for views and of its views, in the order they were made, those of the
+/// images whose views a retarget moved to it after them, and the image a retarget made them views
+/// of, where one did: they are kept with that image's from then on, and a view made of the image
+/// after that is made of the last image its views were moved to, and kept with those (the
+/// module's docs, "Retargets").
 #[derive(Default)]
 struct Views {
     state: Mutex<ViewsState>,
@@ -390,6 +396,9 @@ struct Views {
 struct ViewsState {
     made: Vec<Weak<RtTexture>>,
     onto: Option<RtObj<RtTexture>>,
+    /// The images whose views a retarget moved here, and those whose views a retarget had moved
+    /// to them: a view of one of them, which `made` holds, is a view of this image.
+    took: Vec<Weak<RtTexture>>,
 }
 
 impl Drop for RtTexture {
@@ -559,13 +568,27 @@ impl RtObj<RtTexture> {
             of: self,
         };
         // A view of an image for views, or of one of its views, is one a retarget makes again
-        // (the module's docs, "Retargets"): made with the views' lock held, so that none is made
-        // while a retarget moves them, and made of the retarget's image where one moved the
-        // image's.
-        let views = self.views.get().cloned();
-        let mut state = views.as_ref().map(|v| v.state.lock());
+        // (the module's docs, "Retargets"): kept with the views of the last image a retarget
+        // moved the image's views to, made with their lock held, so that none is made while a
+        // retarget moves them, and, a view of the image itself, made of that last image where a
+        // retarget moved them.
+        let mut views = self.views.get().cloned();
+        let mut last: Option<RtObj<RtTexture>> = None;
+        let mut state = loop {
+            let Some(v) = views.as_ref() else {
+                break None;
+            };
+            let state = v.state.lock();
+            let next = state.onto.as_ref().map(RtObj::clone_ref);
+            let Some(next) = next else {
+                break Some(state);
+            };
+            drop(state);
+            views = next.views.get().cloned();
+            last = Some(next);
+        };
         let onto = match (&state, &self.viewed) {
-            (Some(state), None) => state.onto.as_ref().map(RtObj::clone_ref),
+            (Some(_), None) => last,
             _ => None,
         };
         let viewed = views.is_some().then(|| Viewed {
@@ -620,10 +643,12 @@ impl RtObj<RtTexture> {
     /// Makes each live view of this image for views, and each view of one, a view of `onto`, an
     /// image for views too (`Texture::retarget_views`; the module's docs, "Retargets"): each
     /// view's texture made again of `onto`, or of its own texture's new one, in its own format,
-    /// type, levels, slices and swizzle, at its own index, which it takes from the old one. How
-    /// many it made so. `None`, every view left as it was, where this is no image for views or
-    /// one retargeted already, while the process records ([`crate::recorder`]), where a view's
-    /// texture went before its views, and where rt refuses one, counted.
+    /// type, levels, slices and swizzle, at its own index, which it takes from the old one; then
+    /// kept with `onto`'s views, so a retarget of `onto` moves them on. How many it made so.
+    /// `None`, every view left as it was, where this is no image for views or one retargeted
+    /// already, where `onto` is this image or one whose views a retarget moved, while the process
+    /// records ([`crate::recorder`]), where a view's texture went before its views, and where rt
+    /// refuses one, counted.
     fn retarget(&self, onto: &RtObj<RtTexture>) -> Option<u64> {
         if self.viewed.is_some() || onto.views.get().is_none() {
             return None;
@@ -641,17 +666,33 @@ impl RtObj<RtTexture> {
         if state.onto.is_some() {
             return None;
         }
+        // The views go to `onto`'s, which a retarget has not moved on, so that its own retarget
+        // moves them on: the lock taken after this image's, as a retarget's order runs.
+        let onto_views = onto.views.get()?;
+        if Arc::ptr_eq(views, onto_views) {
+            return None;
+        }
+        let mut onto_state = onto_views.state.lock();
+        if onto_state.onto.is_some() {
+            return None;
+        }
         state.made.retain(|made| made.strong_count() > 0);
         let live: Vec<Arc<RtTexture>> = state.made.iter().filter_map(Weak::upgrade).collect();
+        // A view of this image, or of an image whose views were moved here, is made again of
+        // `onto`.
         let image: *const RtTexture = std::ptr::from_ref(&**self);
+        let took = &state.took;
+        let of_image = |of: &Weak<RtTexture>| {
+            std::ptr::eq(of.as_ptr(), image) || took.iter().any(|t| Weak::ptr_eq(t, of))
+        };
         let mut made: Vec<rt::Texture> = Vec::with_capacity(live.len());
         for (at, view) in live.iter().enumerate() {
             // Every view the image's views hold was made with what makes it again.
             let Some(v) = &view.viewed else {
-                undo(&live[..made.len()], &made);
+                undo(&live[..made.len()], &made, self.rt(), &of_image);
                 return None;
             };
-            let of = if std::ptr::eq(v.of.as_ptr(), image) {
+            let of = if of_image(&v.of) {
                 onto.rt()
             } else {
                 // A view of an earlier view, made again of that one's new texture; one whose
@@ -660,7 +701,7 @@ impl RtObj<RtTexture> {
                     .position(|p| std::ptr::eq(Arc::as_ptr(p), v.of.as_ptr()))
                     .and_then(|p| made.get(p));
                 let Some(parent) = parent else {
-                    undo(&live[..made.len()], &made);
+                    undo(&live[..made.len()], &made, self.rt(), &of_image);
                     return None;
                 };
                 parent
@@ -670,7 +711,7 @@ impl RtObj<RtTexture> {
                 Ok(texture) => made.push(texture),
                 Err(error) => {
                     rt_refused(RETARGET, &error);
-                    undo(&live[..made.len()], &made);
+                    undo(&live[..made.len()], &made, self.rt(), &of_image);
                     return None;
                 }
             }
@@ -679,7 +720,13 @@ impl RtObj<RtTexture> {
         for (view, texture) in live.iter().zip(made) {
             view.rt.set(texture);
         }
+        // The views, and the images they may name as theirs, are kept with `onto`'s from now on.
         state.onto = Some(onto.clone_ref());
+        let took = std::mem::take(&mut state.took);
+        onto_state.took.push(self.downgrade());
+        onto_state.took.extend(took);
+        onto_state.made.append(&mut state.made);
+        drop(onto_state);
         drop(state);
         crate::answer::count_kind_by(RETARGETED_CODE, count);
         Some(count)
@@ -713,14 +760,25 @@ fn make_view(
 
 /// A retarget refused after it made `made`, the new textures of the first of `views`: each of
 /// those views takes its index back with a texture made again as its own was, of the texture it
-/// views, as the new one took it. A refusal of that is counted, the index then the new
-/// texture's, which goes, leaving it nil.
-fn undo(views: &[Arc<RtTexture>], made: &[rt::Texture]) {
+/// views, as the new one took it: the retargeted image's own, `image`, for a view of an image
+/// `of_image` names (that one, or one whose views a retarget moved to it). A refusal of that is
+/// counted, the index then the new texture's, which goes, leaving it nil.
+fn undo(
+    views: &[Arc<RtTexture>],
+    made: &[rt::Texture],
+    image: &rt::Texture,
+    of_image: &dyn Fn(&Weak<RtTexture>) -> bool,
+) {
     for (view, _) in views.iter().zip(made) {
         let Some(v) = &view.viewed else { continue };
-        let Some(of) = v.of.upgrade() else { continue };
         let range = (v.levels.clone(), v.slices.clone());
-        match make_view(of.rt(), v.format, v.view_type, range, v.channels, v.index) {
+        let again = if of_image(&v.of) {
+            make_view(image, v.format, v.view_type, range, v.channels, v.index)
+        } else {
+            let Some(of) = v.of.upgrade() else { continue };
+            make_view(of.rt(), v.format, v.view_type, range, v.channels, v.index)
+        };
+        match again {
             Ok(again) => view.rt.set(again),
             Err(error) => {
                 rt_refused(RETARGET, &error);
@@ -923,6 +981,20 @@ fn answered(
         over: OnceLock::new(),
         held: OnceLock::new(),
     })
+}
+
+/// The image for views of rt's answer `made` to `sel`, a texture of `desc` over a buffer that
+/// lies in place over its bytes, of the resource options `options`, at no index of its own
+/// (`RtObj::<RtBuffer>::new_texture_in_place_for_views`): nil where rt refused it, counted.
+pub(super) fn in_place_for_views(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    desc: &TextureDesc,
+    options: u64,
+    made: Result<rt::Texture, rt::Error>,
+) -> Option<RtObj<RtTexture>> {
+    let diag = |shape: &Shape| Made::new(Call::SurfaceImage, shape);
+    for_views(answered(device, sel, desc, options, None, made, diag))
 }
 
 /// `image`, an image for views, keeping its views from now on, which a retarget makes views of
@@ -1216,7 +1288,10 @@ impl RtObj<RtDevice> {
         texture: impl FnOnce(rt::Texture) -> RtTexture,
     ) -> Option<RtObj<RtTexture>> {
         match made {
-            Ok(made) => Some(RtObj::new(texture(made))),
+            Ok(made) => {
+                super::precision::noted(sel, made.precision_note());
+                Some(RtObj::new(texture(made)))
+            }
             Err(error) => {
                 if let Some(index) = own {
                     self.indices().give_back(index);
@@ -1229,12 +1304,15 @@ impl RtObj<RtDevice> {
 }
 
 /// Whether shaders reach a texture of `usage` and `format`, as rt decides where it takes an
-/// index: shader-read or shader-write usage, `Unknown`, which Metal takes as both, or
-/// render-target usage of a format with no depth or stencil aspect, a colour target, which a
-/// fragment function reads through its attachment. A depth or stencil target shaders neither
-/// read nor write is not reached.
+/// index: shader-read or shader-write usage, the private bit `BlockWritesOnly` (0x10000), which
+/// rt takes as a shader write, `Unknown`, which Metal takes as both, or render-target usage of a
+/// format with no depth or stencil aspect, a colour target, which a fragment function reads
+/// through its attachment. A depth or stencil target shaders neither read nor write is not
+/// reached.
 pub(super) fn reaches(usage: rt::TextureUsage, format: rt::PixelFormat) -> bool {
-    let shaders = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
+    let shaders = rt::TextureUsage::SHADER_READ
+        | rt::TextureUsage::SHADER_WRITE
+        | rt::TextureUsage::BLOCK_WRITES_ONLY;
     let colour_target = usage.contains(rt::TextureUsage::RENDER_TARGET)
         && !metal2vulkan::metal::format::is_depth_stencil(format);
     usage.is_empty() || usage.intersects(shaders) || colour_target
@@ -2281,7 +2359,8 @@ mod tests {
         assert_eq!(own.given_back(), 4);
     }
 
-    /// A texture reaches shaders by shader-read or shader-write usage, `Unknown`, or render-target
+    /// A texture reaches shaders by shader-read or shader-write usage, the private bit
+    /// `BlockWritesOnly` (0x10000), which rt takes as a shader write, `Unknown`, or render-target
     /// usage of a colour format; a depth or stencil target of neither read nor write usage does
     /// not.
     #[test]
@@ -2291,6 +2370,7 @@ mod tests {
         for format in [F::BGRA8Unorm, F::Depth32Float] {
             assert!(reaches(usage(0), format));
             assert!(reaches(usage(1), format) && reaches(usage(2), format));
+            assert!(reaches(usage(0x10000), format) && reaches(usage(0x10010), format));
             assert!(reaches(usage(0x15), format));
             assert!(!reaches(usage(0x10), format) && !reaches(usage(0x8), format));
         }
@@ -2343,7 +2423,8 @@ mod tests {
     /// no shader reads or writes has none, the guest's placement dropped; `Unknown` usage answers
     /// Metal's 0x17 and 0x8 is dropped; a texture of 0x8 alone answers no usage and is rt's of
     /// `ShaderRead`, with an index, a format view of it answering no usage and a swizzled one
-    /// refused and counted; views of another format, at a placed index, of one slice of a 2D array
+    /// refused and counted; a texture of `BlockWritesOnly` alone at the guest's index; views of
+    /// another format, at a placed index, of one slice of a 2D array
     /// as a 2D texture and through a swizzle; `replaceRegion:` of a Shared texture copied and
     /// counted, of a Private one refused and counted; a texture type rt has none of refused and
     /// counted, never a raise.
@@ -2430,6 +2511,16 @@ mod tests {
         assert_eq!(alone.rt().descriptor().usage, rt::TextureUsage::SHADER_READ);
         let view = alone.new_texture_view(71).expect("never a raise");
         assert_eq!(view.expect("a format view").usage(), 0);
+        // The private bit `BlockWritesOnly` alone, which rt takes as a shader write: shaders reach
+        // the texture, so it takes the guest's index, where one made without an index is rt's
+        // refusal (`Refusal::TextureIndex`).
+        let blocked = TextureDesc {
+            usage: 0x10000,
+            resource_index: Some((13, false)),
+            ..small
+        };
+        let blocked = make(&blocked).expect("a texture of BlockWritesOnly alone");
+        assert_eq!((index(&blocked), blocked.usage()), (13, 0x10000));
 
         let array = TextureDesc {
             texture_type: 3,
@@ -2580,6 +2671,55 @@ mod tests {
         assert_eq!(read(&later.expect("a view")), [0x77; 64]);
         assert_eq!(plain.retarget_views(&storage), None, "once");
         assert_eq!(view.retarget_views(&storage), None, "no image for views");
+    }
+
+    /// On the GPU the test holds: retargets chain as on every platform
+    /// (`crate::core::platform::resource::retarget_chain`, which the fake platform's test runs
+    /// too): a view retargeted onto an image moves on with that image's own retarget, and so does
+    /// a view made of the first image after its retarget, each reading the last image's texels.
+    /// A shape of `reims_vgpu`'s surface caches moved in place and then widened or promoted is
+    /// such a chain: its views made before the move read the last image, not the one in place
+    #[test]
+    fn retargets_chain_onto_the_last_image_on_vulkan() {
+        use crate::core::platform::resource::{RETARGET_CHAIN, retarget_chain};
+        use crate::core::platform::types::{MtlOrigin, MtlSize};
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let region = MtlRegion {
+            origin: MtlOrigin { x: 0, y: 0, z: 0 },
+            size: MtlSize {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+        };
+        let image = |usage, byte| {
+            let desc = TextureDesc {
+                pixel_format: 70,
+                width: 4,
+                height: 4,
+                usage,
+                ..TextureDesc::default()
+            };
+            let made = device
+                .new_texture_for_views(&desc)
+                .expect("an image for views");
+            let bytes = [byte; 64];
+            let pixels = HostRange::of_slice(&bytes);
+            assert_eq!(made.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
+            made
+        };
+        let read = |texture: &RtObj<RtTexture>| {
+            let mut texels = [0_u8; 64];
+            texture.read_pixels(&mut texels, 16);
+            texels
+        };
+        let (first, second, third) = (image(0x5, 0x11), image(0, 0x77), image(0, 0x33));
+        let (counts, before, after) = retarget_chain::<RtPlatform>(&first, &second, &third);
+        assert_eq!(
+            (counts, read(&before), read(&after)),
+            (RETARGET_CHAIN, [0x33; 64], [0x33; 64])
+        );
     }
 
     /// On the GPU the test holds: a view of a guest surface texture, and a view of that view, is
@@ -2890,10 +3030,11 @@ mod tests {
     /// flight goes once the work committed before its release completes, while later work still
     /// runs. The test keeps `DEPTH` command buffers of buffer fills in flight, each completing,
     /// committing the next once the oldest completes, and releases `PER` textures no work reads
-    /// after each commit, so the GPU never idles. At the load's end, rt keeps at most the
-    /// textures released for the command buffers in flight and those of 12 command buffers more,
-    /// for its threads' lag, far fewer than the load released; and once the work is done, its
-    /// textures and releases waiting come back to where they started.
+    /// after each commit, so the GPU never idles. On a device with a processor of its own, rt
+    /// keeps at most, at the load's end, the textures released for the command buffers in flight
+    /// and those of 12 command buffers more, for its threads' lag, far fewer than the load
+    /// released. On any device, once the work is done, its textures and releases waiting come
+    /// back to where they started ([`ReleaseLoad::check`]).
     #[test]
     fn released_textures_go_while_the_gpu_stays_busy_on_vulkan() {
         use std::time::Duration;
@@ -2915,6 +3056,12 @@ mod tests {
         let on = OnFault::Return;
         let platform = RtPlatform::new();
         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        // Whether the driver reports rt's physical device as a CPU device.
+        let raw = device.rt().raw();
+        // SAFETY: the instance and physical device are rt's, read only, while the device lives.
+        let properties =
+            unsafe { (raw.instance).get_physical_device_properties(raw.physical_device) };
+        let cpu = properties.device_type == ash::vk::PhysicalDeviceType::CPU;
         let queue = device.new_command_queue().expect("a command queue");
         // rt's textures and releases waiting now.
         let gauges = || {
@@ -2980,23 +3127,129 @@ mod tests {
         for commands in &flight {
             waited(commands);
         }
-        // Every 10 ms, up to 1000 times (about 10 s).
+        let load = ReleaseLoad {
+            cpu,
+            released: each * (ROUNDS * PER).to_u64(),
+            kept,
+            most,
+            bound: each * ((DEPTH + 12) * PER).to_u64(),
+            start,
+            end,
+            after: gauges_back_to(start, Duration::from_millis(10), gauges),
+        };
+        load.check();
+    }
+
+    /// rt's gauges (textures, releases waiting) read through `gauges` every `every`, up to 1000
+    /// times (about 10 s at 10 ms), until they read `start`: the last read.
+    fn gauges_back_to(
+        start: (u64, u64),
+        every: std::time::Duration,
+        mut gauges: impl FnMut() -> (u64, u64),
+    ) -> (u64, u64) {
         for _ in 0..1000 {
             if gauges() == start {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(every);
         }
-        let after = gauges();
-        let bound = each * ((DEPTH + 12) * PER).to_u64();
-        assert!(
-            kept <= bound,
-            "rt kept {kept} of the {} textures released under the load, at most {bound} for the \
-             work in flight: {} releases waiting, at most {most} kept at a commit; from {start:?} \
-             (textures, releases waiting), {after:?} once the work was done",
-            each * (ROUNDS * PER).to_u64(),
-            end.1,
-        );
-        assert_eq!(after, start, "rt's gauges once the work was done");
+        gauges()
+    }
+
+    /// What `released_textures_go_while_the_gpu_stays_busy_on_vulkan` read of rt's gauges
+    /// (textures, releases waiting) under its load.
+    #[derive(Clone, Copy)]
+    struct ReleaseLoad {
+        /// Whether the driver reports rt's physical device as a CPU device
+        /// (`VK_PHYSICAL_DEVICE_TYPE_CPU`).
+        cpu: bool,
+        /// rt's textures the load released.
+        released: u64,
+        /// Those rt kept at the load's end, and the most it kept at a commit.
+        kept: u64,
+        most: u64,
+        /// The most it may keep at the load's end on a device with a processor of its own.
+        bound: u64,
+        /// The gauges before the load, at its end, and once its work was done.
+        start: (u64, u64),
+        end: (u64, u64),
+        after: (u64, u64),
+    }
+
+    impl ReleaseLoad {
+        /// Panics where rt kept more than `bound` at the load's end on a device with a processor
+        /// of its own, or where its gauges did not come back to `start` once the work was done,
+        /// on any device. A CPU device runs the work on the processors rt's threads run on, so
+        /// what rt kept at the load's end there is its threads' lag behind the work: lavapipe
+        /// (Mesa 26.2.4, on GitHub's ubuntu-26.04 runner, 2026-12-03) kept 1998 of the 3000,
+        /// with 2098 releases waiting, and its gauges came back to where they started.
+        fn check(&self) {
+            let Self {
+                cpu,
+                released,
+                kept,
+                most,
+                bound,
+                start,
+                end,
+                after,
+            } = *self;
+            assert!(
+                cpu || kept <= bound,
+                "rt kept {kept} of the {released} textures released under the load, at most \
+                 {bound} for the work in flight: {} releases waiting, at most {most} kept at a \
+                 commit; from {start:?} (textures, releases waiting), {after:?} once the work was \
+                 done",
+                end.1,
+            );
+            assert_eq!(after, start, "rt's gauges once the work was done");
+        }
+    }
+
+    /// lavapipe's load (`ReleaseLoad::check`), its gauges `after` once the work was done.
+    fn lavapipe_s_load(cpu: bool, after: (u64, u64)) -> ReleaseLoad {
+        ReleaseLoad {
+            cpu,
+            released: 3000,
+            kept: 1998,
+            most: 1998,
+            bound: 750,
+            start: (0, 0),
+            end: (1998, 2098),
+            after,
+        }
+    }
+
+    /// On a device with a processor of its own, rt keeping more than the bound at the load's end
+    /// fails, though its gauges came back.
+    #[test]
+    #[should_panic(expected = "rt kept 1998 of the 3000 textures released under the load")]
+    fn released_textures_kept_past_the_bound_fail_on_a_gpu() {
+        lavapipe_s_load(false, (0, 0)).check();
+    }
+
+    /// On a CPU device, rt keeping more than the bound at the load's end passes once its gauges
+    /// come back to where they started.
+    #[test]
+    fn released_textures_kept_past_the_bound_pass_on_a_cpu_device_once_they_go() {
+        // Five more reads before the gauges come back.
+        let mut reads = 0u64;
+        let gauges = || {
+            reads += 1;
+            let left = 5u64.saturating_sub(reads);
+            (left * 400, left * 420)
+        };
+        let after = gauges_back_to((0, 0), std::time::Duration::ZERO, gauges);
+        assert_eq!(after, (0, 0));
+        lavapipe_s_load(true, after).check();
+    }
+
+    /// On a CPU device, a texture rt never lets go of fails: a planted leak, the gauges staying
+    /// above where they started for every read.
+    #[test]
+    #[should_panic(expected = "rt's gauges once the work was done")]
+    fn released_textures_rt_keeps_fail_on_a_cpu_device() {
+        let after = gauges_back_to((0, 0), std::time::Duration::ZERO, || (1, 1));
+        lavapipe_s_load(true, after).check();
     }
 }

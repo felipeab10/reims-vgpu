@@ -84,7 +84,13 @@
 //! - **VideoToolbox's paravirtual decoders** (`VaGuestDecoder`, `super::vt`): an arm64 guest's
 //!   decode lands in the IOSurface its kext lent, written there by the driver's video processing
 //!   (`Frame::write_to_guest`, the first way above) where the import check takes the surface's
-//!   layout and memory, else read back and copied by the CPU into the surface's pages. A 4:2:0
+//!   layout and memory; where the driver declines that, a 4:2:0 picture is copied there by the
+//!   session's copier, on Linux (`gpu_copy`, as the second way above copies a cache): the
+//!   driver's video processing writes it into a scratch of the session's, and the GPU copies its
+//!   crop into the surface through a buffer over its pages, made once a picture of the surface
+//!   needs it; else it is read back and copied by the CPU into the surface's pages. Each picture
+//!   copied by the GPU or the CPU is counted (`vt::GPU_COPIED`, `vt::CPU_COPIED`), and why it was
+//!   logged once a decoder and reason. A 4:2:0
 //!   stream of H.264, or of HEVC's Main or Main 10, decodes where the driver's decoder the VA
 //!   crate's decoder picks for it takes its coded size (`declines_4_2_0`, from the driver's own
 //!   answers: the least size its surfaces list, the largest its config and its surfaces list);
@@ -183,7 +189,7 @@ use super::decode::{
     GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput, PlanePages,
 };
 use super::decode_sizes::DecodeSizes;
-use reims_vgpu_video::paravirt::{Encoder, EncoderConfig, Stream};
+use reims_vgpu_video::paravirt::{Decoded, Encoder, EncoderConfig, LandedBy, Stream};
 
 #[cfg(unix)]
 use super::gather::GatherPipeline;
@@ -199,6 +205,11 @@ mod encode;
 mod fill;
 #[cfg(unix)]
 mod gpu_copy;
+// The GPU copy's pieces the video harness's fake arm copies its pictures with.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use fill::stand_in_fills;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use gpu_copy::{ScratchCopier, ScratchSource};
 #[cfg(windows)]
 mod rt_windows;
 #[cfg(unix)]
@@ -336,7 +347,7 @@ pub(crate) fn open_on_rt(
         return None;
     };
     let copies: Arc<dyn GpuCopies<reims_vgpu_vulkan::RtPlatform>> =
-        Arc::new(rt_windows::RtCopies::new(luid));
+        Arc::new(rt_windows::RtCopies::new(luid, Arc::clone(&runtime)));
     let rules = PlatformRules {
         references: CachedReferences::Apart,
         encodes: false,
@@ -688,6 +699,10 @@ impl<P: Platform> GraphicsVideo<P> for VaapiVideo<P> {
             next_id: 0,
             imports: Arc::clone(&self.imports),
             said: Vec::new(),
+            #[cfg(unix)]
+            copier: (self.copies.as_ref())
+                .ok_or_else(|| "the platform makes no GPU copies".to_owned())
+                .and_then(|copies| copies.copier()),
             #[cfg(unix)]
             gathers: xyuv::route(&self.writes_imports, &self.gathers, self.display.runtime()),
             #[cfg(windows)]
@@ -1637,15 +1652,26 @@ impl<P: Platform> HostDecoder<P> for VaDecoder<P> {
 /// A decoder of VideoToolbox's paravirtual path ([`GuestDecoder`]), whose pictures land in the
 /// surface the guest lent: written there by the driver's video processing where its import check
 /// takes the surface's layout and memory (the module doc's first way, `Frame::write_to_guest`),
-/// a 4:4:4 one by the runtime device's GPU where the check passed XYUV (`xyuv`), else read back
-/// and copied by the CPU into the surface's pages.
+/// a 4:4:4 one by the runtime device's GPU where the check passed XYUV (`xyuv`); a 4:2:0 one the
+/// driver declined to write there, by the session's GPU copier (`gpu_copy`) from a scratch the
+/// driver writes, through a buffer over the surface's pages made at its first such picture
+/// ([`GuestOutput::buffer_on_ask`]), on Linux, as an x86-64 guest's picture lands in a device
+/// cache the driver declined (the module doc's second way); else read back and copied by the CPU
+/// into the surface's pages. Each picture copied by the GPU is counted
+/// ([`vt::GPU_COPIED`](super::vt::GPU_COPIED)) and its driver's decline logged once a reason, and
+/// so is each picture copied by the CPU ([`vt::CPU_COPIED`](super::vt::CPU_COPIED)), the
+/// GPU's decline with the driver's.
 struct VaGuestDecoder<P: Platform> {
     codec: Codec,
     /// The id the next access unit is tagged with.
     next_id: u64,
     imports: Arc<GuestWrites>,
-    /// The reasons its pictures were copied by the CPU, each logged once.
+    /// The reasons its pictures were copied by the GPU or the CPU, each logged once.
     said: Vec<String>,
+    /// Its GPU copies of the 4:2:0 pictures the driver declined to write in place, or why it has
+    /// none.
+    #[cfg(unix)]
+    copier: Result<Box<dyn GpuCopier<P>>, String>,
     /// Its 4:4:4 pictures' way into their surfaces by the GPU (`xyuv::route`); `Err` says why
     /// there is none, or why it ended.
     #[cfg(unix)]
@@ -1668,12 +1694,30 @@ impl<P: Platform> VaGuestDecoder<P> {
         frames.map_err(video_error)
     }
 
-    /// Logs, once a decoder, why a picture was copied by the CPU.
-    fn copied_because(&mut self, why: String) {
+    /// Counts a picture copied by the CPU ([`vt::CPU_COPIED`](super::vt::CPU_COPIED)), and logs
+    /// why, once a decoder.
+    fn copied_by_cpu(&mut self, why: String) {
+        use super::vt::CPU_COPIED;
+        reims_vgpu_vulkan::answer::count_kind(CPU_COPIED);
         if !self.said.contains(&why) {
             log::info!(
                 kind:% = why;
-                "hardware video: {NAME}: a VideoToolbox picture copied by the CPU: {why}"
+                "hardware video: {NAME}: a VideoToolbox picture copied by the CPU ({CPU_COPIED}; \
+                 the rest are counted): {why}"
+            );
+            self.said.push(why);
+        }
+    }
+
+    /// Logs, once a decoder, why a picture the GPU copied (counted by the copier) was not
+    /// written in place: the driver's decline.
+    fn copied_by_gpu(&mut self, why: String) {
+        if !self.said.contains(&why) {
+            log::info!(
+                kind:% = why;
+                "hardware video: {NAME}: a VideoToolbox picture copied by the GPU from a scratch \
+                 ({}; the rest are counted): {why}",
+                super::vt::GPU_COPIED
             );
             self.said.push(why);
         }
@@ -1686,7 +1730,7 @@ impl<P: Platform> GuestDecoder<P> for VaGuestDecoder<P> {
         parameter_sets: &[u8],
         au: &[u8],
         output: &GuestOutput<'_, P>,
-    ) -> Result<bool, VideoError> {
+    ) -> Result<Decoded, VideoError> {
         self.land(parameter_sets, au, output, None)
     }
 
@@ -1708,7 +1752,7 @@ impl<P: Platform> GuestDecoder<P> for VaGuestDecoder<P> {
         au: &[u8],
         output: &GuestOutput<'_, P>,
         region: [u32; 4],
-    ) -> Result<bool, VideoError> {
+    ) -> Result<Decoded, VideoError> {
         self.land(parameter_sets, au, output, Some(region))
     }
 }
@@ -1722,7 +1766,7 @@ impl<P: Platform> VaGuestDecoder<P> {
         au: &[u8],
         output: &GuestOutput<'_, P>,
         region: Option<[u32; 4]>,
-    ) -> Result<bool, VideoError> {
+    ) -> Result<Decoded, VideoError> {
         if !parameter_sets.is_empty() {
             let n = self.frames(parameter_sets)?.len();
             if n != 0 {
@@ -1733,7 +1777,7 @@ impl<P: Platform> VaGuestDecoder<P> {
         }
         let mut frames = self.frames(au)?;
         let mut frame = match (frames.pop(), frames.len()) {
-            (None, _) => return Ok(false),
+            (None, _) => return Ok(Decoded::Skipped),
             (Some(frame), 0) => frame,
             (Some(_), n) => {
                 return Err(VideoError::Malfunction(format!(
@@ -1763,7 +1807,7 @@ impl<P: Platform> VaGuestDecoder<P> {
         }
         let declined = if frame.is_xyuv() {
             match self.gather(&frame, output)? {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(Decoded::Landed(LandedBy::Gpu)),
                 Err(why) => format!("a 4:4:4 picture's XYUV samples into two planes: {why}"),
             }
         } else if frame.is_packed() {
@@ -1772,16 +1816,23 @@ impl<P: Platform> VaGuestDecoder<P> {
                 frame.surface_format_name()
             )
         } else {
-            match GuestTarget::new(&output.layout, output.memory) {
+            let in_place = match GuestTarget::new(&output.layout, output.memory) {
                 Ok(target) => match frame.write_to_guest(&target, &self.imports) {
-                    Ok(DeviceWrite::Written) => return Ok(true),
+                    Ok(DeviceWrite::Written) => return Ok(Decoded::Landed(LandedBy::Hardware)),
                     Ok(DeviceWrite::Declined(why)) => why,
                     Err(error) => return Err(video_error(error)),
                 },
                 Err(why) => why,
+            };
+            match self.copy_by_gpu(&frame, output)? {
+                Ok(()) => {
+                    self.copied_by_gpu(in_place);
+                    return Ok(Decoded::Landed(LandedBy::Gpu));
+                }
+                Err(why) => format!("{in_place}; and the GPU's copy: {why}"),
             }
         };
-        self.copied_because(declined);
+        self.copied_by_cpu(declined);
         let back = frame.read_back().map_err(video_error)?;
         let view = (output.memory.host_view())
             .map_err(|error| VideoError::Malfunction(error.to_string()))?;
@@ -1846,11 +1897,53 @@ impl<P: Platform> VaGuestDecoder<P> {
             }
         }
         drop(view);
-        Ok(true)
+        Ok(Decoded::Landed(LandedBy::Cpu))
+    }
+
+    /// Copies `frame`, a 4:2:0 one the driver declined to write into `output`'s surface in
+    /// place, into it by the session's GPU copier, through the buffer over the surface's pages,
+    /// made now where the caller made none. The outer `Err` is the frame's, or a copy that failed
+    /// once submitted, after which the GPU may write the surface still; the inner says why it was
+    /// not copied so, for the CPU's copy.
+    #[cfg(unix)]
+    fn copy_by_gpu(
+        &mut self,
+        frame: &Frame,
+        output: &GuestOutput<'_, P>,
+    ) -> Result<Result<(), String>, VideoError> {
+        let copier = match &mut self.copier {
+            Ok(copier) => copier,
+            Err(why) => return Ok(Err(format!("none: {why}"))),
+        };
+        let surface = || match (output.buffer, output.buffer_on_ask) {
+            (Some(buffer), _) => Ok(buffer),
+            (None, Some(ask)) => ask(),
+            (None, None) => Err("the session makes no buffer over the surface".to_owned()),
+        };
+        let layout = (&output.layout, output.memory.length().to_u64());
+        match copier.copy_into_lent(frame, &self.imports, layout, &surface) {
+            Ok(DeviceWrite::Written) => Ok(Ok(())),
+            Ok(DeviceWrite::Declined(why)) => Ok(Err(why)),
+            Err(error) => Err(VideoError::Malfunction(format!(
+                "the GPU's copy of a picture into its surface: {error}"
+            ))),
+        }
+    }
+
+    /// On Windows, which makes no dma-buf of the driver's to write: the CPU copies each picture
+    /// the driver's video processing declined.
+    #[cfg(windows)]
+    fn copy_by_gpu(
+        &mut self,
+        _frame: &Frame,
+        _output: &GuestOutput<'_, P>,
+    ) -> Result<Result<(), String>, VideoError> {
+        Ok(Err("this host makes no dma-buf".to_owned()))
     }
 
     /// Writes `frame`, a 4:4:4 one, into `output`'s surface by the GPU (`xyuv`). The outer `Err`
-    /// is the frame's; the inner says why it was not written so, for the CPU's split.
+    /// is the frame's, or a pass that failed once submitted (`xyuv::Gathered::Failed`); the inner
+    /// says why it was not written so, for the CPU's split.
     #[cfg(unix)]
     fn gather(
         &mut self,
@@ -1867,7 +1960,7 @@ impl<P: Platform> VaGuestDecoder<P> {
         };
         let gathered =
             (route.land(frame, &self.imports, &planes, output.buffer)).map_err(video_error)?;
-        Ok(gathered.written())
+        gathered.written().map_err(VideoError::Malfunction)
     }
 
     /// On Windows, which makes no dma-buf of the driver's to write: the CPU splits each picture.
@@ -2176,6 +2269,23 @@ pub(crate) trait GpuCopier<P: Platform>: Send {
         imports: &GuestWrites,
         luma: &OutputPlane<P>,
         chroma: &OutputPlane<P>,
+    ) -> Result<DeviceWrite, BackendError>;
+
+    /// Writes `frame` into the two planes of a surface an arm64 guest lent, laid out as `layout`
+    /// in its `length` bytes, through the buffer of the device's over its pages from its first
+    /// byte that `surface` makes, asked for once nothing else declined the picture: its crop as
+    /// the CPU's copy writes it (`VaGuestDecoder`), once its decode is done; and returns once the
+    /// GPU wrote it, counted ([`vt::GPU_COPIED`](super::vt::GPU_COPIED)). As [`Self::copy`]
+    /// otherwise: [`DeviceWrite::Declined`] with why, nothing written, where it cannot; `Err`
+    /// where the decode failed, or the copy failed once on the GPU, which may write the surface
+    /// still.
+    #[cfg(unix)]
+    fn copy_into_lent<'s>(
+        &mut self,
+        frame: &Frame,
+        imports: &GuestWrites,
+        surface_layout: (&SurfaceLayout, u64),
+        surface: &dyn Fn() -> Result<&'s P::Buffer, String>,
     ) -> Result<DeviceWrite, BackendError>;
 }
 

@@ -2,16 +2,19 @@
 //! (`super::sdl_thread`), and what only Linux has: the window system the windows open through,
 //! one the GPU presents to (`winsys`), which the UI thread asks for as SDL's video starts
 //! (`window_system`), the GPU a Wayland compositor composites on (`feedback`), which a window's
-//! render thread asks for (`compositor_device`), and Linux's names for the release chord's keys in
-//! the title ([`HOST_OS`]).
+//! render thread asks for (`compositor_device`), the rates a screen's DRM connector lists, which a
+//! borderless window's screen takes where SDL lists its own rate alone (`connectors`), and Linux's
+//! names for the release chord's keys in the title ([`HOST_OS`]).
 
+mod connectors;
 mod feedback;
 mod winsys;
 
+pub(super) use connectors::connector_rates;
 pub(super) use feedback::main_device_of as compositor_device;
 pub(super) use winsys::window_system;
 
-use crate::capture::HostOs;
+use crate::grab::HostOs;
 
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Super, SDL's GUI key
 /// being the Super key on Linux.

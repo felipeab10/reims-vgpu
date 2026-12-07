@@ -5,6 +5,7 @@
 #import "RgfxBuffer.h"
 #import "RgfxMetalError.h"
 #import "RgfxMetalPrivate.h"
+#import "RgfxProtectionAsks.h"
 #import "RgfxTexture.h"
 #import "RgfxUnsupported.h"
 
@@ -264,6 +265,9 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	// and the block's offset; null for any other.
 	RgfxRegion *_pagesRegion;
 	uint64_t _pagesBlock;
+	// YES where the buffer itself is the one a BUFFER_OVER_PAGES made over the block: a Shared
+	// one, not a Managed one over its copy (rgfxOverPagesItself).
+	BOOL _overPagesItself;
 	// YES for the buffer newBufferWithBytesNoCopy: makes (bufferWithBytesNoCopy), over the
 	// caller's bytes, which stays NonVolatile (setPurgeableState:).
 	BOOL _noCopy;
@@ -695,6 +699,7 @@ void rgfxOwesEscapeNote(RgfxBuffer *buffer, MTLResourceOptions options, RgfxSeri
 	buffer->_asksAddress = asksAddress;
 	buffer->_pagesRegion = region;
 	buffer->_pagesBlock = at;
+	buffer->_overPagesItself = !managed;
 	rgfxOwesEscapeNote(buffer, options, serializer);
 	return buffer;
 }
@@ -921,6 +926,11 @@ RGFX_RESOURCE_SPI
 	_serializer->bufferDidModifyRange([self rgfxObjId], range.location, range.length);
 }
 
+- (BOOL)rgfxOverPagesItself
+{
+	return _pagesRegion != nullptr && _overPagesItself;
+}
+
 - (uint64_t)rgfxRangeObjId
 {
 	// As didModifyRange: tells the host, with no shadow to sync in first.
@@ -1064,6 +1074,8 @@ RGFX_RESOURCE_SPI
                                     offset:(NSUInteger)offset
                                bytesPerRow:(NSUInteger)bytesPerRow
 {
+	// A diagnostic of an ask for protection options; the make answers as without them.
+	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
 	// Where Metal's descriptor validation ends the process, so does the bundle: a depth texture
 	// over the buffer's bytes, as the x86 Macs end it (rgfxEndAtInvalidTextureDescriptor), and as
 	// an Apple GPU ends it after (rgfxEndAtLinearDepthStencil).
@@ -1307,7 +1319,7 @@ RGFX_RESOURCE_SPI
 }
 
 // No surface for the Neural Engine: null, as Metal's IOAccel buffer answers, which neither x86
-// Mac's buffer overrides (read from code; measured on the AMD 5300M and the Intel 630,
+// Mac's buffer overrides (measured on the AMD 5300M and the Intel 630,
 // %spi-answers).
 - (IOSurfaceRef)_aneIOSurface
 {

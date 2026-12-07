@@ -23,12 +23,14 @@
 //! group decodes, is never carried out. A quarter of its streams are seeded (`seeded_stream`): an
 //! encoder of a seeded group whose ops are each well-formed over `setup`'s objects, which the
 //! decoder carries out, as fuzzed ones rarely all are. It prints, by op tag, how many ops were in
-//! buffers carried out, and fails where an op of a seeded group never was. The answer target checks
+//! buffers carried out. Before its cases it sends each op of a seeded group in a seeded stream of
+//! its own (`seeded_stream_of`), and fails where one is not carried out. The answer target checks
 //! that a command buffer answered on a doorbell's thread is carried out as one its queue's thread
 //! takes unanswered: the same platform calls in the same order, so the same commits, and the same
 //! outcomes and records, in the same order.
 
 use std::collections::HashMap;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
@@ -41,9 +43,10 @@ use reims_vgpu_graphics::ops::{
     RGFX_OP_ENCODER_BEGIN_COMPUTE, RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_BEGIN_VIDEO,
     RGFX_OP_ENCODER_END, RGFX_OP_GUEST_TIMES, RGFX_OP_SIGNAL_EVENT, RGFX_OP_SUBMITTED,
     RGFX_OP_SURFACE_ORDER, RGFX_OP_SURFACE_USE, RGFX_OP_UPLOADS_WRITTEN, RGFX_OP_WAIT_EVENT,
-    RGFX_PASS_FLAG_RT_SIZE, RGFX_PASS_FLAG_VISIBILITY_RESULT, RgfxCommandBuffer, RgfxOpEvent,
-    RgfxOpHeader, RgfxOpVideoPass, RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
-    RgfxRenderPassVisibility, RgfxUploadWritten,
+    RGFX_PASS_FLAG_RT_SIZE, RGFX_PASS_FLAG_VISIBILITY_RESULT, RGFX_SURFACE_USE_WRITES,
+    RgfxCommandBuffer, RgfxOpEvent, RgfxOpHeader, RgfxOpSurfaceUse, RgfxOpVideoPass,
+    RgfxRenderPassColorAttachment, RgfxRenderPassDesc, RgfxRenderPassVisibility,
+    RgfxSurfaceOrderWait, RgfxUploadWritten,
 };
 use reims_vgpu_graphics::region::Region;
 use reims_vgpu_graphics::wire::{
@@ -63,30 +66,32 @@ use reims_vgpu_graphics::wire::{
     RGFX_CMD_QUEUE_CREATE, RGFX_CMD_RATE_MAP_CREATE, RGFX_CMD_RATE_MAP_QUERY,
     RGFX_CMD_RATE_MAP_RESET, RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE,
     RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_IMPORT, RGFX_CMD_SHARED_EVENT_NAME,
-    RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SURFACE_PAGES,
+    RGFX_CMD_SHARED_EVENT_SET_VALUE, RGFX_CMD_SHARED_EVENT_UNNAME, RGFX_CMD_SHARED_TEXTURE_IMPORT,
+    RGFX_CMD_SHARED_TEXTURE_NAME, RGFX_CMD_SHARED_TEXTURE_UNNAME, RGFX_CMD_SURFACE_PAGES,
     RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE,
     RGFX_CMD_TEXTURE_REPLACE_REGION, RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_VIDEO_SESSION_CREATE,
     RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CURSOR_SPAN, RGFX_EVT_CB_SCHEDULED,
     RGFX_LIBRARY_FLAG_KEYED, RGFX_LINKED_FUNCTIONS, RGFX_MANAGED_TEXTURE_LINEAR,
     RGFX_RATE_MAP_QUERY_COPY_PARAMETER_DATA, RGFX_RATE_MAP_QUERY_PHYSICAL_SIZE,
     RGFX_RATE_MAP_QUERY_PHYSICAL_TO_SCREEN, RGFX_RATE_MAP_QUERY_SCREEN_TO_PHYSICAL, RGFX_STATUS_OK,
-    RGFX_SURFACE_NO_WRITERS, RGFX_SURFACE_PAGES_PRIVATE, RGFX_TEXTURE_VIEW_SUBRANGE,
-    RGFX_TEXTURE_VIEW_SWIZZLE, RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9,
-    RGFX_VIDEO_DECODE, RGFX_VIDEO_ENCODE, RGFX_YCBCR_MATRIX_NONE, RgfxArgumentDescriptor,
-    RgfxArgumentLayoutQuery, RgfxBufferAtOffset, RgfxBufferCreate, RgfxBufferDidModifyRange,
-    RgfxBufferEscaped, RgfxBufferManagedAtOffset, RgfxBufferOverHostMemory, RgfxBufferOverPages,
-    RgfxBufferOverSurfacePages, RgfxCbScheduled, RgfxColorAttachmentDesc,
-    RgfxComputePipelineCreate, RgfxDepthStencilCreate, RgfxDynamicLibraryCreate,
-    RgfxFunctionHandleCreate, RgfxFunctionTableCreate, RgfxFunctionTableSet, RgfxHeapCreate,
-    RgfxHeapOverHostMemory, RgfxHeapOverPages, RgfxIcbCreate, RgfxIcbWrite, RgfxLibraryCreate,
-    RgfxLibraryFromRegion, RgfxLibraryLookup, RgfxLinearTextureFromBuffer, RgfxLinkedFunction,
-    RgfxManagedBufferCreate, RgfxManagedTextureCreate, RgfxMeshRenderPipelineCreate, RgfxMsgHeader,
-    RgfxObjectCreate, RgfxPageRun, RgfxPagesBufferAddress, RgfxQueueCreate, RgfxRateMapCreate,
-    RgfxRateMapLayer, RgfxRateMapQuery, RgfxRenderPipelineCreate, RgfxSamplerCreate,
-    RgfxSharedEventCreate, RgfxSharedEventImport, RgfxSharedEventName, RgfxSharedEventSetValue,
-    RgfxStencilDescriptor, RgfxSurfaceFacts, RgfxSurfacePages, RgfxTextureCreate,
-    RgfxTextureDescriptor, RgfxTextureFromBuffer, RgfxTextureFromIOSurface,
-    RgfxTextureReplaceRegion, RgfxTextureView, RgfxVideoCodecCaps, RgfxVideoSessionCreate,
+    RGFX_SURFACE_NO_WRITERS, RGFX_SURFACE_PAGES_CACHED, RGFX_SURFACE_PAGES_PRIVATE,
+    RGFX_TEXTURE_VIEW_SUBRANGE, RGFX_TEXTURE_VIEW_SWIZZLE, RGFX_VIDEO_CODEC_H264,
+    RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_CODEC_VP9, RGFX_VIDEO_DECODE, RGFX_VIDEO_ENCODE,
+    RGFX_YCBCR_MATRIX_NONE, RgfxArgumentDescriptor, RgfxArgumentLayoutQuery, RgfxBufferAtOffset,
+    RgfxBufferCreate, RgfxBufferDidModifyRange, RgfxBufferEscaped, RgfxBufferManagedAtOffset,
+    RgfxBufferOverHostMemory, RgfxBufferOverPages, RgfxBufferOverSurfacePages, RgfxCbScheduled,
+    RgfxColorAttachmentDesc, RgfxComputePipelineCreate, RgfxDepthStencilCreate,
+    RgfxDynamicLibraryCreate, RgfxFunctionHandleCreate, RgfxFunctionTableCreate,
+    RgfxFunctionTableSet, RgfxHeapCreate, RgfxHeapOverHostMemory, RgfxHeapOverPages, RgfxIcbCreate,
+    RgfxIcbWrite, RgfxLibraryCreate, RgfxLibraryFromRegion, RgfxLibraryLookup,
+    RgfxLinearTextureFromBuffer, RgfxLinkedFunction, RgfxManagedBufferCreate,
+    RgfxManagedTextureCreate, RgfxMeshRenderPipelineCreate, RgfxMsgHeader, RgfxObjectCreate,
+    RgfxPageRun, RgfxPagesBufferAddress, RgfxQueueCreate, RgfxRateMapCreate, RgfxRateMapLayer,
+    RgfxRateMapQuery, RgfxRenderPipelineCreate, RgfxSamplerCreate, RgfxSharedEventCreate,
+    RgfxSharedEventImport, RgfxSharedEventName, RgfxSharedEventSetValue, RgfxStencilDescriptor,
+    RgfxSurfaceFacts, RgfxSurfacePages, RgfxTextureCreate, RgfxTextureDescriptor,
+    RgfxTextureFromBuffer, RgfxTextureFromIOSurface, RgfxTextureReplaceRegion, RgfxTextureView,
+    RgfxVideoCodecCaps, RgfxVideoSessionCreate,
 };
 use reims_vgpu_vulkan::core::memory::descriptor::{GuestPhysicalRange, MemoryMapDescriptor};
 use reims_vgpu_vulkan::core::memory::map::MemoryMap;
@@ -234,6 +239,12 @@ const ONE_RUN: u64 = BLOCK + 0xa_0000;
 const TWO_RUNS: u64 = BLOCK + 0xa_4000;
 const SURFACE: u64 = BLOCK + 0xa_8000;
 const PAGES_BLOCK_SIZE: u64 = 0x2000;
+/// The doorbell target's IOSurface block with a device cache, over the guest RAM's last
+/// [`CACHED_SURFACE_PAGES`] pages, and its second command queue of the context
+/// ([`doorbell_setup`]).
+const CACHED_SURFACE: u64 = BLOCK + 0xb_0000;
+const CACHED_SURFACE_PAGES: u64 = 2;
+const QUEUE_2: u64 = 0x100;
 const MEMORY_HEAP_AT: u64 = BLOCK + 0xc_0000;
 const MEMORY_BUFFER_AT: u64 = BLOCK + 0xd_0000;
 const MEMORY_SIZE: u64 = 0x1_0000;
@@ -498,16 +509,24 @@ fn setup_over(
     library.extend_from_slice(keyed);
     made(&sized(library));
     made(&compute_pipeline(PIPELINE));
-    // MTLIndirectCommandTypeConcurrentDispatch, and MTLIndirectCommandTypeDraw, with the vertex,
-    // fragment and kernel buffers they bind.
-    let icbs = [(COMPUTE_ICB, 0x20, [0, 0, 1]), (RENDER_ICB, 1, [1, 1, 0])];
+    // MTLIndirectCommandTypeConcurrentDispatch, which the Vulkan platform refuses, made as the
+    // script answers, and MTLIndirectCommandTypeDrawIndexed, in the platform's form; each command
+    // inheriting its pipeline state, with the vertex, fragment and kernel buffers they bind.
+    let icbs = [(COMPUTE_ICB, 0x20, [0, 0, 1]), (RENDER_ICB, 2, [1, 1, 0])];
     for (obj_id, command_types, binds) in icbs {
+        if command_types == 0x20 {
+            p.script().push(
+                "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:",
+                reims_vgpu_vulkan::core::testkit::Step::value(()),
+            );
+        }
         made(
             RgfxIcbCreate {
                 header: header(RGFX_CMD_ICB_CREATE, size_of::<RgfxIcbCreate>()),
                 obj_id,
                 max_command_count: ICB_COMMANDS,
                 command_types,
+                flags: reims_vgpu_graphics::wire::RGFX_ICB_INHERIT_PIPELINE_STATE,
                 max_vertex_buffer_bind_count: binds[0],
                 max_fragment_buffer_bind_count: binds[1],
                 max_kernel_buffer_bind_count: binds[2],
@@ -1761,7 +1780,7 @@ fn arm_types(source: &'static str, opens: &str, indent: usize) -> Vec<u32> {
 /// The types ring 0 carries out through the decoder's own calls outside `decode`, as
 /// `GraphicsControl::handle_stage3` routes them: the queries and creates it answers at once, and
 /// the creates the ICB worker answers ([`carry_out`]).
-const ANSWERED: [u32; 15] = [
+const ANSWERED: [u32; 18] = [
     RGFX_CMD_LIBRARY_LOOKUP,
     RGFX_CMD_HEAP_TEXTURE_SIZE_AND_ALIGN,
     RGFX_CMD_ARGUMENT_LAYOUT,
@@ -1777,6 +1796,9 @@ const ANSWERED: [u32; 15] = [
     RGFX_CMD_SHARED_EVENT_NAME,
     RGFX_CMD_SHARED_EVENT_IMPORT,
     RGFX_CMD_SHARED_EVENT_UNNAME,
+    RGFX_CMD_SHARED_TEXTURE_NAME,
+    RGFX_CMD_SHARED_TEXTURE_IMPORT,
+    RGFX_CMD_SHARED_TEXTURE_UNNAME,
 ];
 
 /// The type `GraphicsControl::handle_stage3` routes to no decoder: a `PIPELINE_ANSWERS`, which
@@ -1845,6 +1867,12 @@ fn carry_out(
         }
         RGFX_CMD_SHARED_EVENT_UNNAME => {
             sender.unname_shared_event(m);
+            Ok(())
+        }
+        RGFX_CMD_SHARED_TEXTURE_NAME => of(Some(sender.name_shared_texture(m).1)),
+        RGFX_CMD_SHARED_TEXTURE_IMPORT => of(sender.import_shared_texture(m)?.map(|a| a.status)),
+        RGFX_CMD_SHARED_TEXTURE_UNNAME => {
+            sender.unname_shared_texture(m);
             Ok(())
         }
         RGFX_CMD_RATE_MAP_CREATE | RGFX_CMD_RATE_MAP_RESET => {
@@ -3273,6 +3301,20 @@ fn seeded_blit(rng: &mut Rng, tag: u16) -> Vec<u8> {
 /// two streams starts with an `UPLOADS_WRITTEN` ([`seeded_uploads`]), before its encoder, as the
 /// bundle puts it.
 fn seeded_stream(rng: &mut Rng) -> Vec<u8> {
+    // A group as often as it has ops, so each op is seeded in about as many streams as any
+    // other; a video op five times as often, as its stream holds it alone, where another
+    // group's holds four and a half of its ops on average.
+    let tags: Vec<u16> = (SEEDED_GROUPS.into_iter().flat_map(seeded_tags))
+        .flat_map(|tag| std::iter::repeat_n(tag, if tag >> 12 == 4 { 5 } else { 1 }))
+        .collect();
+    let drawn = tags[rng.below(tags.len() as u64) as usize];
+    seeded_stream_of(rng, drawn, false)
+}
+
+/// [`seeded_stream`]'s stream for op `drawn` of [`SEEDED_GROUPS`]: an encoder of its group, a
+/// video one of its codec and direction. Where `holds`, it starts with an `UPLOADS_WRITTEN`, and
+/// past the pipeline's op holds `drawn` alone.
+fn seeded_stream_of(rng: &mut Rng, drawn: u16, holds: bool) -> Vec<u8> {
     use reims_vgpu_graphics::ops::compute::RGFX_OP_COMPUTE_SET_COMPUTE_PIPELINE_STATE;
     use reims_vgpu_graphics::ops::render::RGFX_OP_RENDER_SET_RENDER_PIPELINE_STATE;
     let exact = |tag: u16, mut body: Vec<u8>| {
@@ -3282,13 +3324,6 @@ fn seeded_stream(rng: &mut Rng) -> Vec<u8> {
         v.extend_from_slice(&body);
         v
     };
-    // A group as often as it has ops, so each op is seeded in about as many streams as any
-    // other; a video op five times as often, as its stream holds it alone, where another
-    // group's holds four and a half of its ops on average.
-    let tags: Vec<u16> = (SEEDED_GROUPS.into_iter().flat_map(seeded_tags))
-        .flat_map(|tag| std::iter::repeat_n(tag, if tag >> 12 == 4 { 5 } else { 1 }))
-        .collect();
-    let drawn = tags[rng.below(tags.len() as u64) as usize];
     let group = drawn >> 12;
     let (begin, body, first) = match group {
         1 => {
@@ -3317,12 +3352,15 @@ fn seeded_stream(rng: &mut Rng) -> Vec<u8> {
         }
     };
     let mut ops = Vec::new();
-    if rng.one_in(2) {
+    if holds || rng.one_in(2) {
         ops.extend(exact(RGFX_OP_UPLOADS_WRITTEN, seeded_uploads(rng)));
     }
     ops.extend(exact(begin, body));
     if let Some(tag) = first {
         ops.extend(exact(tag, seeded_op(rng, tag)));
+    }
+    if holds {
+        ops.extend(exact(drawn, seeded_op(rng, drawn)));
     }
     // A video encoder's ops are all of its session's codec and direction: the drawn op's.
     let tags = if group == 4 {
@@ -3330,7 +3368,8 @@ fn seeded_stream(rng: &mut Rng) -> Vec<u8> {
     } else {
         seeded_tags(group)
     };
-    for _ in 0..1 + rng.below(8) {
+    let more = if holds { 0 } else { 1 + rng.below(8) };
+    for _ in 0..more {
         let tag = tags[rng.below(tags.len() as u64) as usize];
         let body = seeded_op(rng, tag);
         ops.extend(exact(tag, body));
@@ -3440,17 +3479,38 @@ fn framed_tags(mut ops: &[u8]) -> Option<Vec<u16>> {
 /// A `COMMAND_BUFFER` on queue 1 (one in sixteen another queue) of command buffer `cb_obj_id`,
 /// carrying `ops`; its `op_bytes` theirs, one in sixteen another.
 fn command_buffer(rng: &mut Rng, cb_obj_id: u64, ops: &[u8]) -> Vec<u8> {
+    command_buffer_on(rng, 1, 0, cb_obj_id, ops)
+}
+
+/// [`command_buffer`] on queue `queue` (one in sixteen another), at `seqno` on its ring.
+fn command_buffer_on(rng: &mut Rng, queue: u64, seqno: u64, cb_obj_id: u64, ops: &[u8]) -> Vec<u8> {
     let op_bytes = if rng.one_in(16) {
         word(rng)
     } else {
         ops.len() as u64
     };
+    let queue = if rng.one_in(16) { word(rng) } else { queue };
+    command_buffer_as(queue, seqno, cb_obj_id, op_bytes, ops)
+}
+
+/// A `COMMAND_BUFFER` on queue `queue_obj_id`, at `seqno` on its ring, of command buffer
+/// `cb_obj_id`, its `op_bytes` given, carrying `ops`.
+fn command_buffer_as(
+    queue_obj_id: u64,
+    seqno: u64,
+    cb_obj_id: u64,
+    op_bytes: u64,
+    ops: &[u8],
+) -> Vec<u8> {
     let m = RgfxCommandBuffer {
-        header: header(
-            RGFX_CMD_COMMAND_BUFFER,
-            RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
-        ),
-        queue_obj_id: if rng.one_in(16) { word(rng) } else { 1 },
+        header: RgfxMsgHeader {
+            seqno,
+            ..header(
+                RGFX_CMD_COMMAND_BUFFER,
+                RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
+            )
+        },
+        queue_obj_id,
         cb_obj_id,
         op_bytes,
     };
@@ -3618,10 +3678,34 @@ const COMMAND_BUFFER_CASES: u64 = 768;
 
 /// Every command buffer a context sends is answered with a result, none panicking: one carried
 /// out gets exactly one completion from the decoder, and one not carried out none, which the
-/// device then posts; and a stream holding an op no group decodes is not carried out
+/// device then posts; a stream holding an op no group decodes is not carried out; and each op the
+/// streams seed is carried out, in a stream of its group as the guest sends it
 #[test]
 fn no_command_buffer_ends_the_host_or_goes_unanswered() {
     let (seed, cases) = run("command buffers", COMMAND_BUFFER_CASES);
+    // Each seeded op, at any seed and any number of cases: in a stream of its group that holds it
+    // and an `UPLOADS_WRITTEN` ([`seeded_stream_of`]), the one buffer of a setup of its own, its
+    // message as the guest sends it.
+    let mut rng = Rng(mix(!seed));
+    for tag in SEEDED_GROUPS.into_iter().flat_map(seeded_tags) {
+        let (p, mut dec, seen) = setup();
+        let device = p.device();
+        let ops = seeded_stream_of(&mut rng, tag, true);
+        let m = command_buffer_as(1, 0, OBJECTS + 1, ops.len() as u64, &ops);
+        let outcome = refusing(|| dec.decode(&device, &m));
+        let completes = (seen.lock().iter())
+            .filter(|&&(kind, cb)| kind == "complete" && cb == OBJECTS + 1)
+            .count();
+        let name = (named_tags().iter())
+            .find(|&&(t, _)| t == tag)
+            .map_or("", |&(_, name)| name);
+        assert!(
+            matches!(outcome, Ok(Ok(()))) && completes == 1,
+            "the seeded op {tag:#06x} ({name}), in a stream of its group, was decoded {outcome:?} \
+             and completed {completes} times (RGFX_FUZZ_SEED's mix {seed:#x}): {}",
+            hex(&m)
+        );
+    }
     let mut carried = 0;
     let mut outcomes = Outcomes::default();
     // By op tag: the ops in buffers carried out, and in every buffer whose stream frames.
@@ -3704,26 +3788,12 @@ fn no_command_buffer_ends_the_host_or_goes_unanswered() {
         "command buffers' ops, by tag (in buffers carried out/in all): {}",
         counts.join(", ")
     );
-    // The generator reaches the walk's end often enough to check its answers, and, in a run of
-    // the default's cases or more, carries out each op it seeds: a seeded op lies in about one
-    // buffer in a hundred, which a run of fewer cases may miss by chance.
+    // The generator reaches the walk's end often enough to check its answers.
     if cases.end - cases.start > 100 {
         assert!(
             carried > 0,
             "no command buffer of {} cases was carried out",
             cases.end
-        );
-    }
-    if cases.end - cases.start >= COMMAND_BUFFER_CASES {
-        let unmade: Vec<String> = (SEEDED_GROUPS.iter())
-            .flat_map(|&group| seeded_tags(group))
-            .chain([RGFX_OP_UPLOADS_WRITTEN])
-            .filter(|tag| ops_seen.get(tag).is_none_or(|[in_done, _]| *in_done == 0))
-            .map(|tag| format!("{tag:#06x}"))
-            .collect();
-        assert!(
-            unmade.is_empty(),
-            "seeded ops the command buffers never carried out: {unmade:?}"
         );
     }
 }
@@ -3773,6 +3843,42 @@ fn a_command_buffer_s_op_bytes_are_its_message_s_ops() {
     }
 }
 
+/// The doorbell target's objects beside `setup`'s: queue [`QUEUE_2`], and the IOSurface block at
+/// [`CACHED_SURFACE`] with its device cache.
+fn doorbell_setup(p: &FakePlatform, dec: &mut GraphicsDecoder<FakePlatform>) {
+    let device = p.device();
+    let queue = RgfxQueueCreate {
+        header: header(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>()),
+        obj_id: QUEUE_2,
+        ..RgfxQueueCreate::default()
+    };
+    assert_eq!(dec.decode(&device, queue.as_bytes()).unwrap(), Ok(()));
+    let page = p.vm().page_size();
+    let runs = [RgfxPageRun {
+        address: RAM + (RAM_PAGES - CACHED_SURFACE_PAGES) * page,
+        length: CACHED_SURFACE_PAGES * page,
+    }];
+    let m = RgfxSurfacePages {
+        header: header(RGFX_CMD_SURFACE_PAGES, size_of::<RgfxSurfacePages>()),
+        context: CONTEXT,
+        run_count: 1,
+        block_offset: CACHED_SURFACE,
+        block_size: PAGES_BLOCK_SIZE,
+        runs_offset: CACHED_SURFACE,
+        length: CACHED_SURFACE_PAGES * page,
+    };
+    let answer = dec.surface_pages(&device, &m, &runs, RGFX_SURFACE_PAGES_CACHED);
+    assert_eq!(answer, RGFX_STATUS_OK, "the cached block");
+}
+
+/// One op of `tag` with `body`, its `len` theirs.
+fn framed(tag: u16, body: &[u8]) -> Vec<u8> {
+    let len = (size_of::<RgfxOpHeader>() + body.len()) as u32;
+    let mut v = RgfxOpHeader { tag, flags: 0, len }.as_bytes().to_vec();
+    v.extend_from_slice(body);
+    v
+}
+
 /// What a run of [`an_answer_at_the_doorbell_keeps_the_order_of_a_take`]'s case saw: the
 /// platform's calls, in order; each message's outcome, in order; and what the decoder posted.
 type Run = (Vec<&'static str>, Vec<String>, Vec<(&'static str, u64)>);
@@ -3786,31 +3892,208 @@ type Run = (Vec<&'static str>, Vec<String>, Vec<(&'static str, u64)>);
 /// each message gets the same outcome, and the decoder posts the same records in the same order,
 /// each buffer's `CB_SUBMITTED` once. One buffer in eight first waits for event 6 or shared event
 /// 7, and none of those is answered: the answer takes only a buffer that waits for no event.
+///
+/// From a waiting buffer's commit on, the platform takes no buffer's work until a later step, as
+/// Metal schedules a buffer that waits only once its event is signalled; one other buffer in three
+/// holds the platform's take as well, as a platform may take a buffer's work after its commit. The
+/// held work is taken at one step in four, and at the case's end, then completed. No buffer is
+/// answered behind one of its queue that waits and is not yet scheduled, and an answer behind a
+/// buffer of its queue that owes its `CB_SCHEDULED` posts no `CB_SCHEDULED` of its own. One case,
+/// scripted ahead of the drawn ones, makes such an answer at any seed.
+///
+/// One buffer in four is of queue [`QUEUE_2`] ([`doorbell_setup`]), each queue's at seqnos rising
+/// from 1, and a well-formed pass ([`seeded_stream`]) led by an empty `SURFACE_ORDER`, so that it
+/// signals its queue's order as it ends. A buffer of queue 1 leads, one in three, with
+/// a `SURFACE_USE` of the cached block [`CACHED_SURFACE`], at a generation that rises one use in
+/// four; one in two, with a `SURFACE_ORDER` naming one or two buffers of queue 2 carried out; and
+/// one in three, with a `COMMIT_ORDER` naming one. Three names in four are of a buffer already
+/// finished, and none is of one not yet taken, whose wait at the take only another thread could
+/// end. A buffer with any of them is a well-formed pass and asks for its `CB_SUBMITTED`, and the
+/// buffers it names finish before its take, as a video op's wait on the CPU for them would
+/// otherwise wait on this thread. No buffer is answered that uses the cache at a generation no
+/// buffer taken before it used it at, which owes a fill, nor one whose `SURFACE_ORDER` names a
+/// buffer of queue 2 not yet finished.
 #[test]
 fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
     let (seed, cases) = run("answers", 256);
     let mut answered = 0;
     // Buffers that wait for an event, offered to the answer.
     let mut waiting = 0;
+    // Buffers offered to the answer behind a waiting buffer of their queue not yet scheduled, and
+    // buffers answered behind one of their queue that owes its `CB_SCHEDULED`.
+    let (mut behind_held, mut behind_owed) = (0u64, 0u64);
     // Answered buffers whose `CB_SUBMITTED`, and whose `CB_SCHEDULED`, the ring refused.
     let mut refused = [0u64; 2];
+    // Buffers offered to the answer that use the cache at a generation it owes a fill of, and that
+    // name a buffer of queue 2 not yet finished; and answered buffers with a `SURFACE_USE`, a
+    // `SURFACE_ORDER` and a `COMMIT_ORDER`.
+    let (mut owing_fill, mut naming_unfinished) = (0u64, 0u64);
+    let mut answered_framing = [0u64; 3];
+    // One case scripted, at any seed: two buffers of queue 1, each an empty blit pass. The first
+    // asks for no `CB_SUBMITTED`, so its `CB_SCHEDULED` waits for the platform's take, which the
+    // platform holds from its commit; the second asks, and is offered while the first owes its
+    // record. It is answered, posting its `CB_SUBMITTED` and no `CB_SCHEDULED`, and the platform
+    // and the guest see what they see when it is taken.
+    let scripted = |answering: bool| -> (Run, Option<(bool, bool, bool)>) {
+        let (p, mut dec, seen) = setup();
+        doorbell_setup(&p, &mut dec);
+        p.world().set_auto_complete(Some(CompleteOn::Caller));
+        let device = p.device();
+        let from = p.call_log().mark();
+        let mut outcomes = Vec::new();
+        // The second buffer's offer: whether the line owed, whether it was answered, and whether
+        // the answer offered a `CB_SCHEDULED`.
+        let mut offer = None;
+        let mut ops = framed(RGFX_OP_ENCODER_BEGIN_BLIT, &[]);
+        ops.extend(framed(RGFX_OP_ENCODER_END, &[]));
+        for seqno in [1, 2] {
+            if seqno == 2 {
+                ops.extend(framed(RGFX_OP_SUBMITTED, &[]));
+            }
+            let m = command_buffer_as(1, seqno, OBJECTS + seqno, ops.len() as u64, &ops);
+            if seqno == 1 {
+                p.world().hold_submissions();
+            } else if answering {
+                let owed = dec.queue_counts(1).is_some_and(|c| c.line.owes());
+                let posted = Arc::clone(&seen);
+                let scheduled_offered = std::cell::Cell::new(false);
+                let offered_at = &scheduled_offered;
+                let yes = dec
+                    .decoders()
+                    .answer_at_doorbell(CONTEXT, &m, move |bytes| {
+                        let m = RgfxCbScheduled::read_from_bytes(bytes).unwrap();
+                        let scheduled = m.header.r#type == RGFX_EVT_CB_SCHEDULED;
+                        offered_at.set(offered_at.get() || scheduled);
+                        let kind = if scheduled { "scheduled" } else { "submitted" };
+                        posted.lock().push((kind, m.cb_obj_id));
+                        true
+                    });
+                offer = Some((owed, yes, scheduled_offered.get()));
+            }
+            let begun = refusing(|| dec.begin_taken(&device, &m, Some(1), false));
+            let outcome = match begun {
+                Ok(Ok(begun)) => refusing(|| dec.finish_command_buffer(&device, &m, begun)),
+                Ok(Err(e)) => Ok(Err(e)),
+                Err(raise) => Err(raise),
+            };
+            dec.end_message();
+            outcomes.push(format!("{outcome:?}"));
+        }
+        p.world().release_submissions();
+        p.world().complete_all(CompleteOn::Caller);
+        let seen = seen.lock().clone();
+        ((p.call_log().sels_since(from), outcomes, seen), offer)
+    };
+    let (taken, _) = scripted(false);
+    let (answered_first, offer) = scripted(true);
+    assert_eq!(
+        taken, answered_first,
+        "the scripted case: the answer changed what the platform or the guest sees"
+    );
+    assert_eq!(
+        offer,
+        Some((true, true, false)),
+        "the scripted case: the second buffer's offer (the line owing, answered, a CB_SCHEDULED \
+         offered) is not the one behind the first's owed CB_SCHEDULED"
+    );
+    behind_owed += 1;
     for case in cases.clone() {
         let case_seed = mix(seed ^ case);
         let mut run_case = |answering: bool| -> Run {
             let mut rng = Rng(case_seed);
             let (p, mut dec, seen) = setup();
+            doorbell_setup(&p, &mut dec);
             p.world().set_auto_complete(Some(CompleteOn::Caller));
             let device = p.device();
             let from = p.call_log().mark();
             let mut outcomes = Vec::new();
+            // Whether the platform holds the work of the buffers committed since a hold began.
+            let mut held = false;
+            // Each queue's last seqno; queue 2's buffers carried out, each with whether the
+            // platform holds its work still; the cache's generation, and the highest a buffer
+            // taken used it at.
+            let mut seqnos = [0u64; 2];
+            let mut carried_out: Vec<(u64, bool)> = Vec::new();
+            let (mut generation, mut used_at) = (0u64, None::<u64>);
             for i in 0..1 + rng.below(8) {
+                if held && rng.one_in(4) {
+                    p.world().release_submissions();
+                    p.world().complete_all(CompleteOn::Caller);
+                    held = false;
+                    carried_out.iter_mut().for_each(|(_, held)| *held = false);
+                }
                 if rng.one_in(3) {
                     let m = message(&mut rng);
                     outcomes.push(format!("{:?}", refusing(|| dec.decode(&device, &m))));
                     continue;
                 }
                 let cb_obj_id = OBJECTS + 1 + i;
-                let mut ops = op_stream(&mut rng);
+                let (on, ring) = if rng.one_in(4) { (QUEUE_2, 1) } else { (1, 0) };
+                // Queue 1's framing, which leads its stream.
+                let mut framing = Vec::new();
+                if on == QUEUE_2 {
+                    // An empty `SURFACE_ORDER`, as the bundle sends for a buffer that uses
+                    // IOSurfaces and names no buffer: it signals its queue's order as it ends, which
+                    // a buffer that names it waits for.
+                    framing.extend(framed(RGFX_OP_SURFACE_ORDER, &[]));
+                }
+                let mut uses = None;
+                let mut orders = Vec::new();
+                let mut commits = false;
+                if on == 1 {
+                    if rng.one_in(3) {
+                        generation += u64::from(rng.one_in(4));
+                        let use_of = RgfxOpSurfaceUse {
+                            block_offset: CACHED_SURFACE,
+                            cpu_gen: generation,
+                            flags: if rng.one_in(2) {
+                                RGFX_SURFACE_USE_WRITES
+                            } else {
+                                0
+                            },
+                            reserved_14: 0,
+                        };
+                        framing.extend(framed(RGFX_OP_SURFACE_USE, use_of.as_bytes()));
+                        uses = Some(generation);
+                    }
+                    // Three in four name a buffer of queue 2 already finished, where there is one.
+                    let named = |rng: &mut Rng| {
+                        let finished: Vec<u64> = (carried_out.iter())
+                            .filter(|(_, held)| !held)
+                            .map(|&(seqno, _)| seqno)
+                            .collect();
+                        let seqno = if !finished.is_empty() && !rng.one_in(4) {
+                            finished[rng.below(finished.len() as u64) as usize]
+                        } else {
+                            carried_out[rng.below(carried_out.len() as u64) as usize].0
+                        };
+                        RgfxSurfaceOrderWait {
+                            queue_obj_id: QUEUE_2,
+                            seqno,
+                        }
+                    };
+                    if !carried_out.is_empty() && rng.one_in(2) {
+                        let mut body = Vec::new();
+                        for _ in 0..1 + rng.below(2) {
+                            let wait = named(&mut rng);
+                            orders.push(wait.seqno);
+                            body.extend_from_slice(wait.as_bytes());
+                        }
+                        framing.extend(framed(RGFX_OP_SURFACE_ORDER, &body));
+                    }
+                    if !carried_out.is_empty() && rng.one_in(3) {
+                        let wait = named(&mut rng);
+                        framing.extend(framed(RGFX_OP_COMMIT_ORDER, wait.as_bytes()));
+                        commits = true;
+                    }
+                }
+                // Queue 2's buffers, and queue 1's with framing, are of well-formed passes, which
+                // the walk carries out and an answer reads to their ask.
+                let mut ops = if !framing.is_empty() {
+                    seeded_stream(&mut rng)
+                } else {
+                    op_stream(&mut rng)
+                };
                 let waits = rng.one_in(8);
                 if waits {
                     let event_obj_id = 6 + rng.below(2);
@@ -3832,25 +4115,43 @@ fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
                     wait.extend(ops);
                     ops = wait;
                 }
-                if rng.one_in(2) {
+                // A buffer of queue 1 with framing asks for its `CB_SUBMITTED`, so the answer reads
+                // it.
+                let framed = on == 1 && !framing.is_empty();
+                framing.extend(ops);
+                let mut ops = framing;
+                if framed || rng.one_in(2) {
                     ops.extend(op(&mut rng, RGFX_OP_SUBMITTED, &[]));
                 }
-                let m = command_buffer(&mut rng, cb_obj_id, &ops);
+                let seqno = seqnos[ring] + 1;
+                let m = command_buffer_on(&mut rng, on, seqno, cb_obj_id, &ops);
                 let queue = RgfxCommandBuffer::read_from_prefix(&m)
                     .unwrap()
                     .0
                     .queue_obj_id;
-                // A buffer runs on the queue whose ring carried it: queue 1's alone here.
-                if queue != 1 {
+                // A buffer runs on the queue whose ring carried it: queues 1 and 2 alone here.
+                if queue != on {
                     continue;
                 }
+                seqnos[ring] = seqno;
                 // Whether the ring takes the answer's `CB_SUBMITTED` and its `CB_SCHEDULED`, drawn
                 // in both runs, so they draw the same cases.
                 let takes = [!rng.one_in(4), !rng.one_in(4)];
+                // A use of the cache at a generation no buffer taken before used it at, which owes
+                // the cache a fill; a buffer of queue 2 named that is not yet finished, its work
+                // held, while queue 2 lives.
+                let owes_fill = uses.is_some_and(|at| used_at.is_none_or(|used| at > used));
+                let unfinished = dec.queue_counts(QUEUE_2).is_some()
+                    && (orders.iter()).any(|s| carried_out.contains(&(*s, true)));
                 if answering {
+                    let counts = dec.queue_counts(queue);
+                    let queue_held = counts.is_some_and(|c| c.held.load(Ordering::Acquire) > 0);
+                    let owed = counts.is_some_and(|c| c.line.owes());
                     let posted = Arc::clone(&seen);
                     let refusal = std::cell::Cell::new(None);
                     let refused_at = &refusal;
+                    let scheduled_offered = std::cell::Cell::new(false);
+                    let offered_at = &scheduled_offered;
                     let yes = dec
                         .decoders()
                         .answer_at_doorbell(CONTEXT, &m, move |bytes| {
@@ -3858,6 +4159,7 @@ fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
                             let m = RgfxCbScheduled::read_from_bytes(bytes).unwrap();
                             let (r#type, cb_obj_id) = (m.header.r#type, m.cb_obj_id);
                             let scheduled = r#type == RGFX_EVT_CB_SCHEDULED;
+                            offered_at.set(offered_at.get() || scheduled);
                             if !takes[usize::from(scheduled)] {
                                 refused_at.set(Some(usize::from(scheduled)));
                                 return false;
@@ -3876,6 +4178,47 @@ fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
                         "case {case} (RGFX_FUZZ_SEED's mix {case_seed:#x}): a buffer that waits \
                          for an event was answered at the doorbell"
                     );
+                    behind_held += u64::from(queue_held);
+                    behind_owed += u64::from(yes && owed);
+                    assert!(
+                        !(yes && queue_held),
+                        "case {case} (RGFX_FUZZ_SEED's mix {case_seed:#x}): a buffer behind a \
+                         waiting one of its queue not yet scheduled was answered at the doorbell"
+                    );
+                    assert!(
+                        !(yes && owed && scheduled_offered.get()),
+                        "case {case} (RGFX_FUZZ_SEED's mix {case_seed:#x}): an answer posted a \
+                         CB_SCHEDULED ahead of one a buffer before it on its queue owes"
+                    );
+                    owing_fill += u64::from(owes_fill);
+                    naming_unfinished += u64::from(unfinished);
+                    let framing = [uses.is_some(), !orders.is_empty(), commits];
+                    for (n, has) in answered_framing.iter_mut().zip(framing) {
+                        *n += u64::from(yes && has);
+                    }
+                    assert!(
+                        !(yes && owes_fill),
+                        "case {case} (RGFX_FUZZ_SEED's mix {case_seed:#x}): a buffer that uses the \
+                         cache at a generation it owes a fill of was answered at the doorbell"
+                    );
+                    assert!(
+                        !(yes && unfinished),
+                        "case {case} (RGFX_FUZZ_SEED's mix {case_seed:#x}): a buffer that names a \
+                         buffer of another queue not yet finished was answered at the doorbell"
+                    );
+                }
+                // The buffers it names finish before its take: work of its own off the GPU (a video
+                // op's) waits on the CPU for them, which only this thread's release would end.
+                if held && unfinished {
+                    p.world().release_submissions();
+                    p.world().complete_all(CompleteOn::Caller);
+                    held = false;
+                    carried_out.iter_mut().for_each(|(_, held)| *held = false);
+                }
+                let hold = waits || rng.one_in(3);
+                if hold && !held {
+                    p.world().hold_submissions();
+                    held = true;
                 }
                 let begun = refusing(|| dec.begin_taken(&device, &m, Some(queue), false));
                 let outcome = match begun {
@@ -3886,7 +4229,17 @@ fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
                 let stood_in = !matches!(outcome, Ok(Ok(())))
                     && matches!(refusing(|| dec.stand_in_for_failed(&device, &m)), Ok(true));
                 dec.end_message();
+                if let Some(at) = uses {
+                    used_at = Some(used_at.map_or(at, |used| used.max(at)));
+                }
+                if on == QUEUE_2 && matches!(outcome, Ok(Ok(()))) {
+                    carried_out.push((seqno, held));
+                }
                 outcomes.push(format!("{outcome:?} {stood_in}"));
+            }
+            if held {
+                p.world().release_submissions();
+                p.world().complete_all(CompleteOn::Caller);
             }
             // What the answer kept on the queue, where its buffer was never begun, is let go of.
             let queue_left = matches!(dec.named(1), Some(ObjHandle::CommandQueue(_)));
@@ -3909,8 +4262,12 @@ fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
     }
     println!(
         "answers: {answered} buffers answered, the ring refusing the CB_SUBMITTED of {} and the \
-         CB_SCHEDULED of {}; {waiting} that wait for an event offered, none answered",
-        refused[0], refused[1]
+         CB_SCHEDULED of {}; {waiting} that wait for an event offered, none answered; \
+         {behind_held} offered behind a waiting one not yet scheduled, none answered; \
+         {behind_owed} answered behind one that owes its CB_SCHEDULED; {owing_fill} offered \
+         owing the cache a fill and {naming_unfinished} naming a buffer not yet finished, none \
+         answered; answered with a SURFACE_USE {}, a SURFACE_ORDER {}, a COMMIT_ORDER {}",
+        refused[0], refused[1], answered_framing[0], answered_framing[1], answered_framing[2]
     );
     if cases.end - cases.start > 100 {
         assert!(
@@ -3927,6 +4284,19 @@ fn an_answer_at_the_doorbell_keeps_the_order_of_a_take() {
         assert!(
             waiting > 0,
             "no buffer that waits for an event of {} cases was offered to the answer",
+            cases.end
+        );
+        assert!(
+            owing_fill > 0 && naming_unfinished > 0 && answered_framing.iter().all(|&n| n > 0),
+            "of {} cases, {owing_fill} buffers were offered to the answer owing the cache a \
+             fill, {naming_unfinished} naming a buffer not yet finished, and the answered ones \
+             with a SURFACE_USE, a SURFACE_ORDER and a COMMIT_ORDER were {answered_framing:?}",
+            cases.end
+        );
+        assert!(
+            behind_held > 0 && behind_owed > 0,
+            "of {} cases, {behind_held} buffers were offered to the answer behind a waiting one \
+             not yet scheduled, and {behind_owed} answered behind one that owes its CB_SCHEDULED",
             cases.end
         );
     }

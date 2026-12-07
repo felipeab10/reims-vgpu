@@ -355,10 +355,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use reims_vgpu_graphics::wire::{
+    RGFX_CMD_BUFFER_OVER_PAGES, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_BUFFER,
     RGFX_EVT_COMPLETE, RGFX_STATUS_INVALID_ARGUMENT, RGFX_STATUS_NOT_FOUND, RGFX_STATUS_OK,
     RGFX_STATUS_REFUSED, RGFX_SURFACE_PAGES_PLANES, RgfxBufferOverPages,
-    RgfxBufferOverSurfacePages, RgfxHeapOverPages, RgfxMsgHeader, RgfxPageRun, RgfxPagesAnswer,
-    RgfxPagesBufferAddress, RgfxSurfacePages, RgfxSurfacePagesLayout, RgfxTextureDescriptor,
+    RgfxBufferOverSurfacePages, RgfxHeapOverPages, RgfxLinearTextureFromBuffer, RgfxMsgHeader,
+    RgfxPageRun, RgfxPagesAnswer, RgfxPagesBufferAddress, RgfxSurfacePages, RgfxSurfacePagesLayout,
+    RgfxTextureDescriptor, RgfxTextureFromBuffer,
 };
 use reims_vgpu_video::core::device_memory::{DeviceMemory, HostView, MemoryIdentity, MemoryLife};
 #[cfg(target_os = "linux")]
@@ -970,6 +972,29 @@ impl<P: Platform> Unmade<P> {
             Some(import) => Ok(Ok((view, Some(import)))),
             None => Ok(Err(PagesRefusal::NoBuffer)),
         }
+    }
+}
+
+impl<P: Platform> Unmade<P> {
+    /// The view, mapped now, and a Shared buffer over the whole of it on `device`, which holds the
+    /// view and the runtime's import of its pages, made whatever [`Self::make`] would take: for
+    /// the images that lie in place over a surface's pages, its device cache's
+    /// (`surface_cache::shapes`, "In place"). The refusal where either is not made.
+    pub(crate) fn make_import(
+        &self,
+        device: &P::Device,
+    ) -> RaiseResult<Result<P::Buffer, PagesRefusal>> {
+        let view = match map_view(
+            &self.memory,
+            Arc::clone(&self.lease),
+            self.teardown.clone(),
+            &self.key,
+            self.length,
+        ) {
+            Ok(view) => view,
+            Err(why) => return Ok(Err(why)),
+        };
+        Ok(import_over(device, &view, self.held)?.ok_or(PagesRefusal::NoBuffer))
     }
 }
 
@@ -3115,6 +3140,37 @@ impl<P: Platform> super::GraphicsDecoder<P> {
         )
     }
 
+    /// Whether a `TEXTURE_FROM_BUFFER` or `LINEAR_TEXTURE_FROM_BUFFER` `message` is answered by a
+    /// `COMPLETE` once carried out (`RGFX_FEATURE_EXT_SURFACE_HOLD`, "Answered creates over
+    /// pages"): the guest's driver took the hold, and the buffer it names is one a
+    /// `BUFFER_OVER_PAGES` of the sender's made, the host's refusal of it among them, whose
+    /// create the guest waits for then.
+    pub(crate) fn answers_create(&self, message: &[u8]) -> bool {
+        if !self.surface_caches.hold_taken() {
+            return false;
+        }
+        let buffer = match super::read::<RgfxMsgHeader>(message).map(|h| h.r#type) {
+            Some(RGFX_CMD_TEXTURE_FROM_BUFFER) => {
+                super::read::<RgfxTextureFromBuffer>(message).map(|m| m.buffer_obj_id)
+            }
+            Some(RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER) => {
+                super::read::<RgfxLinearTextureFromBuffer>(message).map(|m| m.buffer_obj_id)
+            }
+            _ => None,
+        };
+        let Some(entry) = buffer.and_then(|id| self.entry(id)) else {
+            return false;
+        };
+        match (&entry.handle, entry.escape.as_ref().map(|e| e.over())) {
+            (super::ObjHandle::Refused(refused), _) => refused.kind == RGFX_CMD_BUFFER_OVER_PAGES,
+            (
+                super::ObjHandle::Buffer(_),
+                Some(super::escape::NoCopy::Pages | super::escape::NoCopy::ReadOnlyPages),
+            ) => true,
+            _ => false,
+        }
+    }
+
     /// `HEAP_OVER_PAGES`: a Shared heap over the pages of a pages block of the sender's (the
     /// module doc), in place, as a `HEAP_OVER_HOST_MEMORY` is over the region: its memory is the
     /// `size_bytes` from the pages' first byte, rounded up to Metal's 16 KiB page, where the
@@ -3305,9 +3361,23 @@ impl<P: Platform> OwnPages<P> {
     }
 }
 
+/// The counts' codes of the creates of a texture over a pages buffer the host answered once
+/// carried out, as the guest's driver took the hold and waits for them
+/// ([`super::GraphicsDecoder::answers_create`]): how many, and their nanoseconds in all from the
+/// message's take to its answer.
+pub(crate) const CREATES_ANSWERED: &str = "rt-pages-texture-creates-answered";
+pub(crate) const CREATES_ANSWERED_NS: &str = "rt-pages-texture-creates-answered-ns";
+
+/// A create of a texture over a pages buffer answered `ns` nanoseconds after its take: counted
+/// ([`CREATES_ANSWERED`], [`CREATES_ANSWERED_NS`]).
+pub(crate) fn count_create_answered(ns: u64) {
+    reims_vgpu_vulkan::answer::count_kind(CREATES_ANSWERED);
+    reims_vgpu_vulkan::answer::count_kind_by(CREATES_ANSWERED_NS, ns);
+}
+
 pub(crate) mod age;
 #[cfg(test)]
-pub(super) mod costs;
+pub(in crate::graphics) mod costs;
 pub(crate) mod overlaps;
 pub(crate) mod whys;
 
@@ -3338,6 +3408,10 @@ pub(super) mod tests {
 
     /// The processes' blocks start here.
     pub(crate) const BLOCK: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x4000;
+    /// Where [`BLOCK`]'s hold word lies, as [`Rig::pages_of_runs`] names it: in its hold page,
+    /// `RGFX_SURFACE_HOLD_ROOM` bytes before its runs.
+    pub(crate) const HOLD_AT: u64 =
+        BLOCK + 0x2000 - reims_vgpu_graphics::wire::RGFX_SURFACE_HOLD_ROOM;
     /// The guest RAM's first byte.
     pub(crate) const RAM: u64 = 0x10_0000;
 
@@ -3459,10 +3533,28 @@ pub(super) mod tests {
             self.pages_of_runs(block, context, &runs, length, flags, layout)
         }
 
-        /// [`Self::pages_laid_out`] of `runs` as the message carries them.
+        /// [`Self::pages_laid_out`] of `runs` as the message carries them, the block laid out as
+        /// the kexts lay a block in place: its header's page, its hold page, whose first word is
+        /// its hold word (`RGFX_SURFACE_HOLD_ROOM` before its runs, [`HOLD_AT`]), then its runs.
         pub(crate) fn pages_of_runs(
             &mut self,
             block: u64,
+            context: u32,
+            runs: &[RgfxPageRun],
+            length: u64,
+            flags: u32,
+            layout: Option<RgfxSurfacePagesLayout>,
+        ) -> u32 {
+            let at = block + 0x2000;
+            self.pages_of_runs_at(block, at, context, runs, length, flags, layout)
+        }
+
+        /// [`Self::pages_of_runs`], the message naming its runs at region offset `runs_offset`.
+        #[allow(clippy::too_many_arguments)] // the message's fields
+        pub(crate) fn pages_of_runs_at(
+            &mut self,
+            block: u64,
+            runs_offset: u64,
             context: u32,
             runs: &[RgfxPageRun],
             length: u64,
@@ -3474,8 +3566,8 @@ pub(super) mod tests {
                 context,
                 run_count: runs.len() as u32,
                 block_offset: block,
-                block_size: 0x2000,
-                runs_offset: block + 0x1000,
+                block_size: 0x3000,
+                runs_offset,
                 length,
             };
             (self.dec).surface_pages_laid_out(&self.device, &m, runs, flags, layout)

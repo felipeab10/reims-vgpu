@@ -146,6 +146,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | the window opens at the `resolution` property's size, 1920x1080 without it | `9bf62d84` |
 | `resolution` takes one size for every display or a comma-separated list of one per display (`2560x1440,,1920x1080` on QEMU's line), each window's first size or, without a window, each display's mode (the config's `headless_modes`); another count of sizes than `displays` is refused at realize | `1d614106` |
 | the `displays` property, 1 to 4 (1 by default, others refused at realize): display i is head i, with a console, a window under `-display none` and a cursor of its own; console i reads display i (`rvg_graphics_device_read_display_at`), so QMP's `screendump` of head i saves it ("The reims-graphics device", below) | `010bf827` |
+| a window's pointer at its display's last column or row goes to the guest's tablet as the tablet's maximum, on every display and both axes (`reims_pointer_axis`, `hw/display/reims-pointer.h`): QEMU scales [0, size] over the tablet's range, so the pixel itself, size - 1, put a macOS guest's cursor at 2014.92 of 2016 pixels, never in the last column, and the maximum puts it at 2015.98, on that display with another beside it ("The reims-graphics device", below); `tests/unit/test-reims-pointer.c` checks the values. A contributor's PR 24 (the first two commits) also gave a hidden Dock relative pulses through a second, motion-only `usb-mouse` (`dock-pressure`) and the maximum to one display's x alone (`tablet-right-edge-head`), both opt-in; the last two commits remove both, as the tablet alone showed every Dock the pulses did | `ba62be0d`, `72759d28`, `3ea8ab3b`, `2f7c68a7` |
 | the device's `x-write-counts` property: a set to true over QMP (`qom-set`, on `/machine/peripheral/gfx` as reims-ctl names the device) has the library write its degradation counts into QEMU's log then (`rvg_write_counts`), where they changed since it last wrote them; `reims-ctl report` sets it on a running VM before it zips the VM's logs | `b057a987` |
 | file-backed guest RAM (the memfd of `reims-ctl`'s VMs) mapped 2 MiB-aligned on Linux, as anonymous RAM is | `5e83e90dc2` |
 | shared file-backed guest RAM of base pages (the memfd of `reims-ctl`'s VMs) collapsed into huge pages (`MADV_COLLAPSE`) once its prealloc has run, with a line saying how much of it the collapse put on them; the device's realize fails on a Linux host below 7.2, naming its release ("Linux hosts: guest RAM's pages and the kernel's release", below) | `695ad62c`, `458f4b7b` |
@@ -191,10 +192,12 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | `vmapple` answers the room past its RAM, from the end of RAM rounded up to 1 GiB to the end of the guest's physical addresses (the CPU's `PARange`, at most 40 bits, and under KVM at most KVM's largest IPA size), in whole GiB, as read-only machine properties, `x-pool-room-base` and `x-pool-room-size`, and places nothing there; `reims-graphics-pci` gives the library that room for the guest's Shared pool where no PC host bridge answers one, and reserves the range it took without fw_cfg where the machine has none ("The reims-graphics device", below) | `0590cfde` |
 | `reims-graphics-pci` populates each Shared pool piece once its add is answered, on a thread of its own in 2 MiB slices, so the guest's first touch of it takes no second-level fault: under KVM with `KVM_PRE_FAULT_MEMORY` on a vCPU of the thread's that never runs, under WHPX with `WHvAdviseGpaRange`'s populate. For that vCPU `KVM_CAP_MAX_VCPU_ID` is one past the guest's APIC ids, its TSC rejoins the guest vCPUs' generation after each of their reset-level puts, and a 20 ms timer ends a call left retrying; under KVM a removed piece's slots are deleted on the library's thread before its removal, off the BQL (`kvm_unmap_before_del`) ("The reims-graphics device", below) | `dd0e0d4a`, `9c95b677`, `a4dfdbf1`, `cfe57e55`, `b561d79c`, `d2de4f94`, `7ad9c809` |
 | `reims-graphics-pci` tells the library, as `pool_host_memory`, that the hypervisor takes no cacheable mapping of the GPU's own memory as guest memory, under KVM on an arm64 host whose VM does not answer `KVM_CAP_ARM_CACHEABLE_PFNMAP_SUPPORTED`, from that query alone (no property or option sets it): KVM takes a cacheable `VM_PFNMAP` mapping, as every host mapping of a Honeykrisp allocation is, as a memory slot only where the CPU has stage-2 forced write-back and `CACHE_DIC`, and an M1 Pro's refused the pool's first piece, where QEMU exited (`docs/lessons.md`); the library's pool blocks are then host memory the GPU imports. The check is in `reims-graphics-pci-kvm.c`, with its stub for targets without KVM; HVF, TCG, WHPX and KVM on x86-64 never set it | `5d0e52bd`, `34d2bb15` |
+| `reims-graphics-pci` makes each Shared pool piece a RAM device (`memory_region_init_ram_device_ptr`), with no property or option: a piece is a block of the GPU's memory, whose host mapping an IOMMU may refuse, and vfio's listener, which maps every RAM section for a passed-through device's DMA, takes a refused map of a RAM device as a warning, once, where at run time it ended QEMU for plain RAM ("vfio: DMA mapping failed, unable to continue", issue 213: a USB controller passed through beside the device, on an RX 6700 XT). In this QEMU a RAM device is otherwise RAM: KVM's, WHPX's and HVF's maps, TCG's softmmu and a device's DMA (`memory_access_is_direct`, direct for a RAM device since upstream's `ff77a515`) take it as before; vhost-vdpa skips it, a guest memory dump leaves it out, and `info mtree` names it `ramd`. The guest's RAM and BAR 2 stay plain RAM | `f073adfb` |
 | the x86 CPU's `x-avx512-xstate` property (off by default) lists the AVX-512 state components (opmask, ZMM_Hi256, Hi16_ZMM) in CPUID leaf 0xD whatever leaf 7 says, so a guest may turn them on in XCR0 while its feature bits say no AVX-512; the accelerator's filter drops them where the host lacks them ("x86-64 macOS guests: the CPU model", below) | `c3e40185` |
 | `nvme` and `nvme-ns` take `rerror` and `werror` (AUTO, so a `-drive`'s apply; they forced report on their drive before), and a failed Read, Write, Write Zeroes, Flush or Dataset Management on an I/O queue of a namespace that is not zoned follows the drive's action: under `-drive`'s default `werror=enospc` a write that finds the host's disk full is held with no completion, QEMU pauses the VM (`io-error`, the drive's `io-status` `nospace`), and the resume runs it again, as AHCI and virtio-blk do; upstream's completed it to the guest with Write Fault. Other commands and errors complete with their error as before (qtests `enospc-pauses`, `enospc-reset`, `eio-reports`) | `51d47e28` |
 | `pflash_cfi01` (an x86-64 guest's OVMF variables): a program or erase whose write to the drive fails under the drive's stop action (`-drive`'s default `werror=enospc`; `if=pflash` takes no `werror`) marks its bytes and pauses the VM (`io-error`, the drive's `io-status` `nospace`), and the resume writes them again from the flash's memory; upstream's logged "Could not update PFLASH" and went on, so the file lost the change, which was gone at the next start. Other errors log the line as before (qtest `pflash-cfi01-test`) | `1e223049`, `0beafad0` |
 | WHPX with kernel-irqchip=off keeps the TPR an emulated instruction writes (a read-modify-write of the xAPIC's TPR, an x2APIC WRMSR): `whpx_set_registers` takes the APIC's TPR as CR8's only where it writes CR8, so `whpx_vcpu_pre_run` writes the new TPR to CR8, where the next exit put CR8's old TPR back into the APIC and undid the guest's write (measured with a guest of our own on the Windows mini: 0x00 read back for 0x50 written, 3 of 3) | `79d47edf` |
+| configuring QEMU on a Windows host without Developer Mode or an administrator's rights copies the install tree's entries into `qemu-bundle` where `os.symlink` is refused (WinError 1314), where `scripts/symlink-install-tree.py` stopped the configure step; an entry built after it is left out of the bundle, which only a run from the build tree reads (`ninja install`, which `scripts/install-ctl.sh` runs, installs from the build); `tests/symlink-install-tree` runs the script with `os.symlink` refused | `82840252`, `d20c59a1` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
 `cfaadbfa09`, an HVF workaround that `478c28ff70` reverts, upstream having
@@ -520,7 +523,15 @@ is its transport:
   macOS 26.7.2 guest ran 2688x1512; `2560x1440` and the default opened it
   shrunk to 1744x981 points, the guest at 3662x2039 (**measured**). Its
   input is queued for a BH and reaches the guest's tablet and keyboard
-  through its display's console. Closing any window asks first, and its
+  through its display's console. The pointer at the image's last column or
+  row reaches the tablet at its maximum, which puts the guest's cursor in
+  the display's last pixel: measured with capture off on macOS 26 guests,
+  the pixel itself put it at 2014.92 of 2016 and 1258.94 of 1260 (x86-64
+  26.7.2, potluck job m3-max-84927) and at 1007.43 of 1008 points (arm64,
+  m3-max-84982), and the maximum at 2015.98, 1259.98 and 1007.98
+  (m3-max-84928, m3-max-84980, m3-max-84983). The guest scales the tablet
+  over the display its cursor is on, so the maximum on a display with
+  another beside it leaves the cursor on its own (m3-max-84980). Closing any window asks first, and its
   Turn Off powers the VM off. With no window (`REIMS_VGPU_WINDOW=0`, which
   `reims-ctl start NAME --headless` gives QEMU for that start, or another
   display of QEMU's), each display offers the guest its size of the
@@ -1758,8 +1769,8 @@ device's CoreAudio properties, read in the guest (2026-11-24, job
 `m3-max-73621`), are a device latency of 0 frames, a stream latency of 0, a
 safety offset of 100 frames (2.08 ms at 48 kHz) and an IO buffer of 512
 frames. Apple's HAL plug-in for the device (`AppleVirtIOSound.driver`) sets
-both safety offsets to 100 frames and no latency at all (read from its
-x86-64 code). virtio-snd gives the guest one latency figure,
+both safety offsets to 100 frames and no latency at all.
+virtio-snd gives the guest one latency figure,
 `virtio_snd_pcm_status.latency_bytes` in each completion: the bytes queued
 in the device and not yet taken by the mixing engine, 0 for at least 99% of
 the periods. `virtio_snd_pcm_info` has no latency field. So a player that
@@ -1840,6 +1851,16 @@ hw/usb/host-libusb.c):
   again comes back. A device it fails to open three times (`libusb_open:
   -3 [ACCESS]` in QEMU's log, where the user may not write its file in
   `/dev/bus/usb`) is tried again only once it is unplugged.
+- QEMU takes a device from the host's drivers as it opens it
+  (`libusb_detach_kernel_driver`), so a file system the host has mounted from
+  a USB stick or disk loses its disk mid-use, with what the host had not
+  written to it yet. reims-ctl refuses to give a guest a USB device that holds
+  a disk the host uses (mounted, swap, part of another device), as the device
+  is chosen and at each start (usb.rs, `refuse_in_use`). It does not see a
+  chosen device plugged in while its VM runs, which QEMU takes within 2 s,
+  whether or not the host's desktop has mounted it by then: write nothing to
+  such a device on the host in those seconds, and take it back from the VM
+  (`reims-ctl usb VM --remove DEVICE`) before using it on the host.
 
 **Measured** on a CachyOS host (kernel 7.3.1) with a macOS 26.7.2 (25G332)
 guest on reims-graphics-pci, given a USB stick the host's kernel makes
@@ -2045,9 +2066,8 @@ whose sink is the dummy `auto_null` (homelab-um790's Radeon 780M,
   on the usb-tablet at its Allow button).
 - A host with no source (um870, ms01) runs no capture cycles.
 
-Why, read from the code of AppleVirtIOSound's HAL plug-in (the x86_64
-slice of macOS 27.0.1's `AppleVirtIOSound.driver`, disassembled for this
-and not committed): the plug-in makes one Core Audio device of each
+Why: AppleVirtIOSound's HAL plug-in (`AppleVirtIOSound.driver`, macOS
+27.0.1) makes one Core Audio device of each
 virtio-snd device, with all of its streams, and starts them together. It
 posts an input stream's receive buffers at the stream's start (four) and
 again at each one's completion while its ring buffer has room, and a
@@ -2104,9 +2124,8 @@ available`), vendor/qemu 1422502b with the stream traces of 87729d88,
   the output device alone, its stream with nothing posted at each stop, and
   the daemon lived (m3-max-25414).
 
-Why, read from the code of 11.7.11's AppleVirtIOSound HAL plug-in (74.120.4)
-and of its `AppleVirtIO` kext (both disassembled for this and not
-committed): each receive buffer's completion block holds a pointer to the
+Why, in 11.7.11's AppleVirtIOSound HAL plug-in (74.120.4) and its
+`AppleVirtIO` kext: each receive buffer's completion block holds a pointer to the
 input stream's ring. The plug-in's `stopStream` frees an input ring at once,
 because the ring counts data in flight only for output, and then sends STOP
 and RELEASE. The kext completes every stream message as a success, passing
@@ -2218,6 +2237,49 @@ whose `Cpuid1Data` is `0x00050654`:
 
 **Unknown**: a boot on Skylake-Client-noTSX-IBRS itself, and a boot behind
 an OpenCore that leaves leaf 1 as it is.
+
+**Measured** 2026-12-03, a CPU without AVX2: the lab's x86-64 guests (their
+images' `Cpuid1Data` as above) under KVM on the Core i9-13900H. macOS
+26.7.2 with `-avx2` added to reims-ctl's line; with `IvyBridge-IBRS` and
+reims-ctl's flags, which lacks AVX2, FMA, BMI1, BMI2, MOVBE, LZCNT, RDSEED,
+ADX, SMAP, INVPCID, XSAVEC and PCID among others; and with reims-ctl's line
+and those features hidden, as an Ivy Bridge host gives it. macOS 13.7.8,
+14.8.9 and 15.8.2 with `-avx2` added to reims-ctl's line. QMP's `qom-get`
+on vCPU 0 read each feature.
+
+In every boot the kernel (Darwin 22.6.0, 23.6.0, 24.6.0 and 25.6.0) starts,
+mounts the system and its cryptexes, and launchd cannot load
+`/usr/lib/libSystem.B.dylib` ("no dyld cache"); the kernel panics,
+"initproc failed to start", and the VM restarts, about every 25 s. None
+stopped at OpenCore's handoff, and the guest's family and model are
+OpenCore's spoof under either model. reims-ctl refuses to make an x86-64 VM
+of macOS 13 or later on such a host (`AVX2_FROM_MACOS` in
+`crates/reims-ctl/src/host.rs`); no macOS before 13 was booted without
+AVX2.
+
+On a host whose CPU lacks AVX2, a VM on reims-ctl's model gets a line that
+names no model the host's CPU is not and no feature it lacks
+(`model_without_avx2` in `crates/reims-ctl/src/host.rs`): the newest of
+`IvyBridge`, `SandyBridge`, `Westmere` and `Nehalem` whose features the
+host has, `-IBRS` where it has IBRS; `+` each feature of
+`Skylake-Client-noTSX-IBRS` that the host has and that model lacks; and the
+VM's flags without reims-ctl's own whose feature the host lacks. On an Ivy
+Bridge-EP Xeon whose brand string is BRAND that is
+`IvyBridge-IBRS,kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on,model-id=BRAND,+pcid,+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check`.
+The guest's feature bits are those `Skylake-Client-noTSX-IBRS` gave it
+there, where QEMU dropped what the host lacks with `check`'s warnings, but
+for KVM's own x2APIC, TSC deadline timer and ARAT on a CPU whose CPUID
+lacks them. An AMD CPU gets the Intel model whose features it has, since no
+Mac has an AMD CPU.
+
+**Measured** 2026-12-03, potluck job m3-max-86438: the lab's macOS 26.7.2
+guest booted on that line, with the Xeon E5-2697 v2's brand string, on the
+Core i9-13900H as above (QMP's `qom-get`: PCID, F16C, RDRAND, FSGSBASE and
+ERMS on; AVX2, FMA, BMI1, BMI2, MOVBE, LZCNT, RDSEED, ADX, SMAP, INVPCID
+and XSAVEC off; QEMU warned of no feature). The kernel (Darwin 25.6.0)
+starts, launchd cannot load `/usr/lib/libSystem.B.dylib` ("no dyld cache"),
+and the VM restarts at "initproc failed to start", as under the other
+lines.
 
 **AVX-512 state on hosts with AVX-512.** A Zen 4 core runs
 a thread's code from its decoders, its op cache unused, while the thread's
@@ -2862,8 +2924,7 @@ syndrome (ISV=0), and the redistributor is KVM's in-kernel vGIC, so neither
 KVM nor QEMU's ISV=0 emulator completes it: the guest takes an external
 abort and panics early in its boot. The patch writes the same values to the
 same two registers with two plain stores; `x8` keeps its value rather than
-growing by 128, and the next instruction overwrites it (**read**, in the
-kernelcaches below).
+growing by 128, and the next instruction overwrites it.
 Those four instructions are in `com.apple.kernel`'s `__TEXT_EXEC` once in
 each VirtualMac2,1 kernelcache of macOS 13.6, 14.0, 14.6.1, 15.0, 15.6.1,
 26.0, 26.6.2, 27.0.1 and 27.2.1 (**measured**, 2026-11-23), so the patch
@@ -3013,8 +3074,8 @@ its blocks there as the pool grows.
 `vmapple` gives a guest no Neural Engine. Virtualization.framework gives
 its macOS guests a virtio one: the guest's AppleNeuralEngine sends compile,
 load and evaluate requests to the host through
-`AppleVirtIONeuralEngineDevice.kext` (`_ANEVirtualClient`, read from
-AppleNeuralEngine's strings in macOS 27.0.1, which ships the kext), and the
+`AppleVirtIONeuralEngineDevice.kext` (`_ANEVirtualClient`; macOS
+27.0.1 ships the kext), and the
 host's Neural Engine runs the models. `vendor/qemu` has no such device. A
 host with no Neural Engine would have to run the guest's models itself.
 
@@ -3054,8 +3115,8 @@ stream alone and one with an input stream alone. They follow the GPU, at the
 slots QEMU picks, and there is no HDA, since Ambrosia plays no boot chime.
 arm64 macOS's `AppleVirtIO` kext has `AppleVirtIOSound`, matching virtio
 device type 0x19 (`IOVirtIOPrimaryMatch` `0x00191af4`), and its
-`AppleVirtIOPCITransport` matches every `0x1af4` PCI device (**read**, from
-the VirtualMac2,1 kernelcaches of 14.0 and 27.2.1).
+`AppleVirtIOPCITransport` matches every `0x1af4` PCI device (on 14.0 and
+27.2.1).
 
 macOS 27's virtio PCI transport never starts a device whose capability list
 runs from high offsets to low, as QEMU links it, so on `vmapple` the
@@ -3322,8 +3383,10 @@ lacks the patch.
   installed, tagged or present, and `/Library/GPUBundles/reims-graphics.bundle`
   carries the restricted flag and the `KernelExtensionManagement` rootless
   class. `amfi-map`: WindowServer maps the bundle's executable (`sudo lsof`
-  on its pid) and the boot's log has no AMFI or library-validation denial
-  naming it. `page-count`: the kext's count of a surface's pages
+  on its pid), by the bundle's path or by the path RgfxGate placed it at,
+  `/System/Library/Caches/ai.aneesiqbal.reims-graphics`, which Metal maps
+  through the link, and the boot's log has no AMFI or library-validation
+  denial naming it. `page-count`: the kext's count of a surface's pages
   (`mach_vm_region` over `kernel_map`, inside IOKit's pageable maps by
   `IOIteratePageableMaps`) did not take the guest down: after the Metal work,
   its `kern.bootsessionuuid` is the login's (each boot sets a new one;

@@ -5,7 +5,9 @@
 //! cache's buffer. In the per-shape form, which the rt platform takes
 //! (`ApiPlatform::SURFACE_SHAPES`), no texture lies over the buffer. The buffer stays the device's
 //! copy of the surface's pages, and every fill, download, early copy and release moves bytes
-//! between it and the pages as in the default form. Each shape of texture the guest makes over the
+//! between it and the pages as in the default form, but for the straight fills and downloads,
+//! which move them between the pages and the shapes' images (`super`'s module doc, "Straight
+//! fills" and "Straight downloads"). Each shape of texture the guest makes over the
 //! surface has an image of its own (a [`Shape`]). The guest's texture is a view of that image at
 //! the guest's resource index, in the guest's own pixel format, so two textures of one shape are
 //! two views of one image.
@@ -32,7 +34,7 @@
 //! two shapes of a plane are: counted while a plane holds both kinds
 //! ([`ShapeCounts::order_case`], [`ShapeCounts::order_copies`]). The bound drops a plain shape
 //! that a storage shape of its extent supersedes as soon as no texture references it, and a dirty
-//! one once a copy out of the cache has written it back (rule 3, [`ShapeTable::sweep`]).
+//! one once a copy out of the cache has taken its write (rule 3, [`ShapeTable::sweep`]).
 //!
 //! **Promotion.** A plane holds one image of an extent: where a storage shape is made, or found,
 //! beside a plain shape of its extent (not a plane shape), the plain shape is promoted, at once
@@ -52,7 +54,17 @@
 //! texture through its index as it runs.
 //! The promotion copies the plain image into the storage image where the storage shape owes its
 //! fill and the plain one does not, on the transfer queue as a fill is, which every later use
-//! waits for on the GPU ([`PROMOTION_BYTES`]); makes each view of the plain image a view of the
+//! waits for on the GPU ([`PROMOTION_BYTES`]): a copy between textures of one pixel format, into
+//! a view of the storage image in the plain image's format where the two differ
+//! (`super::promotion_target`), never a copy between two formats. Metal's texture copy takes one
+//! format on both sides (its header: "The source and destination pixel format must be
+//! identical"), and a copy between two formats of one texel's size is undefined across Macs: a UHD
+//! 630 completes it and leaves the destination unwritten, an M3's validation stops it, a 5300M
+//! copies the bytes (macOS 26.7.1 and 27.0.1, measured), and metal2vulkan-runtime refuses it
+//! (`Refusal::TextureCopyMismatch`). A storage image is of the Unknown usage, which Metal views in
+//! any colour format of its texel's size, or moved in place with `PixelFormatView` where the plain
+//! shape it would promote is in another format ([`ShapeTable::view_formats`]), so the view is made
+//! for every pair of formats a promotion meets; makes each view of the plain image a view of the
 //! storage image at its own resource index, its object, index and `gpuResourceID` unchanged
 //! (`Texture::retarget_views`); and drops the plain shape, whose references the storage shape
 //! takes ([`ShapeTable::promote`]): each names the storage shape from then on, and the storage
@@ -194,37 +206,165 @@
 //! placing does 1069 MiB less of it; the longer takes are rt's allocation of its blocks, which
 //! keeping blocks ahead of their takes is rt's to shorten.
 //!
+//! **In place.** Where the platform makes a shape's image in place over its surface's pages
+//! (`ApiPlatform::shapes_in_place`), a new shape asks for one first
+//! (`ApiPlatform::shape_image_in_place`, `super::Caches::shape`): a texture over a buffer over the
+//! host's import of the block's pages, at the shape's place and pitch, whose texels are the pages'
+//! bytes, read and written there by every use with no copy. The block's import is made at its first
+//! such ask, from the pages' runs in the guest's RAM, and kept while one of its shapes lies in
+//! place ([`Shape::in_place`]). The image is made of the usage the texture that makes the shape
+//! declares, not its kind's, as a linear image over memory takes fewer usages than an image of
+//! the platform's own (on KosmicKrisp, no render target): a later texture of the shape whose
+//! usage, or format outside the image's own and its sRGB sibling, the image does not take moves
+//! the shape to an image of its kind's usage, the platform's own, its views moved there as at a
+//! promotion ("Promotion"), the in-place image copied into it where the shape owes no fill from
+//! the buffer, and the fill owed by the new image where it does, counted ([`MOVED_WIDENED`]);
+//! where a command buffer begun and not finished uses the cache, the texture lies over the
+//! buffer instead, counted ([`WIDENED_UNSHAPED`]). A shape is made in place only where its image
+//! would hold all the cache holds and nothing would race the guest's CPU over the pages: the
+//! cache keeps the pages' layout, with no wide home, no carried pages, no texture over its buffer
+//! and no video of the host's; no
+//! shape holds a write the pages lack and the buffer holds no byte they lack; and the surface's
+//! CPU generation is settled, either never moved by a read-write lock (0) or seen unlocked by a
+//! use's `RGFX_SURFACE_USE_REFILL` at that generation (`SurfaceCaches`'s `settle`). Anywhere else,
+//! and where the platform refuses (its why), the shape takes the platform's own image as before,
+//! counted by why ([`IN_PLACE_REFUSED`]), and keeps the why. One refused for a why of the
+//! caches' that may pass ([`MOVABLE`]) moves in place once it has, as a deferred surface's shapes
+//! made before the CPU's first lock named its pages do: at the first begin of a command buffer
+//! that uses its cache, as a promotion is made, where the cache is idle ("Promotion"), the
+//! generation settled and the cache holding nothing the pages lack, so the pages hold every byte
+//! its image holds, an image in place is made over them of its textures' usages together, its
+//! views made that image's with no copy, and its own image
+//! held as a promoted plain image is, counted ([`MOVED_IN_PLACE`]). A guest's write to the pages
+//! after the shape's last copy moves the generation, which stays unsettled until a use carrying
+//! `RGFX_SURFACE_USE_REFILL` shows its unlock: that use's begin settles it before its moves, so
+//! the shape moves there, its image in place over the pages that hold the write, with no fill. A
+//! begin moves nothing of a block whose header holds a generation other than its use's: a
+//! read-write lock taken since moved it, and the guest may hold it still, writing the pages. A
+//! GPU's write marks the shape dirty until a copy out takes it. A move the platform refuses
+//! leaves the shape on its own image for good, counted by why ([`MOVED_IN_PLACE_REFUSED`]), as
+//! does a refused retarget of its views (`retarget`). The move's image is made so that Metal
+//! views it as each of the shape's textures, whose formats are kept with their usages
+//! ([`ShapeTable::formats`]): Metal
+//! views an image whose usage is neither Unknown nor holds `PixelFormatView` in its own format and
+//! its sRGB sibling alone, and one that does in the colour formats of its texel's size, so the
+//! image takes `PixelFormatView` beside the textures' usages where one is in another such format,
+//! as Metal makes each texture over an IOSurface in its own format whatever its usage
+//! (`super::surface_shapes`'s `move_usage`); a shape Metal views no image of its format so as each
+//! of is declined as `retarget` before the platform is asked for the image or its views. A move
+//! whose cache changed while its image was made, the lock let go of, or whose shape a texture of
+//! a usage the image lacks, `PixelFormatView` for another format among them, was made over
+//! meanwhile, lets the image go and is tried again at a later begin, at most [`MOVE_TRIES`]
+//! times, then refused as `raced`, counted ([`MOVED_IN_PLACE_RACED`]): a shape's image in place
+//! is made once at its make, or at its moves' few tries, never once a frame. A begin makes at
+//! most [`MOVES_A_BEGIN`] a block. A straight download of a shape not in place is counted by the why
+//! its make was refused for ([`DOWNLOADS_REFUSED`]). A refusal that holds for every buffer of a
+//! kind of memory (`InPlaceRefused::memory`: on rt, the causes that come from the descriptor and
+//! that kind alone, which rt's `Buffer::texture_copy_cause` names) is kept by the image's pixel
+//! format, usage, width and height and that kind, where it is the kind every import of the pages
+//! lies in (`ApiPlatform::pages_memory_kind`): a later make or move of that descriptor is refused
+//! for the same why before any import of the pages, counted by why and among the refusals so
+//! known ([`IN_PLACE_KNOWN_REFUSALS`]). The caches keep [`KNOWN_REFUSALS`] of them, the oldest
+//! going first. The make's time is counted, a move's among
+//! them ([`IN_PLACE_MAKE_NS`]).
+//!
+//! **The hold.** On rt, over host memory's import on a device of one memory, a make in place
+//! copies the bytes under its image out, moves the image home and copies them back, in a
+//! submission it waits for before it returns: a write to those pages inside that span is lost,
+//! one before it or after the return kept, as Metal touches no byte at a texture's make. The make
+//! runs the caches' fence around the span (`HoldFence`, rt's `RestoreFence`), which keeps the
+//! span's writers out:
+//! - the guest's CPU, through the block's hold word (in the cached block's own part, which no
+//!   process maps, `RGFX_SURFACE_HOLD_ROOM` bytes before its runs: `Caches::note_hold_word`),
+//!   where its driver took `RGFX_FEATURE_EXT_SURFACE_HOLD`: the fence raises the word, then, after a full fence, reads the surface's CPU generation, and refuses the make as
+//!   `unsettled` where a read-write lock moved it since the make was decided; a read-write lock
+//!   stores the generation, then, after a full fence, reads the word, and while it is raised sets
+//!   `RGFX_SURFACE_HOLD_WAITED` and waits, so one of the two sees the other's write. The fence
+//!   lowers the word once the bytes are back, and where a lock waited, posts
+//!   `RGFX_EVT_SURFACE_HOLD_LOWERED`, whose vector wakes it. Counted: the spans, their time in
+//!   all and the longest, the platform's from the raise to the fence's second call, the fence's
+//!   own time in its two calls, its waits for the caches' lock among it, in all and the longest,
+//!   those a lock waited on, and the refusals ([`HOLD_SPANS`], [`HOLD_SPAN_NS`],
+//!   [`HOLD_SPAN_NS_MOST`], [`HOLD_FENCE_NS`], [`HOLD_FENCE_NS_MOST`], [`HOLD_WAITED`],
+//!   [`HOLD_UNSETTLED`]);
+//! - the device's own writers and readers of the pages: the fence refuses the make as `busy`
+//!   where a command buffer begun and not finished uses the cache, a committed one has not ended
+//!   on the GPU, a copy of the cache waits for command buffers, a copy into its pages or a fill
+//!   out of them is in flight, or the pages lack a byte the cache holds (a write that ended since
+//!   the make was decided), which a download inside the span would copy into them ([`HOLD_BUSY`]).
+//!   Else the block is marked made until the span ends, and a begin that uses it (a use it
+//!   names, a block its work reaches, a present's fill) waits for that before it counts the use
+//!   or fills the cache, as do the block's `BLOCK_RELEASE` and a `SURFACE_PAGES` naming it again
+//!   before they are answered, at whose answer the guest takes the pages back: at most
+//!   `HOLD_BEGIN_BOUND`, counted ([`HOLD_BEGIN_WAITS`], [`HOLD_BEGIN_WAIT_NS`], past the bound
+//!   [`HOLD_BEGIN_WAITS_GAVE_UP`]).
+//!   A video landing runs in a command buffer, which the wait holds back; a download finds
+//!   nothing to copy, as a block free of all of those holds no write the pages lack.
+//!
+//! Both refusals may pass ([`MOVABLE`]): the shape takes the platform's own image and moves in
+//! place at a later begin, a move so refused tried again as one that raced. Where the guest's
+//! driver did not take the hold, or the block has no hold word, a make that would copy the bytes
+//! out and back is declined as `no-lock-hold` and the shape takes the platform's own image for good: before any import where
+//! every import of the pages lies in host memory (`ApiPlatform::pages_memory_kind`, off Linux),
+//! and on Linux once a make over the block's import ran the fence. The hold does not see a write
+//! to the pages inside the span by a guest thread holding no read-write lock, nor one by anything
+//! but the guest's CPUs (another device's DMA): such a write is lost, where a Mac keeps it. A
+//! read-only lock waits for nothing, so a read under it inside the span may see the bytes rt
+//! leaves undefined there.
+//!
+//! An in-place shape's image is the pages: a fill from the pages passes it by, as it holds them
+//! already, a copy of the buffer into the pages leaves it holding the buffer's bytes, owing no
+//! fill from the buffer, and a write through it is in the pages, so no download or write-back
+//! copies it. At the end of the command buffer that wrote it, its cache's buffer lacks the pages
+//! (`super::SurfaceCache`'s `lacks`), so a copy through the buffer takes them first ("Straight
+//! fills"), counted ([`IN_PLACE_WRITES`]); where the buffer holds bytes the pages lack then, the
+//! shape is marked dirty instead, as any shape, and its write goes into the buffer before the
+//! buffer goes into the pages, counted ([`IN_PLACE_DIRTY`]). The guest's lock that follows a GPU
+//! write waits for that write's command buffer, as for any (Decided 14). A fill from the buffer
+//! that a shape owes (a write the buffer took, rule 1's and the video's) copies into the image, so
+//! into the pages, as a GPU's write lands in a Mac's surface. Rule 1 and the promotions treat an
+//! in-place image as any. A staged copy into the pages (a download's, a release's, a
+//! synchronize's, `super::SurfaceCache`'s `past_in_place`) moves none of the rows of a shape in
+//! place that owes no fill, which hold their bytes already: its CPU copy lands once the GPU's copy
+//! has ended, and a write through the image after that would otherwise be undone by it.
+//!
 //! **Plane shapes.** A cache of a two-plane surface the host's video writes keeps its planes in
 //! a surface the platform exports (`super::exported`): each plane's whole extent is a plane
-//! shape, its image the surface's plane, made with `PixelFormatView`, so a guest texture over the
-//! plane in another format of the texel's size (an `R8Uint` over an `R8Unorm` plane) is a view of
-//! it. The host's video writes its pictures into those images through the surface's memory: a
-//! video command buffer whose decodes land there leaves the plane shapes holding the picture and
-//! every other shape owing a fill ([`ShapeTable::owe_but_planes`]), and, while the cache's buffer
-//! is a copy of its own, the plane shapes dirty, so the copies out and the fills of the others
-//! take the picture from them (rule 3). The bound never drops a plane shape, referenced or not,
-//! and rule 1 copies a write through another shape of the plane into it. The surface's memory
-//! holds undefined bytes at its make, and the planes owe their fill from the buffer, as any new
-//! shape does: a decode that takes a new cache's first fill as met, the buffer holding its
-//! make's zeros, takes their fills as met too ([`ShapeTable::take_plane_fills`], counted in
+//! shape, its image the surface's plane, made with `ShaderWrite` and `PixelFormatView`, so a
+//! guest texture over the plane in another format of the texel's size (an `R8Uint` over an
+//! `R8Unorm` plane) is a view of it, and so is one over the plane whole that takes storage
+//! declaring `ShaderWrite` and no use the plane's image lacks (`ShapeTable::find_plane`, on Unix;
+//! `super::exported`, "Writes"), where the cache holds no storage shape of the plane's extent:
+//! such a texture makes no storage shape beside the plane, and its writes need no copy between
+//! two. One that declares `ShaderAtomic` or the Unknown usage takes the storage shape. The
+//! host's video writes its pictures into those images through the surface's memory: a video
+//! command buffer whose decodes land there leaves the plane shapes holding the picture and
+//! every other shape owing a fill ([`ShapeTable::owe_but_planes`]), and, while the cache's
+//! buffer is a copy of its own, the plane shapes dirty, so the copies out and the fills of the
+//! others take the picture from them (rule 3). The bound never drops a plane shape, referenced
+//! or not, and rule 1 copies a write through another shape of the plane into it. The surface's
+//! memory holds undefined bytes at its make, and the planes owe their fill from the buffer, as
+//! any new shape does: a decode that takes a new cache's first fill as met, the buffer holding
+//! its make's zeros, takes their fills as met too ([`ShapeTable::take_plane_fills`], counted in
 //! [`ShapeCounts::plane_fills_taken`]), as its picture lands over the planes whole, the host's
 //! video zeroing what a picture short of them does not write (`super::exported`); any other use
 //! fills them as it fills any shape, by a clear to zeros where the buffer holds no memory yet
-//! ("Zeros"). A CPU lock of the surface never reads the surface's memory beside the
-//! planes' texels (each row's padding, and the rows of room below): a fill and a write-back move
-//! the shapes' texels alone, and a copy out of a cache of a surface the kext laid out moves its
+//! ("Zeros"). A CPU lock of the surface never reads the surface's memory beside the planes'
+//! texels (each row's padding, and the rows of room below): a fill and a write-back move the
+//! shapes' texels alone, and a copy out of a cache of a surface the kext laid out moves its
 //! planes' texels alone (`super::SurfaceCache`'s `texels`), so those bytes of the pages stay as
-//! the guest's CPU wrote them, a new IOSurface's zeros. On Windows the planes lie over
-//! Direct3D 11 textures that the pictures are drawn into, the textures cleared to zeros wherever
-//! the picture's draw does not write them once a decode took the planes' fills as met
+//! the guest's CPU wrote them, a new IOSurface's zeros. On Windows the planes lie over Direct3D
+//! 11 textures that the pictures are drawn into, the textures cleared to zeros wherever the
+//! picture's draw does not write them once a decode took the planes' fills as met
 //! (`super::exported`). Such a drawn plane is rt's import of its texture, which takes the uses
 //! the texture's bind flags give and lists no view format but the texture's element format, the
-//! image's and the image's sRGB sibling: a texture over it in the image's format or that sibling
-//! is a view of it, and one in any other format takes the storage shape of its extent instead,
-//! as one over a plain shape does ("The shape"), counted by its formats
+//! image's and the image's sRGB sibling: a texture over it in the image's format or that
+//! sibling is a view of it, and one in any other format takes the storage shape of its extent
+//! instead, as one over a plain shape does ("The shape"), counted by its formats
 //! ([`DRAWN_FORMAT_STORAGE`], docs/video/bugs.md D26), so rt is never asked a view it refuses.
-//! Rule 1 and the fills keep that shape current with the plane, so the guest reads the same
-//! pixels through it, at a copy's cost.
+//! A drawn plane takes no storage use either, so a texture that writes it takes the storage
+//! shape of its extent too (docs/video/bugs.md D31). Rule 1 and the fills keep that shape
+//! current with the plane, so the guest reads the same pixels through it, at a copy's cost.
 //!
 //! **References.** Each guest texture over a shape, and each guest view of one, holds a
 //! [`ShapeRef`] in its decoder entry; the count of those is the shape's reference count, so every
@@ -339,6 +479,15 @@ pub(crate) const WHOLE_OUT_BYTES: &str = "rt-shape-whole-out-bytes";
 pub(crate) const OVERLAP_COPIES: &str = "rt-shape-overlap-copies";
 pub(crate) const OVERLAP_COPY_BYTES: &str = "rt-shape-overlap-copy-bytes";
 
+/// The counts' codes of the dirty shapes a download or a release copied straight into the
+/// surface's pages, or into the staging pieces a copied cache's pages take them from, with no
+/// write-back into the buffer (`super`'s module doc, "Straight downloads"; [`download_into`],
+/// [`ShapeTable::downloaded`]): how many, and their bytes. Not a keeper: the path goes with the
+/// batch that lays a Mac's surfaces' shapes in place over their pages, unless another caller is
+/// named then.
+pub(crate) const DOWNLOADS: &str = "rt-shape-downloads";
+pub(crate) const DOWNLOAD_BYTES: &str = "rt-shape-download-bytes";
+
 /// The counts' codes of the promotions (the module doc, "Promotion"): those made, the bytes their
 /// copies of a plain image into a storage image moved, those asked while the cache was not idle,
 /// the begins that waited for its users on the CPU, the nanoseconds they waited and the longest
@@ -383,12 +532,114 @@ pub(crate) const UNPLACED_UNFILLED: &str = "rt-shape-unplaced-unfilled";
 pub(crate) const ZERO_TAKEN: &str = "rt-shape-zero-taken";
 pub(crate) const UNPLACED_ZEROS: &str = "rt-shape-unplaced-zeros";
 
-/// The counts' code of a command that named a cache's buffer that lacked the pages its shapes
-/// took straight from them, with no begin having readied it (`SurfaceCaches`' module doc,
-/// "Straight fills"): it is dropped, and its command buffer fails with Metal's internal error,
-/// as it would read the zeros of the buffer's memory's make, not the pages
-/// (`Caches::memory_of`). The bundle never names such a buffer.
+/// The counts' code of a command that named a cache's buffer that lacked the pages' bytes its
+/// shapes took, with no begin having readied it: straight from the pages, its memory not made
+/// (`SurfaceCaches`' module doc, "Straight fills"), or into them, its memory made or not
+/// ("Straight downloads"). It is dropped, and its command buffer fails with Metal's internal
+/// error, as it would read the zeros of the buffer's memory's make, or the buffer's older bytes,
+/// not the pages (`Caches::memory_of`). The bundle never names such a buffer.
 pub(crate) const LACKING_NAMED: &str = "rt-shape-lacking-named";
+
+/// The counts' codes of the shapes made in place over their surface's pages, and their bytes
+/// (the module doc, "In place").
+pub(crate) const IN_PLACE: &str = "rt-shape-in-place";
+pub(crate) const IN_PLACE_BYTES: &str = "rt-shape-in-place-bytes";
+
+/// The counts' code of the platform's makes of an image in place, each in nanoseconds, and the
+/// longest: what the make's move home costs (the module doc, "In place").
+pub(crate) const IN_PLACE_MAKE_NS: &str = "rt-shape-in-place-make-ns";
+pub(crate) const IN_PLACE_MAKE_NS_MOST: &str = "rt-shape-in-place-make-ns-most";
+
+/// The counts' codes of the hold (the module doc, "The hold"): the makes in place that copied
+/// the pages' bytes out and back under it, their spans' nanoseconds in all and the longest (the
+/// platform's: from the raise to the fence's `after`), the fence's own nanoseconds in its two
+/// calls in all and the longest (its waits for the caches' lock among them), and those a CPU
+/// lock waited on; the makes it refused as a CPU lock moved the surface's generation
+/// once the hold word was raised, and as the cache was in use or a copy of its pages in flight;
+/// the begins, releases and namings of pages again that waited for a make over the pages of a
+/// block they name, their waits' nanoseconds in all, and those that went on past the bound.
+pub(crate) const HOLD_SPANS: &str = "rt-shape-hold-spans";
+pub(crate) const HOLD_SPAN_NS: &str = "rt-shape-hold-span-ns";
+pub(crate) const HOLD_SPAN_NS_MOST: &str = "rt-shape-hold-span-ns-most";
+pub(crate) const HOLD_FENCE_NS: &str = "rt-shape-hold-fence-ns";
+pub(crate) const HOLD_FENCE_NS_MOST: &str = "rt-shape-hold-fence-ns-most";
+pub(crate) const HOLD_WAITED: &str = "rt-shape-hold-waited";
+pub(crate) const HOLD_UNSETTLED: &str = "rt-shape-hold-unsettled";
+pub(crate) const HOLD_BUSY: &str = "rt-shape-hold-busy";
+pub(crate) const HOLD_BEGIN_WAITS: &str = "rt-shape-hold-begin-waits";
+pub(crate) const HOLD_BEGIN_WAIT_NS: &str = "rt-shape-hold-begin-wait-ns";
+pub(crate) const HOLD_BEGIN_WAITS_GAVE_UP: &str = "rt-shape-hold-begin-waits-gave-up";
+/// The counts' code of the cached blocks named, where the guest's driver took the hold, with no
+/// room for a hold word before their runs (`Caches::note_hold_word`): their makes in place that
+/// would copy the pages' bytes out and back are declined (`no-lock-hold`). The kexts give every
+/// block in place the room, so it stays 0.
+pub(crate) const HOLD_NO_WORD: &str = "rt-shape-hold-no-word";
+
+/// The prefix of the counts' codes of the shapes not made in place, a code a why
+/// (`rt-shape-in-place-refused-<why>`): the platform's own whys, and the caches' (the module
+/// doc, "In place").
+pub(crate) const IN_PLACE_REFUSED: &str = "rt-shape-in-place-refused";
+
+/// The counts' code of the writes through an in-place shape the pages took with no copy, its
+/// cache's buffer then lacking them; and of those kept dirty instead, as the buffer held bytes
+/// the pages lacked (the module doc, "In place").
+pub(crate) const IN_PLACE_WRITES: &str = "rt-shape-in-place-writes";
+pub(crate) const IN_PLACE_DIRTY: &str = "rt-shape-in-place-dirty";
+
+/// The counts' code of the in-place shapes moved to an image of their kind's usage for a texture
+/// their image does not take, and of those textures that lay over the buffer instead, as the
+/// cache was in use (the module doc, "In place").
+pub(crate) const MOVED_WIDENED: &str = "rt-shape-moved-widened";
+pub(crate) const WIDENED_UNSHAPED: &str = "rt-shape-widened-unshaped";
+
+/// The counts' code of the shapes made before they could lie in place over their pages that
+/// moved there later, and their bytes (the module doc, "In place"); and the prefix of the codes
+/// of the moves the platform refused, a code a why (`rt-shape-moved-in-place-refused-<why>`).
+pub(crate) const MOVED_IN_PLACE: &str = "rt-shape-moved-in-place";
+pub(crate) const MOVED_IN_PLACE_BYTES: &str = "rt-shape-moved-in-place-bytes";
+pub(crate) const MOVED_IN_PLACE_REFUSED: &str = "rt-shape-moved-in-place-refused";
+
+/// The counts' code of the moves in place whose cache changed while their image was made, let
+/// go of (the module doc, "In place"); a shape's move is tried [`MOVE_TRIES`] times at most.
+pub(crate) const MOVED_IN_PLACE_RACED: &str = "rt-shape-moved-in-place-raced";
+
+/// The counts' code of the makes and moves in place refused before an import of the pages, for a
+/// why the platform gave an image of the same descriptor over the same kind of memory, which
+/// holds for every buffer of that kind at every place (the module doc, "In place"); each counted
+/// under its why too.
+pub(crate) const IN_PLACE_KNOWN_REFUSALS: &str = "rt-shape-in-place-known-refusals";
+
+/// The descriptors whose refusal in place the caches keep, with the kind of memory and the why
+/// (the module doc, "In place"): past it the oldest goes, and a make of its descriptor asks the
+/// platform again.
+pub(crate) const KNOWN_REFUSALS: usize = 64;
+
+/// The tries of a shape's move in place whose cache changed while its image was made, after
+/// which it keeps its own image for good, refused as `raced` (the module doc, "In place"): so
+/// no shape's move makes an image a frame.
+pub(crate) const MOVE_TRIES: u8 = 3;
+
+/// The prefix of the counts' codes of the straight downloads of shapes not in place, by the why
+/// their make was not (`rt-shape-downloads-refused-<why>`; the module doc, "In place").
+pub(crate) const DOWNLOADS_REFUSED: &str = "rt-shape-downloads-refused";
+
+/// The whys of the caches' own for a shape not made in place over its pages that may pass while
+/// the shape lives, for which a begin moves it there once they have (the module doc, "In
+/// place"): the cache's layout (pages it carries until its pages are named), a texture over its
+/// buffer, its pages not named yet, its CPU generation not settled, a write the pages lack, and
+/// the hold's refusal of a make while the cache was in use ("The hold").
+pub(crate) const MOVABLE: [&str; 6] = [
+    "layout",
+    "over-buffer",
+    "no-pages",
+    "unsettled",
+    "behind",
+    "busy",
+];
+
+/// The moves in place a begin makes at most for a block (the module doc, "In place"): a bound on
+/// its work, as each move's image is made with the caches' lock let go of.
+pub(crate) const MOVES_A_BEGIN: usize = 8;
 
 /// The degradation code of an encoder that may have written two shapes of one plane: Metal
 /// would write the plane's one texture memory through both in the order the GPU ran them, which
@@ -441,6 +692,16 @@ impl ShapeKey {
     pub(crate) fn as_storage(&self) -> ShapeKey {
         ShapeKey {
             storage: true,
+            ..*self
+        }
+    }
+
+    /// The plain shape of the same extent, a plane shape's where the extent is a plane's whole
+    /// ("Plane shapes").
+    #[cfg(unix)]
+    pub(crate) fn as_plain(&self) -> ShapeKey {
+        ShapeKey {
+            storage: false,
             ..*self
         }
     }
@@ -624,6 +885,10 @@ pub(crate) struct ShapeCounts {
     /// Dirty shapes copied into their cache's buffer, and their bytes ([`write_back`]).
     pub(crate) written_back: u64,
     pub(crate) written_back_bytes: u64,
+    /// Dirty shapes a download or a release copied straight into the surface's pages, or the
+    /// staging pieces of copied pages, and their bytes ([`DOWNLOADS`]).
+    pub(crate) downloaded: u64,
+    pub(crate) downloaded_bytes: u64,
     /// Command buffers' uses that may write a cache with shapes and wrote none of them that the
     /// walk saw (through an argument buffer with no use named, or a video op beside other work),
     /// of a block with no storage shape or several: the write is not known to be any shape's, and
@@ -746,6 +1011,48 @@ pub(crate) struct ShapeCounts {
     /// (`super::Caches::wait_filled`), and the longest, in microseconds.
     pub(crate) video_fill_waits: u64,
     pub(crate) video_fill_wait_max_us: u64,
+    /// Shapes made in place over their surface's pages, and their bytes; asked and refused, by
+    /// any why; the makes' nanoseconds in all and the longest; the writes through one the pages
+    /// took with no copy, and those kept dirty; and the shapes moved to an image of their kind's
+    /// usage, and the textures that lay over the buffer instead (the module doc, "In place").
+    pub(crate) in_place: u64,
+    pub(crate) in_place_bytes: u64,
+    pub(crate) in_place_refused: u64,
+    pub(crate) in_place_make_ns: u64,
+    pub(crate) in_place_make_most_ns: u64,
+    pub(crate) in_place_writes: u64,
+    pub(crate) in_place_dirty: u64,
+    pub(crate) moved_widened: u64,
+    pub(crate) widened_unshaped: u64,
+    /// Shapes made before they could lie in place over their pages that moved there at a begin,
+    /// and their bytes; and the moves the platform refused (the module doc, "In place").
+    pub(crate) moved_in_place: u64,
+    pub(crate) moved_in_place_bytes: u64,
+    pub(crate) moved_in_place_refused: u64,
+    /// Moves in place whose cache changed while their image was made ([`MOVED_IN_PLACE_RACED`]).
+    pub(crate) moved_in_place_raced: u64,
+    /// Makes and moves in place refused for a why the platform gave a shape of the same
+    /// descriptor before, with no import of the pages asked ([`IN_PLACE_KNOWN_REFUSALS`]).
+    pub(crate) in_place_known: u64,
+    /// The hold's spans, their nanoseconds in all and the longest, the fence's own nanoseconds
+    /// in all and the longest, and those a CPU lock waited on; its refusals as a lock moved the generation, and as the cache was in use; the begins,
+    /// releases and namings of pages again that waited for a make, their nanoseconds in all, and
+    /// those that went on past the bound (the module doc, "The hold").
+    pub(crate) hold_spans: u64,
+    pub(crate) hold_span_ns: u64,
+    pub(crate) hold_span_most_ns: u64,
+    pub(crate) hold_fence_ns: u64,
+    pub(crate) hold_fence_most_ns: u64,
+    pub(crate) hold_waited: u64,
+    pub(crate) hold_unsettled: u64,
+    pub(crate) hold_busy: u64,
+    pub(crate) hold_begin_waits: u64,
+    pub(crate) hold_begin_wait_ns: u64,
+    pub(crate) hold_begin_gave_up: u64,
+    /// Cached blocks named, where the guest's driver took the hold, with a hold word, and with no
+    /// room for one ([`HOLD_NO_WORD`]).
+    pub(crate) hold_words: u64,
+    pub(crate) hold_no_word: u64,
 }
 
 /// What an entry's shapes hold now, for the host's summary (`crate::graphics::summary::kept`),
@@ -818,6 +1125,21 @@ pub(crate) struct Shape<T> {
     /// The caches' clock at its last use: its make, a texture made of it, or a use of its surface
     /// while a texture referenced it ([`ShapeTable::touch`]).
     used: u64,
+    /// Its image lies in place over the surface's pages, of this usage (the module doc, "In
+    /// place"); `None` for an image of the platform's own.
+    pub(crate) in_place: Option<u64>,
+    /// The usages of the textures made over it together, Metal's Unknown (0) taking every one:
+    /// what an image in place it moves to takes ([`ShapeTable::asked`]); `None` before the first.
+    asked: Option<u64>,
+    /// The pixel formats of the textures made over it, each once ([`ShapeTable::asked`]): the
+    /// views a move in place makes of its image in place ([`ShapeTable::formats`]).
+    formats: Vec<u64>,
+    /// Why it was not made in place over the surface's pages, where it was asked
+    /// ([`ShapeTable::refused`]): one of [`MOVABLE`] lets a later begin move it there.
+    refused: Option<&'static str>,
+    /// Its moves in place whose cache changed while their image was made
+    /// ([`ShapeTable::move_raced`]).
+    move_tries: u8,
 }
 
 /// A plain shape's image promoted into a storage shape, held while a texture made over the plain
@@ -856,6 +1178,17 @@ impl<T> Shape<T> {
     /// Its identity, as its references name it ([`ShapeRef::id`]).
     pub(crate) fn id(&self) -> u64 {
         Arc::as_ptr(&self.tag).addr() as u64
+    }
+
+    /// Whether it may move in place over the surface's pages ([`ShapeTable::any_movable`]).
+    fn movable(&self) -> bool {
+        self.in_place.is_none()
+            && !self.plane
+            && !self.drawn
+            && !self.dirty
+            && !self.video
+            && self.asked.is_some()
+            && self.refused.is_some_and(|why| MOVABLE.contains(&why))
     }
 
     /// It holds no write the buffer lacks: a copy into the buffer, a fill from it, or a loss of
@@ -898,7 +1231,23 @@ impl<T> Default for ShapeTable<T> {
     }
 }
 
+/// A hold on a shape's identity ([`Shape::id`], the address of its tag): while it lives no other
+/// shape takes that identity, as the tag stays allocated. It is no reference to the shape, which
+/// may go meanwhile, and counts in none of its references ([`ShapeTable::hold`]).
+pub(crate) struct ShapeHold {
+    _tag: Arc<Tag>,
+}
+
 impl<T> ShapeTable<T> {
+    /// A hold on the identity of the shape `id` ([`ShapeHold`]), for a check by `id` made after
+    /// the table's lock was let go of; `None` where the table holds no shape of `id`.
+    pub(crate) fn hold(&self, id: u64) -> Option<ShapeHold> {
+        let shape = self.shapes.iter().find(|s| s.id() == id)?;
+        Some(ShapeHold {
+            _tag: Arc::clone(&shape.tag),
+        })
+    }
+
     /// No shapes, each made from now on telling `idle` as it comes to wait for the age rule: its
     /// last reference let go of ([`ShapeRef`]'s drop), or, unreferenced, made clean
     /// ([`Shape::clean`]).
@@ -922,12 +1271,35 @@ impl<T> ShapeTable<T> {
         Some((ShapeRef::of(&shape.tag), shape))
     }
 
+    /// A reference to the plane shape `key`, a plain shape's, used now (`now`, the caches'
+    /// clock), where the table holds it and `takes` its image: a texture that takes storage
+    /// views it where its image takes every use the texture declares (the module doc, "Plane
+    /// shapes").
+    #[cfg(unix)]
+    pub(crate) fn find_plane(
+        &mut self,
+        key: &ShapeKey,
+        now: u64,
+        takes: impl Fn(&T) -> bool,
+    ) -> Option<(ShapeRef, &Shape<T>)> {
+        let shape =
+            (self.shapes.iter_mut()).find(|s| s.plane && s.key == *key && takes(&s.image))?;
+        shape.used = now;
+        Some((ShapeRef::of(&shape.tag), shape))
+    }
+
     /// The plane of the cache's surface whose image the shape `id` names is, where it is a plane
     /// shape ([`Self::insert_plane`]); `None` for any other shape, and where the table holds
     /// none of `id`.
     pub(crate) fn plane_of(&self, id: u64) -> Option<u64> {
         let shape = self.shapes.iter().find(|s| s.plane && s.id() == id)?;
         Some(shape.key.plane)
+    }
+
+    /// Whether the table holds the shape `key`.
+    #[cfg(unix)]
+    pub(crate) fn holds(&self, key: &ShapeKey) -> bool {
+        self.shapes.iter().any(|s| s.key == *key)
     }
 
     /// Whether the table holds a shape of `key`'s plane of the other kind, plain or storage.
@@ -1047,8 +1419,134 @@ impl<T> ShapeTable<T> {
             drawn: false,
             cleared: false,
             used: now,
+            in_place: None,
+            asked: None,
+            formats: Vec::new(),
+            refused: None,
+            move_tries: 0,
         });
         (reference, again)
+    }
+
+    /// Adds the shape of `key` as [`Self::insert`] does, its image `image` in place over the
+    /// surface's pages, of `usage` (the module doc, "In place"): it holds the pages, so it owes no
+    /// fill, and its image is the pages' memory, so it counts no bytes of the caches' budget.
+    pub(crate) fn insert_in_place(
+        &mut self,
+        key: ShapeKey,
+        image: T,
+        usage: u64,
+        now: u64,
+    ) -> (ShapeRef, Again) {
+        let made = self.insert(key, image, false, now);
+        if let Some(shape) = self.shapes.last_mut() {
+            shape.in_place = Some(usage);
+            shape.bytes = 0;
+        }
+        made
+    }
+
+    /// A texture declaring `usage` in pixel format `format` was made over the shape `id`: the
+    /// shape's textures' usages together ([`Shape::asked`]), Metal's Unknown (0) taking every
+    /// one, and their formats ([`Shape::formats`]).
+    pub(crate) fn asked(&mut self, id: u64, usage: u64, format: u64) {
+        if let Some(shape) = self.shapes.iter_mut().find(|s| s.id() == id) {
+            shape.asked = Some(match shape.asked {
+                None => usage,
+                Some(asked) if asked == 0 || usage == 0 => 0,
+                Some(asked) => asked | usage,
+            });
+            if !shape.formats.contains(&format) {
+                shape.formats.push(format);
+            }
+        }
+    }
+
+    /// The pixel formats of the textures made over the shape `id` ([`Shape::formats`]), each a
+    /// view a move in place makes of its image in place (the module doc, "In place"); none where
+    /// the table holds no shape of `id`.
+    pub(crate) fn formats(&self, id: u64) -> &[u64] {
+        (self.shapes.iter().find(|s| s.id() == id)).map_or(&[], |s| s.formats.as_slice())
+    }
+
+    /// The formats an image in place of the shape `id` is viewed in: those of the textures over
+    /// it ([`Self::formats`]), and, for a storage shape, those of the textures over the plain
+    /// shape of its extent it would promote ([`Self::promotable`]), whose views its promotion
+    /// makes views of its image and whose image its copy writes through a view in the plain
+    /// image's format (the module doc, "Promotion").
+    pub(crate) fn view_formats(&self, id: u64) -> Vec<u64> {
+        let Some(shape) = self.shapes.iter().find(|s| s.id() == id) else {
+            return Vec::new();
+        };
+        let mut formats = self.formats(id).to_vec();
+        let plain = (self.promotable(&shape.key))
+            .and_then(|(plain, _)| self.shapes.iter().find(|s| s.id() == plain));
+        for &format in plain.map_or(&[][..], |p| p.formats.as_slice()) {
+            if !formats.contains(&format) {
+                formats.push(format);
+            }
+        }
+        formats
+    }
+
+    /// The shape `id` is not in place over the surface's pages for `why` ([`Shape::refused`]).
+    pub(crate) fn refused(&mut self, id: u64, why: &'static str) {
+        if let Some(shape) = self.shapes.iter_mut().find(|s| s.id() == id) {
+            shape.refused = Some(why);
+        }
+    }
+
+    /// A move in place of the shape `id` found its cache changed once its image was made: its
+    /// tries so far ([`MOVE_TRIES`]).
+    pub(crate) fn move_raced(&mut self, id: u64) -> u8 {
+        match self.shapes.iter_mut().find(|s| s.id() == id) {
+            Some(shape) => {
+                shape.move_tries = shape.move_tries.saturating_add(1);
+                shape.move_tries
+            }
+            None => 0,
+        }
+    }
+
+    /// Whether a shape may move in place over the surface's pages (the module doc, "In place"):
+    /// one of the platform's own image, no plane shape, refused in place at its make for a why
+    /// that may pass ([`MOVABLE`]), with a texture made over it, holding no write the buffer
+    /// lacks. A cache that holds none is passed by at once.
+    pub(crate) fn any_movable(&self) -> bool {
+        self.shapes.iter().any(Shape::movable)
+    }
+
+    /// The first shape that may move in place over the surface's pages ([`Self::any_movable`])
+    /// whose key `fits`: its identity, key and image, and the usage an image in place takes for
+    /// it, its textures' together ([`Shape::asked`]), as a shape made in place takes the usage
+    /// its texture declares.
+    pub(crate) fn movable(
+        &self,
+        fits: impl Fn(&ShapeKey) -> bool,
+    ) -> Option<(u64, ShapeKey, &T, u64)> {
+        let shape = (self.shapes.iter()).find(|s| s.movable() && fits(&s.key))?;
+        Some((shape.id(), shape.key, &shape.image, shape.asked?))
+    }
+
+    /// The usage of the image of the shape `id`, where it lies in place over the surface's pages
+    /// (the module doc, "In place"); `None` for any other shape, and where the table holds none
+    /// of `id`.
+    pub(crate) fn in_place_of(&self, id: u64) -> Option<u64> {
+        (self.shapes.iter().find(|s| s.id() == id)).and_then(|s| s.in_place)
+    }
+
+    /// Whether one of its shapes lies in place over the surface's pages.
+    pub(crate) fn any_in_place(&self) -> bool {
+        self.shapes.iter().any(|s| s.in_place.is_some())
+    }
+
+    /// A fill from the pages, or a copy of the buffer into them, was made: each in-place shape
+    /// holds them, owing no fill (the module doc, "In place").
+    pub(crate) fn in_place_took_pages(&mut self) {
+        for shape in self.shapes.iter_mut().filter(|s| s.in_place.is_some()) {
+            shape.owed = false;
+            shape.video = false;
+        }
     }
 
     /// Adds the shape of `key` as [`Self::insert`] does, its image `image` the platform's own,
@@ -1250,6 +1748,23 @@ impl<T> ShapeTable<T> {
             counts.written_back_bytes += shape.bytes;
             reims_vgpu_vulkan::answer::count_kind(WRITTEN_BACK);
             reims_vgpu_vulkan::answer::count_kind_by(WRITTEN_BACK_BYTES, shape.bytes);
+        }
+    }
+
+    /// The shapes `ids` were copied straight into the surface's pages by a download or a
+    /// release whose command buffer is now committed ([`download_into`]): the pages hold their
+    /// writes, which the cache's buffer lacks, as a straight fill leaves it (`super`'s module doc,
+    /// "Straight downloads"), so they hold none the next copy out must take; counted in `counts`.
+    pub(crate) fn downloaded(&mut self, ids: &[u64], counts: &mut ShapeCounts) {
+        for shape in (self.shapes.iter_mut()).filter(|s| s.dirty && ids.contains(&s.id())) {
+            shape.clean();
+            counts.downloaded += 1;
+            counts.downloaded_bytes += shape.bytes;
+            reims_vgpu_vulkan::answer::count_kind(DOWNLOADS);
+            reims_vgpu_vulkan::answer::count_kind_by(DOWNLOAD_BYTES, shape.bytes);
+            if let Some(why) = shape.refused {
+                reims_vgpu_vulkan::answer::count_kind(super::why_code(DOWNLOADS_REFUSED, why).0);
+            }
         }
     }
 
@@ -1683,6 +2198,67 @@ pub(crate) fn write_back_on<P: Platform>(
     Ok((ids, whole))
 }
 
+/// Encodes on `blit` a copy of each shape of `table` that `pick` picks straight into `targets`,
+/// with none into the cache's buffer (`super`'s module doc, "Straight downloads"): the pages'
+/// view, or the staging pieces a copied cache's pages take its bytes from, each holding the
+/// surface's bytes of its range at its offset there, at the surface's pitch. A shape's rows go in
+/// runs, each of the rows that lie whole in one target, at their places, so the bytes beside them
+/// are left as the target holds them; the caller made sure that each row lies in one target
+/// (`SurfaceCache::straight_out`). The ids of the shapes copied whole, and whether every copy was
+/// recorded; a row no target holds whole refuses its shape's copy. Refused where the platform
+/// refused a command (`super`'s module doc, "Refused copies"), the shape not among the ids.
+pub(crate) fn download_into<P: Platform>(
+    blit: &P::BlitEncoder,
+    targets: &[Source<'_, P::Buffer>],
+    table: &ShapeTable<P::Texture>,
+    pick: &dyn Fn(&Shape<P::Texture>) -> bool,
+) -> RaiseResult<(Vec<u64>, Encoded)> {
+    const ON: OnFault = OnFault::Return;
+    let mut ids = Vec::new();
+    let mut whole = Encoded::RECORDED;
+    for shape in table.iter().filter(|s| pick(s)) {
+        let key = shape.key;
+        let mut took = Encoded::RECORDED;
+        let row = key.width.saturating_mul(key.texel_bytes);
+        let mut y = 0;
+        while y < key.height {
+            let start = (key.offset).saturating_add(y.saturating_mul(key.bytes_per_row));
+            let end = start.saturating_add(row);
+            let target =
+                (targets.iter()).find(|(_, held, _)| held.start <= start && end <= held.end);
+            let Some(&(buffer, ref held, at)) = target else {
+                took = Encoded::REFUSED;
+                break;
+            };
+            // The rows from `y` that end in this target.
+            let rows = ((held.end - end).checked_div(key.bytes_per_row))
+                .map_or(1, |more| more.saturating_add(1))
+                .min(key.height - y);
+            let encoded = blit.encode(
+                ON,
+                BlitCmd::CopyTextureToBuffer {
+                    source_texture: &shape.image,
+                    source_slice: 0,
+                    source_level: 0,
+                    source_origin: MtlOrigin { x: 0, y, z: 0 },
+                    source_size: MtlSize::new(key.width, rows, 1),
+                    destination_buffer: buffer,
+                    destination_offset: at + (start - held.start),
+                    destination_bytes_per_row: key.bytes_per_row,
+                    destination_bytes_per_image: key.bytes_per_row.saturating_mul(rows),
+                },
+            )?;
+            fold(&mut took, encoded);
+            y += rows;
+        }
+        fold(&mut whole, took);
+        if took.recorded() {
+            ids.push(shape.id());
+        }
+    }
+    Ok((ids, whole))
+}
+
 /// Encodes in `cb` rule 1's copy of the shape `source` of `table`, which the encoder just ended
 /// may have written, into each of its plane's shapes `into` ([`ShapeKey::overlap`]): in a blit
 /// encoder of its own, which first waits for `fence`, the writers'
@@ -1846,6 +2422,48 @@ mod tests {
         assert_eq!(texel_bytes(80, &info(0, false)), None, "no bytes");
     }
 
+    /// A shape refused in place at its make for a why that may pass is movable, with a texture
+    /// made over it, of its textures' usages together, Unknown taking every one; its move tried
+    /// [`MOVE_TRIES`] times and then refused for good is not, nor is one the platform refused
+    #[test]
+    fn a_shape_refused_for_a_passing_why_is_movable_until_refused_for_good() {
+        let mut table: ShapeTable<u32> = ShapeTable::default();
+        let plain = ShapeKey {
+            storage: false,
+            ..key(32, 4)
+        };
+        let (a, _) = table.insert(plain, 1, true, 0);
+        let (b, _) = table.insert(key(16, 4), 2, true, 0);
+        let all = |_: &ShapeKey| true;
+        table.refused(a.id(), "no-pages");
+        assert!(!table.any_movable(), "no texture made over it yet");
+        table.asked(a.id(), 0x1, 80);
+        table.asked(a.id(), 0x4, 81);
+        assert_eq!(
+            table.movable(all).map(|(id, _, _, usage)| (id, usage)),
+            Some((a.id(), 0x5))
+        );
+        table.asked(b.id(), 0x2, 80);
+        table.asked(b.id(), 0, 80);
+        table.refused(b.id(), "pitch");
+        assert_eq!(
+            table.movable(|k| *k == key(16, 4)),
+            None,
+            "the platform's why"
+        );
+        for tries in 1..=MOVE_TRIES {
+            assert_eq!(table.move_raced(a.id()), tries);
+        }
+        table.refused(a.id(), "raced");
+        assert!(!table.any_movable());
+        table.refused(b.id(), "behind");
+        assert_eq!(
+            table.movable(all).map(|(id, _, _, usage)| (id, usage)),
+            Some((b.id(), 0)),
+            "Unknown takes every use"
+        );
+    }
+
     /// A promotion moves a plain shape's references and write into the storage shape of its
     /// extent: each reference names the storage shape from then on and counts among its
     /// references, the storage shape is dirty where the plain one was and owes no fill where the
@@ -1853,6 +2471,36 @@ mod tests {
     /// the plain image, its bytes counted with its own, until the plain shape's last reference
     /// goes, then gives it up. A plane shape, and a plain shape of another extent, is not
     /// promotable
+    /// A storage shape's image in place is viewed in its own textures' formats and in those of
+    /// the plain shape of its extent it would promote, whose views its promotion makes its own,
+    /// so its move takes `PixelFormatView` for them (an `R8Uint` storage shape beside an
+    /// `R8Unorm` plain one, boot m3-max-85063); a plain shape's are its textures' alone, and so
+    /// are a storage shape's with no plain shape of its extent
+    #[test]
+    fn a_storage_shape_is_viewed_in_the_formats_of_the_plain_shape_it_would_promote() {
+        let mut table: ShapeTable<u32> = ShapeTable::default();
+        let plain_key = ShapeKey {
+            storage: false,
+            ..key(32, 1)
+        };
+        let (plain, _) = table.insert(plain_key, 1, false, 0);
+        table.asked(plain.id(), 0x5, 10);
+        let (storage, _) = table.insert(key(32, 1), 2, true, 0);
+        table.asked(storage.id(), 0x3, 13);
+        let (alone, _) = table.insert(key(16, 1), 3, true, 0);
+        table.asked(alone.id(), 0x3, 13);
+        assert_eq!(table.view_formats(storage.id()), [13, 10]);
+        assert_eq!(table.view_formats(plain.id()), [10]);
+        assert_eq!(table.view_formats(alone.id()), [13]);
+        assert!(table.view_formats(99).is_empty());
+        let usage = super::super::super::surface_shapes::move_usage(13, 0x3, &[13, 10]);
+        assert_eq!(
+            usage,
+            Some(0x13),
+            "PixelFormatView beside the textures' usages"
+        );
+    }
+
     #[test]
     fn a_promotion_moves_a_plain_shapes_references_and_write_into_the_storage_shape() {
         let mut table: ShapeTable<u32> = ShapeTable::default();
@@ -2430,8 +3078,9 @@ mod tests {
 
     /// On the Vulkan platform, a fill by clears ([`fill_clears`]) leaves a plane shape's image of
     /// each of a video cache's planes' formats, `R8Unorm`, `RG8Unorm`, `R16Unorm` and
-    /// `RG16Unorm`, of the planes' `ShaderRead | RenderTarget | PixelFormatView` usage, holding
-    /// bytes of zeros where it held others: the zeros the cache's buffer reads
+    /// `RG16Unorm`, of the planes' `ShaderRead | ShaderWrite | RenderTarget | PixelFormatView`
+    /// usage on Unix hosts, holding bytes of zeros where it held others: the zeros the cache's
+    /// buffer reads
     #[test]
     fn on_vulkan_a_fill_by_clears_zeros_each_plane_format() {
         use reims_vgpu_vulkan::core::num::ToUsize as _;
@@ -2469,7 +3118,7 @@ mod tests {
                 pixel_format,
                 width: WIDTH,
                 height: HEIGHT,
-                usage: 0x1 | 0x4 | 0x10,
+                usage: 0x1 | 0x2 | 0x4 | 0x10,
                 resource_options: Some(super::super::STORAGE_PRIVATE),
                 ..TextureDesc::default()
             };

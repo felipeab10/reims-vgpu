@@ -10,6 +10,7 @@
  */
 
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #import <objc/message.h>
 
@@ -37,6 +38,7 @@
 #import "RgfxInterop.h"
 #import "RgfxBlockCall.h"
 #import "RgfxLibrary.h"
+#import "RgfxMetalPrivate.h" // MTLSharedTextureHandle (RgfxPrivate)
 #import "RgfxRasterizationRateMap.h"
 #import "RgfxRenderPipelineState.h"
 #import "RgfxResource.h"
@@ -57,6 +59,7 @@
 #include "reims_graphics_wire.h"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
 #include "../../kext/src/RgfxQueuePublish.hpp"
+#include "../../kext/src/RgfxSharedTextureNames.hpp" // rgfxShtexKextWord
 
 void rgfxProtocolTests(const char *self);
 int rgfxProtocolFairShareCase(const char *name);
@@ -85,35 +88,40 @@ struct Op {
 	}
 };
 
+// OUTLIVING QUEUES. A test's queue can outlive the test: the block that runs a command buffer's
+// record on the queue's completion queue holds the queue until it returns, which can be after the
+// test's wait woke on the record and the test returned. The queue's end then posts its barrier
+// fences' destroys through its serialiser and gives its blocks back to its region, so what a
+// test's queue borrows (its rings, id space, serialiser and region) is never freed, as the device
+// never frees its serialiser. Freed with the test, the serialiser's lock was taken after its
+// destructor, on the completion queue's thread, and the run ended at "mutex lock failed: Invalid
+// argument".
+
 // A queue as the device makes one: its create on a control ring, its command buffers on a
 // submission ring, the host's completions on a completion ring, and an 8 MiB region for its
-// blocks.
+// blocks. The rings, the serialiser and the region are never freed, as the device's are not
+// (OUTLIVING QUEUES, above).
 struct QueueFixture {
-	TestRing control;
-	RgfxRingWriter controlWriter;
-	RgfxIdSpace ids;
-	RgfxSerializer ser;
-	TestRing submit;
-	RgfxRingWriter submitWriter;
-	TestRing completion;
-	RgfxReplyReader reader;
-	std::vector<uint8_t> mem;
-	RgfxRegion region;
+	TestRing &control = *new TestRing(0x8000);
+	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
+	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
+	TestRing &submit = *new TestRing(0x8000);
+	RgfxRingWriter &submitWriter =
+	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+	TestRing &completion = *new TestRing(0x8000);
+	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(0x800000, 0);
+	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
 	RgfxCommandQueue *queue;
 
 	explicit QueueFixture(id<MTLDevice> device = nil)
-	    : control(0x8000),
-	      controlWriter(control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell,
-	                    nullptr),
-	      ids(), ser(controlWriter, ids), submit(0x8000),
-	      submitWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr),
-	      completion(0x8000), reader(completion.base(), completion.dataSize), mem(0x800000, 0),
-	      region(mem.data(), mem.size())
 	{
 		control.setConsumerIdle(1);
 		submit.setConsumerIdle(1);
-		// The factory's autoreleased reference drains here, so the fixture's own is the queue's
-		// last one, let go before its serialiser.
+		// The factory's autoreleased reference drains here, so the queue lives no longer than the
+		// fixture's reference and its command buffers' records.
 		@autoreleasepool {
 			queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
 			                                 submitOffset:0
@@ -851,20 +859,22 @@ struct RefusingKext {
 // test_held_creates checks each kind held).
 void test_commit_behind_an_untaken_buffer_fails()
 {
-	TestRing control(0x8000);
-	RgfxRingWriter direct(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
-	                      TestRing::doorbell, nullptr);
-	RefusingKext kext{&direct};
-	RgfxRingWriter writer(&RefusingKext::submit, &kext, 0x4000);
+	// Never freed (OUTLIVING QUEUES).
+	TestRing &control = *new TestRing(0x8000);
+	RgfxRingWriter &direct = *new RgfxRingWriter(control.base(), control.dataSize,
+	                                             RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	RefusingKext &kext = *new RefusingKext{&direct};
+	RgfxRingWriter &writer = *new RgfxRingWriter(&RefusingKext::submit, &kext, 0x4000);
 	writer.setBatch(&RefusingKext::batch, 4096, 600ull * 1000000000);
-	RgfxIdSpace ids;
-	RgfxSerializer ser(writer, ids);
-	TestRing submit(0x8000);
-	RgfxRingWriter submitWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing completion(0x8000);
-	RgfxReplyReader reader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> mem(0x800000, 0);
-	RgfxRegion region(mem.data(), mem.size());
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	RgfxSerializer &ser = *new RgfxSerializer(writer, ids);
+	TestRing &submit = *new TestRing(0x8000);
+	RgfxRingWriter &submitWriter =
+	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+	TestRing &completion = *new TestRing(0x8000);
+	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(0x800000, 0);
+	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
 	control.setConsumerIdle(1);
 	submit.setConsumerIdle(1);
 	@autoreleasepool {
@@ -988,22 +998,24 @@ void test_commit_behind_an_untaken_buffer_fails()
 // after the stop fails the same way: never dropped while later work runs.
 void test_commit_behind_an_untaken_write_fails()
 {
-	TestRing control(0x10000);
-	RgfxRingWriter direct(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
-	                      TestRing::doorbell, nullptr);
-	RefusingKext kext{&direct};
-	RgfxRingWriter writer(&RefusingKext::submit, &kext, 0x4000);
+	// Never freed (OUTLIVING QUEUES).
+	TestRing &control = *new TestRing(0x10000);
+	RgfxRingWriter &direct = *new RgfxRingWriter(control.base(), control.dataSize,
+	                                             RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	RefusingKext &kext = *new RefusingKext{&direct};
+	RgfxRingWriter &writer = *new RgfxRingWriter(&RefusingKext::submit, &kext, 0x4000);
 	writer.setBatch(&RefusingKext::batch, 4096, 600ull * 1000000000);
-	RgfxIdSpace ids;
-	RgfxSerializer ser(writer, ids);
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	RgfxSerializer &ser = *new RgfxSerializer(writer, ids);
 	ser.setCarriesTextureDidModifyData(true);
 	ser.setCarriesFunctionPointers(true);
-	TestRing submit(0x8000);
-	RgfxRingWriter submitWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
-	TestRing completion(0x8000);
-	RgfxReplyReader reader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> mem(0x800000, 0);
-	RgfxRegion region(mem.data(), mem.size());
+	TestRing &submit = *new TestRing(0x8000);
+	RgfxRingWriter &submitWriter =
+	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+	TestRing &completion = *new TestRing(0x8000);
+	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(0x800000, 0);
+	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
 	control.setConsumerIdle(1);
 	submit.setConsumerIdle(1);
 	@autoreleasepool {
@@ -1308,24 +1320,26 @@ void test_doorbell_page_rings_at_its_first_byte()
 void test_commit_hands_its_publish_to_the_held()
 {
 	for (int withFeature = 0; withFeature < 2; withFeature++) {
-		TestRing control(0x8000);
-		RgfxRingWriter direct(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
-		                      TestRing::doorbell, nullptr);
-		TestRing submit(0x8000);
-		PublishingKext kext{&direct, &control, &submit, false, {}, 0, 0};
-		RgfxRingWriter writer(&PublishingKext::submitOne, &kext, 0x4000);
+		// Never freed (OUTLIVING QUEUES).
+		TestRing &control = *new TestRing(0x8000);
+		RgfxRingWriter &direct = *new RgfxRingWriter(
+		    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+		TestRing &submit = *new TestRing(0x8000);
+		PublishingKext &kext = *new PublishingKext{&direct, &control, &submit, false, {}, 0, 0};
+		RgfxRingWriter &writer = *new RgfxRingWriter(&PublishingKext::submitOne, &kext, 0x4000);
 		writer.setBatch(&PublishingKext::batch, 4096, 600ull * 1000000000);
 		if (withFeature)
 			writer.setBatchPublish(&PublishingKext::batchPublish);
 		CHECK(writer.publishesQueues() == (withFeature != 0));
-		RgfxIdSpace ids;
-		RgfxSerializer ser(writer, ids);
-		RgfxRingWriter submitWriter(submit.base(), submit.dataSize, PublishingKext::kQueueRing,
-		                            &PublishingKext::doorbell, &kext);
-		TestRing completion(0x8000);
-		RgfxReplyReader reader(completion.base(), completion.dataSize);
-		std::vector<uint8_t> mem(0x800000, 0);
-		RgfxRegion region(mem.data(), mem.size());
+		RgfxIdSpace &ids = *new RgfxIdSpace();
+		RgfxSerializer &ser = *new RgfxSerializer(writer, ids);
+		RgfxRingWriter &submitWriter =
+		    *new RgfxRingWriter(submit.base(), submit.dataSize, PublishingKext::kQueueRing,
+		                        &PublishingKext::doorbell, &kext);
+		TestRing &completion = *new TestRing(0x8000);
+		RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+		std::vector<uint8_t> &mem = *new std::vector<uint8_t>(0x800000, 0);
+		RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
 		control.setConsumerIdle(1);
 		submit.setConsumerIdle(RGFX_CONSUMER_ASLEEP);
 		@autoreleasepool {
@@ -1459,22 +1473,24 @@ void test_commit_hands_its_publish_to_the_held()
 void test_commit_counts_only_the_held_it_posted()
 {
 	CHECK(rgfxMutexesFairShare());
-	TestRing control(0x8000);
-	RgfxRingWriter direct(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
-	                      TestRing::doorbell, nullptr);
-	TestRing submit(0x8000);
-	PublishingKext kext{&direct, &control, &submit, false, {}, 0, 0};
-	RgfxRingWriter writer(&PublishingKext::submitOne, &kext, 0x4000);
+	// Never freed (OUTLIVING QUEUES).
+	TestRing &control = *new TestRing(0x8000);
+	RgfxRingWriter &direct = *new RgfxRingWriter(control.base(), control.dataSize,
+	                                             RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	TestRing &submit = *new TestRing(0x8000);
+	PublishingKext &kext = *new PublishingKext{&direct, &control, &submit, false, {}, 0, 0};
+	RgfxRingWriter &writer = *new RgfxRingWriter(&PublishingKext::submitOne, &kext, 0x4000);
 	writer.setBatch(&PublishingKext::batch, 4096, 600ull * 1000000000);
 	writer.setBatchPublish(&PublishingKext::batchPublish);
-	RgfxIdSpace ids;
-	RgfxSerializer ser(writer, ids);
-	RgfxRingWriter submitWriter(submit.base(), submit.dataSize, PublishingKext::kQueueRing,
-	                            &PublishingKext::doorbell, &kext);
-	TestRing completion(0x8000);
-	RgfxReplyReader reader(completion.base(), completion.dataSize);
-	std::vector<uint8_t> mem(0x800000, 0);
-	RgfxRegion region(mem.data(), mem.size());
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	RgfxSerializer &ser = *new RgfxSerializer(writer, ids);
+	RgfxRingWriter &submitWriter =
+	    *new RgfxRingWriter(submit.base(), submit.dataSize, PublishingKext::kQueueRing,
+	                        &PublishingKext::doorbell, &kext);
+	TestRing &completion = *new TestRing(0x8000);
+	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+	std::vector<uint8_t> &mem = *new std::vector<uint8_t>(0x800000, 0);
+	RgfxRegion &region = *new RgfxRegion(mem.data(), mem.size());
 	control.setConsumerIdle(1);
 	submit.setConsumerIdle(RGFX_CONSUMER_ASLEEP);
 	RgfxTextureDescriptor desc = {};
@@ -1786,6 +1802,7 @@ void test_render_tile_size()
 	id<MTLParallelRenderCommandEncoder> par = [cb parallelRenderCommandEncoderWithDescriptor:rp];
 	id<MTLRenderCommandEncoder> sub = [par renderCommandEncoder];
 	CHECK(sub.tileWidth == 16 && sub.tileHeight == 32);
+	[sub endEncoding];
 	[par endEncoding];
 	id<MTLRenderCommandEncoder> chosen = [cb renderCommandEncoderWithDescriptor:onePass(target)];
 	CHECK(chosen.tileWidth == 0);
@@ -2653,9 +2670,246 @@ void test_texture_members()
 	CHECK([t newRemoteTextureViewForDevice:(id<MTLDevice>)t] == nil);
 #pragma clang diagnostic pop
 
-	Class c = [RgfxTexture class];
+	// Not a shared texture: no handle (newSharedTextureWithDescriptor: makes the shared ones).
 	CHECK([t newSharedTextureHandle] == nil);
-	CHECK(RgfxUnsupportedWasLogged(c, @selector(newSharedTextureHandle)));
+	} // @autoreleasepool
+}
+
+// A stand-in for the kext's two shared texture calls (RgfxTextureShareLink): what each was asked,
+// and what each answers.
+struct ShareStandIn {
+	int exports = 0;
+	uint64_t exportedTexture = 0;
+	uint32_t exportedSurface = 0;
+	uint32_t exportStatus = RGFX_STATUS_OK;
+	int imports = 0;
+	uint64_t importedTexture = 0;
+	uint64_t importedResource = 0;
+	uint32_t importedSurface = 0;
+	uint32_t importStatus = RGFX_STATUS_OK;
+	RgfxTextureDescriptor importDesc = {};
+
+	static uint32_t exportTexture(void *context, uint64_t texture, uint32_t surfaceId)
+	{
+		ShareStandIn *s = static_cast<ShareStandIn *>(context);
+		s->exports++;
+		s->exportedTexture = texture;
+		s->exportedSurface = surfaceId;
+		return s->exportStatus;
+	}
+	static uint32_t importTexture(void *context, uint64_t texture, uint64_t resourceId,
+	                              uint32_t surfaceId, RgfxTextureDescriptor *desc)
+	{
+		ShareStandIn *s = static_cast<ShareStandIn *>(context);
+		s->imports++;
+		s->importedTexture = texture;
+		s->importedResource = resourceId;
+		s->importedSurface = surfaceId;
+		if (s->importStatus == RGFX_STATUS_OK)
+			*desc = s->importDesc;
+		return s->importStatus;
+	}
+	RgfxTextureShareLink link() { return {&exportTexture, &importTexture, this}; }
+};
+
+// Whether a message of the four shared texture types is on `control`'s ring, read to its end.
+bool sharedTextureMessageOn(TestRing &control)
+{
+	RgfxMsgHeader h = {};
+	std::vector<uint8_t> bytes;
+	bool seen = false;
+	while (control.next(&h, &bytes)) {
+		seen = seen || h.type == RGFX_CMD_SHARED_TEXTURE_CREATE ||
+		       h.type == RGFX_CMD_SHARED_TEXTURE_NAME || h.type == RGFX_CMD_SHARED_TEXTURE_IMPORT ||
+		       h.type == RGFX_CMD_SHARED_TEXTURE_UNNAME;
+	}
+	return seen;
+}
+
+MTLTextureDescriptor *sharedDescriptor(MTLStorageMode storage)
+{
+	MTLTextureDescriptor *d =
+	    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+	                                                       width:256
+	                                                      height:128
+	                                                   mipmapped:NO];
+	d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+	d.storageMode = storage;
+	return d;
+}
+
+// A shared texture (newSharedTextureWithDescriptor:) is a Private texture the device makes by
+// RGFX_CMD_SHARED_TEXTURE_CREATE, shareable; nil for another storage mode, as Metal's devices
+// answer (oracle_shtex refuse). Its handles, each a new one of Metal's own class labelled as the
+// texture, carry one token, named to the kext at the first; a refused name gives no handle and is
+// asked again at the next. The texture opened from a handle takes the kext's descriptor and the
+// handle's label, is shareable, and hands out the same token without naming it again; the bundle
+// posts nothing for the opening, which the kext does. A view is not shareable, as Metal's.
+void test_shared_textures()
+{
+	TestRing control(0x8000);
+	control.setConsumerIdle(1);
+	RgfxRingWriter writer(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
+	                      TestRing::doorbell, nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	ShareStandIn kext;
+	const RgfxTextureShareLink link = kext.link();
+	// This Mac's own device: a handle's token names its registryID, as Metal's handle asks.
+	id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+	const bool handles =
+	    [MTLSharedTextureHandle instancesRespondToSelector:@selector(initWithIOSurface:label:)] &&
+	    [MTLSharedTextureHandle instancesRespondToSelector:@selector(ioSurface)];
+	CHECK(handles); // this Mac's Metal makes them
+
+	@autoreleasepool {
+	for (MTLStorageMode storage :
+	     {MTLStorageModeShared, MTLStorageModeManaged, MTLStorageModeMemoryless})
+		CHECK([RgfxTexture sharedTextureWithDescriptor:sharedDescriptor(storage)
+		                                        device:nil
+		                                    serializer:&ser
+		                                         share:&link] == nil);
+	CHECK(!sharedTextureMessageOn(control));
+
+	MTLTextureDescriptor *td = sharedDescriptor(MTLStorageModePrivate);
+	RgfxTexture *t = [RgfxTexture sharedTextureWithDescriptor:td
+	                                                   device:metal
+	                                               serializer:&ser
+	                                                    share:&link];
+	CHECK(t != nil);
+	const RgfxSharedTextureCreate create =
+	    expectMessage<RgfxSharedTextureCreate>(control, RGFX_CMD_SHARED_TEXTURE_CREATE);
+	CHECK(create.obj_id == t.rgfxObjId && create.resource_id != 0);
+	CHECK(create.desc.pixel_format == MTLPixelFormatBGRA8Unorm && create.desc.width == 256 &&
+	      create.desc.height == 128 &&
+	      create.desc.usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
+	CHECK(t.isShareable == YES && t.storageMode == MTLStorageModePrivate);
+	CHECK(kext.exports == 0); // named at its first handle
+
+	t.label = @"shtex-label";
+	MTLSharedTextureHandle *h1 = [t newSharedTextureHandle];
+	MTLSharedTextureHandle *h2 = [t newSharedTextureHandle];
+	CHECK(h1 != nil && h2 != nil && h1 != h2);
+	CHECK([h1.label isEqualToString:@"shtex-label"] && h1.device.registryID == metal.registryID);
+	CHECK(kext.exports == 1 && kext.exportedTexture == t.rgfxObjId);
+	IOSurfaceRef token = [h1 ioSurface];
+	CHECK(token != nullptr && [h2 ioSurface] == token &&
+	      IOSurfaceGetID(token) == kext.exportedSurface);
+	CHECK(IOSurfaceGetAllocSize(token) <= 16384); // a page (16 KiB on arm64), holding no texels
+
+	// Opened from a handle: the kext's descriptor, the handle's label.
+	kext.importDesc = create.desc;
+	RgfxTexture *o = [RgfxTexture textureFromSharedHandle:h1
+	                                               device:metal
+	                                           serializer:&ser
+	                                                share:&link];
+	CHECK(o != nil && kext.imports == 1);
+	CHECK(kext.importedTexture == o.rgfxObjId && kext.importedTexture != t.rgfxObjId);
+	CHECK(kext.importedSurface == kext.exportedSurface && kext.importedResource != 0 &&
+	      kext.importedResource != create.resource_id);
+	CHECK(o.width == 256 && o.height == 128 && o.pixelFormat == MTLPixelFormatBGRA8Unorm &&
+	      o.textureType == MTLTextureType2D &&
+	      o.usage == (MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget));
+	CHECK(o.isShareable == YES && [o.label isEqualToString:@"shtex-label"]);
+	MTLSharedTextureHandle *oh = [o newSharedTextureHandle];
+	CHECK(oh != nil && [oh ioSurface] == token && kext.exports == 1);
+	CHECK(!sharedTextureMessageOn(control)); // the kext posts the name and the import
+
+	// The kext opens nothing: nil, and the resource id goes back.
+	kext.importStatus = kRgfxShareNoStatus;
+	CHECK([RgfxTexture textureFromSharedHandle:h2 device:nil serializer:&ser share:&link] == nil);
+	CHECK(kext.imports == 2);
+	kext.importStatus = RGFX_STATUS_NOT_FOUND;
+	CHECK([RgfxTexture textureFromSharedHandle:h2 device:nil serializer:&ser share:&link] == nil);
+	CHECK([RgfxTexture textureFromSharedHandle:nil device:nil serializer:&ser share:&link] == nil);
+	CHECK(kext.imports == 3);
+
+	// A refused name: no handle, asked again at the next.
+	MTLTextureDescriptor *ud = sharedDescriptor(MTLStorageModePrivate);
+	RgfxTexture *u = [RgfxTexture sharedTextureWithDescriptor:ud
+	                                                   device:metal
+	                                               serializer:&ser
+	                                                    share:&link];
+	(void)expectMessage<RgfxSharedTextureCreate>(control, RGFX_CMD_SHARED_TEXTURE_CREATE);
+	kext.exportStatus = kRgfxShareNoStatus;
+	CHECK([u newSharedTextureHandle] == nil && kext.exports == 2);
+	kext.exportStatus = RGFX_STATUS_OK;
+	MTLSharedTextureHandle *uh = [u newSharedTextureHandle];
+	CHECK(uh != nil && kext.exports == 3 && kext.exportedTexture == u.rgfxObjId &&
+	      IOSurfaceGetID([uh ioSurface]) == kext.exportedSurface &&
+	      kext.exportedSurface != IOSurfaceGetID(token));
+
+	// A texture whose device answers no registryID has no token, so no handle.
+	MTLTextureDescriptor *nd = sharedDescriptor(MTLStorageModePrivate);
+	RgfxTexture *n = [RgfxTexture sharedTextureWithDescriptor:nd
+	                                                   device:nil
+	                                               serializer:&ser
+	                                                    share:&link];
+	(void)expectMessage<RgfxSharedTextureCreate>(control, RGFX_CMD_SHARED_TEXTURE_CREATE);
+	CHECK(n != nil && [n newSharedTextureHandle] == nil && kext.exports == 3);
+
+	// A view of a shared texture, or of an opened one, is not shareable and has no handle, as
+	// Metal's (oracle_shtex views).
+	id<MTLTexture> view = [t newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+	id<MTLTexture> openedView = [o newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+	CHECK(view != nil && view.isShareable == NO && [view newSharedTextureHandle] == nil);
+	CHECK(openedView != nil && openedView.isShareable == NO &&
+	      [openedView newSharedTextureHandle] == nil);
+	CHECK(kext.exports == 3);
+	} // @autoreleasepool
+}
+
+// A new guest set on a host before shared textures: the device's FEATURES_EXT reads 0, so the
+// kext's word offers no shared textures (RgfxSharedTextureNames.hpp, rgfxShtexKextWord), the
+// device takes no calls (rgfxOfferedTextureShare), and newSharedTextureWithDescriptor:,
+// newSharedTextureHandle and newSharedTextureWithHandle: answer nil, with none of the four
+// shared texture messages on the wire and neither call made. Where FEATURES_EXT offers them, the
+// device takes the calls.
+void test_shared_textures_on_a_host_without_them()
+{
+	TestRing control(0x8000);
+	control.setConsumerIdle(1);
+	RgfxRingWriter writer(control.base(), control.dataSize, RGFX_CONTROL_RING_ID,
+	                      TestRing::doorbell, nullptr);
+	RgfxIdSpace ids;
+	RgfxSerializer ser(writer, ids);
+	ShareStandIn kext;
+	const RgfxTextureShareLink link = kext.link();
+	const uint64_t kextWord = kRgfxKextFeaturePagesBlock | kRgfxKextFeatureSharedEvents;
+
+	const uint64_t offered = rgfxShtexKextWord(kextWord, RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES);
+	CHECK(rgfxOfferedTextureShare(offered, &link) == &link);
+	const RgfxTextureShareLink *share =
+	    rgfxOfferedTextureShare(rgfxShtexKextWord(kextWord, 0), &link);
+	CHECK(share == nullptr);
+
+	@autoreleasepool {
+	CHECK([RgfxTexture sharedTextureWithDescriptor:sharedDescriptor(MTLStorageModePrivate)
+	                                        device:nil
+	                                    serializer:&ser
+	                                         share:share] == nil);
+	id<MTLDevice> metal = MTLCreateSystemDefaultDevice();
+	IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef) @{
+		(id)kIOSurfaceBytesPerElement : @1,
+		(id)kIOSurfaceAllocSize : @4096,
+		@"kMetalRegistryID" : @(metal.registryID),
+	});
+	CHECK(surface != nullptr);
+	MTLSharedTextureHandle *handle =
+	    [[MTLSharedTextureHandle alloc] initWithIOSurface:surface label:@"from another process"];
+	CHECK(handle != nil);
+	CHECK([RgfxTexture textureFromSharedHandle:handle device:nil serializer:&ser share:share] ==
+	      nil);
+	RgfxTexture *plain = [RgfxTexture textureWithDescriptor:sharedDescriptor(MTLStorageModePrivate)
+	                                                   heap:RGFX_OBJ_NONE
+	                                             heapOffset:0
+	                                                 device:nil
+	                                             serializer:&ser];
+	CHECK(plain != nil && plain.isShareable == NO && [plain newSharedTextureHandle] == nil);
+	CHECK(kext.exports == 0 && kext.imports == 0);
+	CHECK(!sharedTextureMessageOn(control));
+	if (surface != nullptr)
+		CFRelease(surface);
 	} // @autoreleasepool
 }
 
@@ -3975,6 +4229,8 @@ void rgfxProtocolTests(const char *self)
 	test_encoders_unsupported();
 	test_command_buffer_and_queue_members();
 	test_texture_members();
+	test_shared_textures();
+	test_shared_textures_on_a_host_without_them();
 	test_buffer_members();
 	test_heap_members();
 	test_pipeline_state_members();

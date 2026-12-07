@@ -281,16 +281,27 @@ Each display's window writes one line on stderr, in one write, once it is known 
 - `reims-vgpu: window shown: display <n>` at its first frame presented. On Wayland a window is
   mapped only once a frame is presented to it, so a window without this line never appeared;
 - `reims-vgpu: no window: display <n>'s window stays empty: <why>` where it draws no more before
-  a frame: its swapchain was not made, or ended again and again, or the GPU's device was lost.
+  a frame: its swapchain was not made, or ended again and again, or the GPU's device was lost;
+- `reims-vgpu: no window: display <n>'s window has not opened yet: it opens once a screen is on;
+  if a screen is on and it does not, this GPU may not show a window on this desktop` where SDL's
+  opening of the window has not returned 10 s after it began: SDL waits for the window system to
+  show the window with no bound of its own (KWin shows no X window while every screen is off), and
+  the library's UI thread with it, so the window's later work, and every other display's, waits
+  too, until it opens. At the process's exit the quiesce waits its 5 s for that opening, then the
+  exit goes on.
 
 And on Linux, where the GPU presents to none of the session's window systems (the Wayland
-compositor, and the X server where it does not present to the compositor), no window opens, and
-the process writes `reims-vgpu: no window: this GPU cannot show a window on this desktop: ...`
-once (`reims-vgpu-window`'s `winsys`). Where the GPU presents to the compositor, SDL picks the
-window system as it does on its own (Wayland, or XWayland where the compositor has no fifo-v1);
-where it does not, the windows open through X11. These lines are written
-whatever `REIMS_VGPU_LOG` says. reims-ctl's start reads them from QEMU's log, and says a VM's
-window is open only after the first.
+compositor, and the X server where it does not present to the compositor; each asked once, before
+the first window opens, of a window made for the question and never shown, as the swapchain asks
+of a window's surface), no window opens, and the process writes
+`reims-vgpu: no window: this GPU cannot show a window on this desktop: ...` once
+(`reims-vgpu-window`'s `winsys`). Where the GPU does not present to the compositor's window,
+each no-window line ends with `; the desktop is drawn on DRM node <major>:<minor>`, the GPU the
+compositor composites on as its dma-buf feedback names it, which can show a window there.
+Where the GPU presents to the compositor, SDL picks the window system as it does on its own
+(Wayland, or XWayland where the compositor has no fifo-v1); where it does not, the windows open
+through X11. These lines are written whatever `REIMS_VGPU_LOG` says. reims-ctl's start reads
+them from QEMU's log, and says a VM's window is open only after the first.
 
 ### The guest drivers' lines
 
@@ -441,16 +452,20 @@ Everything a host can set that shapes what the library does, beside the guest's 
   | variable | what it does |
   |---|---|
   | `REIMS_VGPU_LOG` | the library's log lines to stderr, filtered by a level and `target=level` pairs (core's `logging`); unset, nowhere |
-  | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS`, `_REFRESH` | a window's screen, its style and the offered mode's refresh rate (`reims-vgpu-window`) |
+  | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS` | a window's screen, whose refresh rate is the rate of the mode its display offers, and its style (`reims-vgpu-window`) |
+  | `REIMS_VGPU_WINDOW_REFRESH_RATE` | a refresh rate in hertz, above 0 and at most 1000, such as `60` or `59.94`: every window's display offers the guest each of its sizes at that one rate alone, titled or borderless, lowered to its screen's rate where that is lower, with a warning in the log; unset, the screen's rates as above (`reims-vgpu-window`). A headless display stays at 60 Hz |
   | `REIMS_VGPU_WINDOW_IMPL` | macOS: `sdl` opens SDL3's window in place of AppKit's, in a build with `macos-sdl` |
-  | `REIMS_VGPU_WINDOW_CAPTURE` | `0` turns capture off: no window captures the keyboard or the pointer (reims-ctl sets it from a VM's settings) |
+  | `MESA_VK_DEVICE_SELECT`, `DRI_PRIME`, `VK_LOADER_DEVICE_SELECT` | the Vulkan platform: which of the host's GPUs the library opens: the one the first variable to name a usable GPU names, by its IDs or its PCI address (the Vulkan crate's `device_choice`, which says what it opens where none names one). Mesa's device-select layer and the Vulkan loader read them too |
   | `REIMS_VGPU_STRICT` | the Vulkan platform: `1` ends the process where the host runs out of memory, mappings, files or commit charge, where by default the platform answers as Metal's call answers when memory runs out (the Vulkan crate's `answer`) |
   | `REIMS_VGPU_TRACE` | the Vulkan platform, a diagnostic for profiling: a timeline of the device's work, a line per event, written to the file it names (core's `trace`) |
   | `REIMS_VGPU_RECORD` | the Vulkan platform, a diagnostic for replay: every call core makes of the platform, the guest's presents as the display shows them, each device's identity as the stream first names it and again at the start of each later segment (`m2v.deviceIdentity` on the device, answering its `name` and `hasUnifiedMemory`), the host memory each command buffer reaches as it changes, the bytes a no-copy `Managed` buffer's create copies into the device's own copy where the device keeps two (its `hasUnifiedMemory` NO), each no-copy buffer's escape as the guest first notes it (`m2v.bufferEscaped` on the buffer, `[kind]`, the note's `RGFX_BUFFER_ESCAPED_*` act, after the memory writes of each command buffer committed before the note and before those of each committed after it, where a player stops, typed, at a later write that holds an address in the buffer), and each acquire of what another API wrote into a buffer's exported memory (`m2v.externalWriteDone` on the buffer, no arguments, as the call returns: the host's video once a picture is in a surface's device cache, before the session's signal that lets a command buffer read it), and each exported surface the host's video lands its pictures in, as the replay format's (`m2v.newExportedSurface` on the device, `[handle, pitchMultiple, startMultiple, planes]`, its result the surface; `m2v.surfacePlane` on the surface for each plane's texture, `[plane]`; `m2v.exportSurface` on the surface at each export; `m2v.surfaceWritesDone` on the surface at each picture landed, `[planes]` nil, the stream holding none of its bytes; and the surface's `release`), written as a replay stream (metal2vulkan's format version 2) into the directory it names, the libraries and those bytes into a `blobs` directory beside it, and its counts every few seconds into `<pid>.stats.txt`, which names the recorder's build first: the commit the library was built from (`recorder_commit`, which `cargo xtask dist` stamps, else `unknown`), the device's own display library, which the stream records as `newLibraryWithSource:options:error:` on the device with no arguments, by the hex of its SHA-256 and its length (`display_library`), and a `recorder_fix` line for each change to what a stream holds that it carries (the crate's `recorder`). The stream holds the guest's data: it stays on the host that made it |
   | `REIMS_VGPU_REFUSED_AIR_DIR` | the Vulkan platform, a diagnostic: for each pipeline state the translator refused, and each the runtime refused as reading what a draw or a dispatch does not supply yet, the metallib of each of its stages' functions, once per library, a line naming the creator, the functions and the refusal, and a record of the state's function-constant values and descriptor fields, written into `air-<pid>` in the directory it names (`rt_platform::diag`). It holds the guest's data: it stays on the host that made it, and is never written to the log |
 
-  Of these, only `REIMS_VGPU_STRICT` changes what the guest or host observes, beside
-  `REIMS_VGPU_WINDOW_SCREENS` and `_REFRESH`, which change the mode the window's display offers its guest.
+  These change what the guest or host observes: `REIMS_VGPU_STRICT`; the GPU selection
+  variables, as the GPU they pick answers the device's every query; `REIMS_VGPU_WINDOW_SCREENS`,
+  as its screen's rate is the offered mode's; `REIMS_VGPU_WINDOW_BORDERLESS`, as a borderless
+  window's display offers the rates the screen it fills lists below its own; and
+  `REIMS_VGPU_WINDOW_REFRESH_RATE`, as a display then offers that one rate alone.
 
 ### cbindgen
 

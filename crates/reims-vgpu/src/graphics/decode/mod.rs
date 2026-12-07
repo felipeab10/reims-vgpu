@@ -117,9 +117,9 @@ use reims_vgpu_graphics::wire::{
     RGFX_CMD_MESH_RENDER_PIPELINE_CREATE, RGFX_CMD_OBJECT_DESTROY, RGFX_CMD_QUEUE_CREATE,
     RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_RESOURCE_ID_CHUNK, RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
     RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RGFX_CMD_SHARED_EVENT_SET_VALUE,
-    RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_DID_MODIFY_DATA, RGFX_CMD_TEXTURE_FROM_BUFFER,
-    RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_REPLACE_REGION, RGFX_CMD_TEXTURE_VIEW,
-    RGFX_CMD_VIDEO_SESSION_CREATE, RGFX_COMPUTE_PIPELINE_OPENCL_MODE,
+    RGFX_CMD_SHARED_TEXTURE_CREATE, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_DID_MODIFY_DATA,
+    RGFX_CMD_TEXTURE_FROM_BUFFER, RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_REPLACE_REGION,
+    RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_VIDEO_SESSION_CREATE, RGFX_COMPUTE_PIPELINE_OPENCL_MODE,
     RGFX_COMPUTE_PIPELINE_SUPPORT_ICB, RGFX_COMPUTE_PIPELINE_TG_MULTIPLE_OF_EXEC_WIDTH,
     RGFX_CONTEXT_ALLOCATIONS_OFFSET, RGFX_CONTEXT_OBJ_ID_SHIFT, RGFX_CURSOR_SPAN,
     RGFX_EVT_PIPELINE_REFLECTION, RGFX_EVT_SAMPLER_STATE, RGFX_EVT_SIZE_AND_ALIGN,
@@ -228,11 +228,12 @@ mod rate_map;
 mod refused;
 mod render;
 mod sequencer;
+mod shared_textures;
 pub(crate) mod shares;
 mod split;
 mod surface_cache;
 mod surface_order;
-mod surface_pages;
+pub(in crate::graphics) mod surface_pages;
 mod surface_shapes;
 mod tables;
 pub(crate) mod unkept;
@@ -244,12 +245,13 @@ pub(crate) mod worker;
 
 #[cfg(unix)]
 pub use video::SurfaceTarget;
+pub(crate) use video::rate_past_first_frame;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use video::same_rate_mode;
 pub use video::{
     Decoded, GraphicsVideo, GraphicsVideoSession, GuestDecoder, GuestEncoder, GuestOutput,
     GuestSource, Landed, PlanePages, VideoDecode, VideoEncode, VideoPlane,
 };
-#[cfg(any(target_os = "linux", windows))]
-pub(crate) use video::{rate_past_first_frame, same_rate_mode};
 
 pub(crate) use cmdbuf::Begun;
 pub(crate) use function_table::named_pipeline as function_table_pipeline;
@@ -275,6 +277,9 @@ pub(crate) use surface_cache::LARGEST as surface_cache_largest;
 pub(crate) use surface_cache::shapes::ShapesLive;
 pub(crate) use surface_cache::{CacheLive, CachesLive, FillHook, FillWait};
 use surface_cache::{Caches, Failure, MemoryOf};
+#[cfg(test)]
+pub(crate) use surface_pages::CREATES_ANSWERED;
+pub(crate) use surface_pages::count_create_answered;
 pub(crate) use tables::TableCounts;
 use tables::{BytesKeep, Context, Entry, GuestBytes, LaidUse, QueueCounts, View};
 
@@ -740,6 +745,15 @@ const SURFACE_PAGES_ANSWERS: &str = "rt-surface-pages-answers";
 const SURFACE_PAGES_ANSWER_NS: &str = "rt-surface-pages-answer-ns";
 const SURFACE_PAGES_ANSWER_MAX_NS: &str = "rt-surface-pages-answer-max-ns";
 
+/// A deferred block's `SURFACE_PAGES` that carried runs that are not whole guest pages summing
+/// to its surface's bytes in the guest's RAM the host maps, or that carry no page: answered
+/// [`RGFX_STATUS_INVALID_ARGUMENT`] with nothing made
+/// ([`GraphicsDecoder::deferred_surface_pages`]), and counted at each, with its surface's bytes
+/// as [`CARRY_REFUSED_BYTES`].
+const CARRY_REFUSED: &str = "surface-carry-refused";
+/// The bytes of the surfaces whose deferral [`CARRY_REFUSED`] counts, summed.
+const CARRY_REFUSED_BYTES: &str = "surface-carry-refused-bytes";
+
 /// The bounds a `SURFACE_PAGES`' time to its answer is counted past, in microseconds, each with
 /// its code ([`SURFACE_PAGES_ANSWERS`]).
 const SURFACE_PAGES_OVER: [(u64, &str); 9] = [
@@ -1099,7 +1113,7 @@ pub(crate) struct Shared<P: Platform> {
     views_age: OnceLock<surface_pages::age::AgeStop>,
     /// The life of each block of the region a video decode's output lay in, by its offset, as the
     /// host's video devices take its memory: made at the first such decode and ended at the
-    /// block's `BLOCK_RELEASE` ([`video`]).
+    /// block's `BLOCK_RELEASE` or the device's reset ([`video`], [`GraphicsDecoder::reset`]).
     block_lives: Mutex<HashMap<u64, MemoryLife>>,
     /// When what the surface views did was last logged, or the decoder made, in the platform
     /// clock's nanoseconds ([`views_log_due`]).
@@ -1143,8 +1157,11 @@ pub(crate) struct Shared<P: Platform> {
     /// buffer of another queue that uses one waits for ([`surface_order::CompletedAhead`]).
     completed_ahead: Arc<surface_order::CompletedAhead>,
     /// The device's resets, which end every wait for another queue's buffers
-    /// ([`commit_order`]).
+    /// ([`commit_order`]), and a walk's end's wait for its pre-pass's makes ([`prepass`]).
     commit_cancel: commit_order::Cancel,
+    /// The pre-passes whose close waits for makes still running, which a reset wakes as it begins
+    /// ([`prepass::Closes`]).
+    prepass_closes: prepass::Closes<P>,
     /// The decoder's own queue, which signals a gone context's plain events past every value
     /// ([`GraphicsDecoder::release_events`]): made at the first such signal, unshared, so no
     /// command buffer of the guest's, nor one waiting on another's GPU queue, holds it up; `None`
@@ -1153,6 +1170,9 @@ pub(crate) struct Shared<P: Platform> {
     /// The names of the shared events other processes made events of their own from, and their
     /// holders, which each holder's values go to ([`shares`]).
     shares: Arc<shares::Shares<P>>,
+    /// The storages of the textures other processes opened from a handle, their names and
+    /// holders ([`shared_textures`]).
+    shared_textures: shared_textures::SharedTextures<P>,
     /// The budget of the queues' lanes' extra threads ([`lane`]).
     lanes: Arc<lane::Budget>,
     /// The threads that walk chunks of a command buffer beside the rest of its walk
@@ -1321,12 +1341,20 @@ impl<P: Platform> Decoders<P> {
     /// A reset of the device is under way: every wait for another queue's buffers ends, and none
     /// waits until [`Self::reset_done`], so none holds up the reset, which waits for the work begun
     /// before it ([`commit_order`]), the commit order's waits for the buffers answered
-    /// `CB_SUBMITTED` and for range messages among them ([`sequencer`]). The control thread's
-    /// reset and the host's settle each tell of one, and they nest: waits wait again once each
-    /// has told of its end.
+    /// `CB_SUBMITTED` and for range messages among them ([`sequencer`]); and so does a walk's
+    /// end's wait for its pre-pass's makes still running ([`prepass`], "Not across a reset").
+    /// The control thread's reset and the host's settle each tell of one, and they nest: waits
+    /// wait again once each has told of its end.
     pub(crate) fn resetting(&self) {
         self.0.commit_cancel.begin();
         self.0.sequencer.wake();
+        self.0.prepass_closes.cut();
+    }
+
+    /// How many walks' ends wait for their pre-passes' makes still running (for the tests).
+    #[cfg(test)]
+    pub(crate) fn prepass_closes_waiting(&self) -> usize {
+        self.0.prepass_closes.waiting_now()
     }
 
     /// The reset [`Self::resetting`] told of is done.
@@ -1549,6 +1577,15 @@ pub struct GraphicsDecoder<P: Platform> {
     /// The shapes of its command buffer's pre-pass that no compile thread took, which the walk
     /// makes at its first dispatch ([`prepass`], "The walk makes the rest").
     untaken: RefCell<Option<prepass::Untaken<P>>>,
+    /// The work of its command buffer's video ops that their sessions took, in stream order, from
+    /// the moment each session answered its value ([`video::HandOff`]): what a stand-in for the
+    /// buffer, where its walk faulted after them, waits for at their places
+    /// ([`Self::stand_in_for_failed`]), and the failure's post where none is made
+    /// ([`Self::wait_for_hand_offs`]).
+    handed_off: RefCell<Vec<video::HandOff<P>>>,
+    /// How many of its command buffer's event ops (`WAIT_EVENT`, `SIGNAL_EVENT`) its walk has
+    /// passed: where each hand-off lies among them ([`video::HandOff::events_before`]).
+    events_walked: Cell<usize>,
 }
 
 /// The slice of a wait for a lock within the time `within` answers left ([`taken_within`]).
@@ -1708,8 +1745,10 @@ impl<P: Platform> GraphicsDecoder<P> {
             surface_order: Mutex::new(surface_order::SurfaceOrder::new()),
             completed_ahead: Arc::default(),
             commit_cancel: commit_order::Cancel::default(),
+            prepass_closes: prepass::Closes::default(),
             release_queue: OnceLock::new(),
             shares: Arc::default(),
+            shared_textures: shared_textures::SharedTextures::default(),
             lanes,
             helpers,
             handed: prepass::Handed::default(),
@@ -1743,6 +1782,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         let source: Arc<dyn super::summary::kept::Source> = Arc::clone(&shared) as _;
         super::summary::kept::watch(Arc::downgrade(&source));
         GraphicsDecoder::on(shared, None, Sinks::default())
+    }
+
+    /// Another handle on the decoder's state, for a message of any context's with no records'
+    /// sinks: a test's second thread of the host's.
+    #[cfg(test)]
+    pub(crate) fn sibling(&self) -> Self {
+        GraphicsDecoder::on(Arc::clone(&self.shared), None, Sinks::default())
     }
 
     /// A handle on `shared` for a message of `context`'s, its records going to `sinks`.
@@ -1783,6 +1829,8 @@ impl<P: Platform> GraphicsDecoder<P> {
             work_names: RefCell::new(None),
             firsts: Cell::new((0, 0)),
             untaken: RefCell::new(None),
+            handed_off: RefCell::new(Vec::new()),
+            events_walked: Cell::new(0),
         }
     }
 
@@ -1831,6 +1879,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.order_waits.get_mut().clear();
         self.work_names.get_mut().take();
         self.untaken.get_mut().take();
+        self.handed_off.get_mut().clear();
+        self.events_walked.set(0);
     }
 
     /// The walk about to run makes `untaken`, its pre-pass's shapes no compile thread took, at
@@ -2151,7 +2201,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         status.unwrap_or(RGFX_STATUS_REFUSED)
     }
 
-    /// Waits, before the `SURFACE_PAGES` of the block at `block` over `runs` is begun, for every
+    /// Waits, before the `SURFACE_PAGES` of the block at `block` over `runs` is begun, while a
+    /// make in place copies the block's pages as they were named out and back
+    /// ([`surface_cache::Caches::wait_unmade_block`]), then for every
     /// copy of a device cache into those pages asked and not yet landed
     /// ([`surface_cache::Caches::wait_copies_into`]), [`PAGES_COPY_WAIT`] at most: a released
     /// block's, which the kext's new block over a surface's pages waits for, ending first only at
@@ -2159,6 +2211,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// new block's buffers lie over the pages, so the copy would land over what they write. One
     /// still in flight past the wait is logged, and the block goes on.
     pub(crate) fn wait_copies_into(&self, block: u64, runs: &[RgfxPageRun]) {
+        // A make in place over the block's pages as they were named ends first: the guest may
+        // take them back once this is answered.
+        self.surface_caches.wait_unmade_block(block);
         if runs.is_empty() {
             return;
         }
@@ -2307,6 +2362,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         } else {
             self.view_surface_pages(device, pages, runs, flags, layout.as_ref(), settle)?
         };
+        // A cached block's cache takes its hold word before the answer, so before any process
+        // holds the block (`shapes`' "The hold").
+        if flags & RGFX_SURFACE_PAGES_CACHED != 0 && status == RGFX_STATUS_OK {
+            self.surface_caches.note_hold_word(pages);
+        }
         log::debug!(
             target: "reims_vgpu::graphics::surface_pages",
             "SURFACE_PAGES of the block at {:#x} ({:#x} bytes, {} runs{}): {status} in {} us, {} \
@@ -2421,7 +2481,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                     "IOSurface device caches' shapes: {} made of {} MiB, {} textures of a shape \
                      held, {} made again after their drop ({} after their age); {} filled from \
                      their buffers ({} MiB), in {} fills of the shapes alone ({} behind command \
-                     buffers); {} written back ({} MiB), {} kept dirty past the bound; {} took \
+                     buffers); {} written back ({} MiB), {} copied straight into the pages ({} \
+                     MiB), {} kept dirty past the bound; {} took \
                      another shape's write ({} MiB), {} texels in part, {} dropped at one; {} \
                      encoders wrote two shapes of a plane; {} writes no shape's, {} taken as \
                      their block's one storage shape's; {} owed a fill \
@@ -2438,7 +2499,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                      with no view of their pages cached with them copied",
                     sh.made, sh.made_bytes >> 20, sh.found, sh.again, sh.aged_again, sh.fills,
                     sh.filled_bytes >> 20, sh.fills_made, sh.fills_deferred, sh.written_back,
-                    sh.written_back_bytes >> 20, sh.kept_dirty, sh.overlap_copies,
+                    sh.written_back_bytes >> 20, sh.downloaded, sh.downloaded_bytes >> 20,
+                    sh.kept_dirty, sh.overlap_copies,
                     sh.overlap_bytes >> 20, sh.straddled, sh.overlap_dropped, sh.unordered,
                     sh.unseen, sh.unseen_taken, sh.video_owed, sh.dropped, sh.dropped_bytes >> 20, sh.aged,
                     surface_cache::shapes::UNREFERENCED_FOR.as_secs(), sh.aged_bytes >> 20,
@@ -2480,6 +2542,38 @@ impl<P: Platform> GraphicsDecoder<P> {
                      cache held zeros",
                     sh.placed, sh.placed_bytes >> 20, sh.unplaced_busy, sh.unplaced_unfilled,
                     sh.unplaced_zeros
+                );
+            }
+            if sh.in_place + sh.in_place_refused + sh.widened_unshaped > 0 {
+                log::info!(
+                    target: "reims_vgpu::graphics",
+                    "IOSurface device caches' shapes in place over their pages: {} made ({} MiB), \
+                     {} refused (rt-shape-in-place-refused-*), {} moved there after their make \
+                     ({} MiB), {} moves refused (rt-shape-moved-in-place-refused-*), {} moves \
+                     raced by a change of their cache, tried again, {} makes and moves refused \
+                     before an import as their descriptor was before \
+                     (rt-shape-in-place-known-refusals), the makes \
+                     {} us in all and {} us at the longest; {} writes the pages took with no \
+                     copy, {} kept dirty as their buffer held bytes the pages lacked; {} moved \
+                     to an image of their kind's usage for a texture theirs did not take, {} \
+                     such textures over the buffer instead",
+                    sh.in_place, sh.in_place_bytes >> 20, sh.in_place_refused, sh.moved_in_place,
+                    sh.moved_in_place_bytes >> 20, sh.moved_in_place_refused, sh.moved_in_place_raced,
+                    sh.in_place_known, sh.in_place_make_ns / 1_000, sh.in_place_make_most_ns / 1_000,
+                    sh.in_place_writes, sh.in_place_dirty, sh.moved_widened, sh.widened_unshaped
+                );
+            }
+            // The hold, where the guest's driver took it: every cached block's word, and none
+            // with no room for one (`shapes`' "The hold").
+            if self.surface_caches.hold_taken() {
+                log::info!(
+                    target: "reims_vgpu::graphics",
+                    "IOSurface holds: {} cached blocks named with a hold word, {} with no room \
+                     for one (rt-shape-hold-no-word, their makes that copy the pages out and \
+                     back declined no-lock-hold); {} spans, {} of them waited on by a CPU lock, \
+                     {} us at the longest; {} refused unsettled, {} busy",
+                    sh.hold_words, sh.hold_no_word, sh.hold_spans, sh.hold_waited,
+                    sh.hold_span_most_ns / 1_000, sh.hold_unsettled, sh.hold_busy
                 );
             }
             if sh.zero_taken + sh.zero_cleared + sh.video_zeroed > 0 {
@@ -2869,11 +2963,13 @@ impl<P: Platform> GraphicsDecoder<P> {
                 (None, Vec::new())
             } else {
                 let Some((carried, host_pages)) = self.carried_pages(runs, pages.length) else {
+                    reims_vgpu_vulkan::answer::count_kind(CARRY_REFUSED);
+                    reims_vgpu_vulkan::answer::count_kind_by(CARRY_REFUSED_BYTES, pages.length);
                     log::warn!(
                         target: "reims_vgpu::graphics",
                         "the IOSurface block at {block:#x}: deferred carrying {} runs that are \
                          not whole guest pages summing to its {:#x} bytes in the guest's RAM, or \
-                         carry none: refused",
+                         carry none: refused ({CARRY_REFUSED})",
                         runs.len(),
                         pages.length
                     );
@@ -4174,6 +4270,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         let queues = self.shared.surface_order.lock().queues_of(context);
         // Its holds of shared events other processes hold too: those stay as they are.
         let held_on = self.shared.shares.close(context);
+        // Its views of shared textures' storages: a storage another process or a name holds
+        // stays.
+        self.shared.shared_textures.close(context);
         if let Some(state) = self.context_state(context) {
             // Its events first, while its table holds them: a view open on it, a walk's, keeps
             // what the removal retires out of its answer until the view closes.
@@ -4385,9 +4484,10 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// as at its close ([`Self::drop_context`]), the lowest context first, then what the decoder
     /// keeps beside them for the guest's processes: the surfaces' names, the libraries' chunks,
     /// makes and cache, the blocks' views of their surfaces' pages and their device caches
-    /// (dropped uncopied: the pages are the rebooted guest's again), the queues' counts, and every
-    /// context's close, chunks of the texture resource ids and drains (their answers are owed
-    /// to no one). Each release is made in a refusal scope. The decoder then holds what one just
+    /// (dropped uncopied: the pages are the rebooted guest's again), the lives of the region's
+    /// blocks the host's video took (a block granted after is a new mapping), the queues' counts,
+    /// and every context's close, chunks of the texture resource ids and drains (their answers
+    /// are owed to no one). Each release is made in a refusal scope. The decoder then holds what one just
     /// made holds, so a texture's resource id and a sampler's are free for the guest's next use,
     /// as on a new device. The contexts dropped, in order, and how many objects went.
     ///
@@ -4425,9 +4525,16 @@ impl<P: Platform> GraphicsDecoder<P> {
             );
         }
         shared.surface_views.lock().reset();
+        // And every life of a block of the region: the kext grants the blocks afresh, of other
+        // sizes at the same offsets, and a life kept across would give a block granted after it
+        // the identity of a mapping of another length, for which a device keeps its imports (an
+        // NVIDIA registration of the old block's pages alone).
+        let lives = std::mem::take(&mut *shared.block_lives.lock());
+        drop(lives);
         self.surface_caches.reset();
         shared.surface_order.lock().reset();
         shared.shares.reset();
+        shared.shared_textures.reset();
         (contexts, dropped)
     }
 
@@ -4627,6 +4734,8 @@ impl<P: Platform> GraphicsDecoder<P> {
                         m.obj_id
                     );
                 }
+                // A shared texture's view: its hold of the storage goes ([`shared_textures`]).
+                self.shared.shared_textures.forget(m.obj_id);
                 self.remove(m.obj_id);
                 Ok(Ok(()))
             }
@@ -4862,6 +4971,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 self.replace_region(message, drain)
             }
             RGFX_CMD_TEXTURE_VIEW => self.texture_view(device, message),
+            RGFX_CMD_SHARED_TEXTURE_CREATE => self.shared_texture_create(device, message),
             RGFX_CMD_TEXTURE_DID_MODIFY_DATA => {
                 let drain = self.command_buffer_drain();
                 self.texture_did_modify_data(message, drain)
@@ -5116,11 +5226,19 @@ impl<P: Platform> GraphicsDecoder<P> {
                         at: m.offset,
                         length: m.length,
                     }),
-                    (None, Some((at, _))) => Some(GuestBytes {
-                        ram: None,
-                        at: at + m.offset,
-                        length: m.length,
-                    }),
+                    // The guest's offset from the heap's block, summed checked: the platform
+                    // refuses a buffer past its heap's end before here, and the decoder does not
+                    // lean on that to keep the sum from overflowing.
+                    (None, Some((at, _))) => {
+                        let Some(at) = at.checked_add(m.offset) else {
+                            return Ok(Err(DecodeError::Refused));
+                        };
+                        Some(GuestBytes {
+                            ram: None,
+                            at,
+                            length: m.length,
+                        })
+                    }
                     (None, None) => None,
                 };
                 let entry = Entry::of(ObjHandle::Buffer(buffer))
@@ -8001,9 +8119,9 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// cache's module doc, "Deferred memory"): where the platform refuses it, the raise is
     /// [`refused::out_of_memory`]'s, which drops the op, and the command buffer fails with
     /// Metal's out-of-memory error ([`Self::failed`]); where the buffer lacks its surface's pages,
-    /// which no copy can bring before the op (the cache's module doc, "Straight fills"),
-    /// [`refused::lacking_pages`]'s, which drops it too, and the command buffer fails with
-    /// Metal's internal error.
+    /// its memory made or not, which no copy can bring before the op (the cache's module doc,
+    /// "Straight fills" and "Straight downloads"), [`refused::lacking_pages`]'s, which drops it
+    /// too, and the command buffer fails with Metal's internal error.
     fn cache_memory(&self, id: u64, entry: &Entry<P>, buffer: &P::Buffer) -> RaiseResult<()> {
         if !entry.over_cache {
             return Ok(());
@@ -9892,12 +10010,13 @@ mod tests {
             resource_id: 0x43,
             buffer_obj_id: 17,
             offset: 0,
-            bytes_per_row: 1920 * 4,
+            bytes_per_row: 64 * 4,
+            // Inside the buffer's 64 KiB, as the Vulkan platform takes one.
             desc: RgfxTextureDescriptor {
                 pixel_format: 80,
                 texture_type: 2,
-                width: 1920,
-                height: 1200,
+                width: 64,
+                height: 32,
                 depth: 1,
                 mipmap_level_count: 1,
                 array_length: 1,
@@ -12664,7 +12783,7 @@ lacks {part}"
     /// writes what Metal's writes; with nothing linked, it is refused, as Metal refuses it
     #[cfg(target_os = "macos")]
     #[test]
-    fn made_here_a_stitched_function_links_and_computes_as_metal_s() {
+    fn on_vulkan_made_here_a_stitched_function_links_and_computes_as_metal_s() {
         let s = stitched_on_metal();
         let metal = metal_s_own_stitched_links(&s, "stitch_caller", "fused");
         assert_eq!(metal, [Some(20.0), Some(20.0), None]);
@@ -12687,7 +12806,8 @@ lacks {part}"
     /// through the decoder
     #[cfg(target_os = "macos")]
     #[test]
-    fn made_here_a_stitched_function_of_fewer_parameters_than_its_call_links_and_computes() {
+    fn on_vulkan_made_here_a_stitched_function_of_fewer_parameters_than_its_call_links_and_computes()
+     {
         let s = stitched_on_metal();
         let metal = metal_s_own_stitched_links(&s, "stitch_caller_extra", "pair");
         assert_eq!(metal, [Some(5.0), Some(5.0), None]);
@@ -12703,11 +12823,11 @@ lacks {part}"
     }
 
     /// On the Vulkan platform, a guest's stitched library gets Metal's answers
-    /// (`made_here_a_stitched_function_links_and_computes_as_metal_s`): the runtime links the
-    /// function Metal's stitcher made like any other, from either list, and the pipeline writes
-    /// 20; with nothing linked, it is refused. The one linked signature the runtime still refuses
-    /// (Unsupported, Feature::Linking), a linked-constants signature on a module that still
-    /// declares function constants, is not this library's: it declares none
+    /// (`on_vulkan_made_here_a_stitched_function_links_and_computes_as_metal_s`): the runtime
+    /// links the function Metal's stitcher made like any other, from either list, and the
+    /// pipeline writes 20; with nothing linked, it is refused. The one linked signature the
+    /// runtime still refuses (Unsupported, Feature::Linking), a linked-constants signature on a
+    /// module that still declares function constants, is not this library's: it declares none
     #[test]
     fn on_vulkan_a_stitched_function_links_and_computes_as_metal_s() {
         let [caller, stitched] = COMMITTED_STITCHED;
@@ -12722,7 +12842,8 @@ lacks {part}"
     }
 
     /// On the Vulkan platform, a stitched function of fewer parameters than its call gets Metal's
-    /// answers (`made_here_a_stitched_function_of_fewer_parameters_than_its_call_links_and_computes`):
+    /// answers
+    /// (`on_vulkan_made_here_a_stitched_function_of_fewer_parameters_than_its_call_links_and_computes`):
     /// the runtime links `pair`, made of the two parameters its graph takes, to
     /// `stitch_caller_extra`'s call of three by position, drops the third, and the pipeline writes
     /// 2 + 3 from either list; with nothing linked, it is refused
