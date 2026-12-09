@@ -80,6 +80,26 @@ VM while your screen is off or blanked, its window opens when you wake the scree
 hasn't opened after 10 seconds, `reims-ctl start` says so, and says what to try if your screen is on
 and the window still doesn't open.
 
+## On an NVIDIA GTX 10-series GPU on Windows, a VM's window could freeze while it starts
+
+People with a GTX 1050 and a GTX 1070 Max-Q on Windows reported that the VM's window stopped
+changing partway through the VM's start, while macOS went on starting behind it. The GPU stopped
+working ("device lost") when reims-vgpu copied the guest's screen into the window, and the window
+couldn't draw again until the VM restarted.
+
+reims-vgpu no longer copies anything into the window. It draws the guest's screen into it on every
+GPU, the way it already did whenever the guest's screen wasn't the window's size. The picture is
+the same, byte for byte. We don't have one of these GPUs to try it on, so this fix is unproven on
+a GTX 10-series GPU until someone with one runs it. If your window still freezes, please tell us.
+
+Two settings worked around this before: `REIMS_VGPU_READBACK_PRESENT` and
+`REIMS_VGPU_FORCE_SCANOUT_DRAW`. They're gone now, and setting them does nothing. If you set them
+on a VM, you can clear them:
+
+```sh
+reims-ctl set mac --env REIMS_VGPU_READBACK_PRESENT= --env REIMS_VGPU_FORCE_SCANOUT_DRAW=
+```
+
 ## Video on Windows
 
 We've found three bugs when a guest plays 4K H.264 video on a Windows host. We test that on an
@@ -102,6 +122,13 @@ after six plays. An H.264 export in our tests added about 97 MiB a round. On our
 memory is used behind that figure: over two of those 4K plays it grew by 11.5 GiB, while the host's
 available memory didn't drop and its committed memory didn't rise. We haven't measured this on an
 NVIDIA or AMD card on a Windows host.
+
+With Mesa 26.2 on a Windows host, a VP9 video whose picture gets smaller partway through, on a
+frame that isn't a key frame, shows old pictures from that frame on, most likely until its next
+key frame. Mesa's Direct3D 12 video driver turns that frame down and still reports it decoded, so
+nothing tells the guest. Mesa 26.3 changes the code that turns it down; we haven't tried 26.3 yet.
+We've seen this on an Intel UHD 630 with Mesa 26.2.7. VP9 videos that keep one size aren't
+affected.
 
 ## Some video formats don't use your GPU
 
@@ -230,6 +257,32 @@ macOS gets that 2 ms from its own driver for the VM's sound device, which report
 whatever the host does. Telling it the real delay needs a driver of ours in the guest, which we
 don't have yet. We don't know of a workaround.
 
+## Deleting files in macOS doesn't make the VM's disk file smaller
+
+A VM's disk file grows as macOS writes to it, and keeps its size when you delete files in the
+guest: we don't pass macOS's TRIM requests on to the file, because on one of our Linux test hosts
+they held the guest's disk still for seconds at a time. macOS writes new files over the space it
+freed, so the file grows to about the most the guest has held at once, and no further. In our
+test, a new 4 GiB file took only 0.1 GiB more on the host, written over space macOS had freed.
+
+## VMs made before NVMe became the default move their disk to NVMe
+
+New Intel Mac VMs have their disk on NVMe. In our tests it did small random reads 1.7 to 2.9
+times as fast as SATA, and small random writes 2.9 to 3.7 times as fast. A VM made earlier moves
+its disk from SATA to NVMe by itself the next time you start it, and the start tells you it did.
+If the VM still has an installer attached, its disk stays on SATA until you eject the installer,
+and moves at the start after that.
+
+To keep a VM on SATA, or to move it back after the move:
+
+```sh
+reims-ctl set mac --disk-controller ahci
+```
+
+A VM set to SATA stays on SATA. You can also pick the disk controller in the VM's edit form. If
+an older reims-ctl saves the VM's settings, it forgets the SATA choice, and the VM moves to NVMe
+again at its next start with this one.
+
 ## QEMU uses more memory than you gave the VM
 
 Graphics memory that the guest and the GPU share comes from the host, on top of the VM's RAM.
@@ -328,6 +381,29 @@ a step smaller. The guest also gets the distance only, not the gesture: macOS do
 begin or end. arm64 guests scroll through their own virtual tablet instead, which gets the
 gesture too.
 
+## Text your host composes doesn't reach the guest
+
+The VM's window works like a keyboard plugged into the guest. Each key you press reaches the guest
+as the key in that place on the keyboard, and the guest's own keyboard layout decides which
+character it types. Text that your host puts together doesn't reach the guest: what a host input
+method makes of your keys (for Chinese, Japanese or Korean, say), dictation, and on Windows,
+characters a program sends as text instead of as key presses (`VK_PACKET` input).
+
+To type Chinese, Japanese or Korean, add an input source in the guest's keyboard settings and pick
+it from the input menu in the guest's menu bar. The guest then composes the text itself, with its
+own candidate window.
+
+## Bluetooth's service restarts every 32 seconds on Intel Mac guests
+
+An Intel Mac guest has no Bluetooth, because the VM has no Bluetooth controller. macOS's Bluetooth
+service, bluetoothd, starts anyway. It looks for a controller for about 30 seconds, gives up and
+quits, and macOS starts it again right away. That repeats every 32 seconds for as long as the guest
+runs, and each round starts a process and writes about 1,600 lines to the guest's log, about 50 a
+second (seen on macOS 26.7.2). We don't know of a way to turn it off. The guest accepts
+`sudo launchctl disable system/com.apple.bluetoothd`, but once the guest restarts, macOS no longer
+lists the service as disabled and starts it again. Apple silicon guests don't have this problem:
+their bluetoothd starts once and stays running.
+
 ## A stuck GPU closes the VM when it restarts
 
 When a VM restarts, reims-vgpu first waits for the host's GPU to finish the work the guest gave it
@@ -364,6 +440,23 @@ during the copy may see other bytes. We know of no app that does any of these.
 | Linux, with an Intel integrated GPU | where it takes the memory by its address |
 | Linux, with an AMD integrated GPU | none we have seen: it takes the memory as a dma-buf |
 | A discrete GPU | none |
+
+## A shader can still reach memory an app freed, for a few seconds
+
+If an app frees a buffer but keeps its GPU address, a shader that uses that address afterwards can
+still reach the buffer's old memory for up to about 12 seconds, even after macOS has given that
+memory to something else in the guest. On a real Mac, that use faults instead. This happens because
+reims-vgpu keeps the host's mapping of that memory for a while after the guest lets it go: setting it
+up again each time the guest reused it made scrolling stutter on an Intel integrated GPU. The memory
+it can reach is the same VM's own, never the host's or another VM's.
+
+## A VM in a very long folder can't be shut down gently right after an update
+
+On Linux and macOS, a VM whose folder path is long enough that the folder's path plus
+`/qmp.sock` comes to 100 bytes or more (the default folders are far shorter) gets its control
+socket in a new place, so if such a VM is still running from before you update,
+`reims-ctl stop` can't ask it to shut down and powers it off when its timeout runs out: shut such
+a VM down before you update.
 
 ## On a Mac
 

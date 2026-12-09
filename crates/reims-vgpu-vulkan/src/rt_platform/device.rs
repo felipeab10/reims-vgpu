@@ -142,7 +142,7 @@
 //! over one in.
 //!
 //! **Its pipeline cache past its bound.** rt's reaper replaces the device's `VkPipelineCache` with
-//! a fresh, empty one at a look that finds it past its bound of 128 MiB, and the pipelines the old
+//! a fresh, empty one at a look that finds it past its bound of 256 MiB, and the pipelines the old
 //! one held compile again where made again (rt's `Metrics::pipeline_caches_replaced`); and rt skips
 //! a write of the cache's data over the device's blob where the data is past that bound, as at the
 //! device's teardown where the cache grew past it after the reaper's last look, so the blob keeps
@@ -261,12 +261,29 @@
 //! **Its draws' reads of their own attachments.** A draw that reads an attachment of its own pass,
 //! a fragment function's colour read or a texture argument over the attachment, reads it in place
 //! through the attachment feedback loop, with the image in the feedback layout
-//! (`Metrics::attachment_loop_reads`, a count, no bytes); on a device without the loop it reads
+//! (`Metrics::attachment_loop_reads`, a count, no bytes). On a device without the loop, a colour
+//! read (`[[color(n)]]`) or a texture argument read only at the fragment's own pixel, of a colour
+//! the pass renders as its own input attachment, reads in place through that input attachment,
+//! with nothing copied (`Metrics::attachment_in_place_reads`, a count, no bytes), such a read
+//! after an earlier draw of the pass that Metal orders before it waiting on a by-region barrier
+//! inside the pass's subpass, which Metal does not record (`Metrics::in_pass_barriers`, which
+//! count in rt's barriers too); every other such read there, and on every device one of a surface
+//! plane or of a texture in place over a buffer whose linear image took no feedback usage, reads
 //! the image's shadow instead, which rt copies from the image first, copies Metal does not make
 //! (`Metrics::attachment_read_copies`, and their bytes, `attachment_read_copy_bytes`, which count
-//! in `bytes_copied` too). The counts line carries all three as amounts,
-//! [`ATTACHMENT_LOOP_READS_CODE`], [`ATTACHMENT_READ_COPIES_CODE`] and
-//! [`ATTACHMENT_READ_COPY_BYTES_CODE`], so a host's line says which route its draws took.
+//! in `bytes_copied` too). The counts line carries the loop's reads, the in-place reads, their
+//! in-pass barriers and the copies as amounts, [`ATTACHMENT_LOOP_READS_CODE`],
+//! [`ATTACHMENT_IN_PLACE_READS_CODE`], [`IN_PASS_BARRIERS_CODE`], [`ATTACHMENT_READ_COPIES_CODE`]
+//! and [`ATTACHMENT_READ_COPY_BYTES_CODE`], so a host's line says which route its draws took, with
+//! or without the loop, and the copies' bytes split two ways: by read, at the fragment's own pixel
+//! or of the whole texture ([`ATTACHMENT_READ_COPY_OWN_PIXEL_CODE`],
+//! [`ATTACHMENT_READ_COPY_WHOLE_TEXTURE_CODE`]), and by moment, the pass's first copy into a
+//! shadow, a copy of what a memory barrier left out of date in what it holds (where the draws
+//! before the barrier rendered, or all a draw reads where the barrier left it holding nothing), or
+//! one of what it did not hold yet
+//! ([`ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE`],
+//! [`ATTACHMENT_READ_COPY_AFTER_BARRIER_CODE`], [`ATTACHMENT_READ_COPY_BEYOND_HELD_CODE`]); each
+//! split sums to the bytes.
 //!
 //! **Its draws of stencil output by bits.** On a device without `VK_EXT_shader_stencil_export`, a
 //! draw through a pipeline state whose fragment function writes `[[stencil]]` is drawn once, then
@@ -278,6 +295,16 @@
 //! own (`Metrics::stencil_bit_draws`, 0 on a device with the extension), and the counts line
 //! carries them as an amount, [`STENCIL_BIT_DRAWS_CODE`], so a host's line says whether its draws
 //! took that route.
+//!
+//! **Its executions of indirect command buffers.** rt counts each execution of an indirect command
+//! buffer's commands that a render encoder recorded, each `executeCommandsInBuffer:withRange:` and
+//! `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` that rt answered `Ok`, an empty
+//! range's included (`Metrics::indirect_executions`), and the commands their ranges named: a range
+//! the CPU gives by its length, and a range a buffer holds, which only the GPU reads, by the
+//! indirect command buffer's size, the most it runs (`Metrics::indirect_execution_commands`). Metal
+//! counts neither. The counts line carries both as amounts, [`INDIRECT_EXECUTIONS_CODE`] and
+//! [`INDIRECT_EXECUTION_COMMANDS_CODE`], so a host's line says how many executions its draws took
+//! and how many commands they reached; no count of the library's own is kept.
 //!
 //! **Its Direct3D 11 planes' hand-overs.** On Windows, each submission whose command buffers keep
 //! a plane of a Direct3D 11 surface (`super::d3d11_surface`), or whose uploads copy into or out of
@@ -346,20 +373,23 @@
 //! the texture blocks held whole (`texture_block_held_bytes`), and the Private blocks taken and not
 //! given back (`private_take_bytes`). A fifth is the size of the data in the device's
 //! `VkPipelineCache` (`pipeline_cache_bytes`), which rt measures at its seed and when its reaper
-//! last looked, once creation was quiet, and which falls when the reaper replaces a cache past 128
+//! last looked, once creation was quiet, and which falls when the reaper replaces a cache past 256
 //! MiB with a fresh one. Two more are the resolve images a device holds (`resolve_images`) and the
 //! bytes of their memory (`resolve_image_bytes`), and two the plane stand-ins it holds
 //! (`plane_stand_ins`, above) and the bytes of theirs (`plane_stand_in_bytes`). Two are the
 //! compiled kernels alive (`kernels`), each the translation of one compute pipeline content with
 //! its shader modules and their `VkPipeline`s, which lives while a state or the device's map of
 //! compiled contents holds it, and that map's entries, compute and render together, at most 1,024
-//! (`kernel_entries`). The last three are those kernels' `VkPipeline`s, each of one workgroup size,
+//! (`kernel_entries`). Three more are those kernels' `VkPipeline`s, each of one workgroup size,
 //! threadgroup memory lengths, imageblock size and tiles, of which a module keeps the 8 it made
 //! first and the 56 dispatched last past them, beside those that work not yet retired held at its
 //! last make (`kernel_variants`), the variants of sampler states bound with LOD clamps of their
 //! own, at most 4,000 (`lod_clamp_variants`), and the runs of level elements textures hold, at most
-//! 4,096 (`level_elements`, above). A gauge rises and falls, so the counts line carries the highest
-//! each reached at a look, `rt-<gauge>-most` ([`highest_gauges`]), as an amount risen to it
+//! 4,096 (`level_elements`, above). The last two are a device's without the attachment feedback
+//! loop, where every pass renders through a render pass object, and stay 0 on a device with it:
+//! the render pass objects it keeps (`render_passes`) and the framebuffers of its passes in flight
+//! (`framebuffers`). A gauge rises and falls, so the counts line carries the highest each reached
+//! at a look, `rt-<gauge>-most` ([`highest_gauges`]), as an amount risen to it
 //! ([`note_gauges`]): the in-run highest, to within the looks. The gauges' thread looks every 5 s
 //! from the process's first device's open on, whether or not its lines are in the log
 //! (`super::gauge_log`); so do the counts' folds ([`fold_metrics`]: a guest device's reset, after
@@ -574,12 +604,12 @@ pub const RESTORING_MAKE_SHARED_WAIT_NS_CODE: &str = "rt-restoring-make-shared-w
 pub const EXPORTED_BLOCKS_ADDRESSED_CODE: &str = "rt-exported-blocks-addressed";
 
 /// The code of the replacements of the device's `VkPipelineCache` by a fresh, empty one past its
-/// bound of 128 MiB (`Metrics::pipeline_caches_replaced`), an amount on the counts line
+/// bound of 256 MiB (`Metrics::pipeline_caches_replaced`), an amount on the counts line
 /// ([`fold_metrics`]).
 pub const PIPELINE_CACHES_REPLACED_CODE: &str = "rt-pipeline-caches-replaced";
 
 /// The code of the writes of the pipeline cache's data over the device's blob that rt skipped
-/// because the data was past the bound of 128 MiB (`Metrics::pipeline_cache_writes_skipped`),
+/// because the data was past the bound of 256 MiB (`Metrics::pipeline_cache_writes_skipped`),
 /// an amount on the counts line ([`fold_metrics`]).
 pub const PIPELINE_CACHE_WRITES_SKIPPED_CODE: &str = "rt-pipeline-cache-writes-skipped";
 
@@ -674,6 +704,17 @@ pub const HEAP_MOVES_CODE: &str = "rt-heap-moves";
 /// (`Metrics::attachment_loop_reads`), an amount on the counts line ([`fold_metrics`]).
 pub const ATTACHMENT_LOOP_READS_CODE: &str = "rt-attachment-loop-reads";
 
+/// The code of the draws that read a colour attachment of their own pass in place on a device
+/// without the attachment feedback loop, through the input attachment the pass renders it as, with
+/// nothing copied (`Metrics::attachment_in_place_reads`), an amount on the counts line
+/// ([`fold_metrics`]).
+pub const ATTACHMENT_IN_PLACE_READS_CODE: &str = "rt-attachment-in-place-reads";
+
+/// The code of the by-region barriers recorded inside a pass's subpass before such a read, after
+/// earlier draws of the pass that Metal orders before it (`Metrics::in_pass_barriers`), an amount
+/// on the counts line ([`fold_metrics`]).
+pub const IN_PASS_BARRIERS_CODE: &str = "rt-in-pass-barriers";
+
 /// The code of the copies into an image's shadow that a draw reading an attachment of its own
 /// pass takes first on a device without the attachment feedback loop
 /// (`Metrics::attachment_read_copies`), an amount on the counts line ([`fold_metrics`]).
@@ -683,11 +724,51 @@ pub const ATTACHMENT_READ_COPIES_CODE: &str = "rt-attachment-read-copies";
 /// the counts line ([`fold_metrics`]).
 pub const ATTACHMENT_READ_COPY_BYTES_CODE: &str = "rt-attachment-read-copy-bytes";
 
+/// The code of those bytes copied for reads at the fragment's own pixel
+/// (`Metrics::attachment_read_copy_bytes_own_pixel`), an amount on the counts line
+/// ([`fold_metrics`]).
+pub const ATTACHMENT_READ_COPY_OWN_PIXEL_CODE: &str = "rt-attachment-read-copy-bytes-own-pixel";
+
+/// The code of those bytes copied for reads of the whole texture
+/// (`Metrics::attachment_read_copy_bytes_whole_texture`), an amount on the counts line
+/// ([`fold_metrics`]).
+pub const ATTACHMENT_READ_COPY_WHOLE_TEXTURE_CODE: &str =
+    "rt-attachment-read-copy-bytes-whole-texture";
+
+/// The code of those bytes a pass's first copy into a shadow took
+/// (`Metrics::attachment_read_copy_bytes_first_in_pass`), an amount on the counts line
+/// ([`fold_metrics`]).
+pub const ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE: &str =
+    "rt-attachment-read-copy-bytes-first-in-pass";
+
+/// The code of those bytes copied of what a memory barrier left out of date in what a shadow
+/// holds, where the draws before it rendered, or, where the barrier left the shadow holding
+/// nothing after a draw that may have written the image other than as its attachment, of all a
+/// draw reads after it (`Metrics::attachment_read_copy_bytes_after_barrier`), an amount on the
+/// counts line ([`fold_metrics`]).
+pub const ATTACHMENT_READ_COPY_AFTER_BARRIER_CODE: &str =
+    "rt-attachment-read-copy-bytes-after-barrier";
+
+/// The code of those bytes copied of what a shadow did not hold yet
+/// (`Metrics::attachment_read_copy_bytes_beyond_held`), an amount on the counts line
+/// ([`fold_metrics`]).
+pub const ATTACHMENT_READ_COPY_BEYOND_HELD_CODE: &str = "rt-attachment-read-copy-bytes-beyond-held";
+
 /// The code of the draws beyond a draw's own that a pipeline state whose fragment function writes
 /// `[[stencil]]` takes on a device without `VK_EXT_shader_stencil_export`, one for each stencil
 /// bit and one for the depth (`Metrics::stencil_bit_draws`), an amount on the counts line
 /// ([`fold_metrics`]).
 pub const STENCIL_BIT_DRAWS_CODE: &str = "rt-stencil-bit-draws";
+
+/// The code of the executions of an indirect command buffer's commands that render encoders
+/// recorded, an empty range's included (`Metrics::indirect_executions`), an amount on the counts
+/// line ([`fold_metrics`]).
+pub const INDIRECT_EXECUTIONS_CODE: &str = "rt-indirect-executions";
+
+/// The code of the commands those executions' ranges named, a range in a buffer counted at the
+/// indirect command buffer's size (`Metrics::indirect_execution_commands`), an amount on the
+/// counts line ([`fold_metrics`]).
+pub const INDIRECT_EXECUTION_COMMANDS_CODE: &str = "rt-indirect-execution-commands";
 
 /// The code of the most bytes of preprocess regions that executions of indirect command buffers
 /// held at a look (`Gauges::preprocess_used_bytes`, [`note_gauges`]).
@@ -748,8 +829,16 @@ pub const LOD_CLAMP_VARIANTS_MOST_CODE: &str = "rt-lod-clamp-variants-most";
 /// storage views, at a look (`Gauges::level_elements`, [`note_gauges`]).
 pub const LEVEL_ELEMENTS_MOST_CODE: &str = "rt-level-elements-most";
 
+/// The code of the most render pass objects a device without the attachment feedback loop kept at
+/// a look (`Gauges::render_passes`, [`note_gauges`]).
+pub const RENDER_PASSES_MOST_CODE: &str = "rt-render-passes-most";
+
+/// The code of the most framebuffers of passes in flight on a device without the attachment
+/// feedback loop at a look (`Gauges::framebuffers`, [`note_gauges`]).
+pub const FRAMEBUFFERS_MOST_CODE: &str = "rt-framebuffers-most";
+
 /// The gauges the counts line carries at their highest ([`highest_gauges`]).
-const HIGHEST_GAUGES: usize = 14;
+const HIGHEST_GAUGES: usize = 16;
 
 /// The highest of each of [`highest_gauges`]'s gauges a look saw, in its order, over the
 /// process's devices.
@@ -774,15 +863,18 @@ pub(super) const OVER_COPY_METRICS: usize = 4 + 2 * 14;
 /// dispatches that wrote a view through its image's extended storage usage, the submissions that
 /// handed Direct3D 11 planes over, the dispatches and draws that pushed a storage texture's level
 /// fields, the heap textures moved out of the undefined
-/// layout, the draws that read an attachment of their own pass through the feedback loop, the
-/// copies into attachments' shadows on a device without it and their bytes, the draws of stencil
-/// output by bits, the main pipelines the states' finishes made and their nanoseconds, the
+/// layout, the draws that read an attachment of their own pass through the feedback loop, those
+/// that read one in place on a device without it and the in-pass barriers before such reads, the
+/// copies into attachments' shadows on a device without it, their bytes and those bytes by read
+/// and by moment, the draws of stencil
+/// output by bits, the executions of indirect command buffers and the commands their ranges
+/// named, the main pipelines the states' finishes made and their nanoseconds, the
 /// first-use waits for an unfinished main pipeline and their nanoseconds, the over-copies of a
 /// kind rt kept none of, the flushes and invalidates of Shared memory, their bytes and the calls
 /// that failed, and the restoring makes, their two waits' nanoseconds, the submissions their
 /// waits began behind, and those of them whose restore rode uploads of shared memory and their
 /// waits' nanoseconds.
-const FOLDED_METRICS: usize = OVER_COPY_METRICS + 54;
+const FOLDED_METRICS: usize = OVER_COPY_METRICS + 63;
 
 /// The metrics the counts line carries at their highest ([`highest_metrics`]): rt's maxima since
 /// a device was made.
@@ -816,8 +908,10 @@ static OVER_COPY_KINDS_LOGGED: crate::core::sync::Mutex<Vec<rt::OverCopyKind>> =
 /// variant, its dispatches that wrote views through an extended usage, its submissions that handed
 /// Direct3D 11 planes over, its dispatches and draws that pushed level fields, its heap textures'
 /// moves out of the undefined layout, its draws' reads of their own attachments through the
-/// feedback loop and its copies into the attachments' shadows on a device without it, its draws of
-/// stencil output by bits, its states' finishes and their waits, its over-copies of a kind rt kept
+/// feedback loop, its draws' reads of them in place on a device without it and its in-pass barriers
+/// before those, and its copies into the attachments' shadows on a device without it, its draws of
+/// stencil output by bits, its executions of indirect command buffers and the commands they named,
+/// its states' finishes and their waits, its over-copies of a kind rt kept
 /// none of, its flushes and invalidates of Shared memory and its restoring makes and their waits
 /// rose by since the last fold
 /// ([`folded_counts`]), so the counts line carries their totals, then its maxima
@@ -883,8 +977,10 @@ pub(super) fn note_gauges(g: &rt::Gauges) {
 /// their memory ([`PLANE_STAND_IN_BYTES_MOST_CODE`]), the compiled kernels alive
 /// ([`KERNELS_MOST_CODE`]) and the entries of the map of compiled contents
 /// ([`KERNEL_ENTRIES_MOST_CODE`]), the kernels' `VkPipeline`s ([`KERNEL_VARIANTS_MOST_CODE`]), the
-/// sampler states' LOD clamp variants ([`LOD_CLAMP_VARIANTS_MOST_CODE`]), and the runs of level
-/// elements textures hold ([`LEVEL_ELEMENTS_MOST_CODE`]).
+/// sampler states' LOD clamp variants ([`LOD_CLAMP_VARIANTS_MOST_CODE`]), the runs of level
+/// elements textures hold ([`LEVEL_ELEMENTS_MOST_CODE`]), and, on a device without the attachment
+/// feedback loop, the render pass objects ([`RENDER_PASSES_MOST_CODE`]) and the framebuffers
+/// ([`FRAMEBUFFERS_MOST_CODE`]).
 fn highest_gauges(g: &rt::Gauges) -> [(&'static str, u64); HIGHEST_GAUGES] {
     [
         (PREPROCESS_USED_MOST_CODE, g.preprocess_used_bytes),
@@ -901,6 +997,8 @@ fn highest_gauges(g: &rt::Gauges) -> [(&'static str, u64); HIGHEST_GAUGES] {
         (KERNEL_VARIANTS_MOST_CODE, g.kernel_variants),
         (LOD_CLAMP_VARIANTS_MOST_CODE, g.lod_clamp_variants),
         (LEVEL_ELEMENTS_MOST_CODE, g.level_elements),
+        (RENDER_PASSES_MOST_CODE, g.render_passes),
+        (FRAMEBUFFERS_MOST_CODE, g.framebuffers),
     ]
 }
 
@@ -1021,10 +1119,14 @@ fn over_copy_kind_line(
 /// member ([`D3D11_PLANE_PARTS_CODE`]), the dispatches and draws that pushed a storage texture's
 /// level fields ([`LEVEL_FIELD_COMMANDS_CODE`]), the heap textures moved out of the undefined
 /// layout ([`HEAP_MOVES_CODE`]), the draws that read an attachment of their own pass through the
-/// feedback loop ([`ATTACHMENT_LOOP_READS_CODE`]), the copies into attachments' shadows on a device
-/// without it ([`ATTACHMENT_READ_COPIES_CODE`]) and their bytes
+/// feedback loop ([`ATTACHMENT_LOOP_READS_CODE`]), those that read one in place on a device
+/// without it ([`ATTACHMENT_IN_PLACE_READS_CODE`]) and the in-pass barriers before such reads
+/// ([`IN_PASS_BARRIERS_CODE`]), the copies into attachments' shadows on a device without it
+/// ([`ATTACHMENT_READ_COPIES_CODE`]) and their bytes
 /// ([`ATTACHMENT_READ_COPY_BYTES_CODE`]), the draws of stencil output by bits
-/// ([`STENCIL_BIT_DRAWS_CODE`]), the main pipelines the states' finishes made
+/// ([`STENCIL_BIT_DRAWS_CODE`]), the executions of indirect command buffers
+/// ([`INDIRECT_EXECUTIONS_CODE`]) and the commands their ranges named
+/// ([`INDIRECT_EXECUTION_COMMANDS_CODE`]), the main pipelines the states' finishes made
 /// ([`FINISHED_PIPELINES_CODE`]) and their nanoseconds ([`FINISHED_PIPELINE_NS_CODE`]), the
 /// first-use waits for an unfinished main pipeline ([`UNFINISHED_WAITS_CODE`]) and their
 /// nanoseconds ([`UNFINISHED_WAIT_NS_CODE`]), the over-copies of a kind rt kept none of
@@ -1093,12 +1195,39 @@ fn folded_counts(m: &rt::Metrics) -> [(&'static str, u64); FOLDED_METRICS] {
         (LEVEL_FIELD_COMMANDS_CODE, m.level_field_commands),
         (HEAP_MOVES_CODE, m.heap_moves),
         (ATTACHMENT_LOOP_READS_CODE, m.attachment_loop_reads),
+        (ATTACHMENT_IN_PLACE_READS_CODE, m.attachment_in_place_reads),
+        (IN_PASS_BARRIERS_CODE, m.in_pass_barriers),
         (ATTACHMENT_READ_COPIES_CODE, m.attachment_read_copies),
         (
             ATTACHMENT_READ_COPY_BYTES_CODE,
             m.attachment_read_copy_bytes,
         ),
+        (
+            ATTACHMENT_READ_COPY_OWN_PIXEL_CODE,
+            m.attachment_read_copy_bytes_own_pixel,
+        ),
+        (
+            ATTACHMENT_READ_COPY_WHOLE_TEXTURE_CODE,
+            m.attachment_read_copy_bytes_whole_texture,
+        ),
+        (
+            ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE,
+            m.attachment_read_copy_bytes_first_in_pass,
+        ),
+        (
+            ATTACHMENT_READ_COPY_AFTER_BARRIER_CODE,
+            m.attachment_read_copy_bytes_after_barrier,
+        ),
+        (
+            ATTACHMENT_READ_COPY_BEYOND_HELD_CODE,
+            m.attachment_read_copy_bytes_beyond_held,
+        ),
         (STENCIL_BIT_DRAWS_CODE, m.stencil_bit_draws),
+        (INDIRECT_EXECUTIONS_CODE, m.indirect_executions),
+        (
+            INDIRECT_EXECUTION_COMMANDS_CODE,
+            m.indirect_execution_commands,
+        ),
         (FINISHED_PIPELINES_CODE, m.finished_pipelines),
         (FINISHED_PIPELINE_NS_CODE, m.finished_pipeline_nanos),
         (UNFINISHED_WAITS_CODE, m.first_use_unfinished_waits),
@@ -1164,6 +1293,14 @@ pub(super) fn over_copy_counts(m: &rt::Metrics) -> [(&'static str, u64); OVER_CO
     )
 }
 
+/// The over-copy metrics of the process's device now, each with its code as the counts line
+/// names it ([`over_copy_counts`]): a diagnostic's read, which folds nothing into the counts
+/// (`reims-vgpu`'s line of the copies so far, `graphics::copy_counts`); `None` before a device
+/// is made.
+pub fn over_copy_counts_now() -> Option<Vec<(&'static str, u64)>> {
+    metrics().map(|m| over_copy_counts(&m).to_vec())
+}
+
 /// rt's metrics of the process's device now (`super::diag`); `None` before it is made.
 pub(super) fn metrics() -> Option<rt::Metrics> {
     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.metrics())
@@ -1172,6 +1309,12 @@ pub(super) fn metrics() -> Option<rt::Metrics> {
 /// rt's gauges of the process's device now (`super::diag`); `None` before it is made.
 pub(super) fn gauges() -> Option<rt::Gauges> {
     (COUNTERS.lock().as_ref()).map(|(counters, ..)| counters.gauges())
+}
+
+/// The process's device's live `VkDeviceMemory` allocations now (rt's `Gauges::blocks`): a
+/// diagnostic's read, by reims-vgpu's trip line; `None` before the device is made.
+pub fn live_blocks_now() -> Option<u64> {
+    gauges().map(|g| g.blocks)
 }
 
 /// rt's last ended makes of compute kernels' pipelines for a dispatch's variant, of the process's
@@ -1532,7 +1675,15 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
         facts.name, facts.vendor_id, facts.device_id
     );
     let known = KnownBlocks::default();
-    let watch = super::fault::FaultWatch::new(allocations, known.clone());
+    // rt's record of the last command buffers, which a loss's lines read from the device where
+    // rt read no report of the fault (`super::fault`).
+    let recorded = device.clone();
+    let recent = move || {
+        (recorded.recent_command_buffers().iter())
+            .map(super::fault::Recent::from)
+            .collect()
+    };
+    let watch = super::fault::FaultWatch::new(allocations, known.clone(), recent);
     let loss = Arc::new(DeviceLoss::watching(gpu, watch));
     let order = || Arc::clone(loss.flights());
     let stage_fills = Arc::new(super::stage::fills(device.clone(), uuid));
@@ -2093,10 +2244,9 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         recorded_answer
     }
 
-    /// A buffer of zeros of its own exported block, whose memory CUDA imports as an opaque fd
+    /// A buffer of zeros of its own exported block, whose memory CUDA imports as an opaque handle
     /// (`super::export`); `None` where rt makes none, counted, and the caller makes the buffer as
     /// any other.
-    #[cfg(unix)]
     fn new_exportable_buffer_of_length(
         &self,
         on: OnFault,
@@ -2115,7 +2265,7 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
             || -> RaiseResult<Option<<RtPlatform as Platform>::Buffer>> {
                 let _ = on;
                 let sel = "newBufferWithLength:options: (exportable)";
-                let handle = rt::ExportHandle::OpaqueFd;
+                let handle = super::export::opaque_handle();
                 let made =
                     super::export::exportable(self, sel, handle, length, options, aligned_byte);
                 Ok(made)
@@ -2129,7 +2279,6 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     /// (`super::export`), its byte `aligned_byte`, where given, on a multiple of 256 bytes of the
     /// memory; `None` where rt makes none, counted, and the caller makes the buffer as any other.
     /// The bytes between a texture's rows are no matter: rt makes no texture over a buffer.
-    #[cfg(unix)]
     fn new_dma_buf_buffer_of_length_padding_unobserved(
         &self,
         on: OnFault,
@@ -2162,7 +2311,6 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     /// `new_dma_buf_buffer_of_length_padding_unobserved`'s), its exported block made at the
     /// buffer's first use (`super::export`, "Deferred exports"). A recording holds it as the
     /// make for `handle` it stands for, a buffer of zeros.
-    #[cfg(unix)]
     fn new_deferred_exportable_buffer_of_length(
         &self,
         on: OnFault,
@@ -2173,10 +2321,10 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
     ) -> RaiseResult<Option<<RtPlatform as Platform>::Buffer>> {
         use crate::core::platform::resource::SurfaceHandle;
         let (recorded_name, sel, handle) = match handle {
-            SurfaceHandle::OpaqueFd => (
+            SurfaceHandle::Opaque => (
                 "m2v.newExportableBufferOfLength",
                 "newBufferWithLength:options: (exportable)",
-                rt::ExportHandle::OpaqueFd,
+                super::export::opaque_handle(),
             ),
             SurfaceHandle::DmaBuf => (
                 "m2v.newDmaBufBufferOfLengthPaddingUnobserved",
@@ -2200,7 +2348,6 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
 
     /// rt's exported surface of `desc`'s planes (`super::surface`); `None` where rt makes none,
     /// counted, and the caller keeps the planes in images of its own.
-    #[cfg(unix)]
     fn new_exported_surface(
         &self,
         on: OnFault,
@@ -2794,6 +2941,334 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
     }
+    fn event_signaled_value(&self, event: &<RtPlatform as Platform>::Event) -> u64 {
+        event.signaled_value()
+    }
+
+    fn event_restore_signaled_value(
+        &self,
+        event: &<RtPlatform as Platform>::Event,
+        value: u64,
+    ) -> bool {
+        // rt's restore raises the event's floor to `value` and cannot fail: a value not above
+        // the floor, 0 among them, changes nothing.
+        event.restore_signaled_value(value);
+        true
+    }
+
+    fn read_standalone_buffer(
+        &self,
+        buffer: &<RtPlatform as Platform>::Buffer,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let Some(rt_buf) = buffer.made_rt() else {
+            return Ok(None);
+        };
+        let len = rt_buf.length();
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if let Some(ptr) = rt_buf.contents() {
+            return Ok(Some(unsafe {
+                std::slice::from_raw_parts(ptr.as_ptr(), len as usize).to_vec()
+            }));
+        }
+        let rt = self.rt();
+        let alloc_len = (len.max(4096) + 4095) & !4095;
+        let stage = rt
+            .take_block(rt::MemoryClass::Shared, alloc_len)
+            .map_err(|_| "standalone buffer readback: staging take_block failed")?;
+        let res = (|| -> Result<Vec<u8>, &'static str> {
+            let dst_buf = rt
+                .new_buffer(stage.id, 0, len, None)
+                .map_err(|_| "standalone buffer readback: staging new_buffer failed")?;
+            let q = rt
+                .new_command_queue(4)
+                .map_err(|_| "standalone buffer readback: new_command_queue failed")?;
+            let cb = q
+                .command_buffer()
+                .map_err(|_| "standalone buffer readback: command_buffer failed")?;
+            let mut blit = cb
+                .blit_command_encoder()
+                .map_err(|_| "standalone buffer readback: blit_command_encoder failed")?;
+            blit.copy_from_buffer_to_buffer(rt_buf, 0, &dst_buf, 0, len)
+                .map_err(|_| "standalone buffer readback: copy_from_buffer_to_buffer failed")?;
+            blit.end_encoding();
+            cb.commit()
+                .map_err(|_| "standalone buffer readback: commit failed")?;
+            cb.wait_until_completed()
+                .map_err(|_| "standalone buffer readback: wait_until_completed failed")?;
+            let ptr = stage
+                .contents
+                .ok_or("standalone buffer readback: staging block not host-mapped")?;
+            let out = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len as usize).to_vec() };
+            drop(dst_buf);
+            Ok(out)
+        })();
+        let _ = rt.release_block(stage);
+        res.map(Some)
+    }
+
+    fn write_standalone_buffer(
+        &self,
+        buffer: &<RtPlatform as Platform>::Buffer,
+        data: &[u8],
+    ) -> bool {
+        let Some(rt_buf) = buffer.made_rt() else {
+            return false;
+        };
+        let len = rt_buf.length();
+        if data.len() as u64 != len {
+            return false;
+        }
+        if len == 0 {
+            return true;
+        }
+        if let Some(ptr) = rt_buf.contents() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr(), len as usize);
+            }
+            let _ = rt_buf.did_modify_range(0, len);
+            return true;
+        }
+        let rt = self.rt();
+        let alloc_len = (len.max(4096) + 4095) & !4095;
+        let Ok(stage) = rt.take_block(rt::MemoryClass::Shared, alloc_len) else {
+            return false;
+        };
+        if let Some(ptr) = stage.contents {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr(), len as usize);
+            }
+        } else {
+            let _ = rt.release_block(stage);
+            return false;
+        }
+        let ok = (|| -> Result<(), rt::Error> {
+            let src_buf = rt.new_buffer(stage.id, 0, len, None)?;
+            let q = rt.new_command_queue(4)?;
+            let cb = q.command_buffer()?;
+            let mut blit = cb.blit_command_encoder()?;
+            blit.copy_from_buffer_to_buffer(&src_buf, 0, rt_buf, 0, len)?;
+            blit.end_encoding();
+            cb.commit()?;
+            cb.wait_until_completed()?;
+            drop(src_buf);
+            Ok(())
+        })()
+        .is_ok();
+        let _ = rt.release_block(stage);
+        ok
+    }
+
+    fn read_standalone_texture(
+        &self,
+        texture: &<RtPlatform as Platform>::Texture,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        let rt_tex = texture.rt();
+        let desc = rt_tex.descriptor();
+        let Some((plan, total)) = texture_copy_plan(self.rt(), desc) else {
+            return Ok(None);
+        };
+        if total == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let rt = self.rt();
+        let alloc_len = (total.max(4096) + 4095) & !4095;
+        let stage = rt
+            .take_block(rt::MemoryClass::Shared, alloc_len)
+            .map_err(|_| "standalone texture readback: staging take_block failed")?;
+        let res = (|| -> Result<Vec<u8>, &'static str> {
+            let dst_buf = rt
+                .new_buffer(stage.id, 0, total, None)
+                .map_err(|_| "standalone texture readback: staging new_buffer failed")?;
+            let q = rt
+                .new_command_queue(4)
+                .map_err(|_| "standalone texture readback: new_command_queue failed")?;
+            let cb = q
+                .command_buffer()
+                .map_err(|_| "standalone texture readback: command_buffer failed")?;
+            let mut blit = cb
+                .blit_command_encoder()
+                .map_err(|_| "standalone texture readback: blit_command_encoder failed")?;
+            for step in &plan {
+                blit.copy_from_texture_to_buffer(
+                    rt_tex,
+                    rt::TexturePlace {
+                        slice: step.slice,
+                        level: step.level,
+                        origin: [0, 0, 0],
+                    },
+                    step.size,
+                    &dst_buf,
+                    rt::BufferLayout {
+                        offset: step.offset,
+                        bytes_per_row: step.bytes_per_row,
+                        bytes_per_image: step.bytes_per_image,
+                    },
+                )
+                .map_err(|_| "standalone texture readback: copy_from_texture_to_buffer failed")?;
+            }
+            blit.end_encoding();
+            cb.commit()
+                .map_err(|_| "standalone texture readback: commit failed")?;
+            cb.wait_until_completed()
+                .map_err(|_| "standalone texture readback: wait_until_completed failed")?;
+            let ptr = stage
+                .contents
+                .ok_or("standalone texture readback: staging block not host-mapped")?;
+            let out = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), total as usize).to_vec() };
+            drop(dst_buf);
+            Ok(out)
+        })();
+        let _ = rt.release_block(stage);
+        res.map(Some)
+    }
+
+    fn write_standalone_texture(
+        &self,
+        texture: &<RtPlatform as Platform>::Texture,
+        data: &[u8],
+    ) -> bool {
+        let rt_tex = texture.rt();
+        let desc = rt_tex.descriptor();
+        let Some((plan, total)) = texture_copy_plan(self.rt(), desc) else {
+            return false;
+        };
+        if data.len() as u64 != total {
+            return false;
+        }
+        if total == 0 {
+            return true;
+        }
+        let rt = self.rt();
+        let alloc_len = (total.max(4096) + 4095) & !4095;
+        let Ok(stage) = rt.take_block(rt::MemoryClass::Shared, alloc_len) else {
+            return false;
+        };
+        if let Some(ptr) = stage.contents {
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr(), total as usize);
+            }
+        } else {
+            let _ = rt.release_block(stage);
+            return false;
+        }
+        let ok = (|| -> Result<(), rt::Error> {
+            let src_buf = rt.new_buffer(stage.id, 0, total, None)?;
+            let q = rt.new_command_queue(4)?;
+            let cb = q.command_buffer()?;
+            let mut blit = cb.blit_command_encoder()?;
+            for step in &plan {
+                blit.copy_from_buffer(
+                    &src_buf,
+                    rt::BufferLayout {
+                        offset: step.offset,
+                        bytes_per_row: step.bytes_per_row,
+                        bytes_per_image: step.bytes_per_image,
+                    },
+                    step.size,
+                    rt_tex,
+                    rt::TexturePlace {
+                        slice: step.slice,
+                        level: step.level,
+                        origin: [0, 0, 0],
+                    },
+                )?;
+            }
+            blit.end_encoding();
+            cb.commit()?;
+            cb.wait_until_completed()?;
+            drop(src_buf);
+            Ok(())
+        })()
+        .is_ok();
+        let _ = rt.release_block(stage);
+        ok
+    }
+}
+
+struct TextureCopyStep {
+    slice: u32,
+    level: u32,
+    size: [u32; 3],
+    offset: u64,
+    bytes_per_row: u64,
+    bytes_per_image: u64,
+}
+
+fn texture_copy_plan(
+    rt: &rt::Device,
+    desc: &rt::TextureDescriptor,
+) -> Option<(Vec<TextureCopyStep>, u64)> {
+    if desc.sample_count > 1 || desc.storage_mode == rt::StorageMode::Memoryless {
+        return None;
+    }
+    // Depth and stencil formats, which a standalone texture's read and write leave out.
+    if matches!(
+        desc.pixel_format,
+        rt::PixelFormat::Depth16Unorm
+            | rt::PixelFormat::Depth32Float
+            | rt::PixelFormat::Stencil8
+            | rt::PixelFormat::Depth24UnormStencil8
+            | rt::PixelFormat::Depth32FloatStencil8
+            | rt::PixelFormat::X32Stencil8
+            | rt::PixelFormat::X24Stencil8
+    ) {
+        return None;
+    }
+    let info = rt.pixel_format_info(u64::from(desc.pixel_format.as_raw()));
+    let block_bytes = info.words[0];
+    if block_bytes == 0 {
+        return None;
+    }
+    let (block_w, block_h, block_d) = if info.flags & 0x400 != 0 {
+        (
+            info.words[1].max(1),
+            info.words[2].max(1),
+            info.words[3].max(1),
+        )
+    } else {
+        (1, 1, 1)
+    };
+    let slices = match desc.texture_type {
+        rt::TextureType::Cube | rt::TextureType::CubeArray => desc.array_length.checked_mul(6)?,
+        rt::TextureType::Type3D => 1,
+        _ => desc.array_length.max(1),
+    };
+    let levels = desc.mipmap_level_count.max(1);
+    let mut plan = Vec::with_capacity((slices as usize).saturating_mul(levels as usize));
+    let mut offset: u64 = 0;
+    for slice in 0..slices {
+        for level in 0..levels {
+            let w = (desc.width >> level).max(1);
+            let h = match desc.texture_type {
+                rt::TextureType::Type1D | rt::TextureType::Type1DArray => 1,
+                _ => (desc.height >> level).max(1),
+            };
+            let d = match desc.texture_type {
+                rt::TextureType::Type3D => (desc.depth >> level).max(1),
+                _ => 1,
+            };
+            let bx = u64::from(w).div_ceil(block_w);
+            let by = u64::from(h).div_ceil(block_h);
+            let bz = u64::from(d).div_ceil(block_d);
+            let raw_bpr = bx.checked_mul(block_bytes)?;
+            let bpr = (raw_bpr + 15) & !15;
+            let bpi = bpr.checked_mul(by)?;
+            let step_bytes = bpi.checked_mul(bz)?;
+            offset = (offset + 15) & !15;
+            plan.push(TextureCopyStep {
+                slice,
+                level,
+                size: [w, h, d],
+                offset,
+                bytes_per_row: bpr,
+                bytes_per_image: bpi,
+            });
+            offset = offset.checked_add(step_bytes)?;
+        }
+    }
+    Some((plan, offset))
 }
 
 /// The identity of `device` ([`answers::identity`]): rt's linear and texture-buffer alignments
@@ -2944,9 +3419,11 @@ mod tests {
     /// partial-threadgroups variant, the dispatches that wrote a view through its image's extended
     /// storage usage, the submissions that handed Direct3D 11 planes over, the dispatches and draws
     /// that pushed a storage texture's level fields, the heap textures moved out of the undefined
-    /// layout, the draws that read an attachment of their own pass through the feedback loop, the
-    /// copies into attachments' shadows on a device without it and their bytes, the draws of
-    /// stencil output by bits, the main pipelines the states' finishes made and their
+    /// layout, the draws that read an attachment of their own pass through the feedback loop,
+    /// those that read one in place on a device without it and the in-pass barriers before such
+    /// reads, the copies into attachments' shadows on a device without it and their bytes, the
+    /// draws of stencil output by bits, the executions of indirect command buffers and the
+    /// commands their ranges named, the main pipelines the states' finishes made and their
     /// nanoseconds, the first-use waits for an unfinished main pipeline and their nanoseconds, the
     /// over-copies of a kind rt kept none of, the flushes and invalidates of Shared memory, their
     /// bytes and the calls that failed, and the restoring makes, their two waits' nanoseconds, the
@@ -3002,9 +3479,18 @@ mod tests {
             LEVEL_FIELD_COMMANDS_CODE,
             HEAP_MOVES_CODE,
             ATTACHMENT_LOOP_READS_CODE,
+            ATTACHMENT_IN_PLACE_READS_CODE,
+            IN_PASS_BARRIERS_CODE,
             ATTACHMENT_READ_COPIES_CODE,
             ATTACHMENT_READ_COPY_BYTES_CODE,
+            ATTACHMENT_READ_COPY_OWN_PIXEL_CODE,
+            ATTACHMENT_READ_COPY_WHOLE_TEXTURE_CODE,
+            ATTACHMENT_READ_COPY_FIRST_IN_PASS_CODE,
+            ATTACHMENT_READ_COPY_AFTER_BARRIER_CODE,
+            ATTACHMENT_READ_COPY_BEYOND_HELD_CODE,
             STENCIL_BIT_DRAWS_CODE,
+            INDIRECT_EXECUTIONS_CODE,
+            INDIRECT_EXECUTION_COMMANDS_CODE,
             FINISHED_PIPELINES_CODE,
             FINISHED_PIPELINE_NS_CODE,
             UNFINISHED_WAITS_CODE,
@@ -3067,9 +3553,18 @@ mod tests {
         m.level_field_commands = 5;
         m.heap_moves = 2;
         m.attachment_loop_reads = 7;
+        m.attachment_in_place_reads = 5;
+        m.in_pass_barriers = 3;
         m.attachment_read_copies = 1;
         m.attachment_read_copy_bytes = 1_048_576;
+        m.attachment_read_copy_bytes_own_pixel = 786_432;
+        m.attachment_read_copy_bytes_whole_texture = 262_144;
+        m.attachment_read_copy_bytes_first_in_pass = 524_288;
+        m.attachment_read_copy_bytes_after_barrier = 262_144;
+        m.attachment_read_copy_bytes_beyond_held = 262_144;
         m.stencil_bit_draws = 8;
+        m.indirect_executions = 4;
+        m.indirect_execution_commands = 96;
         m.finished_pipelines = 2;
         m.finished_pipeline_nanos = 12_000_000;
         m.first_use_unfinished_waits = 1;
@@ -3128,9 +3623,18 @@ mod tests {
         m.level_field_commands = 8;
         m.heap_moves = 6;
         m.attachment_loop_reads = 7 + 12;
+        m.attachment_in_place_reads = 5 + 16;
+        m.in_pass_barriers = 3 + 14;
         m.attachment_read_copies = 3;
         m.attachment_read_copy_bytes = 3 * 1_048_576;
+        m.attachment_read_copy_bytes_own_pixel = 3 * 786_432;
+        m.attachment_read_copy_bytes_whole_texture = 3 * 262_144;
+        m.attachment_read_copy_bytes_first_in_pass = 3 * 524_288;
+        m.attachment_read_copy_bytes_after_barrier = 3 * 262_144;
+        m.attachment_read_copy_bytes_beyond_held = 3 * 262_144;
         m.stencil_bit_draws = 8 + 16;
+        m.indirect_executions = 4 + 6;
+        m.indirect_execution_commands = 96 + 150;
         m.finished_pipelines = 5;
         m.finished_pipeline_nanos = 12_000_000 + 6_750_000;
         m.first_use_unfinished_waits = 3;
@@ -3156,9 +3660,10 @@ mod tests {
             [
                 3, 12288, 1, 4096, 1, 4096, 1, 4096, 1, 4096, 2, 8192, 5, 3, 98_304, 9, 4,
                 4_250_000, 6, 28_500_000, 3, 1, 2, 3, 9_000, 2, 3, 1, 7, 5, 11, 2, 10, 4,
-                14_745_600, 5, 41_472_000, 3, 24_883_200, 13, 9, 4, 12, 5, 8, 6, 19, 3, 3_145_728,
-                24, 5, 18_750_000, 3, 1_300_000, 4, 25, 102_400, 10, 20_480, 1, 5, 1_500_000,
-                10_000_000, 7, 2, 7_000_000
+                14_745_600, 5, 41_472_000, 3, 24_883_200, 13, 9, 4, 12, 5, 8, 6, 19, 21, 17, 3,
+                3_145_728, 2_359_296, 786_432, 1_572_864, 786_432, 786_432, 24, 10, 246, 5,
+                18_750_000, 3, 1_300_000, 4, 25, 102_400, 10, 20_480, 1, 5, 1_500_000, 10_000_000,
+                7, 2, 7_000_000
             ]
         );
         let named = over_copy_counts(&m).map(|(code, _)| code);
@@ -3218,16 +3723,18 @@ mod tests {
         assert_eq!(count() - before, 5_000_000);
     }
 
-    /// Fourteen of rt's gauges go to the counts at their highest ([`note_gauges`]): each counted
-    /// by its rise over the highest a look saw, so that one that falls leaves its count as it was
-    /// and one that rises past it raises it, the pipeline cache's data falling as its reaper
-    /// replaces a full cache with a fresh one, the resolve images as their textures drop, the
-    /// plane stand-ins as their planes drop, the compiled
-    /// kernels as their states drop while the map of compiled contents stays full, their
-    /// `VkPipeline`s as work retires past the 64 a module keeps, the LOD clamp variants as their
-    /// sampler states drop, and the runs of level elements as their textures drop.
+    /// Sixteen of rt's gauges go to the counts at their highest ([`note_gauges`]): each
+    /// counted by its rise over the highest a look saw, so that one that falls leaves its count as
+    /// it was and one that rises past it raises it, the pipeline cache's data falling as its
+    /// reaper replaces a full cache with a fresh one, the resolve images as their textures drop,
+    /// the plane stand-ins as their planes drop, the compiled kernels as their states drop while
+    /// the map of compiled contents stays full, their `VkPipeline`s as work retires past the 64 a
+    /// module keeps, the LOD clamp variants as their sampler states drop, the runs of level
+    /// elements as their textures drop, and, on a device without the attachment feedback loop,
+    /// the render pass objects as the contents and passes that held them go and the framebuffers
+    /// as their passes' command buffers retire.
     #[test]
-    fn fourteen_gauges_count_at_their_highest() {
+    fn sixteen_gauges_count_at_their_highest() {
         let codes = [
             PREPROCESS_USED_MOST_CODE,
             PREPROCESS_IDLE_MOST_CODE,
@@ -3243,6 +3750,8 @@ mod tests {
             KERNEL_VARIANTS_MOST_CODE,
             LOD_CLAMP_VARIANTS_MOST_CODE,
             LEVEL_ELEMENTS_MOST_CODE,
+            RENDER_PASSES_MOST_CODE,
+            FRAMEBUFFERS_MOST_CODE,
         ];
         let counts = || {
             let all = crate::answer::degradation_counts();
@@ -3264,6 +3773,8 @@ mod tests {
         g.kernel_variants = 90;
         g.lod_clamp_variants = 12;
         g.level_elements = 6;
+        g.render_passes = 5;
+        g.framebuffers = 3;
         let mut highest = [0; HIGHEST_GAUGES];
         raise_to(&mut highest, highest_gauges(&g));
         g.preprocess_used_bytes = 12 << 20;
@@ -3278,6 +3789,8 @@ mod tests {
         g.kernel_variants = 64;
         g.lod_clamp_variants = 3;
         g.level_elements = 2;
+        g.render_passes = 4;
+        g.framebuffers = 1;
         raise_to(&mut highest, highest_gauges(&g));
         g.pipeline_cache_bytes = 31 << 20;
         raise_to(&mut highest, highest_gauges(&g));
@@ -3286,6 +3799,7 @@ mod tests {
         g.kernels = 1_150;
         g.lod_clamp_variants = 40;
         g.level_elements = 9;
+        g.framebuffers = 6;
         raise_to(&mut highest, highest_gauges(&g));
         assert_eq!(
             highest,
@@ -3303,7 +3817,9 @@ mod tests {
                 1_024,
                 90,
                 40,
-                9
+                9,
+                5,
+                6
             ]
         );
         let after = counts();

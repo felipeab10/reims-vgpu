@@ -239,11 +239,11 @@ mod tables;
 pub(crate) mod unkept;
 mod video;
 mod view;
+mod views_let_go;
 mod waits;
 mod work;
 pub(crate) mod worker;
 
-#[cfg(unix)]
 pub use video::SurfaceTarget;
 pub(crate) use video::rate_past_first_frame;
 #[cfg(any(target_os = "linux", windows))]
@@ -260,6 +260,7 @@ pub(crate) use lane::{LANE_MOST, LANE_THREADS};
 use lane::{Lane, Turn};
 #[cfg(test)]
 pub(crate) use library::KEY_BESIDE_MIN as TEST_KEY_BESIDE_MIN;
+pub(crate) use library::LibraryKey;
 #[cfg(test)]
 pub(crate) use library::tests::{metallib as test_metallib, sha as test_sha};
 #[cfg(test)]
@@ -437,6 +438,17 @@ impl Drop for Drain {
     }
 }
 
+/// A block's release waiting for the command buffers its context's queues published
+/// before it ([`GraphicsDecoder::drain_context_after_published`]): each such queue's highest
+/// published seqno then, until its commit mark reaches it or the queue ends, and what begins the
+/// release's drain once none is left.
+pub(crate) struct HeldRelease {
+    /// The buffers still waited for, one a queue.
+    pending: Vec<tables::Pending>,
+    /// Begins the drain: taken once `pending` is empty.
+    then: Option<DrainAnswer>,
+}
+
 /// The contexts closed since the device's reset, and the resets so far. What comes to the
 /// decoder for a closed context makes it no state (a command buffer taken off its ring before
 /// the close and handed over after it, a release the kext posted behind the close), but a create
@@ -609,6 +621,16 @@ fn new_sampler<P: Platform>(
         Some(sampler) => Ok((m.obj_id, sampler)),
         None => Err(DecodeError::Refused),
     })
+}
+
+/// Live dynamic values captured from active GPU objects during a snapshot.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LiveValues {
+    pub(crate) events: Vec<(u64, u64)>,
+    pub(crate) shared_events: Vec<(u64, u64)>,
+    pub(crate) buffers: Vec<(u64, Vec<u8>)>,
+    pub(crate) textures: Vec<(u64, Vec<u8>)>,
+    pub(crate) surface_caches: Vec<(u64, Vec<u8>)>,
 }
 
 /// A host handle for one guest object, by kind. Later increments read these to
@@ -1068,6 +1090,10 @@ pub(crate) struct Shared<P: Platform> {
     /// each one's drain ends once every command buffer such a holder began before its unshare has
     /// finished, and gives the release's answer ([`GraphicsDecoder::block_unshared`]).
     unshared: Mutex<HashMap<u64, Arc<Drain>>>,
+    /// The blocks' releases waiting for the command buffers their contexts' queues
+    /// published before them to be committed, stood in for or failed, before their drains begin
+    /// ([`GraphicsDecoder::drain_context_after_published`]).
+    held_releases: Mutex<Vec<HeldRelease>>,
     /// The IOSurfaces' names.
     surfaces: Mutex<SurfaceNames>,
     /// The host's hardware video, which makes the video sessions; unset where it has none.
@@ -1106,8 +1132,18 @@ pub(crate) struct Shared<P: Platform> {
     /// CPU copy's address, which the platform keeps, or the buffer is kept where it made it
     /// ([`GraphicsDecoder::set_managed_at_copy`]).
     managed_at_copy: AtomicBool,
-    /// The views of the IOSurfaces whose blocks name their own guest pages ([`surface_pages`]).
-    surface_views: Mutex<surface_pages::SurfaceViews<P>>,
+    /// The views of the IOSurfaces whose blocks name their own guest pages ([`surface_pages`]),
+    /// under their lock, whose long holds are logged ([`surface_pages::ViewsLock`]).
+    surface_views: surface_pages::ViewsLock<P>,
+    /// The device's resets so far, the views' count ([`surface_pages::SurfaceViews::resets`]):
+    /// raised under the views' lock at the reset, and read without it, Acquire, at a
+    /// `SURFACE_PAGES`' begin on ring 0 ([`GraphicsDecoder::begin_surface_pages`]).
+    views_resets: Arc<AtomicU64>,
+    /// The guest's memory map, which the views map their pages through too, set once at the
+    /// device's make ([`GraphicsDecoder::set_guest_memory`]): what ring 0 takes the host pages of
+    /// a `SURFACE_PAGES`' runs from before its begin, with no lock held
+    /// ([`GraphicsDecoder::wait_copies_into`]).
+    guest_memory: OnceLock<Arc<MemoryMap<P>>>,
     /// The timer of the views' cache's age, where it runs ([`GraphicsDecoder::start_views_age`]),
     /// stopped as the decoder goes.
     views_age: OnceLock<surface_pages::age::AgeStop>,
@@ -1125,8 +1161,7 @@ pub(crate) struct Shared<P: Platform> {
     last_slow_copy: Arc<Mutex<Option<surface_cache::CopySplit>>>,
     /// The blocks whose `SURFACE_PAGES` is not yet carried out ([`worker::Unsettled`]).
     unsettled: Arc<worker::Unsettled>,
-    /// The threads the views are made and let go of on, a block's jobs in their order
-    /// ([`worker::Worker`]).
+    /// The threads the views are made on, a block's jobs in their order ([`worker::Worker`]).
     surface_worker: Arc<worker::Worker>,
     /// The threads a pages block's view is made on after its `SURFACE_PAGES`' answer, and its
     /// block's jobs behind it, off the surface worker's
@@ -1137,6 +1172,11 @@ pub(crate) struct Shared<P: Platform> {
     /// their order: off the surface worker's, so that no `SURFACE_PAGES` waits for a thread
     /// behind them.
     let_go_worker: Arc<worker::Worker>,
+    /// The threads what holds the views is let go of on: a released block's views, a buffer over a
+    /// view at its destroy, the views the cache's age lets go of and a view's mapping, each
+    /// block's in their order, within a bound: off the surface worker's, so that no
+    /// `SURFACE_PAGES` waits for a thread behind a burst of them ([`views_let_go`]).
+    views_let_go: Arc<views_let_go::ViewsLetGo>,
     /// The thread a closed context's objects and views are let go of on, its close answered
     /// after them ([`GraphicsDecoder::let_go_later`]).
     close_worker: worker::Worker,
@@ -1236,6 +1276,20 @@ pub(crate) struct Shared<P: Platform> {
     region: Arc<Region>,
 }
 
+impl<P: Platform> super::copy_counts::Source for Shared<P> {
+    /// The device caches' figures so far, under their lock.
+    fn caches(&self) -> super::copy_counts::CacheFigures {
+        let c = self.surface_caches.lock().counts();
+        super::copy_counts::CacheFigures {
+            made: c.made,
+            fills: c.fills,
+            filled_bytes: c.filled_bytes,
+            downloads: c.downloads,
+            downloaded_bytes: c.downloaded_bytes,
+        }
+    }
+}
+
 impl<P: Platform> super::summary::kept::Source for Shared<P> {
     /// The contexts' tables, each had within [`super::summary::kept::BOUND`] (one not had is
     /// counted and left out), under the map of contexts' lock had within it too, held through
@@ -1265,6 +1319,78 @@ impl<P: Platform> super::summary::kept::Source for Shared<P> {
 }
 
 impl<P: Platform> Shared<P> {
+    /// [`GraphicsDecoder::drain_context`].
+    fn drain_context(&self, context: u32, closed: bool, answer: DrainAnswer) -> Arc<Drain> {
+        let (drain, closing) = {
+            let mut contexts = self.contexts.lock();
+            if closed {
+                let state = contexts.remove(&context);
+                let drain: Arc<Drain> = state
+                    .map(|state| std::mem::take(&mut *state.drain.lock()))
+                    .unwrap_or_default();
+                // Under the states' lock, so no state is made for it after this.
+                self.closed.close(context);
+                let mut closing = self.closing.lock();
+                closing.retain(|_, d| d.strong_count() > 0);
+                closing.insert(context, Arc::downgrade(&drain));
+                (drain, None)
+            } else {
+                let drain = match contexts.get(&context) {
+                    Some(state) => {
+                        let mut current = state.drain.lock();
+                        let next = Arc::new(Drain::default());
+                        *current.later.lock() = Some(Arc::clone(&next));
+                        std::mem::replace(&mut *current, next)
+                    }
+                    None => Arc::default(),
+                };
+                (drain, self.closing.lock().get(&context).cloned())
+            }
+        };
+        let answer = match closing {
+            // At the drain's end: where the close's drain has not ended, its end gives it.
+            Some(closing) => Box::new(move || match closing.upgrade() {
+                Some(close) => close.answers.lock().push(answer),
+                None => answer(),
+            }),
+            None => answer,
+        };
+        drain.answers.lock().push(answer);
+        drain
+    }
+
+    /// Begins the drain of each block's release whose wait for its context's published
+    /// command buffers is over ([`GraphicsDecoder::drain_context_after_published`]): each buffer
+    /// committed, stood in for or failed, or its queue ended. Called where a queue's commit mark
+    /// rises while a wait counts on it, where a queue ends, and as a wait is listed; the drains
+    /// are begun with no lock of the waits held.
+    pub(crate) fn settle_held_releases(&self) {
+        let ready: Vec<DrainAnswer> = {
+            let mut waits = self.held_releases.lock();
+            let mut ready = Vec::new();
+            waits.retain_mut(|w| {
+                w.pending.retain(|p| !p.committed() && !p.ended());
+                if !w.pending.is_empty() {
+                    return true;
+                }
+                ready.extend(w.then.take());
+                false
+            });
+            ready
+        };
+        for then in ready {
+            then();
+        }
+    }
+
+    /// The device's reset: the blocks' releases still waiting go, as the closed contexts'
+    /// and the unshared blocks' drains do, their answers owed to no one; each is given, to a
+    /// poster the reset made stale, once the release's other holders let go of it.
+    fn reset_held_releases(&self) {
+        let held = std::mem::take(&mut *self.held_releases.lock());
+        drop(held);
+    }
+
     /// The device's one listener, which the notifications of the values command buffers signal
     /// their shared events to run on, one after another (`cmdbuf.rs`, `Signals`), made at the
     /// first: Metal's runs them on its dispatch queue, the Vulkan platform's on the thread of the
@@ -1501,6 +1627,9 @@ pub struct GraphicsDecoder<P: Platform> {
     /// the host's video's waits on the CPU tell apart from the other queues
     /// ([`Self::wait_for_cache`]).
     walk_queue: Cell<u64>,
+    /// Whether the command buffer being begun or walked holds a video op, from its begin's parse;
+    /// false between messages: what its queue's prepared mark takes ([`Self::note_prepared`]).
+    walks_video: Cell<bool>,
     /// The uses of device caches counted when the command buffer being walked was begun
     /// ([`surface_cache::Begin::counted`]), from its walk's start; `u64::MAX` between messages:
     /// the host's video's waits on the CPU wait for no copy of a cache asked after it
@@ -1695,13 +1824,23 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// A new decoder for `platform` over its `region`, with no objects. The first one made turns
     /// on the contexts' counts where the log names their target ([`work`]), the host's summary
-    /// where the log names its ([`super::summary`]), and the trip's line where the log names its
-    /// ([`super::trip`]).
+    /// where the log names its ([`super::summary`]), the trip's line where the log names its
+    /// ([`super::trip`]), the command buffers' stamps where the log names theirs
+    /// ([`super::cb_times`]), and the line of the copies so far where the log names its
+    /// ([`super::copy_counts`]).
     pub fn new(platform: Arc<P>, region: Arc<Region>) -> Self {
         work::start(&platform);
         super::summary::start(&platform);
         super::trip::start(&platform);
+        super::cb_times::start(&platform);
+        super::copy_counts::start(&platform);
         let made_at = platform.clock().now_mono();
+        // The views' reset count, which ring 0 reads without the views' lock.
+        let views_resets = Arc::new(AtomicU64::new(0));
+        let views_now: surface_cache::Now = {
+            let platform = Arc::clone(&platform);
+            Arc::new(move || platform.clock().now_mono())
+        };
         let lanes = lane::Budget::of_host(platform.threads().handle());
         let helpers = helpers::Helpers::new(Some(platform.threads().handle()));
         let shared = Arc::new(Shared {
@@ -1710,6 +1849,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             contexts: Mutex::new(HashMap::new()),
             closing: Mutex::default(),
             unshared: Mutex::default(),
+            held_releases: Mutex::default(),
             surfaces: Mutex::default(),
             video: OnceLock::new(),
             pool: OnceLock::new(),
@@ -1724,7 +1864,17 @@ impl<P: Platform> GraphicsDecoder<P> {
             pins_in_blocks: AtomicBool::new(false),
             refuses_shared_heaps: AtomicBool::new(false),
             managed_at_copy: AtomicBool::new(false),
-            surface_views: Mutex::new(surface_pages::SurfaceViews::new(None, None)),
+            surface_views: surface_pages::ViewsLock::new(
+                surface_pages::SurfaceViews::new(
+                    None,
+                    None,
+                    Arc::clone(&views_resets),
+                    Arc::clone(&views_now),
+                ),
+                Arc::clone(&views_now),
+            ),
+            views_resets,
+            guest_memory: OnceLock::new(),
             views_age: OnceLock::new(),
             block_lives: Mutex::new(HashMap::new()),
             views_logged_at: AtomicU64::new(made_at.as_nanos()),
@@ -1737,6 +1887,7 @@ impl<P: Platform> GraphicsDecoder<P> {
                 VIEWS_WAITING,
             )),
             let_go_worker: Arc::new(worker::Worker::new("reims-vgpu.graphics-let-go")),
+            views_let_go: Arc::new(views_let_go::ViewsLetGo::new(views_now)),
             close_worker: worker::Worker::new("reims-vgpu.graphics-closes"),
             video_worker: Arc::new(worker::Worker::new("reims-vgpu.graphics-video")),
             surface_caches: Arc::new(Caches::new()),
@@ -1781,6 +1932,9 @@ impl<P: Platform> GraphicsDecoder<P> {
         // What the decoder holds, in the host's summary where it is on (`summary::kept`).
         let source: Arc<dyn super::summary::kept::Source> = Arc::clone(&shared) as _;
         super::summary::kept::watch(Arc::downgrade(&source));
+        // Its device caches, in the line of the copies so far where it is on (`copy_counts`).
+        let source: Arc<dyn super::copy_counts::Source> = Arc::clone(&shared) as _;
+        super::copy_counts::watch(Arc::downgrade(&source));
         GraphicsDecoder::on(shared, None, Sinks::default())
     }
 
@@ -1808,6 +1962,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             turn: RefCell::new(None),
             posted_at_doorbell: Cell::new(false),
             walk_queue: Cell::new(0),
+            walks_video: Cell::new(false),
             walk_counted: Cell::new(u64::MAX),
             scheduled_at_doorbell: Cell::new(false),
             drain: RefCell::new(None),
@@ -1873,6 +2028,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.turn.get_mut().take();
         self.posted_at_doorbell.set(false);
         self.walk_queue.set(0);
+        self.walks_video.set(false);
         self.walk_counted.set(u64::MAX);
         self.scheduled_at_doorbell.set(false);
         self.drain.get_mut().take();
@@ -1907,6 +2063,14 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
+    /// The message's command buffer's begin returned, however far it got: its queue's prepared
+    /// mark rises to its seqno where it holds no video op ([`commit_order::CommitMark::prepare`]).
+    fn note_prepared(&self) {
+        if let Some((marks, seqno)) = self.committed.borrow().as_ref() {
+            marks.commit.prepare(*seqno, self.walks_video.get());
+        }
+    }
+
     /// The message's command buffer was committed, stood in for or failed: its queue's commit
     /// mark rises to its seqno ([`commit_order`]). Called as the message ends, in its turn.
     fn note_committed(&self) {
@@ -1916,11 +2080,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         marks.commit.begin(seqno);
         marks.commit.raise(seqno);
         // An entry its process removed before the buffer was committed may wait for nothing more
-        // ([`tables`], "After the buffers posted before it").
-        if marks.has_parked()
-            && let Some(state) = self.context.and_then(|c| self.context_state(c))
-        {
-            state.settle();
+        // ([`tables`], "After the buffers posted before it"), nor a block's release posted
+        // after it ([`Self::drain_context_after_published`]).
+        if marks.has_parked() {
+            if let Some(state) = self.context.and_then(|c| self.context_state(c)) {
+                state.settle();
+            }
+            self.shared.settle_held_releases();
         }
     }
 
@@ -1928,15 +2094,26 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// ([`surface_pages`]): with it, and a host page of the guest's size, the device carries out
     /// `SURFACE_PAGES` ([`Self::surface_pages_available`]).
     /// `lease` is the platform's hold on the guest's RAM, which each view keeps, and each
-    /// import of its bytes until the platform has run its deallocator.
+    /// import of its bytes until the platform has run its deallocator. Set once, at the device's
+    /// make, before any message: the map never changes after, and a second is ignored, logged, so
+    /// ring 0 reads the map it keeps with no lock held ([`Self::wait_copies_into`]).
     pub(crate) fn set_guest_memory(
         &mut self,
         memory: Arc<MemoryMap<P>>,
         lease: Arc<dyn std::any::Any + Send + Sync>,
     ) {
-        let teardown = Some(Arc::clone(&self.shared.surface_worker));
+        if self.shared.guest_memory.set(Arc::clone(&memory)).is_err() {
+            log::warn!(
+                target: "reims_vgpu::graphics",
+                "the guest's memory map was given again: the first is kept"
+            );
+            return;
+        }
+        let teardown = Some(Arc::clone(&self.shared.views_let_go));
+        let resets = Arc::clone(&self.shared.views_resets);
+        let now = self.shared.surface_views.clock();
         *self.shared.surface_views.lock() =
-            surface_pages::SurfaceViews::new(Some((memory, lease)), teardown);
+            surface_pages::SurfaceViews::new(Some((memory, lease)), teardown, resets, now);
     }
 
     /// Runs the views' cache's age bound on a timer of its own from now on, the platform's clock
@@ -2217,7 +2394,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         if runs.is_empty() {
             return;
         }
-        let host = self.shared.surface_views.lock().host_runs(runs);
+        let host = self.ring_host_runs(runs);
         if !self.surface_caches.wait_copies_into(&host, PAGES_COPY_WAIT) {
             log::warn!(
                 target: "reims_vgpu::graphics",
@@ -2229,10 +2406,22 @@ impl<P: Platform> GraphicsDecoder<P> {
         }
     }
 
+    /// The host's pages of `runs` in the guest's memory map, as runs
+    /// ([`surface_pages::host_runs`]), from the map set once at the device's make, with no lock
+    /// held: what ring 0 waits for the copies into before a `SURFACE_PAGES`' begin.
+    pub(crate) fn ring_host_runs(&self, runs: &[RgfxPageRun]) -> Vec<std::ops::Range<u64>> {
+        surface_pages::host_runs(self.shared.guest_memory.get().map(|memory| &**memory), runs)
+    }
+
     /// Begins `SURFACE_PAGES` of the block at `block`, in ring order: until the returned
-    /// [`worker::Settle`] drops, every message that names the block waits for it.
+    /// [`worker::Settle`] drops, every message that names the block waits for it. The device's
+    /// resets so far, which the settle keeps, are read with no lock held, Acquire: the reset
+    /// raises them under the views' lock before it lets go of the views, and is told with ring
+    /// 0's take held, after every message a lane began before it (`reims_vgpu_graphics`'
+    /// `Shared::tell_reset`), so a begin before the reset reads the count before it and makes
+    /// nothing, and one after reads it raised, as when the begin took the lock.
     pub(crate) fn begin_surface_pages(&self, block: u64) -> worker::Settle {
-        let resets = self.shared.surface_views.lock().resets();
+        let resets = self.shared.views_resets.load(Ordering::Acquire);
         let begun = self.platform.clock().now_mono();
         self.shared.unsettled.begin(block, resets, begun)
     }
@@ -2370,7 +2559,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         log::debug!(
             target: "reims_vgpu::graphics::surface_pages",
             "SURFACE_PAGES of the block at {:#x} ({:#x} bytes, {} runs{}): {status} in {} us, {} \
-             us in the queue",
+             us in the queue{}",
             pages.block_offset,
             pages.length,
             runs.len(),
@@ -2388,7 +2577,13 @@ impl<P: Platform> GraphicsDecoder<P> {
                 ""
             },
             clock.now_mono().saturating_duration_since(start).as_micros(),
-            start.saturating_duration_since(settle.begun).as_micros()
+            start.saturating_duration_since(settle.begun).as_micros(),
+            // Ring 0's wait before the begin, where its caller stamped when it took the message
+            // up (`GraphicsControl::start_surface_pages`).
+            settle.asked.map_or_else(String::new, |asked| format!(
+                ", {} us before its begin",
+                settle.begun.saturating_duration_since(asked).as_micros()
+            ))
         );
         let now = clock.now_mono();
         let logged_at = &self.shared.views_logged_at;
@@ -2404,14 +2599,16 @@ impl<P: Platform> GraphicsDecoder<P> {
             log::info!(
                 target: "reims_vgpu::graphics",
                 "IOSurface pages in place: {} views made, {} taken from the cache, {} let go of \
-                 from it unheld for their mappings, {} unheld past their age; {} pages blocks' \
-                 views made, {} taken from the cache; {} named by their runs; refused: {} for \
-                 bad runs, {} not mapped, {} kept unviewed by the platform; asked whether they \
-                 need a device cache: {} in place, {} in place while the device's verdict was \
-                 pending, {} answered a cache, {} of them for want of room for their views",
-                c.made, c.reused, c.idle_returned, c.aged, c.private, c.private_reused, c.by_runs,
-                c.bad_runs, c.not_mapped, c.unviewed, c.asked_in_place, c.asked_pending,
-                c.asked_cache, c.asked_room
+                 from it unheld for their mappings, {} unheld past their age, {} past its bytes; \
+                 {} imports of unheld views dropped, {} made again at a take; {} pages blocks' \
+                 views made, {} taken from the cache; {} \
+                 named by their runs; refused: {} for bad runs, {} not mapped, {} kept unviewed \
+                 by the platform; asked whether they need a device cache: {} in place, {} in \
+                 place while the device's verdict was pending, {} answered a cache, {} of them \
+                 for want of room for their views",
+                c.made, c.reused, c.idle_returned, c.aged, c.past_bytes, c.imports_dropped,
+                c.imports_again, c.private, c.private_reused, c.by_runs, c.bad_runs, c.not_mapped,
+                c.unviewed, c.asked_in_place, c.asked_pending, c.asked_cache, c.asked_room
             );
             let whys = views.lock().read_only_whys();
             if let Some(line) = surface_pages::whys::line(&whys) {
@@ -3272,10 +3469,11 @@ impl<P: Platform> GraphicsDecoder<P> {
         match unmade.make(device) {
             Ok(Ok((view, import))) => {
                 self.shared.surface_views.lock().viewed(block, view);
-                // The view's buffers hold it; the import's buffer goes on the worker, where it
-                // may be the last hold of the import (none where the caches' copies are staged).
+                // The view's buffers hold it; the import's buffer goes on the views' let-go
+                // worker, where it may be the last hold of the import (none where the caches'
+                // copies are staged).
                 if let Some(import) = import {
-                    self.shared.surface_worker.drop_later(block, block, import);
+                    (self.shared.views_let_go).drop_later_unbounded(block, block, import);
                 }
             }
             Ok(Err(why)) => log::warn!(
@@ -3425,19 +3623,8 @@ impl<P: Platform> GraphicsDecoder<P> {
         *self.shared.last_slow_copy.lock()
     }
 
-    /// The block at `offset` was released, its `RGFX_BLOCK_RELEASE_*` `flags`: its surface view,
-    /// if any, goes once the buffers over it have, and its device cache once the pages hold what
-    /// a command buffer wrote of it, whether its surface had a client left or not
-    /// ([`RGFX_BLOCK_RELEASE_NO_CLIENT`](reims_vgpu_graphics::wire::RGFX_BLOCK_RELEASE_NO_CLIENT), which
-    /// is only counted). Where nothing but the kext held the surface
-    /// ([`RGFX_BLOCK_RELEASE_UNHELD`](reims_vgpu_graphics::wire::RGFX_BLOCK_RELEASE_UNHELD)) the cache
-    /// goes uncopied. There is no wait here for a buffer still walked; `done` then, or `failed`
-    /// where the platform raised at the copy ([`surface_cache`]). The block's hold of its view
-    /// is let go of on the surface worker, where it may be the last of an import or a mapping,
-    /// and its cache on the let-go worker, behind none of the surface worker's jobs: a burst of
-    /// releases' caches, whose drops may take a while each, keeps no `SURFACE_PAGES` waiting for
-    /// a thread. `settled` is told on this thread once the block's `SURFACE_PAGES` settled, for a
-    /// slow answer's split (`slow_answers`).
+    /// [`Self::block_released_keeping`], with nothing kept until the block's view is let go of.
+    #[cfg(test)]
     pub(crate) fn block_released(
         &self,
         device: &P::Device,
@@ -3447,13 +3634,55 @@ impl<P: Platform> GraphicsDecoder<P> {
         done: Box<dyn FnOnce() + Send>,
         failed: Box<dyn FnOnce(Raise) + Send>,
     ) {
+        self.block_released_keeping(device, offset, flags, settled, done, failed, Box::new(()));
+    }
+
+    /// The block at `offset` was released, its `RGFX_BLOCK_RELEASE_*` `flags`: its surface view,
+    /// if any, goes once the buffers over it have, and its device cache once the pages hold what
+    /// a command buffer wrote of it, whether its surface had a client left or not
+    /// ([`RGFX_BLOCK_RELEASE_NO_CLIENT`](reims_vgpu_graphics::wire::RGFX_BLOCK_RELEASE_NO_CLIENT), which
+    /// is only counted). Where nothing but the kext held the surface
+    /// ([`RGFX_BLOCK_RELEASE_UNHELD`](reims_vgpu_graphics::wire::RGFX_BLOCK_RELEASE_UNHELD)) the cache
+    /// goes uncopied. There is no wait here for a buffer still walked; `done` then, or `failed`
+    /// where the platform raised at the copy ([`surface_cache`]). The block's hold of its view, and
+    /// the views its release pushed out of the cache, are let go of on the views' let-go worker,
+    /// where they may be the last of an import or a mapping, deferred there past its bound, this
+    /// thread going on at once ([`views_let_go`]), and its cache on the let-go worker, each behind
+    /// none of the surface worker's jobs: a burst of releases' views or caches, whose drops may
+    /// take a while each, keeps no `SURFACE_PAGES` waiting for a thread. `settled` is told on this
+    /// thread once the block's `SURFACE_PAGES` settled, for a slow answer's split (`slow_answers`).
+    /// `kept` is let go of once the block's hold of its view is: a pages block's view, kept in the
+    /// cache or let go of, has its import forgotten by the platform that knows it as a block before
+    /// then, here or as the view goes ([`surface_pages`], "Pages blocks"), so the release's answer,
+    /// which the caller has `kept` hold, comes after it.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a release's parts, and what waits for its view"
+    )]
+    pub(crate) fn block_released_keeping(
+        &self,
+        device: &P::Device,
+        offset: u64,
+        flags: u32,
+        settled: impl FnOnce(),
+        done: Box<dyn FnOnce() + Send>,
+        failed: Box<dyn FnOnce(Raise) + Send>,
+        kept: Box<dyn Send>,
+    ) {
         let asked = self.platform.clock().now_mono();
         self.settle_surface(offset);
         settled();
         let (ran, trace, done) = self.timed("BLOCK_RELEASE", offset, asked, done);
         let gone = (self.shared.surface_views.lock()).released(offset, self.platform.vm());
-        if let Some(gone) = gone {
-            self.shared.surface_worker.drop_later(offset, offset, gone);
+        match gone {
+            // The view first, then what waits for it, out of the views above, under their lock,
+            // and handed over with none held: past the views' let-go worker's bound it is
+            // deferred there, and this thread goes on ([`views_let_go`]).
+            Some(gone) => {
+                let bytes = gone.bytes();
+                (self.shared.views_let_go).release_later(offset, offset, bytes, (gone, kept));
+            }
+            None => drop(kept),
         }
         // What the host's video devices made of the block's memory goes with its life.
         drop(self.shared.block_lives.lock().remove(&offset));
@@ -3629,10 +3858,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         self.surface_caches.queue_ended(queue_obj_id);
         let release = self.shared.surface_order.lock().ended(queue_obj_id);
         // What its context's table waits for of it is the views open now ([`tables`], "After the
-        // buffers posted before it").
+        // buffers posted before it"), and a block's release waits for none of its buffers
+        // ([`Self::drain_context_after_published`]).
         if let Some(state) = self.context_state(context_of(queue_obj_id)) {
             state.settle();
         }
+        self.shared.settle_held_releases();
         if let Some(release) = release
             && let Err(raise) = refusing(|| release.signal(queue, &self.shared.commit_cancel))
         {
@@ -3791,6 +4022,297 @@ impl<P: Platform> GraphicsDecoder<P> {
                     .flatten()
             }
         }
+    }
+
+    /// Flushes all background decoder workers (surface, let-go, close, video) for quiesce.
+    pub(crate) fn flush_workers(&self) {
+        self.shared.surface_worker.flush();
+        self.shared.views_let_go.flush();
+        self.shared.close_worker.flush();
+        self.shared.let_go_worker.flush();
+        self.shared.video_worker.flush();
+    }
+
+    /// Synchronously downloads every live device-cached IOSurface back to Guest RAM.
+    pub(crate) fn flush_all_surface_caches(&self, device: &P::Device) {
+        use reims_vgpu_vulkan::core::sync::Condvar;
+        let blocks = self.surface_caches.attached_live_blocks();
+        for block in blocks {
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let p_done = Arc::clone(&pair);
+            let p_fail = Arc::clone(&pair);
+            self.surface_download(
+                device,
+                block,
+                Box::new(move || {
+                    *p_done.0.lock() = true;
+                    p_done.1.notify_all();
+                }),
+                Box::new(move |_| {
+                    *p_fail.0.lock() = true;
+                    p_fail.1.notify_all();
+                }),
+            );
+            let mut done = pair.0.lock();
+            while !*done {
+                pair.1.wait(&mut done);
+            }
+        }
+    }
+
+    /// Exports the resource-ID small-chunk grant table (0 = ungranted, ctx + 1 = granted to ctx).
+    pub(crate) fn export_id_chunks(&self) -> Vec<u32> {
+        self.shared
+            .id_chunks
+            .lock()
+            .iter()
+            .map(|c| c.map_or(0, |ctx| ctx.wrapping_add(1)))
+            .collect()
+    }
+
+    /// Restores the resource-ID small-chunk grant table.
+    pub(crate) fn import_id_chunks(&self, chunks: &[u32]) {
+        let mut guard = self.shared.id_chunks.lock();
+        let n = guard.len().min(chunks.len());
+        for i in 0..n {
+            guard[i] = if chunks[i] == 0 {
+                None
+            } else {
+                Some(chunks[i].wrapping_sub(1))
+            };
+        }
+    }
+
+    /// Restores pre-suspend seqno watermarks for a restored command queue.
+    pub(crate) fn restore_queue_watermark(&self, queue: u64, seqno: u64) {
+        self.shared
+            .surface_order
+            .lock()
+            .restore_queue_watermark(queue, seqno);
+    }
+
+    /// Replays a `SURFACE_PAGES` registration synchronously without sending a wire reply.
+    pub(crate) fn replay_surface_pages(
+        &self,
+        device: &P::Device,
+        pages: &reims_vgpu_graphics::wire::RgfxSurfacePages,
+        runs: &[reims_vgpu_graphics::wire::RgfxPageRun],
+        flags: u32,
+        layout: Option<reims_vgpu_graphics::wire::RgfxSurfacePagesLayout>,
+    ) -> Result<(), &'static str> {
+        let settle = self.begin_surface_pages(pages.block_offset);
+        let status = self.carry_out_surface_pages(device, pages, runs, flags, layout, &settle);
+        drop(settle);
+        match status {
+            Some(RGFX_STATUS_OK | RGFX_STATUS_CACHE) => Ok(()),
+            other => {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot replay: SURFACE_PAGES block {:#x} failed with status={other:?}",
+                    pages.block_offset
+                );
+                Err("surface_pages replay failed")
+            }
+        }
+    }
+
+    /// What the guest holds here that no snapshot of this build carries: how many objects every
+    /// context's table holds (a refused create's stand-in among them), and whether any block's
+    /// IOSurface pages are registered. `GraphicsDevice::snapshot_save` refuses while it holds
+    /// either.
+    pub(crate) fn held_for_snapshot(&self) -> (usize, bool) {
+        let contexts: Vec<Arc<Context<P>>> =
+            self.shared.contexts.lock().values().cloned().collect();
+        let mut objects = 0;
+        for ctx in contexts {
+            ctx.for_each_live(|_, _| objects += 1);
+        }
+        (objects, self.shared.surface_views.lock().any_registered())
+    }
+
+    /// Exports live GPU values (Events, SharedEvents, standalone Buffers, and Textures over a block's
+    /// device cache) while quiesced.
+    pub(crate) fn export_live_values(
+        &self,
+        device: &P::Device,
+        known_ranges: &[(u64, u64)],
+    ) -> Result<LiveValues, &'static str> {
+        let mut values = LiveValues::default();
+        let mut first_err: Option<&'static str> = None;
+        let mut contexts: Vec<Arc<Context<P>>> =
+            self.shared.contexts.lock().values().cloned().collect();
+        contexts.sort_by_key(|c| c.id);
+        let in_known = |addr: u64| -> bool {
+            addr != 0
+                && known_ranges
+                    .iter()
+                    .any(|&(base, len)| addr >= base && addr < base.saturating_add(len))
+        };
+        for ctx in contexts {
+            ctx.for_each_live(|id, entry| {
+                if first_err.is_some() {
+                    return;
+                }
+                match &entry.handle {
+                    ObjHandle::Event(ev) => {
+                        let val = device.event_signaled_value(ev);
+                        if val > 0 {
+                            values.events.push((id, val));
+                        }
+                    }
+                    ObjHandle::SharedEvent(se) => {
+                        let val = se.signaled_value();
+                        if val > 0 {
+                            values.shared_events.push((id, val));
+                        }
+                    }
+                    ObjHandle::Buffer(buf) => {
+                        if entry.span.is_none()
+                            && entry.ram.is_none()
+                            && !entry.over_cache
+                            && !entry.over_view
+                            && !in_known(buf.gpu_address())
+                        {
+                            match device.read_standalone_buffer(buf) {
+                                Ok(Some(bytes)) => values.buffers.push((id, bytes)),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    log::error!(
+                                        target: "reims_vgpu::graphics",
+                                        "snapshot_save: buffer {id:#x} readback failed: {e}"
+                                    );
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    ObjHandle::Texture(tex) => {
+                        let is_deferred_cache = (entry.over_cache || entry.shape.is_some())
+                            && !entry.over_view
+                            && entry
+                                .span
+                                .is_some_and(|(at, _)| self.surface_caches.lock().has(at));
+                        if is_deferred_cache {
+                            match device.read_standalone_texture(tex) {
+                                Ok(Some(bytes)) => values.textures.push((id, bytes)),
+                                Ok(None) => {}
+                                Err(e) => {
+                                    log::error!(
+                                        target: "reims_vgpu::graphics",
+                                        "snapshot_save: texture {id:#x} readback failed: {e}"
+                                    );
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            });
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+        values.surface_caches = self.surface_caches.export_unattached(device)?;
+        Ok(values)
+    }
+
+    /// Restores live GPU values onto objects previously replayed into the decoder tables.
+    pub(crate) fn import_live_values(
+        &self,
+        device: &P::Device,
+        values: &LiveValues,
+    ) -> Result<(), &'static str> {
+        for &(id, val) in &values.events {
+            let ctx = self
+                .context_state(context_of(id))
+                .ok_or("snapshot_load: missing context for event")?;
+            let ok = ctx
+                .with_live(id, |entry| match &entry.handle {
+                    ObjHandle::Event(ev) => device.event_restore_signaled_value(ev, val),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !ok {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to restore event {id:#x} value={val}"
+                );
+                return Err("snapshot_load: event value restore failed");
+            }
+        }
+        for &(id, val) in &values.shared_events {
+            let ctx = self
+                .context_state(context_of(id))
+                .ok_or("snapshot_load: missing context for shared event")?;
+            let ok = ctx
+                .with_live(id, |entry| match &entry.handle {
+                    ObjHandle::SharedEvent(se) => se.set_signaled_value(val).is_ok(),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !ok {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to restore shared event {id:#x} value={val}"
+                );
+                return Err("snapshot_load: shared event value restore failed");
+            }
+        }
+        for (id, bytes) in &values.buffers {
+            let ctx = self
+                .context_state(context_of(*id))
+                .ok_or("snapshot_load: missing context for buffer")?;
+            let ok = ctx
+                .with_live(*id, |entry| match &entry.handle {
+                    ObjHandle::Buffer(buf) => device.write_standalone_buffer(buf, bytes),
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !ok {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to restore buffer {id:#x} ({} bytes)",
+                    bytes.len()
+                );
+                return Err("snapshot_load: buffer upload failed");
+            }
+        }
+        self.surface_caches
+            .import_unattached(device, &values.surface_caches)?;
+        for (id, bytes) in &values.textures {
+            let ctx = self
+                .context_state(context_of(*id))
+                .ok_or("snapshot_load: missing context for texture")?;
+            let ok = ctx
+                .with_live(*id, |entry| match &entry.handle {
+                    ObjHandle::Texture(tex) => {
+                        if !device.write_standalone_texture(tex, bytes) {
+                            return false;
+                        }
+                        if let Some((block, _)) = entry.span
+                            && (entry.over_cache || entry.shape.is_some())
+                        {
+                            let shape_id = entry.shape.as_ref().map(|s| s.reference.id());
+                            self.surface_caches
+                                .lock()
+                                .mark_restored_texture(block, shape_id);
+                        }
+                        true
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !ok {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to restore texture {id:#x} ({} bytes)",
+                    bytes.len()
+                );
+                return Err("snapshot_load: texture upload failed");
+            }
+        }
+        Ok(())
     }
 
     /// The objects the tables hold (for the tests).
@@ -3953,6 +4475,26 @@ impl<P: Platform> GraphicsDecoder<P> {
         &self.shared.view_worker
     }
 
+    /// The views' let-go worker (for the tests).
+    #[cfg(test)]
+    pub(crate) fn views_let_go(&self) -> &worker::Worker {
+        self.shared.views_let_go.worker()
+    }
+
+    /// The views' let-go worker itself, its bound and its releases deferred (for the tests).
+    #[cfg(test)]
+    pub(crate) fn views_let_go_bound(&self) -> &views_let_go::ViewsLetGo {
+        &self.shared.views_let_go
+    }
+
+    /// Waits until the surface worker's jobs, and the views' let-go worker's they and the tests
+    /// handed over, are done (for the tests).
+    #[cfg(test)]
+    pub(crate) fn flush_surfaces(&self) {
+        self.shared.surface_worker.flush();
+        self.shared.views_let_go.flush();
+    }
+
     /// Whether the block at `block` is unsettled ([`worker::Unsettled`], for the tests).
     #[cfg(test)]
     pub(crate) fn surface_unsettled(&self, block: u64) -> bool {
@@ -3973,9 +4515,7 @@ impl<P: Platform> GraphicsDecoder<P> {
 
     /// The surfaces' views, locked (for the tests).
     #[cfg(test)]
-    pub(crate) fn views_of_surfaces(
-        &self,
-    ) -> reims_vgpu_vulkan::core::sync::MutexGuard<'_, surface_pages::SurfaceViews<P>> {
+    pub(crate) fn views_of_surfaces(&self) -> surface_pages::HeldViews<'_, P> {
         self.shared.surface_views.lock()
     }
 
@@ -4503,10 +5043,12 @@ impl<P: Platform> GraphicsDecoder<P> {
         contexts.dedup();
         let dropped = contexts.iter().map(|&c| self.drop_context(device, c)).sum();
         *shared.surfaces.lock() = SurfaceNames::default();
-        // Their drains go with them, those of the contexts closed and of the unshared blocks too:
-        // the answers waiting on those are owed to no one.
+        // Their drains go with them, those of the contexts closed and of the unshared blocks too,
+        // and the blocks' releases waiting for buffers posted before them: the answers
+        // waiting on those are owed to no one.
         shared.closing.lock().clear();
         shared.unshared.lock().clear();
+        shared.reset_held_releases();
         let states = std::mem::take(&mut *shared.contexts.lock());
         if let Err(refusal) = refusals::refusing(move || drop(states)) {
             log::warn!(
@@ -5842,11 +6384,11 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// go of, each in a refusal scope ([`drop_refused`]), at once, or where an open view names
     /// it or a command buffer its process posted before the destroy is not yet committed, once
     /// the last such view closes and the last such buffer is committed ([`tables`]); a texture's
-    /// surface names are forgotten. A
-    /// buffer over a block's surface view is let go of on the surface worker, where it may be the
-    /// last hold of the view's mapping ([`surface_pages`]), and a video session on the video worker
-    /// ([`video::SessionHold`]). An object at the platform's own address is counted where a
-    /// command buffer of its context is posted or running ([`unkept`], "Destroys in flight").
+    /// surface names are forgotten. A buffer over a block's surface view is let go of on the views'
+    /// let-go worker, where it may be the last hold of the view's mapping ([`surface_pages`],
+    /// [`views_let_go`]), and a video session on the video worker ([`video::SessionHold`]). An
+    /// object at the platform's own address is counted where a command buffer of its context is
+    /// posted or running ([`unkept`], "Destroys in flight").
     fn remove(&self, obj_id: u64) {
         let Some(context) = self.context_state(context_of(obj_id)) else {
             return;
@@ -5878,11 +6420,14 @@ impl<P: Platform> GraphicsDecoder<P> {
             // at once. The display's view of a texture holds what the texture holds, and goes
             // with it.
             if over_view {
-                // Behind its block's jobs, or its own where it has no block.
+                // Behind its block's let-gos, or its own where it has no block, before its
+                // block's release's.
                 let key = span.map_or(obj_id, |(offset, _)| offset);
-                self.shared
-                    .surface_worker
-                    .drop_later(key, obj_id, (managed, handle, shown_view));
+                (self.shared.views_let_go).drop_later_unbounded(
+                    key,
+                    obj_id,
+                    (managed, handle, shown_view),
+                );
             } else {
                 if let Some(copy) = managed {
                     drop_refused(obj_id, copy);
@@ -6044,42 +6589,53 @@ impl<P: Platform> GraphicsDecoder<P> {
         closed: bool,
         answer: DrainAnswer,
     ) -> Arc<Drain> {
-        let (drain, closing) = {
-            let mut contexts = self.shared.contexts.lock();
-            if closed {
-                let state = contexts.remove(&context);
-                let drain: Arc<Drain> = state
-                    .map(|state| std::mem::take(&mut *state.drain.lock()))
-                    .unwrap_or_default();
-                // Under the states' lock, so no state is made for it after this.
-                self.shared.closed.close(context);
-                let mut closing = self.shared.closing.lock();
-                closing.retain(|_, d| d.strong_count() > 0);
-                closing.insert(context, Arc::downgrade(&drain));
-                (drain, None)
-            } else {
-                let drain = match contexts.get(&context) {
-                    Some(state) => {
-                        let mut current = state.drain.lock();
-                        let next = Arc::new(Drain::default());
-                        *current.later.lock() = Some(Arc::clone(&next));
-                        std::mem::replace(&mut *current, next)
-                    }
-                    None => Arc::default(),
-                };
-                (drain, self.shared.closing.lock().get(&context).cloned())
+        self.shared.drain_context(context, closed, answer)
+    }
+
+    /// A block's release's drain of `context`'s command buffers (`BLOCK_RELEASE`): as
+    /// [`Self::drain_context`]'s, begun only once every command buffer the context's queues'
+    /// rings published before now, taken or not, has been committed, stood in for or failed, or
+    /// its queue ended (its destroy, or its context's close), as an entry removed from the
+    /// context's table waits for them ([`tables`], "After the buffers posted before it"). A
+    /// buffer posted before the release and not yet begun may still write the block's pages
+    /// through an object its process destroyed before the release, which the table keeps for it
+    /// and the release's refusal does not see: a buffer over a pages block, by its GPU address, or
+    /// a texture over a surface's shape in place over its pages, by its resource index
+    /// (`surface_pages`, "The cache"); the kext unwires the pages at the answer. The wait
+    /// blocks no thread: the drain is begun by whichever thread ends the wait, the commit of the
+    /// last such buffer or its queue's end ([`Shared::settle_held_releases`]), or here where none
+    /// is left; the device's reset drops the wait ([`Shared::reset_held_releases`]). The returned
+    /// drain is the release's: its holders hold the answer, which goes once they let go of it and
+    /// the drain begun after the wait has ended.
+    pub(crate) fn drain_context_after_published(
+        &self,
+        context: u32,
+        answer: DrainAnswer,
+    ) -> Arc<Drain> {
+        let pending = self.uncommitted(context);
+        if pending.is_empty() {
+            return self.drain_context(context, false, answer);
+        }
+        let gate = Arc::new(Drain {
+            answers: Mutex::new(vec![answer]),
+            later: Mutex::new(None),
+        });
+        let hold = Arc::clone(&gate);
+        let shared = Arc::downgrade(&self.shared);
+        let then: DrainAnswer = Box::new(move || match shared.upgrade() {
+            Some(shared) => {
+                drop(shared.drain_context(context, false, Box::new(move || drop(hold))))
             }
-        };
-        let answer = match closing {
-            // At the drain's end: where the close's drain has not ended, its end gives it.
-            Some(closing) => Box::new(move || match closing.upgrade() {
-                Some(close) => close.answers.lock().push(answer),
-                None => answer(),
-            }),
-            None => answer,
-        };
-        drain.answers.lock().push(answer);
-        drain
+            None => drop(hold),
+        });
+        self.shared.held_releases.lock().push(HeldRelease {
+            pending,
+            then: Some(then),
+        });
+        // A commit that raised its mark before the wait was listed found none to end: looked at
+        // again now that it is.
+        self.shared.settle_held_releases();
+        gate
     }
 
     /// `BLOCK_UNSHARE` by `context` of the shared block at `block`, which other contexts still
@@ -6963,6 +7519,11 @@ impl<P: Platform> CompiledPipeline<P> {
             key: None,
             refusal: Some(reason.into()),
         }
+    }
+
+    /// Whether compilation produced a live pipeline handle (not refused).
+    pub(crate) fn is_made(&self) -> bool {
+        self.handle.is_some()
     }
 
     /// A made pipeline and its reflection.
@@ -13481,12 +14042,8 @@ lacks {part}"
     /// Metal's answer to [`ycbcr_through_the_decoder`]'s probe of the same bytes over a real
     /// 'x420' surface of BT.2020, recorded on an Apple M3 Max under macOS 27.0.1: each sample's
     /// red, green and blue, as their bits, in the grid's rows; every alpha is 1. What the 505
-    /// texture's test compares with once rt makes the texture
-    /// ([`on_vulkan_rt_refuses_the_505_texture_over_the_bundle_s_copy`]).
-    #[expect(
-        dead_code,
-        reason = "rt makes no 505 texture yet, which its test asserts"
-    )]
+    /// texture's samples on the Vulkan platform are compared with
+    /// ([`on_vulkan_rt_s_505_texture_samples_metal_s_within_its_recorded_bound`]).
     const METAL_505: [[u32; 3]; 40] = [
         [0x3f800000, 0x3f16c000, 0x00000000],
         [0x3e1b8000, 0x3f0d0000, 0x3e398000],
@@ -15096,19 +15653,65 @@ lacks {part}"
         sampler_create_cost::<reims_vgpu_vulkan::RtPlatform>();
     }
 
+    /// The bound of rt's `PlaneSampleConversion` note that metal2vulkan recorded for a linear
+    /// sample of a `YCBCR10_420_2P` texture over a video-range 'x420' surface of BT.2020: the
+    /// largest difference from Metal's sample over 12 x 6 texels of 10-bit noise codes under edge,
+    /// border and repeat addressing (its docs/API.md at ce1d6ab05b).
+    const BOUND_505_VIDEO_BT2020: f32 = 0.3320;
+
     /// On the rt platform, the 505 texture WindowServer composites the wallpaper's video frames
     /// through, over the bundle's copy of its 'x420' surface of BT.2020 with the surface's facts,
-    /// is refused, counted under rt's code (`rt-unbuilt-iosurface-texture`): rt makes no texture of
-    /// a format that reads beside its plane. (Metal's samples over the real surface are
-    /// [`METAL_505`].)
+    /// is rt's texture over both planes: never counted as unbuilt, its make noted under rt's
+    /// `PlaneSampleConversion` note (`metal2vulkan-degrade-plane-sample-conversion`). Its linear,
+    /// clamp-to-edge samples of noise codes ([`ycbcr_bytes`], [`ycbcr_probe`]) each lie within
+    /// that note's recorded bound for the surface's range and matrix
+    /// ([`BOUND_505_VIDEO_BT2020`]) of Metal's ([`METAL_505`]), their alpha 1; the largest
+    /// difference of each channel is printed. On a device whose limits hold no second-plane array
+    /// rt refuses the make, counted as its gap, and the test says so.
     #[test]
-    fn on_vulkan_rt_refuses_the_505_texture_over_the_bundle_s_copy() {
-        let refused = crate::platform::counted("rt-unbuilt-iosurface-texture");
+    fn on_vulkan_rt_s_505_texture_samples_metal_s_within_its_recorded_bound() {
+        let codes = [
+            "rt-unbuilt-iosurface-texture",
+            "rt-refused-gap",
+            "metal2vulkan-degrade-plane-sample-conversion",
+        ];
+        let before = codes.map(crate::platform::counted);
         let ours = ycbcr_through_the_decoder::<reims_vgpu_vulkan::RtPlatform>();
-        assert_eq!(ours, None, "the 505 texture is refused");
+        let after = codes.map(crate::platform::counted);
+        let Some(ours) = ours else {
+            assert_eq!(
+                (after[0] - before[0], after[1] - before[1]),
+                (0, 1),
+                "the 505 texture: refused as rt's gap, never unbuilt"
+            );
+            eprintln!("SKIPPED 505: the device holds no second-plane array; refused, counted");
+            return;
+        };
         assert_eq!(
-            crate::platform::counted("rt-unbuilt-iosurface-texture") - refused,
-            1
+            after[0] - before[0],
+            0,
+            "the 505 texture: made, never unbuilt"
+        );
+        assert!(after[2] > before[2], "the 505 texture: its make noted");
+        assert_eq!(ours.len(), METAL_505.len(), "a sample for each of Metal's");
+        let mut largest = [0f32; 3];
+        for (i, (got, metal)) in ours.iter().zip(&METAL_505).enumerate() {
+            assert!(got[3] == 1.0, "sample {i}: alpha {}", got[3]);
+            let channels = got.iter().zip(metal).zip(&mut largest);
+            for (c, ((&sampled, &recorded), largest)) in channels.enumerate() {
+                let recorded = f32::from_bits(recorded);
+                let apart = (sampled - recorded).abs();
+                *largest = largest.max(apart);
+                assert!(
+                    apart <= BOUND_505_VIDEO_BT2020,
+                    "sample {i}, channel {c}: {sampled} where Metal's is {recorded}, {apart} apart"
+                );
+            }
+        }
+        let [r, g, b] = largest;
+        println!(
+            "505 over an 'x420' surface of BT.2020: the largest difference from Metal's sample, \
+             red {r:.4}, green {g:.4}, blue {b:.4} (bound {BOUND_505_VIDEO_BT2020})"
         );
     }
 

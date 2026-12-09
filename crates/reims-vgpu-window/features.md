@@ -27,6 +27,7 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `REIMS_VGPU_WINDOW_SCREENS=1,0` | display i opens on the host screen the list's i-th entry names |
 | `resolution=2560x1600` | the mode the window opens for, and the guest is offered until the window's pixels are known (QEMU's reims-graphics-pci property; 1920x1080 by default); with several displays, every window's |
 | `displays=2` | the reims-graphics device's displays, 1 to 4, a window each (QEMU's reims-graphics-pci property; 1 by default) |
+| `connected=1` | the displays plugged in, display i at bit i, on a device whose displays have a connected state (x86-64 guests; QEMU's reims-graphics-pci property, also set while the VM runs; 0, no connected state, by default): a window each only while plugged in ("Opening") |
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
 
 Unset or unparsable values give the defaults below.
@@ -55,7 +56,7 @@ Unset or unparsable values give the defaults below.
   shows no X window while every screen is off, so the UI thread waits until
   a screen comes on, the window's later work and every other display's with
   it, and at QEMU's exit the quiesce waits its 5 s for it, then the exit goes
-  on (four X11 opens on um870's KWin session, its one screen off,
+  on (four X11 opens on a KWin session, its one screen off,
   m3-max-87109 to m3-max-87130). Where the GPU the desktop is drawn on is
   known (the Wayland compositor's, from its dma-buf feedback, where the GPU
   does not present to its window), a no-window line ends naming its DRM
@@ -105,18 +106,44 @@ Unset or unparsable values give the defaults below.
   `graphics::tests::displays::each_display_reads_back_and_one_past_the_count_is_refused`
   holds the black read-back. `manual` (a VM with two displays and a kext
   that drives one)
+- On a device whose displays have a connected state (an x86-64 guest's;
+  QEMU's reims-graphics-pci `connected` property), a window opens only for
+  a display plugged in. Plugging a display in while the VM runs opens its
+  window as the VM's start would, showing what the guest last set for that
+  display (its scanout's mode, its cursor and where it put it), and the guest
+  is told the display is connected; unplugging it tells the guest, then
+  closes the window without asking anything, as the VM's end does, and the
+  display keeps its mode while it is out. Display 0 is never unplugged.
+  `test: reims-vgpu::graphics::tests::displays::a_plug_opens_the_display_s_window_and_an_unplug_closes_it`,
+  `test: reims-vgpu-graphics::device::tests::connect::a_plug_and_an_unplug_are_told_with_display_changed`,
+  `manual` (a VM with four displays, display 1 plugged in and out)
+- On such a device, a display after display 0 shows a window only once the
+  guest's driver has taken display changes, where a guest that does not
+  would never see it and its window would stay black. One plugged in at the
+  VM's start opens its window at the driver's take, not at the start, and
+  keeps it across the guest's restarts; display 0's opens at the start. A plug
+  while the VM runs, before macOS's driver starts or with drivers from before
+  display changes, is refused and opens no window; `reims-ctl displays` says
+  why in one line and exits non-zero.
+  `test: reims-vgpu::graphics::tests::displays::a_display_plugged_in_at_the_start_opens_its_window_at_the_guest_s_take`,
+  `test: reims-vgpu::graphics::tests::displays::a_plug_before_the_guest_s_take_opens_no_window`,
+  `test: reims-vgpu-graphics::device::tests::connect::a_plug_waits_for_the_guests_take_of_display_connect`,
+  `manual` (a VM of two displays whose kexts predate display changes: display
+  0's window alone, and a plug of display 1 refused)
 
 ## The picture
 
 - One GPU pass from the guest's frame into the window's drawable, with the
-  display's gamma and colour matrix, and no CPU copy. With the colour at
-  identity the pass is a GPU copy into the drawable, of the guest's scanout
-  or of a presented surface in the drawable's format (BGRA8, with or without
-  sRGB), where the frame is the size of the image's place; otherwise it is a
-  draw of the display's present or colour shaders, which scale a frame of
-  another size to its place.
+  display's gamma and colour matrix, and no CPU copy: a draw of the display's
+  present or colour shaders, whatever the frame's size. With the colour at
+  identity, a frame the size of the image's place puts each of its pixels
+  into one drawable pixel, its bytes unchanged (an 8-bit sRGB surface's
+  undecoded); a frame of another size is scaled to its place. Nothing is
+  copied into the drawable: only render passes write it.
   The window makes no other copy of the frame: the pass writes the image of a
   swapchain over the window's layer, which is the drawable, as on Linux.
+  `test: reims-vgpu::graphics::sink::at_its_own_size_a_frame_is_drawn_by_a_pass_and_the_drawable_takes_no_copy`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_frame_at_its_own_size_is_drawn_byte_for_byte`,
   `manual`
 - Each guest frame is drawn as it arrives, up to the screen's refresh rate
   (120 Hz on ProMotion). `manual`
@@ -154,7 +181,7 @@ Unset or unparsable values give the defaults below.
   row of black. 16 BGRA8 pixels are a 64-byte line of the GPU's memory: on
   Intel's Vulkan driver a guest surface over the guest's RAM is drawn in
   place only where each row starts and ends on a line, and the guest's
-  desktop surfaces are the mode's width (on homelab-ms01's Iris Xe the
+  desktop surfaces are the mode's width (on an Iris Xe the
   3662-pixel desktop stayed a copy, 2.54 ms of GPU time a plain frame and
   3.94 ms a frame that reads its own pixels; the owner's ruling of
   2026-11-07 removes the cause). The guest's kext offers a mode HiDPI only
@@ -177,16 +204,38 @@ Unset or unparsable values give the defaults below.
   those two rows, where a fit would leave a row or more of black; the
   pointer lands on the guest pixel drawn under it, and the guest's cursor is
   drawn at the image's scale. The guest is told the same scale at every
-  mode, and at the window's own mode the frame is drawn as before.
+  mode, and at the window's own mode the frame is drawn a guest pixel to a
+  pixel of the window.
   `test: reims-vgpu-graphics::display::a_display_offers_its_screen_s_ratio_at_a_mac_s_steps`,
   `test: reims-vgpu-graphics::display::no_smaller_mode_is_below_the_floor`,
   `test: geometry::a_smaller_mode_of_the_window_s_ratio_fills_it`,
   `test: reims-vgpu::graphics::sink::a_frame_of_another_size_than_its_place_is_sampled_over_it`,
   `test: reims-vgpu::graphics::sink::on_vulkan_a_smaller_frame_fills_its_place`,
-  `test: reims-vgpu::graphics::sink::at_the_display_s_first_mode_every_draw_is_as_before`,
+  `test: reims-vgpu::graphics::sink::at_its_own_size_a_frame_is_drawn_by_a_pass_and_the_drawable_takes_no_copy`,
   `manual` (choose a smaller mode in the guest's Displays settings: the
   window keeps its size, the image fills it, and a click lands under the
   pointer)
+- On a screen above 1x that guest is offered one larger mode after every
+  other, at each of their rates: 4/3 of the window's width, rounded down to
+  a multiple of 16 pixels, its height the window's ratio of that rounded
+  down to even, where its scanout fits the display's share of the 128 MiB
+  of scanout and it fits the 24 modes beside every other. The guest's kexts
+  offer it HiDPI, at half its pixels each way, so a 3840 × 2160 window
+  offers "looks like 2560 × 1440" at 5120 × 2880, as a Mac offers for an
+  external 4K screen (from the owner's issue list, item 196, not read on a
+  Mac of ours). macOS lists no 1x copy of it: "Show all resolutions" in
+  Displays adds no 5120 × 2880. Every other mode
+  keeps its place, so the guest keeps the mode it had. At the larger mode
+  the window keeps its size, and the guest's frame is drawn scaled down to
+  fill it, filtered linearly; the pointer lands on the guest pixel drawn
+  under it, and the guest's cursor is drawn at the image's scale.
+  `test: reims-vgpu-graphics::display::a_dense_screen_s_display_offers_a_larger_mode_after_every_other`,
+  `test: geometry::a_larger_mode_of_the_window_s_ratio_fills_it`,
+  `test: reims-vgpu::graphics::sink::a_frame_larger_than_its_place_is_sampled_over_it`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_larger_frame_fills_its_place`,
+  `manual` (on a 3840 × 2160 window above 1x, choose 2560 × 1440 in the
+  guest's Displays settings: the window keeps its size, the image fills it,
+  and a click lands under the pointer)
 - That guest is told the scale of the screen the window was last drawn on,
   and its display is as dense as that screen, 110 pixels per inch a point
   of it. An arm64 guest runs at 1x on a screen at 1x and HiDPI on one above
@@ -554,9 +603,14 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   puts it, at the image's scale and clipped to it, and the host's cursor is
   invisible over the image. A show, a hide or a glyph change that leaves the
   cursor where it was moves nothing. The window's next pointer move gives the
-  cursor back to the host's pointer.
+  cursor back to the host's pointer. The cursor's changes alone are drawn at
+  most once a refresh of the window's screen: several inside one refresh are
+  drawn once, where the guest last put the cursor, at most a refresh after
+  the window's last draw, and a frame drawn meanwhile shows it there at once.
   `test: handle::the_guest_leads_its_cursor_when_nothing_of_the_window_s_moved_it`,
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
+  `test: pace::the_cursor_is_drawn_at_most_once_a_refresh`,
+  `test: native::macos::render::guest_cursor_moves_inside_one_refresh_are_drawn_once`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::the_guest_s_cursor_is_drawn_over_the_frame_in_a_pass_of_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
@@ -923,7 +977,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   the bars and the title bar. Where the guest's
   cursor position changes with no pointer move of the window's in the second
   before, the window draws the cursor into the image where the guest puts it,
-  and hides the host's over the image, as on macOS.
+  and hides the host's over the image, as on macOS, its changes alone at most
+  once a refresh of the window's screen.
   `test: sdl::cursor::a_cursor_is_handed_sdl_at_the_guest_s_size_in_sdl_s_units`,
   `test: native::sdl_thread::ui::sdl_draws_a_cursor_at_the_size_it_is_given`,
   `test: sdl::cursor::a_glyph_is_resampled_by_nearest_pixel`,
@@ -931,6 +986,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
+  `test: pace::the_cursor_is_drawn_at_most_once_a_refresh`,
+  `test: native::sdl_thread::render::guest_cursor_moves_inside_one_refresh_are_drawn_once`,
   `manual` (a Windows host at 150%)
 - With several displays' windows open, the cursor is set only by the window
   the pointer is in: SDL's cursor is the process's, so another window's guest
@@ -1010,7 +1067,7 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: present::a_lost_device_s_presenter_is_kept_and_asked_no_more`,
   `test: reims-vgpu-vulkan::rt_platform::swapchain::a_lost_device_s_swapchain_makes_no_vulkan_call_but_its_end_s_destroys_on_vulkan`,
   `test: reims-vgpu::graphics::rt_window::on_vulkan_a_lost_device_s_sink_asks_for_no_surface`,
-  `manual` (a boot whose rt device is lost: the Windows mini's UHD 630)
+  `manual` (a boot whose rt device is lost: a UHD 630 under Windows)
 
 Not on Linux: a menu bar, Dock icon or ⌘Tab entry (the compositor's task
 bar shows the window, as `reims-vgpu`), the camera-housing fit, and trackpad

@@ -623,10 +623,9 @@ use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue, Co
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent as _};
 use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::SurfaceHandle;
 use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, MemoryFor, Texture as _};
-use reims_vgpu_vulkan::core::platform::types::NsRange;
+use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, NsRange};
 use reims_vgpu_vulkan::core::platform::values::{PagesPlane, TextureDesc};
 use reims_vgpu_vulkan::core::platform::{Encoded, Handle, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult, refusals};
@@ -3492,6 +3491,11 @@ enum Asked<P: Platform> {
         shapes: bool,
         /// The command buffer whose begin asked it ([`SurfaceCaches::asker`]).
         by: Option<Asker>,
+        /// Asked only by a use's [`RGFX_SURFACE_USE_REFILL`] ([`Refill::Fill`]), at the
+        /// generation the cache holds, while it held no command buffer's write: where a command
+        /// buffer it follows wrote the cache by the time it is made, which its walk may tell only
+        /// at its finish, it is not made and the cache is kept, as [`Refill::Kept`] keeps it.
+        refill: bool,
     },
     /// A copy out of the cache.
     Out(CopyOut<P>),
@@ -4440,6 +4444,18 @@ impl<P: Platform> SurfaceCaches<P> {
             .map(|c| c.length)
     }
 
+    /// Marks a deferred cache (and optional shape) as populated after snapshot texture restore.
+    pub(crate) fn mark_restored_texture(&mut self, block: u64, shape_id: Option<u64>) {
+        if let Some(cache) = self.by_block.get_mut(&block) {
+            cache.written = true;
+            cache.first_fill = None;
+            cache.zeros = false;
+            if let Some(id) = shape_id {
+                cache.shapes.mark_restored(id);
+            }
+        }
+    }
+
     /// The cache of the block `m` names where the block has no view: a deferred block's while its
     /// pages are not named, or where they are copied, and a cache made with its pages copied
     /// ([`Caches::make_copied`]); where the block's size holds the `m.block_size` bytes `m` names
@@ -5077,7 +5093,10 @@ impl<P: Platform> SurfaceCaches<P> {
                 self.counts.refills += 1;
             }
             if waits {
-                self.defer_fill(device, block, u.cpu_gen);
+                // A refill alone is decided again as it is made ([`Asked::Fill`]'s `refill`): a
+                // command buffer it follows may write the cache in its walk.
+                let refill_only = !older && !host_wrote;
+                self.defer_fill_as(device, block, u.cpu_gen, refill_only);
             } else {
                 filled = self.fill(device, block, u.cpu_gen).map(|_| ());
             }
@@ -6705,6 +6724,18 @@ impl<P: Platform> SurfaceCaches<P> {
     /// whole use as under one lock, and waited for on the GPU by the uses counted after it. What
     /// it made, once it is.
     fn defer_fill(&mut self, device: &P::Device, block: u64, generation: u64) -> Arc<DeferredFill> {
+        self.defer_fill_as(device, block, generation, false)
+    }
+
+    /// [`Self::defer_fill`], `refill` where only a use's [`RGFX_SURFACE_USE_REFILL`] asks it
+    /// ([`Asked::Fill`]'s `refill`).
+    fn defer_fill_as(
+        &mut self,
+        device: &P::Device,
+        block: u64,
+        generation: u64,
+        refill: bool,
+    ) -> Arc<DeferredFill> {
         let held = self.will_hold(block).and_then(|(held, _)| held);
         let generation = held.map_or(generation, |held| held.max(generation));
         let filled = DeferredFill::new();
@@ -6714,6 +6745,7 @@ impl<P: Platform> SurfaceCaches<P> {
             filled: Arc::clone(&filled),
             shapes: false,
             by: self.asker.take(),
+            refill,
         };
         self.defer(device, block, false, fill);
         self.owes_none(block);
@@ -6735,6 +6767,7 @@ impl<P: Platform> SurfaceCaches<P> {
             filled: Arc::clone(&filled),
             shapes: true,
             by: self.asker.take(),
+            refill: false,
         };
         self.defer(device, block, false, fill);
         self.counts.shapes.fills_deferred += 1;
@@ -6808,10 +6841,23 @@ impl<P: Platform> SurfaceCaches<P> {
                 filled,
                 shapes,
                 by,
+                refill,
                 ..
             } => {
+                // A refill alone, where a command buffer it follows wrote the cache by now: the
+                // cache is kept, as a refill asked then would have kept it ([`Refill::Kept`]), and
+                // only the shapes that owe a fill are filled, as a use the refill kept would have
+                // asked; the buffer's dirty shapes, marked in that buffer's finish, keep its write.
+                let kept = refill && self.by_block.get(&block).is_some_and(|c| c.written);
+                if kept {
+                    self.counts.refills = self.counts.refills.saturating_sub(1);
+                    self.counts.refills_kept += 1;
+                    if let Some(cache) = self.by_block.get_mut(&block) {
+                        cache.changed = Changed::All;
+                    }
+                }
                 self.asker = by;
-                let made = match refusing(|| match shapes {
+                let made = match refusing(|| match shapes || kept {
                     true => self.fill_shapes(&device, block),
                     false => self.fill(&device, block, generation),
                 }) {
@@ -9063,13 +9109,6 @@ pub(crate) struct InPlaceAsk {
 /// the scroll's begins for 14 to 25 ms each; made outside it, none of the same scroll's begins
 /// took 2 ms or more for its caches (**measured** 2026-11-09, the same guest and host).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    windows,
-    expect(
-        dead_code,
-        reason = "Windows makes no exportable or dma-buf buffer: `make_laid` reads these on Unix"
-    )
-)]
 struct CacheMaker {
     /// Caches of surfaces of two planes are made exportable, for the host's video to import
     /// ([`Caches::set_exportable`]).
@@ -9153,7 +9192,6 @@ impl CacheMaker {
         // In the per-shape form the guest's textures over a video cache are views of its shapes'
         // images, its planes' in its surface where it takes one, and the buffer's memory, exported
         // as the host's video takes it, is made at its first use alone ("Deferred memory").
-        #[cfg(unix)]
         let video_made = |handle| match self.shaped {
             true => device.new_deferred_exportable_buffer_of_length(
                 ON,
@@ -9163,7 +9201,7 @@ impl CacheMaker {
                 handle,
             ),
             false => match handle {
-                SurfaceHandle::OpaqueFd => {
+                SurfaceHandle::Opaque => {
                     device.new_exportable_buffer_of_length(ON, length, STORAGE_PRIVATE, aligned)
                 }
                 SurfaceHandle::DmaBuf => device.new_dma_buf_buffer_of_length_padding_unobserved(
@@ -9174,9 +9212,8 @@ impl CacheMaker {
                 ),
             },
         };
-        #[cfg(unix)]
         if self.exportable && two_planes {
-            let made = video_made(SurfaceHandle::OpaqueFd)?;
+            let made = video_made(SurfaceHandle::Opaque)?;
             if let Some(cache) = made {
                 counts.exportable = true;
                 counts.aligned = aligned.is_some();
@@ -9184,7 +9221,6 @@ impl CacheMaker {
             }
             counts.unexportable = true;
         }
-        #[cfg(unix)]
         if self.dma_buf && two_planes {
             let made = video_made(SurfaceHandle::DmaBuf)?;
             if let Some(cache) = made {
@@ -11561,6 +11597,226 @@ impl<P: Platform> Caches<P> {
             return Ok(None);
         }
         state.fill_now(device, block, generation)
+    }
+
+    /// Returns all currently tracked surface cache block offsets for pre-snapshot flushing.
+    pub(crate) fn attached_live_blocks(&self) -> Vec<u64> {
+        self.lock()
+            .by_block
+            .iter()
+            .filter(|(_, c)| c.pages.is_some())
+            .map(|(&block, _)| block)
+            .collect()
+    }
+
+    /// Exports the GPU buffer bytes of the deferred IOSurface device caches whose guest pages are
+    /// not named (`pages.is_none()`), each dirty per-shape texture written into its cache's
+    /// buffer first, for a snapshot.
+    pub(crate) fn export_unattached(
+        &self,
+        device: &P::Device,
+    ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
+        self.export_unattached_with(
+            device,
+            |queue| queue.command_buffer(ON),
+            |cb| cb.commit(ON),
+            || device.wait_idle(),
+            |cb| cb.wait_until_completed(ON),
+            |buffer| device.read_standalone_buffer(buffer),
+        )
+    }
+
+    fn export_unattached_with(
+        &self,
+        device: &P::Device,
+        mut command_buffer: impl FnMut(&P::CommandQueue) -> RaiseResult<Option<P::CommandBuffer>>,
+        mut commit: impl FnMut(&P::CommandBuffer) -> RaiseResult<()>,
+        mut wait_idle: impl FnMut(),
+        mut wait_completed: impl FnMut(&P::CommandBuffer) -> RaiseResult<()>,
+        mut read_buffer: impl FnMut(&P::Buffer) -> Result<Option<Vec<u8>>, &'static str>,
+    ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
+        let need_mem: Vec<P::Buffer> = {
+            let state = self.lock();
+            state
+                .by_block
+                .values()
+                .filter(|c| {
+                    c.pages.is_none() && !c.device.memory_made() && c.shapes.iter().any(|s| s.dirty)
+                })
+                .map(|c| c.device.clone_ref())
+                .collect()
+        };
+        self.make_memory(need_mem, MemoryFor::WriteBack);
+
+        let (dirty_blocks, queue) = {
+            let mut state = self.lock();
+            let dirty_blocks: Vec<u64> = state
+                .by_block
+                .iter()
+                .filter(|(_, c)| c.pages.is_none() && c.shapes.iter().any(|s| s.dirty))
+                .map(|(&b, _)| b)
+                .collect();
+            let queue = if dirty_blocks.is_empty() {
+                None
+            } else {
+                if !state
+                    .make_transfer(device)
+                    .map_err(|_| "snapshot_save: surface cache transfer init failed")?
+                {
+                    return Err("snapshot_save: surface cache transfer queue unavailable");
+                }
+                state
+                    .transfer
+                    .as_ref()
+                    .map(|transfer| transfer.queue.clone_ref())
+            };
+            (dirty_blocks, queue)
+        };
+        if let Some(queue) = queue {
+            let mut submitted = Vec::new();
+            let flushed = (|| {
+                for block in dirty_blocks {
+                    let cb = command_buffer(&queue)
+                        .map_err(|_| "snapshot_save: surface cache command buffer failed")?
+                        .ok_or("snapshot_save: surface cache command buffer unavailable")?;
+                    let mut state = self.lock();
+                    let Some(cache) = state.by_block.get_mut(&block).filter(|cache| {
+                        cache.pages.is_none() && cache.shapes.iter().any(|s| s.dirty)
+                    }) else {
+                        continue;
+                    };
+                    if !cache.copy_through(MemoryFor::WriteBack) {
+                        return Err("snapshot_save: deferred surface cache allocation failed");
+                    }
+                    let (back, recorded) =
+                        shapes::write_back::<P>(&cb, &cache.device, &cache.shapes, |s| s.dirty)
+                            .map_err(|_| "snapshot_save: surface cache shape write_back failed")?;
+                    if !recorded.recorded() || back.is_empty() {
+                        return Err("snapshot_save: surface cache blit encoder unavailable");
+                    }
+                    // Retirement frees the queue slot even while we keep the handle for status.
+                    let commit_failed = "snapshot_save: surface cache command buffer commit failed";
+                    state.unlocked(|| commit(&cb)).map_err(|_| commit_failed)?;
+                    let status = cb.status();
+                    if status.raw() < CommandBufferStatus::COMMITTED.raw()
+                        || status == CommandBufferStatus::ERROR
+                    {
+                        return Err(commit_failed);
+                    }
+                    drop(state);
+                    submitted.push((block, back, cb));
+                }
+                Ok(())
+            })();
+            let mut wait_failed = false;
+            if !submitted.is_empty() {
+                wait_idle();
+                for (_, _, cb) in &submitted {
+                    if wait_completed(cb).is_err() {
+                        wait_failed = true;
+                    }
+                }
+            }
+            flushed?;
+            if wait_failed
+                || submitted
+                    .iter()
+                    .any(|(_, _, cb)| cb.status() != CommandBufferStatus::COMPLETED)
+            {
+                return Err(
+                    "snapshot_save: surface cache command buffer did not complete successfully",
+                );
+            }
+            let mut state = self.lock();
+            let state = &mut *state;
+            for (block, back, _) in &submitted {
+                if let Some(cache) = state.by_block.get_mut(block) {
+                    cache.wrote_shapes(back);
+                    cache.shapes.written_back(back, &mut state.counts.shapes);
+                }
+            }
+        }
+
+        let mut to_read: Vec<(u64, P::Buffer)> = {
+            let state = self.lock();
+            state
+                .by_block
+                .iter()
+                .filter(|(_, c)| c.pages.is_none() && c.device.memory_made())
+                .map(|(&block, c)| (block, c.device.clone_ref()))
+                .collect()
+        };
+        to_read.sort_by_key(|(block, _)| *block);
+
+        let mut out = Vec::with_capacity(to_read.len());
+        for (block, buf) in to_read {
+            match read_buffer(&buf)? {
+                Some(bytes) => out.push((block, bytes)),
+                None => return Err("snapshot_save: unattached surface cache buffer unreadable"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restores GPU buffer contents for deferred unattached IOSurface device caches.
+    pub(crate) fn import_unattached(
+        &self,
+        device: &P::Device,
+        entries: &[(u64, Vec<u8>)],
+    ) -> Result<(), &'static str> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<(u64, P::Buffer)> = {
+            let state = self.lock();
+            let mut out = Vec::with_capacity(entries.len());
+            for (block, _) in entries {
+                let cache = state
+                    .by_block
+                    .get(block)
+                    .ok_or("snapshot_load: missing unattached surface cache")?;
+                out.push((*block, cache.device.clone_ref()));
+            }
+            out
+        };
+        let need_mem: Vec<P::Buffer> = targets
+            .iter()
+            .filter(|(_, b)| !b.memory_made())
+            .map(|(_, b)| b.clone_ref())
+            .collect();
+        self.make_memory(need_mem, MemoryFor::Fill);
+
+        for ((block, buf), (_, bytes)) in targets.iter().zip(entries.iter()) {
+            if !buf.memory_made() {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to allocate memory for unattached surface cache {block:#x}"
+                );
+                return Err("snapshot_load: surface cache memory allocation failed");
+            }
+            if !device.write_standalone_buffer(buf, bytes) {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to upload unattached surface cache {block:#x} ({} bytes)",
+                    bytes.len()
+                );
+                return Err("snapshot_load: surface cache upload failed");
+            }
+        }
+
+        let mut state = self.lock();
+        for (block, _) in entries {
+            if let Some(cache) = state.by_block.get_mut(block) {
+                let _ = cache.copy_through(MemoryFor::Fill);
+                cache.written = true;
+                cache.first_fill = None;
+                cache.zeros = false;
+                cache.lacks = false;
+                cache.changed = Changed::All;
+                cache.shapes.mark_owed_all();
+            }
+        }
+        Ok(())
     }
 
     /// `SURFACE_DOWNLOAD` of the block at `block` ([`SurfaceCaches::download`]), after every
@@ -21263,7 +21519,7 @@ pub(super) mod tests {
         assert_eq!(cache_id(&r), cache, "the same cache");
         // The view no buffer was made over goes, and its mapping with it on the surface worker
         // (`SurfaceView`'s drop): done before the next mark, which it would land after.
-        r.dec.surface_worker().flush();
+        r.dec.flush_surfaces();
         assert!(
             r.p.call_log()
                 .sels_since(attached)

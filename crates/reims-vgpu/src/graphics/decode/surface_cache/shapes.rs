@@ -698,7 +698,6 @@ impl ShapeKey {
 
     /// The plain shape of the same extent, a plane shape's where the extent is a plane's whole
     /// ("Plane shapes").
-    #[cfg(unix)]
     pub(crate) fn as_plain(&self) -> ShapeKey {
         ShapeKey {
             storage: false,
@@ -1275,7 +1274,6 @@ impl<T> ShapeTable<T> {
     /// clock), where the table holds it and `takes` its image: a texture that takes storage
     /// views it where its image takes every use the texture declares (the module doc, "Plane
     /// shapes").
-    #[cfg(unix)]
     pub(crate) fn find_plane(
         &mut self,
         key: &ShapeKey,
@@ -1297,7 +1295,6 @@ impl<T> ShapeTable<T> {
     }
 
     /// Whether the table holds the shape `key`.
-    #[cfg(unix)]
     pub(crate) fn holds(&self, key: &ShapeKey) -> bool {
         self.shapes.iter().any(|s| s.key == *key)
     }
@@ -1667,6 +1664,23 @@ impl<T> ShapeTable<T> {
     pub(crate) fn mark_dirty(&mut self, id: u64) -> bool {
         let shape = self.shapes.iter_mut().find(|s| s.id() == id);
         shape.map(|s| s.dirty = true).is_some()
+    }
+
+    /// Marks a shape whose pixels were directly uploaded during snapshot restore as valid & dirty.
+    pub(crate) fn mark_restored(&mut self, id: u64) {
+        if let Some(s) = self.shapes.iter_mut().find(|s| s.id() == id) {
+            s.owed = false;
+            s.dirty = true;
+            s.cleared = false;
+        }
+    }
+
+    pub(crate) fn mark_owed_all(&mut self) {
+        for s in &mut self.shapes {
+            s.owed = true;
+            s.cleared = false;
+            s.clean();
+        }
     }
 
     /// A command buffer wrote the storage shape `id`, the block's one, through a texture its walk

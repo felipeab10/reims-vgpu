@@ -46,7 +46,7 @@ const ADAPTERS_QUERY: &str = "$ProgressPreference = 'SilentlyContinue'; \
 const COUNTS_WAIT: Duration = Duration::from_secs(3);
 
 /// The QOM path of a VM's display device, which qemu.rs names `gfx`.
-const DISPLAY_PATH: &str = "/machine/peripheral/gfx";
+pub(crate) const DISPLAY_PATH: &str = "/machine/peripheral/gfx";
 
 /// The property of reims-graphics-pci whose set to true has the library write its degradation
 /// counts into QEMU's log before QMP answers (vendor/qemu hw/display/reims-graphics-pci.c).
@@ -542,7 +542,7 @@ fn system_info(
         "reims-ctl",
         format!(
             "version {}\n{}host {host}",
-            env!("CARGO_PKG_VERSION"),
+            env!("REIMS_CTL_VERSION"),
             builds(
                 env!("REIMS_CTL_STAMP"),
                 library,
@@ -853,7 +853,7 @@ mod tests {
             let runtime = crate::paths::runtime_dir();
             let short = crate::paths::short_runtime_dir();
             let name = format!("report-counts-{name}-{}", std::process::id());
-            let s = crate::vm::qmp_socket_in(&env.root.join(&name), &name, &runtime, &short);
+            let s = crate::vm::qmp_socket_in(&env.root.join(&name), &runtime, &short);
             std::fs::create_dir_all(s.parent().unwrap()).unwrap();
             let _ = std::fs::remove_file(&s);
             s
@@ -903,7 +903,7 @@ mod tests {
             let runtime = crate::paths::runtime_dir();
             let short = crate::paths::short_runtime_dir();
             let name = format!("report-pacing-{name}-{}", std::process::id());
-            let s = crate::vm::qmp_socket_in(&env.root.join(&name), &name, &runtime, &short);
+            let s = crate::vm::qmp_socket_in(&env.root.join(&name), &runtime, &short);
             std::fs::create_dir_all(s.parent().unwrap()).unwrap();
             let _ = std::fs::remove_file(&s);
             s

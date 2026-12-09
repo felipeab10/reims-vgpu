@@ -202,6 +202,8 @@ pub(crate) struct NvidiaGpu {
     pub(crate) vendor_id: u32,
     /// The GPU's PCI domain, bus, device and function; `None` where the device lists none.
     pub(crate) pci: Option<(u32, u32, u32, u32)>,
+    /// The GPU's Windows LUID, where the platform device answers one.
+    pub(crate) luid: Option<[u8; 8]>,
 }
 
 /// NVDEC's video for `device`'s sessions, whose GPU is `gpu`: the one they share, made on first
@@ -273,21 +275,51 @@ impl<P: Platform> NvidiaVideo<P> {
             );
             return None;
         }
-        let Some((domain, bus, slot, function)) = facts.pci else {
-            log::info!("hardware video: not on {NAME}: the GPU lists no PCI address");
-            return None;
-        };
-        let address = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
         // Every session kind's threads and waits in the NVIDIA crate run on `runtime`, an
         // encoder's made before any decoder's too, and the crate arms the runtime's exit gate as
         // CUDA loads, as a VA display takes its runtime as it opens.
-        reims_vgpu_video::nvidia::use_runtime(runtime);
-        let gpu = match Gpu::open(&GpuSelector::PciBusId(address.clone())) {
-            Ok(gpu) => Arc::new(gpu),
-            Err(error) => {
-                log::info!(
-                    "hardware video: not on {NAME}: CUDA opens no GPU at {address} ({error})"
-                );
+        let (address, gpu) = match (facts.pci, facts.luid) {
+            (Some((domain, bus, slot, function)), luid) => {
+                let pci = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
+                reims_vgpu_video::nvidia::use_runtime(runtime);
+                match Gpu::open(&GpuSelector::PciBusId(pci.clone())) {
+                    Ok(gpu) => (pci, Arc::new(gpu)),
+                    Err(pci_err) => match luid {
+                        Some(luid) => match Gpu::open(&GpuSelector::Luid(luid)) {
+                            Ok(gpu) => (gpu.info().pci_bus_id.clone(), Arc::new(gpu)),
+                            Err(luid_err) => {
+                                log::info!(
+                                    "hardware video: not on {NAME}: CUDA opens no GPU at {pci} \
+                                     ({pci_err}) or LUID {luid:02x?} ({luid_err})"
+                                );
+                                return None;
+                            }
+                        },
+                        None => {
+                            log::info!(
+                                "hardware video: not on {NAME}: CUDA opens no GPU at {pci} \
+                                 ({pci_err})"
+                            );
+                            return None;
+                        }
+                    },
+                }
+            }
+            (None, Some(luid)) => {
+                reims_vgpu_video::nvidia::use_runtime(runtime);
+                match Gpu::open(&GpuSelector::Luid(luid)) {
+                    Ok(gpu) => (gpu.info().pci_bus_id.clone(), Arc::new(gpu)),
+                    Err(error) => {
+                        log::info!(
+                            "hardware video: not on {NAME}: CUDA opens no GPU for LUID \
+                             {luid:02x?} ({error})"
+                        );
+                        return None;
+                    }
+                }
+            }
+            (None, None) => {
+                log::info!("hardware video: not on {NAME}: the GPU lists no PCI address or LUID");
                 return None;
             }
         };
@@ -490,9 +522,13 @@ fn import<P: Platform>(buffer: &P::Buffer, gpu: &Arc<Gpu>) -> Result<ImportedBuf
 
 /// The memory `exported` names imported on `gpu`; `Err` says why not.
 fn import_exported(exported: ExportedMemory, gpu: &Arc<Gpu>) -> Result<ImportedBuffer, String> {
+    #[cfg(unix)]
+    let handle = exported.fd;
+    #[cfg(windows)]
+    let handle = exported.handle;
     ImportedBuffer::import(
         gpu,
-        exported.fd,
+        handle,
         exported.allocation_size,
         exported.offset,
         exported.length,
@@ -1671,7 +1707,8 @@ fn copy_rows(
     }
 }
 
-/// What a VideoToolbox decoder sees of `error`: a stream that does not decode, or whose picture
+/// What a VideoToolbox decoder sees of `error`: a picture that predicts from a reference the
+/// decoder does not hold as a missing reference; a stream that does not decode, or whose picture
 /// NVDEC failed, as bad data; one NVDEC cannot decode as unsupported; a leading picture the
 /// stream's random access skips as skipped; and the rest as the decoder's malfunction, a
 /// picture smaller than NVDEC decodes among them, as Apple's decoders answer a size they do not
@@ -1679,6 +1716,7 @@ fn copy_rows(
 fn video_error(error: reims_vgpu_video::nvidia::Error) -> VideoError {
     use reims_vgpu_video::nvidia::Error;
     match error {
+        Error::MissingReference(_) => VideoError::MissingReference(error.to_string()),
         Error::Bitstream(_) | Error::Picture(_) | Error::DecodeFailed(_) => {
             VideoError::BadData(error.to_string())
         }
