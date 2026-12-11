@@ -21,8 +21,8 @@ use super::types::{
 };
 use super::values::{
     ArgumentDesc, BufferDesc, DepthStencilDesc, FullComputePipelineDesc,
-    FullMeshRenderPipelineDesc, FullRenderPipelineDesc, HeapDesc, HeapMade, IcbDesc, PagesInPlace,
-    PagesPlane, RenderPipelineDesc, SamplerDesc,
+    FullMeshRenderPipelineDesc, FullRenderPipelineDesc, HeapDesc, HeapMade, IcbDesc, NilCause,
+    PagesInPlace, PagesPlane, RenderPipelineDesc, SamplerDesc,
 };
 use super::{Handle, Platform};
 use crate::core::raise::{OnFault, RaiseResult};
@@ -180,7 +180,6 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// ([`ExportedMemory::offset`](super::resource::ExportedMemory::offset)) the buffer's first
     /// byte as for any. Reached both under a handler and with none: `on` says
     /// which this call is.
-    #[cfg(unix)]
     fn new_exportable_buffer_of_length(
         &self,
         on: OnFault,
@@ -223,7 +222,6 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// memory. `Ok(None)` where the platform makes none (the default, and a device that exports no
     /// dma-buf of a buffer's memory), and the caller makes the buffer as before. Reached both under
     /// a handler and with none: `on` says which this call is.
-    #[cfg(unix)]
     fn new_dma_buf_buffer_of_length_padding_unobserved(
         &self,
         on: OnFault,
@@ -253,7 +251,6 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// makes none, and the caller makes the buffer as any other. The default makes the buffer as
     /// the make for `handle` does, its memory at once. Reached both under a handler and with
     /// none: `on` says which this call is.
-    #[cfg(unix)]
     fn new_deferred_exportable_buffer_of_length(
         &self,
         on: OnFault,
@@ -263,7 +260,7 @@ pub trait GpuDevice<P: Platform>: Handle {
         handle: super::resource::SurfaceHandle,
     ) -> RaiseResult<Option<P::Buffer>> {
         match handle {
-            super::resource::SurfaceHandle::OpaqueFd => {
+            super::resource::SurfaceHandle::Opaque => {
                 self.new_exportable_buffer_of_length(on, length, options, aligned_byte)
             }
             super::resource::SurfaceHandle::DmaBuf => self
@@ -277,7 +274,6 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// undefined. `Ok(None)` where the platform makes none (the default, and a device that
     /// exports no such memory or makes no such plane), and the caller keeps the planes in images
     /// of its own. Reached both under a handler and with none: `on` says which this call is.
-    #[cfg(unix)]
     fn new_exported_surface(
         &self,
         on: OnFault,
@@ -494,6 +490,15 @@ pub trait GpuDevice<P: Platform>: Handle {
         on: OnFault,
         descriptor: &P::TextureDescriptor,
     ) -> RaiseResult<Option<P::Texture>>;
+    /// No Metal counterpart: [`new_texture`](GpuDevice::new_texture), with what a nil was for
+    /// ([`NilCause`]). The default answers every nil as [`NilCause::Other`].
+    fn new_texture_or_cause(
+        &self,
+        on: OnFault,
+        descriptor: &P::TextureDescriptor,
+    ) -> RaiseResult<Result<P::Texture, NilCause>> {
+        Ok(self.new_texture(on, descriptor)?.ok_or(NilCause::Other))
+    }
     /// sel: reserveResourceIndicesForResourceType:indices:indexCount: SPI
     /// (types 0, 1 and 5). `indexCount` is `indices.len()`.
     fn reserve_resource_indices(&self, resource_type: u64, indices: &[u64]) -> RaiseResult<()>;
@@ -543,6 +548,14 @@ pub trait GpuDevice<P: Platform>: Handle {
     /// sel: newBufferWithDescriptor: SPI — from a private `MTLBufferDescriptor` made from
     /// `desc`.
     fn new_buffer(&self, desc: BufferDesc<'_>) -> RaiseResult<Option<P::Buffer>>;
+    /// No Metal counterpart: [`new_buffer`](GpuDevice::new_buffer), with what a nil was for
+    /// ([`NilCause`]). The default answers every nil as [`NilCause::Other`].
+    fn new_buffer_or_cause(
+        &self,
+        desc: BufferDesc<'_>,
+    ) -> RaiseResult<Result<P::Buffer, NilCause>> {
+        Ok(self.new_buffer(desc)?.ok_or(NilCause::Other))
+    }
     /// sel: newHeapWithDescriptor: — from a heap descriptor made from `desc`, and that
     /// descriptor's `resourceOptions` read after the creation.
     fn new_heap(&self, desc: &HeapDesc) -> RaiseResult<HeapMade<P>>;
@@ -608,4 +621,44 @@ pub trait GpuDevice<P: Platform>: Handle {
         &self,
         desc: &FullComputePipelineDesc<'_, P>,
     ) -> Result<Option<P::ComputePipeline>, NsErrorText>;
+
+    /// Waits for all submitted GPU work on this device to complete without tearing down the device.
+    fn wait_idle(&self) {}
+
+    /// Reads the current timeline value of a non-shared `MTLEvent` (0 if unsupported).
+    fn event_signaled_value(&self, _event: &P::Event) -> u64 {
+        0
+    }
+
+    /// Restores a non-shared `MTLEvent`'s timeline value across host process restart.
+    fn event_restore_signaled_value(&self, _event: &P::Event, _value: u64) -> bool {
+        true
+    }
+
+    /// Reads the contents of a standalone GPU buffer (Shared/Managed/Private) for snapshotting.
+    /// Returns `Ok(None)` if the buffer has no backed contents or this platform does not support
+    /// readback; returns `Err(...)` if a GPU transfer fails.
+    fn read_standalone_buffer(&self, _buffer: &P::Buffer) -> Result<Option<Vec<u8>>, &'static str> {
+        Ok(None)
+    }
+
+    /// Restores the contents of a standalone GPU buffer from snapshot bytes.
+    fn write_standalone_buffer(&self, _buffer: &P::Buffer, _data: &[u8]) -> bool {
+        false
+    }
+
+    /// Reads all mip levels and array/cube slices of a standalone GPU texture into packed bytes.
+    /// Returns `Ok(None)` for non-transferable formats (MSAA, Memoryless, depth/stencil) or on
+    /// platforms without readback; returns `Err(...)` if a GPU transfer fails.
+    fn read_standalone_texture(
+        &self,
+        _texture: &P::Texture,
+    ) -> Result<Option<Vec<u8>>, &'static str> {
+        Ok(None)
+    }
+
+    /// Uploads packed mip/slice bytes back into a standalone GPU texture.
+    fn write_standalone_texture(&self, _texture: &P::Texture, _data: &[u8]) -> bool {
+        false
+    }
 }

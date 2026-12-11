@@ -1,6 +1,6 @@
 //! The rt platform's textures ([`RtTexture`]): rt's textures, made by the device's
-//! `newTextureWithDescriptor:` ([`make`]) and by a texture's views, each an optimal image in
-//! device-local memory (or a view of one) that the guest's CPU reaches only through
+//! `newTextureWithDescriptor:` ([`make_or_cause`]) and by a texture's views, each an optimal
+//! image in device-local memory (or a view of one) that the guest's CPU reaches only through
 //! `replaceRegion:`; and textures over a buffer's bytes, made by the buffers' piece
 //! (`super::buffer`) through [`make_over`], of the buffer's storage mode, a tiled one of more
 //! levels among them, an image of the platform's own that takes the bytes at its first use
@@ -98,11 +98,13 @@
 //! (`rt-refused-metal`), where Metal aborts. A `replaceRegion:` rt refuses changes nothing, counted
 //! likewise.
 //!
-//! **A copy.** `replaceRegion:`'s bytes are guest memory, which the guest writes while they are
-//! read, so no shared slice may cover them, and rt takes a slice: the platform copies them into
-//! memory of its own first (`crate::gpu::resource::first_bytes`), a copy Metal does not make,
-//! counted per call ([`COPY_CODE`]) and by bytes ([`COPY_BYTES_CODE`]), until rt reads them through
-//! their pointer.
+//! **The bytes.** `replaceRegion:`'s bytes are guest memory, which the guest writes while they are
+//! read, so no shared slice may cover them. rt reads them in place through their pointer
+//! (`crate::gpu::resource::guest_bytes`, rt's `HostBytes::from_raw`), as Metal does. Two kinds
+//! copy them into memory of their own first (`crate::gpu::resource::first_bytes`), a copy Metal
+//! does not make, counted per call ([`COPY_CODE`]) and by bytes ([`COPY_BYTES_CODE`]): a tiled
+//! texture's level 0, whose writer takes a slice, and a texture over a buffer, which may lie over
+//! the very bytes it is given, where rt's write into it is a nonoverlapping copy.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -117,7 +119,7 @@ use crate::core::platform::Platform;
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::resource::{GpuResource, Texture};
 use crate::core::platform::types::{MtlRegion, NsRange, Swizzle};
-use crate::core::platform::values::TextureDesc;
+use crate::core::platform::values::{NilCause, TextureDesc};
 use crate::core::raise::RaiseResult;
 use crate::core::sync::Mutex;
 
@@ -790,15 +792,27 @@ fn undo(
 /// `newTextureWithDescriptor:` of `desc` on `device`, for `sel`: rt's texture of the descriptor,
 /// at the guest's index where it places one and shaders reach the texture, else at one of the
 /// platform's own where shaders reach it (the module's docs). Nil where rt refuses it, counted.
-pub fn make(
+/// Each make is a read of the Private peak's (`super::device::note_private_peak`), as a texture
+/// placed in a texture block can take a new Private allocation that no take of a block makes.
+/// The nil's cause is rt's refusal's of the make (`super::unbuilt::nil_cause`), any other
+/// refusal's of no memory.
+pub fn make_or_cause(
     device: &RtObj<RtDevice>,
     sel: &'static str,
     desc: &TextureDesc,
-) -> Option<RtObj<RtTexture>> {
+) -> Result<RtObj<RtTexture>, NilCause> {
     let options = desc.resource_options.unwrap_or(0);
-    let make = |d: &rt::TextureDescriptor, index: Option<u32>| device.rt().new_texture(d, index);
+    let cause = std::cell::Cell::new(NilCause::Other);
+    let make = |d: &rt::TextureDescriptor, index: Option<u32>| {
+        let made = device.rt().new_texture(d, index);
+        super::device::note_private_peak(&device.rt().counters().gauges());
+        if let Err(error) = &made {
+            cause.set(super::unbuilt::nil_cause(error));
+        }
+        made
+    };
     let diag = |shape: &Shape| Made::new(Call::Plain, shape);
-    made_of(device, sel, desc, options, make, diag)
+    made_of(device, sel, desc, options, make, diag).ok_or_else(|| cause.get())
 }
 
 /// `newTextureWithDescriptor:` of a texture buffer (`MTLTextureTypeTextureBuffer`) of
@@ -810,10 +824,11 @@ pub fn make(
 /// of the format (`Device::minimum_texture_buffer_alignment`, the device's
 /// `minimumTextureBufferAlignmentForPixelFormat:`); then the texture over it from offset 0, rows
 /// `bytesPerRow` apart, as the buffer's `newTextureWithDescriptor:offset:bytesPerRow:` makes it,
-/// at the index [`make`] would give it. The texture holds the buffer ([`RtTexture::held`]), which
-/// goes with it. The buffer is the platform's: the guest names it by no object id, GPU address or
-/// resource index, and the call stays the device's in a recording. Nil where rt refuses the
-/// format as a texture buffer, the buffer or the texture, counted under `sel`.
+/// at the index [`make_or_cause`] would give it. The texture holds the buffer
+/// ([`RtTexture::held`]), which goes with it. The buffer is the platform's: the guest names it by
+/// no object id, GPU address or resource index, and the call stays the device's in a recording.
+/// Nil where rt refuses the format as a texture buffer, the buffer or the texture, counted under
+/// `sel`.
 pub(super) fn make_texture_buffer(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -894,10 +909,10 @@ pub(super) fn make_texture_buffer_in(
 }
 
 /// A texture of `desc` over a buffer's or a heap's memory of the resource options `held`, for
-/// `sel`: the texture `over` makes of rt's descriptor at the index [`make`] would give it (rt's
-/// `Buffer::new_texture`, `Device::new_heap_texture`), answering the descriptor's options with
-/// `held`'s bits `taken` (a buffer's storage mode, as rt makes the texture of the buffer's whatever
-/// the descriptor's; a heap's modes, which its resources take), what it is for the boot
+/// `sel`: the texture `over` makes of rt's descriptor at the index [`make_or_cause`] would give
+/// it (rt's `Buffer::new_texture`, `Device::new_heap_texture`), answering the descriptor's options
+/// with `held`'s bits `taken` (a buffer's storage mode, as rt makes the texture of the buffer's
+/// whatever the descriptor's; a heap's modes, which its resources take), what it is for the boot
 /// diagnostics `diag`'s of its shape, lying over `copied` where the memory is a copy of host
 /// pages (`super::copied`). Nil where rt refuses it, counted.
 pub(super) fn make_over(
@@ -1120,12 +1135,11 @@ pub(super) fn surface_plane(
     })
 }
 
-/// `surface_plane`'s texture (Windows hosts), as a recording holds an exported surface's plane
+/// `surface_plane`'s texture, as a recording holds an exported surface's plane
 /// (`super::surface`, "Its records"): the surface's
 /// [`SURFACE_PLANE`](crate::recorder::SURFACE_PLANE) of plane `at`, whose result the views,
 /// copies and commands that name the plane name. What the other API writes into the plane is
 /// not in the stream.
-#[cfg(unix)]
 pub(super) fn exported_plane<S: Send + Sync + 'static>(
     device: &RtObj<RtDevice>,
     surface: &RtObj<S>,
@@ -1811,8 +1825,9 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
         self.protection_options
     }
 
-    /// rt's, of a copy of the bytes (the module's docs, "A copy"): a range at or near NULL dies, as
-    /// Metal's read of it faults (`crate::gpu::resource::first_bytes`). What rt refuses (a Private
+    /// rt's, of the bytes in place or of a copy of them (the module's docs, "The bytes"): a range
+    /// at or near NULL dies, as Metal's read of it faults (`crate::gpu::resource::guest_bytes` and
+    /// `first_bytes`). What rt refuses (a Private
     /// texture, a region outside the level or off its format's block grid, rows that do not cover
     /// it) changes nothing, counted, where Metal's validation aborts. Of a tiled texture's level 0
     /// the bytes go into its buffer's bytes, which its next use takes (`super::tiled`).
@@ -1845,11 +1860,12 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
                 refused_as(REPLACE, RtRefusal::Refused, &why);
                 return Ok(());
             };
-            let bytes = crate::gpu::resource::first_bytes(REPLACE, pixel_bytes, usize::MAX);
-            counted_copy(bytes.len());
             if level == 0
                 && let Some(tiled) = self.tiled()
             {
+                // The tiled path takes a slice: its bytes are copied first (the module's docs).
+                let bytes = crate::gpu::resource::first_bytes(REPLACE, pixel_bytes, usize::MAX);
+                counted_copy(bytes.len());
                 if let Err((kind, why)) =
                     tiled.replace(region, u64::from(slice), &bytes, bytes_per_row)
                 {
@@ -1857,14 +1873,21 @@ impl Texture<RtPlatform> for RtObj<RtTexture> {
                 }
                 return Ok(());
             }
-            if let Err(error) = self.rt().replace_region(
-                r,
-                level,
-                slice,
-                rt::HostBytes::from(bytes.as_slice()),
-                bytes_per_row,
-                bytes_per_image,
-            ) {
+            // A texture over a buffer may lie over the very bytes it is given, and rt writes it
+            // with a nonoverlapping copy: those bytes are copied first, as before (the module's
+            // docs, "The bytes"); any other texture's rt reads in place.
+            let copied;
+            let bytes = if self.over().is_some() {
+                copied = crate::gpu::resource::first_bytes(REPLACE, pixel_bytes, usize::MAX);
+                counted_copy(copied.len());
+                rt::HostBytes::from(copied.as_slice())
+            } else {
+                crate::gpu::resource::guest_bytes(REPLACE, pixel_bytes)
+            };
+            if let Err(error) =
+                self.rt()
+                    .replace_region(r, level, slice, bytes, bytes_per_row, bytes_per_image)
+            {
                 rt_refused(REPLACE, &error);
             }
             Ok(())
@@ -2314,6 +2337,7 @@ mod tests {
         let commit = || {
             order.add(Flight {
                 cb: None,
+                part: None,
                 by: CommittedBy::Platform,
                 committed: 0,
                 encoders: Vec::new(),
@@ -2567,7 +2591,8 @@ mod tests {
         let shared = make(&small).expect("a Shared texture");
         let pixels = HostRange::of_slice(&bytes);
         assert_eq!(shared.replace_region(region, 0, 0, pixels, 16, 0), Ok(()));
-        assert_eq!(counted(COPY_CODE), copies + 1);
+        // A texture over no buffer: rt reads the bytes in place, with no copy counted.
+        assert_eq!(counted(COPY_CODE), copies);
         assert_eq!(counted(RtRefusal::Refused.code()), metal);
 
         // An image for views takes no index; a view of it at the guest's index reads its texels.

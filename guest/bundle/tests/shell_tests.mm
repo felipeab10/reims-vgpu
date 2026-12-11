@@ -1,8 +1,10 @@
 /*
- * shell_tests: the Metal shell's user-space check, run on the Mac's native arch
- * (guest/bundle/Makefile `test`). It exercises the NSObject-based object wrappers
- * — the part of the shell that does not need Apple's private device base — and
- * pins the ROUTING ASSERTION PATTERN the four later slices copy:
+ * shell_tests: the Metal shell's user-space check, run for the guest's arch: x86_64,
+ * under Rosetta on an Apple-silicon Mac, and arm64 in that Mac's arm64 pass
+ * (guest/bundle/Makefile `test`); its summary line names the arch. It exercises the
+ * NSObject-based object wrappers — the part of the shell that does not need Apple's
+ * private device base — and pins the ROUTING ASSERTION PATTERN the four later slices
+ * copy:
  *
  *   build a ring + serialiser (the shared tests/rgfx_test_ring.hpp harness, the
  *   same one the serialiser check uses) -> instantiate a wrapper, which routes its
@@ -27,6 +29,7 @@
 #include <map>
 #include <mach/mach.h>
 #include <memory>
+#include <sys/sysctl.h>
 #include <tuple>
 
 #import "RgfxBuffer.h"
@@ -106,6 +109,7 @@
 #include "reims_graphics_wire.h"
 #include "rgfx_argument_reply.hpp"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks, TestRing, expectMessage
+#import "rgfx_test_sdk_compat.hpp" // the macOS 27 SDK's names on an older SDK
 
 
 @interface TestHandle : RgfxResource <MTLBuffer, MTLTexture, MTLRenderPipelineState,
@@ -467,6 +471,9 @@ void syncAsCommitted(std::initializer_list<id> textures);
 	return family >= MTLGPUFamilyApple1 && family <= MTLGPUFamilyApple9;
 }
 @end
+
+// The copy reserve's death (tests/pool_less_tests.mm), which dies_case runs.
+int rgfxPoolLessDies(const char *name);
 
 namespace {
 
@@ -2971,6 +2978,34 @@ static MTLRasterizationRateMapDescriptor *rateMapDescriptor()
 
 static void rateMapDiesCase(Fixture &fx, const char *name);
 
+static MTLPixelFormat threeChannelFormat(id, SEL)
+{
+	return static_cast<MTLPixelFormat>(45);
+}
+
+// A 64 x 64 Private 2D descriptor whose pixelFormat answers the three-channel format 45, which no
+// setter wrote: the x86 Macs' Metal ends the process in the descriptor's setter at a three-channel
+// format, "pixelFormat (45) is not a valid MTLPixelFormat." (docs/graphics-kext/dgpu-oracle.md,
+// Q12), and texture2DDescriptorWithPixelFormat: sets it, so such a descriptor reaches a creator
+// only where Metal's setter takes it (on Apple silicon, Q12). The descriptor is a subclass of its
+// own class that answers 45 at the getter, which the creators' validation reads, so the case
+// reaches the validation on every Mac.
+static MTLTextureDescriptor *threeChannelDescriptor()
+{
+	MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+	td.width = 64;
+	td.height = 64;
+	td.storageMode = MTLStorageModePrivate;
+	Class sub = objc_allocateClassPair(object_getClass(td), "ThreeChannelTestDescriptor", 0);
+	CHECK(sub != Nil);
+	const std::string formatType = std::string(@encode(MTLPixelFormat)) + "@:";
+	CHECK(class_addMethod(sub, @selector(pixelFormat), (IMP)threeChannelFormat, formatType.c_str()));
+	objc_registerClassPair(sub);
+	object_setClass(td, sub);
+	CHECK(td.pixelFormat == 45);
+	return td;
+}
+
 // The cases checkDies runs, each in a process of its own: each ends the process where it should,
 // else it answers 0, which its check fails.
 static void unspecialisedPipelineDies(Fixture &fx, const char *name); // below
@@ -2980,6 +3015,7 @@ static int dies_case(const char *name)
 	signal(SIGABRT, [](int) { _exit(kAborted); });
 	Fixture fx;
 	@autoreleasepool {
+	rgfxPoolLessDies(name);
 	if (std::strncmp(name, "pipeline-unspecialised-", 23) == 0)
 		unspecialisedPipelineDies(fx, name + 23);
 	for (const SurfaceCase &c : kSurfaceCases) {
@@ -3258,13 +3294,17 @@ static int dies_case(const char *name)
 			(void)[buf newTextureWithDescriptor:desc offset:0 bytesPerRow:64];
 		}
 	}
-	// A texture of a placement heap, in the format and type the case names.
-	auto heapTexture = [&](MTLPixelFormat format, NSUInteger samples) {
+	// A texture of a placement heap, of `td`.
+	auto heapTextureOf = [&](MTLTextureDescriptor *td) {
 		MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
 		hd.size = 0x100000;
 		hd.storageMode = MTLStorageModePrivate;
 		hd.type = MTLHeapTypePlacement;
 		RgfxHeap *heap = [RgfxHeap heapWithDescriptor:hd device:nil serializer:&fx.ser];
+		(void)[heap newTextureWithDescriptor:td offset:0];
+	};
+	// A texture of a placement heap, in the format and type the case names.
+	auto heapTexture = [&](MTLPixelFormat format, NSUInteger samples) {
 		MTLTextureDescriptor *td =
 		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
 		                                                       width:64
@@ -3276,10 +3316,10 @@ static int dies_case(const char *name)
 			td.sampleCount = samples;
 			td.usage = MTLTextureUsageRenderTarget;
 		}
-		(void)[heap newTextureWithDescriptor:td offset:0];
+		heapTextureOf(td);
 	};
 	if (std::strcmp(name, "texture-three-channel") == 0)
-		heapTexture(static_cast<MTLPixelFormat>(45), 0);
+		heapTextureOf(threeChannelDescriptor());
 	if (std::strcmp(name, "texture-multisample-compressed") == 0)
 		heapTexture(MTLPixelFormatBC1_RGBA, 4);
 	if (std::strcmp(name, "texture-multisample-422") == 0)
@@ -3588,6 +3628,16 @@ static void rateMapDiesCase(Fixture &fx, const char *name)
 }
 
 // A copy into a Private buffer and a coordinate map the host refuses end the process.
+// A CPU copy whose staging buffer the Shared pool refused, on a device whose copy reserve was
+// refused at its start and again at need, ends the process, naming both refusals
+// (RgfxCopyReserve::use), rather than drop the copy's bytes.
+void test_copy_reserve_refused_twice_ends_the_process()
+{
+	checkDies("copy-reserve-refused",
+	          "the copy reserve was refused at the device's start (the device region had no block "
+	          "of 64 KiB) and again at need (the device region had no block of 64 KiB)");
+}
+
 void test_rasterization_rate_map_deaths()
 {
 	checkDies("ratemap-private-copy",
@@ -6547,15 +6597,15 @@ void test_dynamic_library_routing()
 
 	// A write the system refuses answers the error Foundation's atomic write answers for it (this
 	// Mac's Foundation the reference): in a directory the process may not write in, which refuses
-	// the file made beside it, and, past that file, a name too long and a directory at the path.
-	// Their debug descriptions, diagnostics, are each one's own.
+	// the file made beside it, and, past that file, a name too long. Their debug descriptions,
+	// diagnostics, are each one's own.
 	NSString *ro = [dir stringByAppendingPathComponent:@"ro"];
 	CHECK(mkdir(ro.fileSystemRepresentation, 0755) == 0 && chmod(ro.fileSystemRepresentation, 0555) == 0);
 	NSString *adir = [dir stringByAppendingPathComponent:@"adir"];
 	CHECK(mkdir(adir.fileSystemRepresentation, 0755) == 0);
 	NSString *longName = [@"" stringByPaddingToLength:300 withString:@"n" startingAtIndex:0];
 	for (NSString *at in @[
-		     [ro stringByAppendingPathComponent:@"lib.metallib"], [dir stringByAppendingPathComponent:longName], adir
+		     [ro stringByAppendingPathComponent:@"lib.metallib"], [dir stringByAppendingPathComponent:longName]
 	     ]) {
 		NSURL *refused = [NSURL fileURLWithPath:at];
 		NSError *ours = nil, *foundation = nil;
@@ -6576,6 +6626,26 @@ void test_dynamic_library_routing()
 			std::fprintf(stderr, "the dynamic library's refused write answered %s\nFoundation's answered %s\n",
 			             ours.description.UTF8String, foundation.description.UTF8String);
 		CHECK(same);
+	}
+	// A directory at the path answers what macOS 27's Foundation answers there (measured:
+	// 27.0.1), on every Mac, as the guest takes the latest release's answers: no such file,
+	// NSCocoaErrorDomain 4 over ENOENT, with the path and its file URL and no folder (macOS
+	// 26.7.1's Foundation answers 512, NSFileWriteUnknownError, "couldn't be saved in the folder",
+	// on an x86-64 Mac).
+	{
+		NSError *ours = nil;
+		CHECK(![dylib serializeToURL:[NSURL fileURLWithPath:adir] error:&ours]);
+		NSError *cause = ours.userInfo[NSUnderlyingErrorKey];
+		NSURL *url = ours.userInfo[NSURLErrorKey];
+		NSSet *keys =
+		    [NSSet setWithArray:@[ NSFilePathErrorKey, NSURLErrorKey, NSUnderlyingErrorKey ]];
+		CHECK([ours.domain isEqualToString:NSCocoaErrorDomain] &&
+		      ours.code == NSFileNoSuchFileError);
+		CHECK([[NSSet setWithArray:ours.userInfo.allKeys] isEqualToSet:keys]);
+		CHECK([ours.userInfo[NSFilePathErrorKey] isEqual:adir]);
+		CHECK([url.absoluteString
+		    isEqualToString:[NSURL fileURLWithPath:adir isDirectory:NO].absoluteString]);
+		CHECK([cause.domain isEqualToString:NSPOSIXErrorDomain] && cause.code == ENOENT);
 	}
 	// None leaves a file of its own behind.
 	NSFileManager *files = [NSFileManager defaultManager];
@@ -8515,7 +8585,7 @@ void test_pipeline_reflection_from_air()
 // functions on macOS 11) and its pipelines' where arguments are under function constants it has no
 // value of, made by name and with values that lack some constants (tests/predicated_arguments.metal,
 // RGFX_PREDICATED_ARGUMENTS): the arguments Metal lists, in order, of their types and at their
-// indices (measured: oracle predref, macbook-pro-2019 on macOS 26.7.1, the AMD Radeon Pro 5300M,
+// indices (measured: oracle predref, a 2019 MacBook Pro on macOS 26.7.1, the AMD Radeon Pro 5300M,
 // over these functions compiled at run time and built for macOS 11 and for 26 alike). Made by name,
 // a function lists no argument under a predicate, `is_function_constant_defined(kA) ? kA : true`'s
 // among them, and one at an index a constant computes at 0xFFFFFFFF, every one used. With values
@@ -10259,7 +10329,7 @@ void test_overlapping_arguments_refused_as_metal()
 // arguments at one location, or mix those; values set by name, by index and in a descriptor. Each
 // answer, the function or nil and the error's domain, code and words, is Metal's own for the same
 // bytes on this Mac, and the oracle's (measured: the probe of these functions on the AMD Radeon Pro
-// 5300M of macbook-pro-2019, macOS 26.7.1 (25G241), and on the M3 Max, macOS 27.0.1, the same
+// 5300M of a 2019 MacBook Pro, macOS 26.7.1 (25G241), and on the M3 Max, macOS 27.0.1, the same
 // answers): an argument whose index the values leave undecided is refused, its line naming the
 // global the module stores its index in and taking no location, beside the lines of arguments that
 // overlap, in their order; one whose predicate they leave undecided is left out. Before, the
@@ -12477,7 +12547,7 @@ void test_reply_reader_completion()
 
 	// An invalid resource carries Metal's description and the IOGPU error under it, as Metal's
 	// does (measured on the M3 Max); a code Metal was not measured failing with carries the
-	// code alone.
+	// code alone. On an x86-64 guest the description is the AMD 5300M's.
 	auto failWith = [&](uint32_t status, uint32_t code) -> id<MTLCommandBuffer> {
 		id<MTLCommandBuffer> b = [queue commandBuffer];
 		uint64_t objId = ((RgfxResource *)b).rgfxObjId;
@@ -12500,8 +12570,13 @@ void test_reply_reader_completion()
 	id<MTLCommandBuffer> invalid = failWith(RGFX_CB_INVALID_RESOURCE, 9);
 	CHECK([invalid.error.domain isEqualToString:MTLCommandBufferErrorDomain]);
 	CHECK(invalid.error.code == MTLCommandBufferErrorInvalidResource);
+#if defined(__x86_64__)
+	CHECK([invalid.error.localizedDescription
+	    isEqualToString:@"Invalid Resource (00000009:kIOAccelCommandBufferCallbackErrorInvalidResource)"]);
+#else
 	CHECK([invalid.error.localizedDescription
 	    isEqualToString:@"Invalid Resource (00000009:kIOGPUCommandBufferCallbackErrorInvalidResource)"]);
+#endif
 	NSError *under = invalid.error.userInfo[NSUnderlyingErrorKey];
 	CHECK(under != nil && [under.domain isEqualToString:@"IOGPUCommandQueueErrorDomain"] &&
 	      under.code == 9 && under.userInfo.count == 0);
@@ -18163,6 +18238,117 @@ void test_automatic_shared_heap_buffers_are_its_bytes()
 	drainRing(fx.ring);
 }
 
+// askTextureSize's answer, each ask counted in g_textureSizeAsks.
+static uint32_t g_textureSizeAsks = 0;
+bool askTextureSizeCounted(void *context, const void *message, uint32_t size, void *reply,
+                           uint32_t capacity, uint32_t *reply_size)
+{
+	g_textureSizeAsks++;
+	return askTextureSize(context, message, size, reply, capacity, reply_size);
+}
+
+// A Memoryless texture, which an Apple GPU's rules let a heap make, takes none of the heap, as the
+// M3 Max under macOS 27.0.1 answers (metal2vulkan's probe memoryless_load_heap.m): an Automatic
+// heap, Private or Shared, makes it with no range taken, routed at offset 0, its usedSize and
+// maxAvailableSizeWithAlignment: as they were, so the texture of the heap's mode made next lies at
+// 0; a Placement heap makes it at any offset, past its end too, routed at the offset asked, where
+// a Private texture past its end is nil and posts nothing. Each answers its storage mode, a
+// heapOffset of 0, an allocatedSize of 0 and its heap's aliasing (NO in an Automatic heap until
+// made aliasable, which gives nothing back; YES in a Placement one); no size is asked of the host
+// for it.
+void test_memoryless_heap_textures_take_none_of_the_heap()
+{
+	id apple = [RgfxAppleFamilyDevice new]; // held: a heap keeps its device weakly
+	auto descriptor = [](MTLStorageMode storage) {
+		MTLTextureDescriptor *d =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+		                                                       width:64
+		                                                      height:64
+		                                                   mipmapped:NO];
+		d.storageMode = storage;
+		d.usage = MTLTextureUsageRenderTarget;
+		return d;
+	};
+	MTLTextureDescriptor *memoryless = descriptor(MTLStorageModeMemoryless);
+	MTLTextureDescriptor *priv = descriptor(MTLStorageModePrivate);
+	auto made = [&](id<MTLTexture> t, id<MTLHeap> heap, BOOL aliasable) {
+		CHECK(t != nil && t.heap == heap && t.storageMode == MTLStorageModeMemoryless);
+		CHECK(t.heapOffset == 0 && t.allocatedSize == 0 && t.isAliasable == aliasable);
+	};
+	// An Automatic heap: Private, and Shared over host memory.
+	static uint8_t bytes[0x100000];
+	for (const MTLStorageMode storage : {MTLStorageModePrivate, MTLStorageModeShared}) {
+		Fixture fx;
+		fx.ser.setAsker(&askTextureSizeCounted, nullptr);
+		g_textureSizeAsks = 0;
+		MTLHeapDescriptor *d = [MTLHeapDescriptor new];
+		d.size = sizeof(bytes);
+		d.storageMode = storage;
+		d.type = MTLHeapTypeAutomatic;
+		@autoreleasepool {
+			RgfxHeap *heap =
+			    storage == MTLStorageModePrivate
+			        ? [RgfxHeap heapWithDescriptor:d device:apple serializer:&fx.ser]
+			        : [RgfxHeap heapOverHostMemoryWithDescriptor:d
+			                                        regionOffset:RGFX_CONTEXT_ALLOCATIONS_OFFSET
+			                                            contents:bytes
+			                                         deallocator:nil
+			                                              device:apple
+			                                          serializer:&fx.ser];
+			CHECK(heap != nil);
+			if (storage == MTLStorageModePrivate)
+				(void)expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+			else
+				(void)expectMessage<RgfxHeapOverHostMemory>(fx.ring,
+				                                            RGFX_CMD_HEAP_OVER_HOST_MEMORY);
+			const NSUInteger most = [heap maxAvailableSizeWithAlignment:256];
+			id<MTLTexture> t = [heap newTextureWithDescriptor:memoryless];
+			auto m = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
+			CHECK(m.heap_obj_id == heap.rgfxObjId && m.heap_offset == 0);
+			CHECK(m.desc.options == memoryless.resourceOptions);
+			made(t, heap, NO);
+			CHECK(heap.usedSize == 0 && [heap maxAvailableSizeWithAlignment:256] == most);
+			[t makeAliasable];
+			CHECK(t.isAliasable && heap.usedSize == 0);
+			id<MTLTexture> p = [heap newTextureWithDescriptor:descriptor(storage)];
+			auto pm = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
+			CHECK(p != nil && pm.heap_offset == 0 && p.allocatedSize == 264192);
+			CHECK(heap.usedSize == 264192 && g_textureSizeAsks == 1);
+			drainRing(fx.ring);
+		}
+		drainRing(fx.ring);
+	}
+	// A Placement heap of 1 MiB.
+	Fixture fx;
+	fx.ser.setAsker(&askTextureSizeCounted, nullptr);
+	g_textureSizeAsks = 0;
+	MTLHeapDescriptor *d = [MTLHeapDescriptor new];
+	d.size = 0x100000;
+	d.storageMode = MTLStorageModePrivate;
+	d.type = MTLHeapTypePlacement;
+	@autoreleasepool {
+		RgfxHeap *heap = [RgfxHeap heapWithDescriptor:d device:apple serializer:&fx.ser];
+		CHECK(heap != nil && heap.size == 0x100000);
+		(void)expectMessage<RgfxHeapCreate>(fx.ring, RGFX_CMD_HEAP_CREATE);
+		NSMutableArray *kept = [NSMutableArray array]; // none goes before the last is made
+		for (const NSUInteger offset : {NSUInteger{0}, NSUInteger{0x40}, NSUInteger{0x100000},
+		                                NSUInteger{0x200001}}) {
+			id<MTLTexture> t = [heap newTextureWithDescriptor:memoryless offset:offset];
+			auto m = expectMessage<RgfxTextureCreate>(fx.ring, RGFX_CMD_TEXTURE_CREATE);
+			CHECK(m.heap_obj_id == heap.rgfxObjId && m.heap_offset == offset);
+			made(t, heap, YES);
+			if (t != nil)
+				[kept addObject:t];
+		}
+		CHECK(g_textureSizeAsks == 0 && heap.usedSize == 0);
+		CHECK([heap newTextureWithDescriptor:priv offset:0x100000] == nil);
+		CHECK(g_textureSizeAsks == 1 && ringEmpty(fx.ring));
+		kept = nil;
+		drainRing(fx.ring);
+	}
+	drainRing(fx.ring);
+}
+
 // A heap's GPU address goes back once its destroy is retired: churned 1 GiB heaps, each made
 // while the one before it lives, take spans that never meet a live one and are picked again
 // once the picks have gone round the context's range, so the churn never runs out. One a
@@ -18451,6 +18637,70 @@ void test_texture_framebuffer_only()
 	}
 }
 
+// A texture answers isDrawable from the private isDrawable of the descriptor it was made from, which
+// a CAMetalLayer sets on its drawables' descriptors: YES for a drawable's texture, NO for every
+// texture an app makes, over an IOSurface and over none. Metal's own answers, measured on the AMD
+// 5300M and the Intel UHD 630 under macOS 26.7.1: YES for a CAMetalLayer drawable's texture, NO
+// for private and IOSurface textures an app makes. CoreImage reads it of the texture it renders to,
+// and takes a texture that answers NO as one whose rows run from the picture's bottom, so a camera
+// picture it draws into a drawable that answers NO shows upside down.
+void test_texture_is_drawable()
+{
+	Fixture fx;
+	int calls = 0;
+	fx.ids.setResourceIdSource(&oneChunk, &calls);
+	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x100000, 0);
+	RgfxRegion region(mem.data(), mem.size());
+	BlockLog blocks;
+	region.setBlockSource(&BlockLog::alloc, &BlockLog::release, &blocks);
+	NSDictionary *props = @{
+		(id)kIOSurfaceWidth : @16,
+		(id)kIOSurfaceHeight : @16,
+		(id)kIOSurfaceBytesPerElement : @4,
+		(id)kIOSurfacePixelFormat : @(static_cast<uint32_t>('BGRA')),
+	};
+	IOSurfaceRef surface = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+	CHECK(surface != nullptr);
+	@autoreleasepool {
+		MTLTextureDescriptor *desc =
+		    [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+		                                                       width:16
+		                                                      height:16
+		                                                   mipmapped:NO];
+		desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		auto drawable = [](id<MTLTexture> t) { return [(id<RgfxMetalTextureInternals>)t isDrawable]; };
+		auto own = [&]() {
+			return [RgfxTexture textureWithDescriptor:desc
+			                                     heap:RGFX_OBJ_NONE
+			                               heapOffset:0
+			                                   device:nil
+			                               serializer:&fx.ser];
+		};
+		auto overSurface = [&]() {
+			return [RgfxIOSurfaceTexture textureWithDescriptor:desc
+			                                         iosurface:surface
+			                                             plane:0
+			                                            region:&region
+			                                            device:nil
+			                                        serializer:&fx.ser];
+		};
+		RgfxTexture *plain = own();
+		RgfxIOSurfaceTexture *plainSurface = overSurface();
+		CHECK(plain != nil && !drawable(plain));
+		CHECK(plainSurface != nil && !drawable(plainSurface));
+		SEL set = NSSelectorFromString(@"setIsDrawable:");
+		CHECK([desc respondsToSelector:set]);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(desc, set, YES);
+		RgfxIOSurfaceTexture *drawableSurface = overSurface();
+		RgfxTexture *drawableOwn = own();
+		CHECK(drawableSurface != nil && drawable(drawableSurface));
+		CHECK(drawableOwn != nil && drawable(drawableOwn));
+		drainRing(fx.ring);
+	}
+	drainRing(fx.ring);
+	CFRelease(surface);
+}
+
 // A texture made with MTLTextureUsageUnknown answers usage 0x17, as Metal's do (measured on the
 // M3 Max, the AMD 5300M and the Intel UHD 630), its views too, and its create carries the 0 the
 // descriptor gave; a swizzled view keeps 0x11 of it, as of a texture made with 0x17.
@@ -18695,7 +18945,12 @@ void test_texture_views()
 	m = expectMessage<RgfxTextureView>(fx.ring, RGFX_CMD_TEXTURE_VIEW);
 	CHECK(m.flags == (RGFX_TEXTURE_VIEW_SUBRANGE | RGFX_TEXTURE_VIEW_SWIZZLE));
 	CHECK(m.level_start == 3 && m.slice_start == 3 && m.swizzle == 0x05040302);
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
 	CHECK(byDesc.minLOD == 0.0f);
+#else
+	// An older SDK's MTLTexture has no minLOD; the view's class answers it (rgfx_test_sdk_compat.hpp).
+	CHECK(((RgfxTexture *)byDesc).minLOD == 0.0f);
+#endif
 	if ([vd respondsToSelector:@selector(minLOD)]) {
 		vd.minLOD = 1.5f; // a lowest level of detail the device carries not
 		CHECK([tex newTextureViewWithDescriptor:vd] == nil && ringEmpty(fx.ring));
@@ -21375,6 +21630,108 @@ void test_iosurface_held_buffer_names_at_scheduling()
 	CFRelease(surface);
 }
 
+// The queue's count of held buffers (RgfxCommandQueue's rgfxPost bookkeeping), for the tests.
+@interface RgfxCommandQueue (HeldBuffersForTests)
+- (uint32_t)rgfxHeldBuffers;
+@end
+
+// A plain event a command buffer signals is at its value once the host completes the buffer, or
+// fails it only to tell the app it named an object whose create the host refused (the host ran
+// the rest of it, its signals among it: InvalidResource, or OutOfMemory's code under Internal), so
+// a later buffer that waits on the event is not held at its post. A buffer the host failed with
+// Internal's own code leaves the event as it was, and the waiter is held until it is scheduled.
+void test_plain_signals_noted_where_the_host_ran_them()
+{
+	// Never freed, as Fixture's: the queue and its buffers may go after the test.
+	TestRing &control = *new TestRing(0x8000);
+	control.setConsumerIdle(1);
+	RgfxRingWriter &controlWriter = *new RgfxRingWriter(
+	    control.base(), control.dataSize, RGFX_CONTROL_RING_ID, TestRing::doorbell, nullptr);
+	RgfxIdSpace &ids = *new RgfxIdSpace();
+	RgfxSerializer &ser = *new RgfxSerializer(controlWriter, ids);
+	TestRing &submit = *new TestRing(0x8000);
+	submit.setConsumerIdle(1);
+	RgfxRingWriter &submitWriter =
+	    *new RgfxRingWriter(submit.base(), submit.dataSize, 1, TestRing::doorbell, nullptr);
+	TestRing &completion = *new TestRing(0x8000);
+	RgfxReplyReader &reader = *new RgfxReplyReader(completion.base(), completion.dataSize);
+	drainRing(control);
+	RgfxCommandQueue *queue = [RgfxCommandQueue queueWithSubmitRing:&submitWriter
+	                                                   submitOffset:0
+	                                                 completeOffset:0
+	                                               completeDataSize:0
+	                                                            ids:&ids
+	                                                       maxCount:0
+	                                                         device:nil
+	                                                     serializer:&ser];
+	CHECK(queue != nil);
+	queue.replyReader = &reader;
+	(void)expectQueueCreate(control);
+	// The buffer `cb` committed: its seqno, as posted.
+	auto commit = [&](id<MTLCommandBuffer> cb) {
+		[cb commit];
+		RgfxMsgHeader h = {};
+		std::vector<uint8_t> bytes;
+		CHECK(submit.next(&h, &bytes) && h.type == RGFX_CMD_COMMAND_BUFFER);
+		drainRing(control);
+		return h.seqno;
+	};
+	// The host's CB_SCHEDULED, then its CB_COMPLETE with `status` and `code`, of `cb` at `seqno`.
+	auto finished = [&](id<MTLCommandBuffer> cb, uint64_t seqno, uint32_t status, uint32_t code) {
+		const uint64_t objId = ((RgfxResource *)cb).rgfxObjId;
+		RgfxCbScheduled s = cbScheduled(seqno, objId);
+		CHECK(completion.postFromHost(&s, sizeof(s)));
+		CHECK(reader.pump() == 1);
+		RgfxCbComplete done = {};
+		done.header.type = RGFX_EVT_CB_COMPLETE;
+		done.header.size = sizeof(done);
+		done.header.seqno = seqno;
+		done.cb_obj_id = objId;
+		done.status = status;
+		done.error_code = code;
+		CHECK(completion.postFromHost(&done, sizeof(done)));
+		CHECK(reader.pump() == 1);
+		CHECK(cb.status == (status == RGFX_CB_OK ? MTLCommandBufferStatusCompleted
+		                                         : MTLCommandBufferStatusError));
+	};
+	@autoreleasepool {
+		RgfxEvent *event = [RgfxEvent eventWithDevice:nil serializer:&ser];
+		CHECK(event != nil);
+		drainRing(control);
+		struct Case {
+			uint32_t status, code;
+			bool ran; // the host ran its signal
+		};
+		const uint32_t oom = static_cast<uint32_t>(MTLCommandBufferErrorOutOfMemory);
+		const Case cases[] = {
+		    {RGFX_CB_OK, 0, true},
+		    {RGFX_CB_INVALID_RESOURCE, 9, true},
+		    {RGFX_CB_INTERNAL, oom, true},
+		    {RGFX_CB_INTERNAL, 1, false},
+		};
+		uint64_t value = 0;
+		for (const Case &c : cases) {
+			const uint64_t was = [event rgfxSignalledValue];
+			value++;
+			id<MTLCommandBuffer> signal = [queue commandBuffer];
+			[signal encodeSignalEvent:event value:value];
+			finished(signal, commit(signal), c.status, c.code);
+			CHECK([event rgfxSignalledValue] == (c.ran ? value : was));
+			// A buffer that waits on the event at the value: held at its post only where the
+			// event is not at it as far as the process knows.
+			id<MTLCommandBuffer> waiter = [queue commandBuffer];
+			[waiter encodeWaitForEvent:event value:value];
+			const uint64_t seqno = commit(waiter);
+			CHECK([queue rgfxHeldBuffers] == (c.ran ? 0u : 1u));
+			finished(waiter, seqno, RGFX_CB_OK, 0);
+			CHECK([queue rgfxHeldBuffers] == 0);
+			CHECK([event rgfxSignalledValue] == (c.ran ? value : was));
+		}
+		drainRing(control);
+	}
+	drainRing(control);
+}
+
 // The kext learns of a command buffer's writes of surfaces' shared blocks (RgfxIOSurface.h), so
 // a CPU lock of one waits for them: a commit of a buffer that draws a surface's copy names its
 // queue, its seqno and the block and surface once, before the commit returns, and records the
@@ -23727,6 +24084,8 @@ void rgfxGLTests();
 void rgfxClModeTests();
 void rgfxFilesTests(const char *self);
 int rgfxFilesSandboxedCase(const char *directory, const char *name);
+void rgfxPoolLessTests();
+int rgfxPoolLessCase(const char *name);
 
 // A block's arguments come from its own signature, and a creation's completion handler is called
 // with the arguments its shape takes: (object, error), or (object, nil reflection, error); a
@@ -23777,6 +24136,23 @@ void test_block_call()
 	CHECK(calls == 2);
 }
 
+// The arch this binary was built for, and whether Rosetta runs it, for the summary line: the
+// x86_64 and arm64 builds compile different branches of the shell and of these tests.
+static const char *testArch()
+{
+#if defined(__x86_64__)
+	int translated = 0;
+	size_t size = sizeof(translated);
+	if (sysctlbyname("sysctl.proc_translated", &translated, &size, nullptr, 0) == 0 && translated == 1)
+		return "x86_64, under Rosetta";
+	return "x86_64";
+#elif defined(__arm64__)
+	return "arm64";
+#else
+#error "shell_tests builds for x86_64 or arm64"
+#endif
+}
+
 int main(int argc, char **argv)
 {
 	g_self = argv[0];
@@ -23808,6 +24184,9 @@ int main(int argc, char **argv)
 		return rgfxProtocolFairShareCase(argv[2]);
 	if (argc == 4 && std::strcmp(argv[1], "--files-sandboxed") == 0)
 		return rgfxFilesSandboxedCase(argv[2], argv[3]);
+	// One case of the reads that leave nothing in an autorelease pool, alone (tests/pool_less_tests.mm).
+	if (argc == 3 && std::strcmp(argv[1], "--pool-less") == 0)
+		return rgfxPoolLessCase(argv[2]);
 	// A measurement, run by hand: the guest's share of a buffer's scheduling and completion
 	// (tests/queue_tests.mm).
 	if (argc >= 2 && std::strcmp(argv[1], "--queue-timing") == 0)
@@ -23860,6 +24239,7 @@ int main(int argc, char **argv)
 		test_views_as_an_apple_gpu();
 		test_function_encoder_of_no_buffer_ends_the_process();
 		test_texture_framebuffer_only();
+		test_texture_is_drawable();
 		test_texture_unknown_usage();
 		test_texture_usage_leaves_out_atomic();
 		test_view_keeps_its_texture();
@@ -23981,6 +24361,7 @@ int main(int argc, char **argv)
 		test_iosurface_slots_free_at_completion();
 		test_iosurface_full_records_take_this_process_s_slots();
 		test_iosurface_held_buffer_names_at_scheduling();
+		test_plain_signals_noted_where_the_host_ran_them();
 		test_commit_order();
 		test_guest_times_where_the_queue_stamps();
 		test_commit_order_names_no_cycle();
@@ -24006,7 +24387,9 @@ int main(int argc, char **argv)
 		test_rasterization_rate_map();
 		test_function_pointers();
 		test_rasterization_rate_map_deaths();
+		test_copy_reserve_refused_twice_ends_the_process();
 		test_automatic_shared_heap_buffers_are_its_bytes();
+		test_memoryless_heap_textures_take_none_of_the_heap();
 		test_managed_texture_copy_block_after_destroys();
 		test_no_copy_buffers();
 		test_no_copy_buffers_past_max_buffer_length_are_nil();
@@ -24032,8 +24415,9 @@ int main(int argc, char **argv)
 		rgfxGLTests();            // tests/gl_tests.mm
 		rgfxClModeTests();        // tests/cl_mode_tests.mm
 		rgfxFilesTests(argv[0]);  // tests/files_tests.mm
+		rgfxPoolLessTests();      // tests/pool_less_tests.mm
 		test_gl_function_encoder_ends_the_process();
 	}
-	std::printf("shell_tests: OK (%d checks)\n", g_checks.load());
+	std::printf("shell_tests (%s): OK (%d checks)\n", testArch(), g_checks.load());
 	return 0;
 }

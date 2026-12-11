@@ -202,6 +202,11 @@ impl Consumer {
         self.count
     }
 
+    /// Restores the host's consumed byte count from a checkpoint (BAR2 already holds header).
+    pub(crate) fn set_count(&mut self, count: u64) {
+        self.count = count;
+    }
+
     /// The guest's published count (the ring's producer), read with an acquire load.
     pub(crate) fn published_count(&self, region: &Region) -> u64 {
         region
@@ -552,6 +557,16 @@ impl Producer {
     #[cfg(test)]
     pub(crate) fn set_between(&mut self, between: impl FnMut(&Region, u64) + Send + 'static) {
         self.between = Some(Between(Box::new(between)));
+    }
+
+    /// Returns the host's published byte count.
+    pub(crate) fn produced(&self) -> u64 {
+        self.count
+    }
+
+    /// Restores the host's published byte count from a checkpoint (BAR2 already holds header).
+    pub(crate) fn set_count(&mut self, count: u64) {
+        self.count = count;
     }
 
     /// Back to a ring nothing has passed through ([`RingAt::initialize`]), `consumer_idle` 0.

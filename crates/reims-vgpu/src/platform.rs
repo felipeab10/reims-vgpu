@@ -29,9 +29,8 @@ use crate::memory::MemoryMap;
 /// ([`ApiPlatform::view_imports`]): given the device, the view's first byte, on a host page, its
 /// length, how the block's process maps its pages (read-only: the import then drops the GPU's
 /// writes to them, as Metal's GPU does; and unchanging: it may then read them once), and what
-/// runs once the platform freed the import (which holds the view's mapping until then), the
-/// import's GPU address, at the view's first byte, and what forgets the block, which runs as the
-/// last buffer over the view at that address goes. `None` where the platform refuses it, counted.
+/// runs once the platform freed the import (which holds the view's mapping until then), its
+/// [`ViewImport`]. `None` where the platform refuses it, counted.
 pub type ViewImports<P> = Arc<
     dyn Fn(
             &<P as Platform>::Device,
@@ -39,10 +38,29 @@ pub type ViewImports<P> = Arc<
             u64,
             PagesAccess,
             Box<dyn FnOnce() + Send>,
-        ) -> Option<(u64, Box<dyn FnOnce() + Send>)>
+        ) -> Option<ViewImport>
         + Send
         + Sync,
 >;
+
+/// A pages block's view imported as a block the platform knows ([`ViewImports`]): the import's
+/// GPU address, at the view's first byte, what forgets the block, which runs as the last buffer
+/// over the view at that address goes, and its [`KnownSwitch`].
+pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
+
+/// What switches a platform's known import of a pages block's view ([`ViewImports`]) between
+/// known and not, the import kept either way: `false` forgets the block for now, so no buffer
+/// pinned at an address in it is made in it, and `true` knows it again at its address. It answers
+/// whether the block is known after. Once the forget that [`ViewImports`] answers ran, it knows
+/// nothing again.
+pub type KnownSwitch = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// A [`KnownSwitch`] that keeps no state and answers what it is asked: the tests' fakes, whose
+/// imports no pin resolves in.
+#[cfg(test)]
+pub(crate) fn fake_known_switch() -> KnownSwitch {
+    Arc::new(|known| known)
+}
 
 /// Why the platform made no shape's image in place over its surface's pages
 /// ([`ApiPlatform::shape_image_in_place`]), and where the refusal holds for every buffer of a kind
@@ -113,10 +131,19 @@ pub trait ApiPlatform: Platform {
     /// device whose registry ID is `id`. `None` when there is no such device.
     fn metal_device(&self, registry_id: Option<u64>) -> Option<Self::Device>;
 
+    /// The most bytes of the host's memory the platform's device may hold for the guest at once,
+    /// `bytes` (`None`: no limit), told before the graphics device asks for its device
+    /// ([`Self::metal_device`]): the guest's RAM (`graphics::GraphicsDevice::with_platform`), as a
+    /// Mac's GPU holds what it keeps outside its own memory in the Mac's RAM. A platform whose
+    /// device holds host memory for the guest past its own memory (metal2vulkan-runtime's: the
+    /// Shared pool's allocations and Private memory that spilled out of the GPU's) refuses an
+    /// allocation that would take it past them, as one for memory. Nothing by default.
+    fn limit_host_memory(&self, bytes: Option<u64>) {
+        let _ = bytes;
+    }
+
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
-    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them. The tests'
-    /// read-back of what a draw wrote: the display's reads take their pixels from their target's
-    /// buffer (`graphics::read`), with no call here.
+    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
 
     /// A texture of `desc` on `device` of the platform's own, for a helper the guest never
@@ -249,12 +276,17 @@ pub trait ApiPlatform: Platform {
         Ok(())
     }
 
-    /// A graphics device's region of `len` bytes (BAR 2, `reims_vgpu_graphics::region::Region`)
-    /// in memory of the platform's own, where its GPUs import that better than the region's own
-    /// private anonymous memory; `None` by default, and where the host gives none, for the
-    /// region's own ([`crate::GraphicsDevice::with_platform`]).
-    fn graphics_region(&self, len: usize) -> Option<reims_vgpu_graphics::region::Region> {
-        let _ = len;
+    /// A graphics device's region of `len` bytes (BAR 2, `reims_vgpu_graphics::region::Region`),
+    /// with its scanouts' tail of `tail` bytes past them (BAR 5, `Region::over_with_tail`; 0 for
+    /// none), in memory of the platform's own, where its GPUs import that better than the
+    /// region's own private anonymous memory; `None` by default, and where the host gives none,
+    /// for the region's own ([`crate::GraphicsDevice::with_platform`]).
+    fn graphics_region(
+        &self,
+        len: usize,
+        tail: usize,
+    ) -> Option<reims_vgpu_graphics::region::Region> {
+        let _ = (len, tail);
         None
     }
 
@@ -279,7 +311,7 @@ pub(crate) fn test_region<P: ApiPlatform>(
     platform: &P,
     len: usize,
 ) -> reims_vgpu_graphics::region::Region {
-    (platform.graphics_region(len))
+    (platform.graphics_region(len, 0))
         .or_else(|| reims_vgpu_graphics::region::Region::new(len))
         .expect("a region")
 }
@@ -374,15 +406,28 @@ pub(crate) use dma_buf::host_dma_buf;
 
 #[cfg(any(test, feature = "testkit"))]
 mod fake {
-    use reims_vgpu_vulkan::core::platform::Handle as _;
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
     use reims_vgpu_vulkan::core::testkit::platform::FAKE_REGISTRY_ID;
-    use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
 
     use super::*;
 
     thread_local! {
         /// Each test thread's process.
         static PLATFORM: Arc<FakePlatform> = Arc::new(FakePlatform::new());
+        /// What a fake process on this thread was told of the host memory its device may hold
+        /// ([`ApiPlatform::limit_host_memory`]), in order, each with whether a device had been
+        /// asked for on the thread before it (`fake_host_memory_limits`, in tests).
+        static HOST_MEMORY_LIMITS: std::cell::RefCell<Vec<(Option<u64>, bool)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether a fake process was asked for a device on this thread.
+        static DEVICE_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// What fake processes on this thread were told of the host memory their device may hold,
+    /// in order, each with whether a device had been asked for on the thread before it.
+    #[cfg(test)]
+    pub(crate) fn fake_host_memory_limits() -> Vec<(Option<u64>, bool)> {
+        HOST_MEMORY_LIMITS.with(|told| told.borrow().clone())
     }
 
     /// The fake processes that import their pages blocks' views as blocks they know, each with
@@ -420,32 +465,33 @@ mod fake {
         }
 
         fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
+            DEVICE_ASKED.with(|asked| asked.set(true));
             match registry_id {
                 None => Some(self.device()),
                 Some(id) => (id == FAKE_REGISTRY_ID).then(|| self.device()),
             }
         }
 
-        /// Zeros, logged as rt's read-back is sent (`getBytes:bytesPerRow:fromRegion:
-        /// mipmapLevel:` on the texture), so a test sees each read-back.
+        /// Recorded, with whether a device was asked for on the thread before it
+        /// (`fake_host_memory_limits`, in tests); the fake's device holds no host memory of the
+        /// guest's past its own.
+        fn limit_host_memory(&self, bytes: Option<u64>) {
+            let asked = DEVICE_ASKED.with(std::cell::Cell::get);
+            HOST_MEMORY_LIMITS.with(|told| told.borrow_mut().push((bytes, asked)));
+        }
+
         fn read_pixels(
             &self,
-            texture: &<Self as Platform>::Texture,
+            _texture: &<Self as Platform>::Texture,
             dst: &mut [u8],
-            bytes_per_row: usize,
+            _bytes_per_row: usize,
         ) {
-            self.call_log().push(
-                texture.id(),
-                "MTLTexture",
-                "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
-                vec![Arg::U64(u64::try_from(bytes_per_row).unwrap_or(u64::MAX))],
-            );
             dst.fill(0);
         }
     }
 }
 #[cfg(test)]
-pub(crate) use fake::fake_view_imports;
+pub(crate) use fake::{fake_host_memory_limits, fake_view_imports};
 
 #[cfg(test)]
 mod tests {

@@ -37,7 +37,8 @@
 //! else moves it: a mouse the host passed through to the guest, which the host's pointer never
 //! sees, or the guest placing its own. The window then draws the guest's cursor into its image
 //! itself, at the place it was told ([`DrawnCursor`], which the render thread hands the sink with
-//! each draw), each move drawing again, and the host's cursor is invisible over the image. The
+//! each draw), each change drawing again at most once a refresh of the window's screen, where the
+//! guest last put it (`crate::pace`), and the host's cursor is invisible over the image. The
 //! window's next pointer event gives the cursor back to the host's pointer. A move the guest
 //! reports soon after a pointer event of the window's is the guest following it, however late its
 //! report comes within that time.
@@ -52,7 +53,9 @@ use reims_vgpu_vulkan::core::sync::Mutex;
 pub use crate::present::FrameSink;
 
 use crate::config::{WindowCallbacks, WindowConfig};
+use crate::geometry::Shape;
 use crate::native::{self, Surface};
+use crate::pace;
 use crate::screens::HostScreen;
 
 /// The next window's id.
@@ -240,6 +243,8 @@ pub struct Window {
     title: String,
     /// The config's `keeps_its_size`.
     keeps_its_size: bool,
+    /// The config's `shape`.
+    shape: Option<Shape>,
     /// The host's callbacks, until the window's end takes them out.
     callbacks: Mutex<Option<WindowCallbacks>>,
     /// What the guest last reported.
@@ -299,6 +304,7 @@ impl Window {
             port,
             title,
             keeps_its_size: config.keeps_its_size,
+            shape: config.shape,
             callbacks: Mutex::new(Some(config.callbacks)),
             guest: Mutex::new(GuestState::default()),
             offered: Mutex::new(None),
@@ -405,7 +411,7 @@ impl Window {
         };
         self.post_cursor_refresh();
         if drawn {
-            self.surface.request_draw();
+            self.surface.request_cursor_draw();
         }
     }
 
@@ -425,14 +431,15 @@ impl Window {
         };
         self.post_cursor_refresh();
         if drawn {
-            self.surface.request_draw();
+            self.surface.request_cursor_draw();
         }
     }
 
     /// The guest put its cursor's hot spot at `at`, in its mode's pixels (a display's move of the
     /// guest's cursor): where it moved, with no pointer event of the window's in the
     /// [`POINTER_LEADS_FOR`] before, the window draws the guest's cursor there, and hides the
-    /// host's over the image (the module doc). Each move then draws again.
+    /// host's over the image (the module doc). Each move then draws again, at most once a refresh
+    /// of the window's screen (`crate::pace`).
     pub fn cursor_at(&self, at: (u16, u16)) {
         let (changed, drawn) = {
             let mut guest = self.guest.lock();
@@ -449,7 +456,7 @@ impl Window {
             self.post_cursor_refresh();
         }
         if drawn {
-            self.surface.request_draw();
+            self.surface.request_cursor_draw();
         }
     }
 
@@ -535,6 +542,11 @@ impl Window {
         self.keeps_its_size
     }
 
+    /// The shape the window keeps, where it keeps one (`WindowConfig::shape`).
+    pub fn shape(&self) -> Option<Shape> {
+        self.shape
+    }
+
     /// The host screen the window fills where it is borderless, as the OS's side last found it:
     /// at its opening, and each time the screens change or it moves to another screen. Its rate
     /// and the other rates it lists are those the display offers its guest; `None` for a titled
@@ -546,9 +558,23 @@ impl Window {
 
     /// The OS's side found the borderless window filling `screen` (or no screen it knows), as it
     /// tells at the window's opening and when the window fills another screen; a test of the
-    /// display stands in for it.
+    /// display stands in for it. The guest's cursor's changes are drawn at most once a refresh
+    /// of that screen (`crate::pace`).
     pub fn fills(&self, screen: Option<HostScreen>) {
+        if let Some(s) = &screen {
+            self.surface.set_refresh(pace::refresh_of(s.refresh_hz));
+        }
         *self.filled.lock() = screen;
+    }
+
+    /// The display was told the window's screen runs at `mhz` thousandths of a hertz (the screen
+    /// it opens on): the guest's cursor's changes are drawn at most once a refresh of it
+    /// (`crate::pace`), until the window fills a screen ([`Window::fills`]), whose rate it takes.
+    pub fn screen_refresh(&self, mhz: u32) {
+        if self.filled.lock().is_none() {
+            self.surface
+                .set_refresh(pace::refresh_of(f64::from(mhz) / 1000.0));
+        }
     }
 }
 

@@ -19,7 +19,9 @@
 //!   each by its role, its library's file, `<its SHA-256's first 16 hex digits>.metallib`, and its
 //!   index, never its name), and, of a `PartialThreadgroups`, the grid and the threadgroup it
 //!   asked for, or, of a `StorageElement`, the function's texture slot, the texture's pixel
-//!   format, rt's case and the texture's backing ([`RefusalKeys`], which gives the line's form):
+//!   format, rt's case and the texture's backing, or the typed cause rt's text leaves out
+//!   ([`TypedCause`]: an indirect command buffer's command types, or the pixel format of the
+//!   attachment a translator's refusal is tied to) ([`RefusalKeys`], which gives the line's form):
 //!   the 64 keys of the most refusals with their counts, and the rest in one tail. A log names
 //!   every function refused this way, where a first line names one a kind.
 //! - **Attachment reads through a texture.** Each draw rt refused as one
@@ -80,8 +82,11 @@
 //!   files behind them, and how many were refused as too large for one dma-buf or otherwise, with
 //!   their bytes; of those made by their pointer, how many were mapped from their files as too
 //!   large for one dma-buf, with their bytes and the most runs of one; the most runs and bytes of
-//!   one refused as too large, and the limits of one dma-buf; and every import asked, by size
-//!   ([`import_path`]).
+//!   one refused as too large, and the limits of one dma-buf; every import asked, by size
+//!   ([`import_path`]); and, the same on each kind's line, the views the process mapped from their
+//!   files as they were made, as more than one dma-buf holds where its device imports no several
+//!   dma-bufs behind one buffer, with the most runs of one (`crate::os`'s
+//!   `views_past_one_dma_buf`); their imports count by the path each took.
 //! - **Guest surface textures by declared usage.** Each texture the decoder made, or was refused,
 //!   over a surface's plane (`TEXTURE_FROM_IOSURFACE`), by the usage the guest declared, how it
 //!   was made (a view of a shape's image, or over the cache's buffer and why) and whether its
@@ -1071,7 +1076,7 @@ pub fn refusal_name(error: &rt::Error) -> Option<String> {
     Some(match error {
         rt::Error::Unsupported(rt::Gap::Draw { kind }) => format!("Draw-{kind:?}"),
         rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers { kind }) => {
-            format!("IndirectCommandBuffers-{kind:?}")
+            format!("IndirectCommandBuffers-{}", variant(&format!("{kind:?}")))
         }
         rt::Error::Unsupported(rt::Gap::StageIn { kind }) => format!("StageIn-{kind:?}"),
         rt::Error::Unsupported(rt::Gap::RenderPipeline {
@@ -1099,6 +1104,48 @@ pub fn refusal_name(error: &rt::Error) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A typed field of rt's error that rt's text leaves out, which a refusal's lines name
+/// ([`TypedCause::of`]): the refusal-keys line in its key ([`RefusalKey`]), and the first lines
+/// of its kind and its name (`super::unbuilt`). No `NSError` names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum TypedCause {
+    /// An indirect command buffer's command types rt does not build
+    /// (`IndirectCommandsKind::CommandTypes`): the descriptor's `commandTypes`, Metal's bits.
+    CommandTypes(u64),
+    /// The pixel format, by its number, of the render pipeline attachment a refusal of the
+    /// translator's is tied to (`Unsupported::attachment_format`).
+    AttachmentFormat(u32),
+}
+
+impl TypedCause {
+    /// The typed cause of rt's `error`: the command types of an indirect command buffer's
+    /// `CommandTypes` gap, the attachment's pixel format of a translator's refusal that names
+    /// one; `None` for any other error.
+    pub(super) fn of(error: &rt::Error) -> Option<TypedCause> {
+        use metal2vulkan::error::Error as Translator;
+        match error {
+            rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
+                kind: rt::IndirectCommandsKind::CommandTypes { types },
+            }) => Some(TypedCause::CommandTypes(types.bits())),
+            rt::Error::Translation {
+                error: Translator::Unsupported(u),
+                ..
+            } => (u.attachment_format).map(|format| TypedCause::AttachmentFormat(format.as_raw())),
+            _ => None,
+        }
+    }
+}
+
+/// `command types <bits in hex>` or `attachment format <number>`.
+impl std::fmt::Display for TypedCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            TypedCause::CommandTypes(types) => write!(f, "command types {types:#x}"),
+            TypedCause::AttachmentFormat(format) => write!(f, "attachment format {format}"),
+        }
+    }
 }
 
 /// The variant `debug` names, the `{:?}` of an enum's value: up to its first character that is not
@@ -1144,7 +1191,7 @@ impl KeyFunction {
 /// The fields of rt's error a refusal's key holds where its kind carries them.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum KeyFields {
-    /// None: every kind but the two below.
+    /// None: every kind but the three below.
     None,
     /// `Gap::PartialThreadgroups`: the grid and the threadgroup the dispatch asked for, in threads.
     Threads {
@@ -1160,6 +1207,10 @@ enum KeyFields {
         case: String,
         backing: String,
     },
+    /// The typed cause rt's text leaves out ([`TypedCause`]): an indirect command buffer's
+    /// command types (`IndirectCommandBuffers-CommandTypes`), or the attachment's pixel format of
+    /// a translator's refusal that names one.
+    Typed(TypedCause),
 }
 
 /// What the refusal-keys line counts a refusal of rt's under: its kind as [`refusal_name`] gives
@@ -1201,7 +1252,7 @@ impl RefusalKey {
                 case: variant(&format!("{case:?}")).to_owned(),
                 backing: variant(&format!("{backing:?}")).to_owned(),
             },
-            _ => KeyFields::None,
+            _ => TypedCause::of(error).map_or(KeyFields::None, KeyFields::Typed),
         };
         RefusalKey {
             kind,
@@ -1215,7 +1266,9 @@ impl RefusalKey {
 /// <library>.metallib #<index>`, the library's file as the first lines of each kind name it
 /// ([`function_name`], with no name); then ` grid <x>x<y>x<z> threadgroup <x>x<y>x<z>` of a
 /// `PartialThreadgroups`, or ` slot <n>` (` no slot` for a texture `useResource` declared written)
-/// and ` format <n> <case> <backing>` of a `StorageElement`.
+/// and ` format <n> <case> <backing>` of a `StorageElement`, or ` command types <bits in hex>` of
+/// an `IndirectCommandBuffers-CommandTypes`, or ` attachment format <n>` of a translator's refusal
+/// that names its attachment's pixel format ([`TypedCause`]).
 impl std::fmt::Display for RefusalKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.kind)?;
@@ -1241,6 +1294,7 @@ impl std::fmt::Display for RefusalKey {
                 }
                 write!(f, " format {format} {case} {backing}")
             }
+            KeyFields::Typed(cause) => write!(f, " {cause}"),
         }
     }
 }
@@ -1345,23 +1399,33 @@ pub struct Target {
     pub made: Arc<Made>,
 }
 
-/// The textures a render encoder bound, by stage (vertex, fragment) and slot.
+/// The textures a render encoder bound whose image a target of its pass renders, by stage (vertex,
+/// fragment) and slot: the only bound textures [`attachment_read`] reads, a slot of any other
+/// holding none. A bind of a texture of another image takes no hold of it.
 #[derive(Default)]
 pub struct Bound([Vec<Option<Arc<Made>>>; 2]);
 
 impl Bound {
-    /// Slot `slot` of stage `stage` (0 vertex, 1 fragment) holds `texture`.
-    pub fn set(&mut self, stage: usize, slot: u32, texture: Option<&RtObj<RtTexture>>) {
+    /// Slot `slot` of stage `stage` (0 vertex, 1 fragment) holds the texture `made` is, in a pass
+    /// of `targets`.
+    pub fn set(&mut self, stage: usize, slot: u32, made: Option<&Arc<Made>>, targets: &[Target]) {
+        let meets = made.filter(|made| targets.iter().any(|t| t.made.image == made.image));
         let (Some(slots), Ok(slot)) = (self.0.get_mut(stage), usize::try_from(slot)) else {
             return;
         };
-        if slot >= 256 {
-            return;
+        match meets {
+            Some(made) if slot < 256 => {
+                if slots.len() <= slot {
+                    slots.resize(slot + 1, None);
+                }
+                slots[slot] = Some(Arc::clone(made));
+            }
+            _ => {
+                if let Some(held) = slots.get_mut(slot) {
+                    *held = None;
+                }
+            }
         }
-        if slots.len() <= slot {
-            slots.resize(slot + 1, None);
-        }
-        slots[slot] = texture.map(|t| Arc::clone(t.made()));
     }
 }
 
@@ -1610,7 +1674,6 @@ struct ExportMakes {
 
 impl ExportMakes {
     /// Adds a make of `bytes` that took `nanos`.
-    #[cfg(any(unix, test))]
     fn add(&mut self, nanos: u64, bytes: u64) {
         self.count += 1;
         if nanos > 5_000_000 {
@@ -1633,7 +1696,6 @@ static EXPORT_MAKES: Mutex<ExportMakes> = Mutex::new(ExportMakes {
 
 /// Counts one of rt's `Device::new_exported_block` calls, of `bytes`, which took `nanos` (the
 /// module's docs).
-#[cfg(unix)]
 pub(super) fn exported_block_made(nanos: u64, bytes: u64) {
     EXPORT_MAKES.lock().add(nanos, bytes);
 }
@@ -2701,8 +2763,9 @@ pub fn write() {
             origin_name(origin)
         );
     }
+    let views = views_past_one_dma_buf();
     for (kind, t) in PATHS.lock().iter() {
-        let _ = writeln!(out, "{}", paths_line(kind, t));
+        let _ = writeln!(out, "{}", paths_line(kind, t, views));
     }
     let _ = writeln!(out, "{}", plane_passes_line(&presenters));
     if !presenters.is_empty() {
@@ -2718,16 +2781,32 @@ pub fn write() {
     }
 }
 
-/// The import-paths line of the imports a make of kind `kind` asked (the module's docs, "Imports
-/// by path").
-fn paths_line(kind: &str, t: &PathTotals) -> String {
+/// The process's views mapped from their files as more than one dma-buf holds, as they were made,
+/// and the most runs of file pages of one (`crate::os`'s `views_past_one_dma_buf`).
+#[cfg(target_os = "linux")]
+fn views_past_one_dma_buf() -> (u64, u64) {
+    crate::os::views_past_one_dma_buf()
+}
+
+/// None off Linux, where no view is mapped through dma-bufs.
+#[cfg(not(target_os = "linux"))]
+fn views_past_one_dma_buf() -> (u64, u64) {
+    (0, 0)
+}
+
+/// The import-paths line of the imports a make of kind `kind` asked, ending with the process's
+/// views mapped from their files as more than one dma-buf holds, `views`, and the most runs of
+/// one, `views_most`, the same on every kind's line ([`views_past_one_dma_buf`]; the module's
+/// docs, "Imports by path").
+fn paths_line(kind: &str, t: &PathTotals, (views, views_most): (u64, u64)) -> String {
     let (c, kib) = (&t.counts, t.bytes.map(|b| b >> 10));
     let (files, files_bytes, files_most) = t.from_files;
     format!(
         "reims-vgpu: rt-diag import-paths: {kind}: pointer {} ({} KiB; from files as too large {} \
          ({} KiB; most {} runs)), dma-buf {} ({} KiB), too large {} ({} KiB; most {} runs, {} \
          KiB; one dma-buf takes {} runs, {} KiB), refused {} ({} KiB); asked up to 64 KiB, 256 \
-         KiB, 1 MiB, 4 MiB, 16 MiB, more: {:?}",
+         KiB, 1 MiB, 4 MiB, 16 MiB, more: {:?}; views from files as too large {views} (most \
+         {views_most} runs)",
         c[0],
         kib[0],
         files,
@@ -2745,6 +2824,17 @@ fn paths_line(kind: &str, t: &PathTotals) -> String {
         kib[3],
         t.sizes,
     )
+}
+
+/// The import-paths lines [`write()`] would write now, for a test.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn paths_lines() -> Vec<String> {
+    let views = views_past_one_dma_buf();
+    let paths = PATHS.lock();
+    paths
+        .iter()
+        .map(|(kind, t)| paths_line(kind, t, views))
+        .collect()
 }
 
 /// `origin` as a line names it: the selector, the message's type in hex, the thread, and
@@ -3033,7 +3123,8 @@ mod tests {
 
     /// An import made by its pointer once its pages were mapped from their files, as too large for
     /// one dma-buf, counts as made by its pointer, once on every count, and its bytes and runs as
-    /// such, which its line shows; an import refused as too large counts apart.
+    /// such, which its line shows; an import refused as too large counts apart. The line ends with
+    /// the views mapped from their files as too large it is given, and their most runs.
     #[test]
     fn imports_from_files_as_too_large_count_by_pointer() {
         let kind = "test-from-files";
@@ -3055,11 +3146,13 @@ mod tests {
         assert_eq!((t.most_pieces, t.most_bytes), (3000, 12 << 20));
         assert_eq!(t.limits, (1024, 64 << 20));
         assert_eq!(t.sizes, [2, 0, 0, 0, 3, 0]);
-        let line = paths_line(kind, t);
+        let line = paths_line(kind, t, (3, 1025));
         let shown = ": pointer 4 (14112 KiB; from files as too large 2 (14100 KiB; most 2025 \
                      runs)), dma-buf 0 (0 KiB), too large 1 (12288 KiB; most 3000 runs, 12288 \
                      KiB; one dma-buf takes 1024 runs, 65536 KiB), refused 0 (0 KiB);";
         assert!(line.contains(shown), "{line}");
+        let views = "more: [2, 0, 0, 0, 3, 0]; views from files as too large 3 (most 1025 runs)";
+        assert!(line.ends_with(views), "{line}");
     }
 
     /// A gap is counted by its kind, a draw's by its draw kind, an indirect command buffer's by
@@ -3192,6 +3285,73 @@ mod tests {
             let name = f.info().name.to_string();
             assert!(!line.contains(&name), "{name} in {line}");
         }
+    }
+
+    /// The typed cause rt's text leaves out is in a refusal's key: an indirect command buffer's
+    /// command types rt does not build, in hex, and the pixel format of the attachment a
+    /// translator's refusal is tied to, by its number, where the refusal names one. The kind's
+    /// name stays its variant's alone, `IndirectCommandBuffers-CommandTypes`.
+    #[test]
+    fn a_refusal_s_key_names_its_command_types_and_its_attachment_format() {
+        use metal2vulkan::error::{
+            Attachment, Error as Translator, Feature, Location, Unsupported,
+        };
+        let library = rt::Library::from_metallib(crate::gpu::shaders::METALLIB).expect("shaders");
+        let f0 = library.function_at(0).expect("a function");
+        let f1 = library.function_at(1).expect("a second function");
+        let file = air_file(&library);
+        let icb = |types| {
+            rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers {
+                kind: rt::IndirectCommandsKind::CommandTypes { types },
+            })
+        };
+        let mesh = icb(rt::IndirectCommandType::DRAW_MESH_THREADGROUPS);
+        let dispatch_and_draw =
+            icb(rt::IndirectCommandType::CONCURRENT_DISPATCH | rt::IndirectCommandType::DRAW);
+        let refused_format = |attachment_format| {
+            let at = Location::render_pipeline().with_attachment(Attachment::Color(0));
+            let mut refused = Unsupported::not_implemented(Feature::Format).at(at);
+            refused.attachment_format = attachment_format;
+            rt::Error::Translation {
+                error: Translator::Unsupported(refused),
+                functions: Box::default(),
+            }
+        };
+        let named = refused_format(Some(rt::PixelFormat::BGRA8Unorm));
+        let unnamed = refused_format(None);
+        let format = rt::PixelFormat::BGRA8Unorm.as_raw();
+        assert_eq!(format, 80);
+        for error in [&mesh, &dispatch_and_draw] {
+            let name = refusal_name(error);
+            assert_eq!(name.as_deref(), Some("IndirectCommandBuffers-CommandTypes"));
+        }
+        let key = |error: &rt::Error, functions| {
+            RefusalKey::of(refusal_name(error).expect("a name"), error, functions)
+        };
+        let (n0, n1) = (FunctionName::of(&f0), FunctionName::of(&f1));
+        let draw = vec![
+            KeyFunction::of("vertex", &n0),
+            KeyFunction::of("fragment", &n1),
+        ];
+        let mut keys = RefusalKeys::new();
+        for _ in 0..3 {
+            keys.add(key(&named, draw.clone()), KEYS_KEPT);
+        }
+        for _ in 0..2 {
+            keys.add(key(&mesh, Vec::new()), KEYS_KEPT);
+        }
+        keys.add(key(&dispatch_and_draw, Vec::new()), KEYS_KEPT);
+        keys.add(key(&unnamed, draw), KEYS_KEPT);
+        let line = keys.line(KEYS_SHOWN).expect("a line");
+        assert_eq!(
+            line,
+            format!(
+                "reims-vgpu: rt-diag refusal-keys: Translation-Format vertex {file} #0 fragment \
+                 {file} #1 attachment format 80: 3, IndirectCommandBuffers-CommandTypes command \
+                 types 0x80: 2, IndirectCommandBuffers-CommandTypes command types 0x21: 1, \
+                 Translation-Format vertex {file} #0 fragment {file} #1: 1"
+            )
+        );
     }
 
     /// The refusal-keys line names the 64 keys of the most refusals, and the rest in one tail of
@@ -3370,6 +3530,51 @@ mod tests {
         let fetches = FETCHES.lock();
         let counted = (fetches.iter()).find(|(k, _)| k.class == class);
         assert_eq!(counted.map(|(_, &n)| n), Some(2), "{:?}", fetches.keys());
+    }
+
+    /// A render encoder's bound textures keep those whose image a target of its pass renders (the
+    /// target's own texture, a view of its image), the only ones an attachment read through a
+    /// texture reads, and take no hold of another: its bind, or nil's, empties the slot.
+    #[test]
+    fn bound_textures_keep_those_a_target_renders() {
+        let shape = Shape {
+            format: 80,
+            width: 4,
+            height: 4,
+            storage: 2,
+            usage: 0x5,
+        };
+        let rendered = Made::new(Call::Plain, &shape);
+        let view = Made::view(&rendered, 80, (0, 0));
+        let apart = Made::new(Call::Plain, &shape);
+        let targets = [Target {
+            point: Point::Color(0),
+            level: 0,
+            slice: 0,
+            texture_type: 2,
+            format: rt::PixelFormat::BGRA8Unorm,
+            samples: 1,
+            index: 0,
+            name: super::super::fault::Name::default(),
+            made: Arc::clone(&rendered),
+        }];
+        let held = |bound: &Bound, stage: usize, slot: usize| {
+            (bound.0[stage].get(slot)).and_then(|m| m.as_ref().map(|m| m.id))
+        };
+        let mut bound = Bound::default();
+        bound.set(1, 3, Some(&view), &targets);
+        assert_eq!(held(&bound, 1, 3), Some(view.id));
+        bound.set(1, 3, Some(&apart), &targets);
+        assert_eq!(held(&bound, 1, 3), None);
+        assert_eq!(Arc::strong_count(&apart), 1);
+        bound.set(0, 2, Some(&apart), &targets);
+        assert!(bound.0[0].is_empty());
+        bound.set(0, 2, Some(&rendered), &targets);
+        assert_eq!(held(&bound, 0, 2), Some(rendered.id));
+        bound.set(0, 2, None, &targets);
+        assert_eq!(held(&bound, 0, 2), None);
+        bound.set(1, 300, Some(&rendered), &targets);
+        assert_eq!(bound.0[1].len(), 4);
     }
 
     /// Each sampler state made is counted, and one that clamps to its border colour in some

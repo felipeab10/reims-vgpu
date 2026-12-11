@@ -597,9 +597,9 @@ code:
   honour faults it the same way, except one to an object whose create the host refused, whose uses
   are dropped (`decode/refused.rs`).
 - **The window's draw** imports the region's pages under the scanout as a no-copy buffer on the
-  platform and blits the scanout out of it into each drawable, on the GPU, with no copy on the CPU
-  (`sink.rs`); the buffer's deallocator holds the region, so it stays mapped until the GPU has let
-  the buffer go, after the device and the window.
+  platform and draws the scanout from it into each drawable by a render pass, on the GPU, with no
+  copy on the CPU and none into the drawable (`sink.rs`); the buffer's deallocator holds the
+  region, so it stays mapped until the GPU has let the buffer go, after the device and the window.
 
 ---
 
@@ -626,9 +626,10 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
 - **The window** (`window.rs`, D51). A `WindowConfig` makes the device's `Window` (the window
   crate's), which keeps its size: the device offers the guest the window's size in pixels, its
   width rounded down to a multiple of 16 and its height to even, as its first mode, then the
-  smaller modes of its ratio (`reims-vgpu-graphics`' `display::offered_modes`), and tells the
-  guest when the person resizes it. At a smaller mode the window's draw scales the frame to fill
-  it (`graphics/sink.rs`, "Sizes"). Once the device exists the window gets
+  smaller modes of its ratio, and on a screen above 1x one larger mode, 4/3 of its width
+  (`reims-vgpu-graphics`' `display::offered_modes`), and tells the guest when the person resizes
+  it. At a smaller or the larger mode the window's draw scales the frame to fill it
+  (`graphics/sink.rs`, "Sizes"). Once the device exists the window gets
   its sink. `graphics/rt_window.rs`'s sink (`RtScanoutSink`) makes a presenter over a swapchain
   of the window's surface (on macOS one of its `CAMetalLayer`) on rt's device
   (`rt_platform/swapchain.rs`), which draws into the swapchain's next image, commits, and presents
@@ -955,9 +956,9 @@ write-back.
 
 The guest's Shared pool (`pool.rs`, api.md "The guest's Shared pool") is a range of guest physical
 addresses with no RAM under it. The host names the addresses it can give in the config, and the
-device takes as many as its GPU device's memory heaps hold, every heap summed (`pool_range` in
-`graphics.rs`, `PoolConfig::sized`, the sum from `GpuDevice::memory_heaps_total`), which the host
-then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
+device takes as many as its GPU device's memory heaps hold, every heap summed, at most the guest's
+RAM that the config's memory map holds (`pool_range` in `graphics.rs`, `PoolConfig::sized`, the
+sum from `GpuDevice::memory_heaps_total`), which the host then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
 block source for the pool's own asks, and a take that fits no piece takes a block of its own length
 on its context's take worker, so only that take waits for the source's allocation. The pool's thread
 places each block, the takes' first, at the range's lowest free 2 MiB-aligned address, carves a

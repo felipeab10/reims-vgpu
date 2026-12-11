@@ -93,7 +93,10 @@ impl BlockSource for RtBlocks {
     /// the device's largest block (rt's `Limit::BlockLen`); [`BlockError::OutOfMemory`] for rt's
     /// every other answer: its other limits, a device out of memory or lost, or one quiesced; and
     /// for a block that states no GPU address (rt's `BlockInfo::gpu_address`), which rt states for
-    /// every block it takes, logged, the block given back.
+    /// every block it takes, logged, the block given back. A take rt refuses as it would take the
+    /// host memory the device holds past the guest's limit (rt's `Limit::HostMemory`) is counted as
+    /// the platform's creates count it, under rt's refused limits, the process's first with a line
+    /// (`reims_vgpu_vulkan::rt_platform::unbuilt::rt_refused`).
     fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
         let rt_class = match class {
             MemoryClass::Private => rt::MemoryClass::Private,
@@ -112,6 +115,10 @@ impl BlockSource for RtBlocks {
         }
         let block = taken.map_err(|error| match error {
             rt::Error::Limit(rt::Limit::BlockLen { .. }) => BlockError::Length,
+            rt::Error::Limit(rt::Limit::HostMemory { .. }) => {
+                reims_vgpu_vulkan::rt_platform::unbuilt::rt_refused("Device::take_block", &error);
+                BlockError::OutOfMemory
+            }
             _ => BlockError::OutOfMemory,
         })?;
         let Some(gpu_address) = block.gpu_address else {
@@ -143,6 +150,101 @@ impl BlockSource for RtBlocks {
         // The source's own device made it, so rt's one refusal, another device's block, cannot
         // be; rt drops the handle all the same.
         (self.device.rt().release_block(handle)).map_err(|_| BlockError::NotHeld)
+    }
+
+    fn read_private_block(&self, block: BlockId) -> Result<Option<Vec<u8>>, BlockError> {
+        let handle = self
+            .held
+            .lock()
+            .get(&block)
+            .cloned()
+            .ok_or(BlockError::NotHeld)?;
+        let len = handle.len;
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let rt = self.device.rt();
+        let stage = rt
+            .take_block(rt::MemoryClass::Shared, len)
+            .map_err(|_| BlockError::OutOfMemory)?;
+        let res = (|| -> Result<Vec<u8>, BlockError> {
+            let src_buf = rt
+                .new_buffer(handle.id, 0, len, None)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let dst_buf = rt
+                .new_buffer(stage.id, 0, len, None)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let q = rt
+                .new_command_queue(4)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let cb = q.command_buffer().map_err(|_| BlockError::OutOfMemory)?;
+            let mut blit = cb
+                .blit_command_encoder()
+                .map_err(|_| BlockError::OutOfMemory)?;
+            blit.copy_from_buffer_to_buffer(&src_buf, 0, &dst_buf, 0, len)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            blit.end_encoding();
+            cb.commit().map_err(|_| BlockError::OutOfMemory)?;
+            cb.wait_until_completed()
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let ptr = stage.contents.ok_or(BlockError::OutOfMemory)?;
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), len as usize).to_vec() };
+            drop(dst_buf);
+            drop(src_buf);
+            Ok(bytes)
+        })();
+        let _ = rt.release_block(stage);
+        res.map(Some)
+    }
+
+    fn write_private_block(&self, block: BlockId, data: &[u8]) -> Result<(), BlockError> {
+        let handle = self
+            .held
+            .lock()
+            .get(&block)
+            .cloned()
+            .ok_or(BlockError::NotHeld)?;
+        let len = handle.len;
+        if data.len() as u64 != len {
+            return Err(BlockError::OutOfMemory);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let rt = self.device.rt();
+        let stage = rt
+            .take_block(rt::MemoryClass::Shared, len)
+            .map_err(|_| BlockError::OutOfMemory)?;
+        let res = (|| -> Result<(), BlockError> {
+            let ptr = stage.contents.ok_or(BlockError::OutOfMemory)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.as_ptr(), len as usize);
+            }
+            let src_buf = rt
+                .new_buffer(stage.id, 0, len, None)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let dst_buf = rt
+                .new_buffer(handle.id, 0, len, None)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let q = rt
+                .new_command_queue(4)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            let cb = q.command_buffer().map_err(|_| BlockError::OutOfMemory)?;
+            let mut blit = cb
+                .blit_command_encoder()
+                .map_err(|_| BlockError::OutOfMemory)?;
+            blit.copy_from_buffer_to_buffer(&src_buf, 0, &dst_buf, 0, len)
+                .map_err(|_| BlockError::OutOfMemory)?;
+            blit.end_encoding();
+            cb.commit().map_err(|_| BlockError::OutOfMemory)?;
+            cb.wait_until_completed()
+                .map_err(|_| BlockError::OutOfMemory)?;
+            drop(dst_buf);
+            drop(src_buf);
+            Ok(())
+        })();
+        let _ = rt.release_block(stage);
+        res
     }
 }
 
@@ -244,6 +346,47 @@ mod tests {
             "long reuses, and allocations the take made"
         );
         assert_eq!(blocks.release_block(again.id), Ok(()));
+    }
+
+    /// The platform's device made under a host-memory limit (`ApiPlatform::limit_host_memory`),
+    /// on the GPU the test holds: Shared blocks of 48 MiB, each in an allocation of its own, are
+    /// taken until rt refuses one as it would take the host memory the device holds past the
+    /// limit (rt's `Limit::HostMemory`), which the source answers as the host's memory run out
+    /// ([`BlockError::OutOfMemory`]), counted once under rt's refused limits; rt's charge of that
+    /// memory (`Gauges::host_bytes`) never passes the limit.
+    #[test]
+    fn on_vulkan_rt_blocks_refuse_a_take_past_the_host_memory_limit() {
+        const LIMIT: u64 = 256 * MIB;
+        const LEN: u64 = 48 * MIB;
+        let counted = |code: &str| {
+            (reims_vgpu_vulkan::answer::degradation_counts().into_iter())
+                .find(|(c, _)| c == code)
+                .map_or(0, |(_, n)| n)
+        };
+        let platform = crate::rt_test_end::platform();
+        platform.limit_host_memory(Some(LIMIT));
+        let device = platform.metal_device(None).expect("rt's device on the GPU");
+        let blocks = RtBlocks::new(device.clone_ref(), Box::new(Known::default()));
+        let charge = || device.rt().counters().gauges().host_bytes;
+        let limit = reims_vgpu_vulkan::rt_platform::unbuilt::RtRefusal::Limit.code();
+        let before = counted(limit);
+        let most = usize::try_from(LIMIT / LEN).unwrap();
+        let mut taken = Vec::new();
+        let refused = loop {
+            assert!(taken.len() <= most, "{} blocks taken", taken.len());
+            let block = blocks.take_block(MemoryClass::Shared, LEN);
+            assert!(charge() <= LIMIT, "rt's charge {} past {LIMIT}", charge());
+            match block {
+                Ok(block) => taken.push(block),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(refused, BlockError::OutOfMemory);
+        assert!(!taken.is_empty(), "the limit held no block of {LEN} bytes");
+        assert_eq!(counted(limit), before + 1);
+        for block in taken {
+            assert_eq!(blocks.release_block(block.id), Ok(()));
+        }
     }
 
     /// The platform's source of blocks holds its device's handle, which the release's let-go of

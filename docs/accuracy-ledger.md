@@ -2,13 +2,15 @@
 
 A ledger, not a journal: rows are edited in place. It lists where the Vulkan platform's answers
 can differ from Metal's. The platform (`RtPlatform`, over metal2vulkan-runtime) has no switches: no
-fast or exact form to choose, and no policy by device. What differs is of four kinds:
+fast or exact form to choose, and no policy by device. What differs is of five kinds:
 - **the device's own answers**: values the host's GPU computes (its maths, sampling, conversions,
   blends and resolves), which the contract makes the device's own (AGENTS.md, "The contract"),
   each with its bound where one was measured;
 - **what the platform has not built, and what rt refuses**: answered as Metal's call answers
   where it fails, and counted;
 - **memory whose GPU writes Metal drops**, which the platform makes over a copy;
+- **the guest's host-memory bound**: Shared memory, and Private memory spilled out of the GPU's
+  own, past the guest's RAM, refused where a Mac would page;
 - **the loss of the device**, which rt never recovers from.
 
 The process ends only where Metal ends it, or where the platform has no form for a raw value the
@@ -60,7 +62,7 @@ many times. The pieces, by code:
 | Code | What is not built |
 |---|---|
 | `rt-unbuilt-buffer` | a Private buffer made with contents (`newBufferWithDescriptor:` with bytes): nil |
-| `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil |
+| `rt-unbuilt-iosurface-texture` | a texture over a plane of an IOSurface of a format that reads beside its plane (a two-plane YCbCr or XR10 format over a surface of two planes or more): nil. Built over plane 0, rt's texture over both planes: `RGB8_420_2P` (540) and `RGB8_444_2P` (542) over a surface of any OSType, `YCBCR8_444_2P` (503) over a `'444v'` or `'444f'` surface and `YCBCR10_420_2P` (505) over an `'x420'` or `'xf20'` surface, each with no YCbCr matrix (read as BT.601) or BT.601, BT.709 or BT.2020; a linear sample of one filters each plane where Metal filters its converted texels (rt's `PlaneSampleConversion` note), and a nearest sample, a read and a pixel fetch are Metal's texel exactly. For 505 metal2vulkan's docs record two bounds of that note: full range and BT.601, taken on an `'xf20'` surface with no matrix attached, up to 0.2735 over noise codes (0.2732 on lavapipe) and 0.0211 over a gradient; video range and BT.2020, taken on an `'x420'` surface whose `IOSurfaceYCbCrMatrix` is `ITU_R_2020`, up to 0.3320 over noise and 0.0248 over a gradient. The other four pairs (video range with BT.601 or BT.709, full range with BT.709 or BT.2020) are not recorded; and `RGB10A8_2P_XR10` (550) over a surface of any OSType, its colour words over plane 0 and its alpha bytes over plane 1, each in place where the device's linear image lies there and otherwise copied, counted (`rt-over-copies` and its cause's code), with shader-write usage, Metal's unknown usage among it, refused as rt's gap (`rt-refused-gap`, `TextureOverBuffer`). Still nil: those formats over plane 1, the other two-plane YCbCr formats, 550's sRGB twin (551), which rt makes no texture of, and 503 or 505 over a surface of another OSType or matrix (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, `ycbcr_conversion`) |
 | `rt-unbuilt-shared-texture` | the platform's own shared textures and their handles (`newSharedTextureWithDescriptor:`, `newSharedTextureWithHandle:withResourceIndex:`): nil. The guest's shared textures take neither: the device makes one texture, and a view of it in each process that opens it ([design.md](graphics-kext/design.md), "Shared textures across processes") |
 | `rt-unbuilt-heap` | sparse heaps: nil |
 | `rt-unbuilt-mesh-pipeline` | mesh render pipeline states: nil and an `NSError` |
@@ -183,27 +185,93 @@ buffer completes failed, since the caches never held the picture; an encode's co
 out of the caches fails the frame (`crates/reims-vgpu/src/graphics/video_host.rs`,
 `Stage::copy_with_caches`).
 
-Among the translator's refusals (`rt-refused-translation`), a fragment function that reads an
-interpolant at a sample or an offset (`interpolate_at_sample`, `interpolate_at_offset`) outside
-its first block, or after a `discard_fragment` in it, is refused on every device, where Metal
-makes it (metal2vulkan's `Feature::DivergentInterpolation`): the render pipeline state's creator
-answers its `NSError`. A device's sample and offset reads may read the quad's other invocations,
-and RADV's read garbage where those have left the control flow (measured by metal2vulkan in a
-1x1 framebuffer, whose quad holds three helper invocations). The same reads in the first block,
-before any discard, are made.
+A memoryless texture (`MTLStorageModeMemoryless`), which only an arm64 guest sends (an x86-64
+guest's bundle ends the process at one, as both x86 GPUs do: `docs/graphics-kext/dgpu-oracle.md`
+Q5), is rt's image in device memory of its own, as a Private texture's is, where Metal's on an
+Apple GPU holds no memory and keeps its contents on the chip for its pass. Each one alive holds
+its image's bytes: 7.9 to 8.5 MiB at 1920 x 1080 for one sample of `BGRA8Unorm` (metal2vulkan's
+measurement, its runtime's README). As an attachment it is stored at every end of a rendering, so
+its contents last the whole render encoder, as Metal's do, and a later encoder's `Load` of it reads
+what it last held, where Metal leaves its contents undefined (`MTLResource.h`; an M3 Max reads
+zeros, metal2vulkan's probe `memoryless_load_heap.m`). `heapTextureSizeAndAlignWithDescriptor:` of
+a memoryless descriptor answers rt's device image's size and alignment, never 0, where an M3 Max
+answers its own (16384 and 128 at 64 x 64 `RGBA8Unorm`, against 16512 and 128 for a Private one,
+the same probe). A command buffer that uses one as Metal fails it ends as Metal's does, its status
+an error and its error `MTLCommandBufferErrorInvalidResource` (9) (metal2vulkan's probes
+`memoryless_uses.m`, `memoryless_more.m` and `memoryless_bind.m`, an M3 Max under macOS 27.0.1;
+rt's `CommandBufferError::InvalidResource`): a blit that reads or writes one, or generates its
+mipmaps past one level, a draw or a dispatch whose function uses a texture slot that holds one,
+and a `useResource:` of one each encode nothing, and a render pass that resolves into one runs.
+The rest of the command buffer runs, where Metal documents nothing of what a failed command buffer
+ran. A view of one is nil on the device, as
+Metal's is (`Refusal::MemorylessView`, counted `rt-refused-metal`), but the guest's bundle answers a
+view's create before the host makes it, so the guest holds a view that names nothing on the host,
+each use counted `refused-object-named`. One placed in a heap is made as an Apple GPU makes one,
+in a heap of either mode, at any offset, past the heap's end too, and the guest's bundle answers
+for it what an M3 Max answers: a `heapOffset` and an `allocatedSize` of 0, and an automatic heap's
+`usedSize` as it was (the same probe); it is rt's image of its own there too, in none of the heap's
+memory, so it holds its image's bytes beside the heap's (`rt_platform/heap.rs`).
 
-Among them too, a render pipeline state that fetches a colour attachment of one of Apple's
-extended-range formats (`BGR10_XR`, `BGRA10_XR`, `RGB10A8_2P_XR10` and their `_sRGB` twins), or
-blends onto one, is refused on every device, where Metal makes it (`Translation-Format`): Metal's
-tile holds such an attachment as `half` through the pass, so a fetch, and a blend after an
-earlier draw of the pass wrote it, read that draw's `half`, which the device's attachment, holding
-the format's codes, does not keep. A write with blending off is made. rt makes no texture of
-those formats either (`rt-refused-texture-format-<n>`). A fragment function whose SIMD-group
-operations read, combine or count other lanes is made where the device reports
-`shaderQuadControl` (`VK_KHR_shader_quad_control`), its quads run whole, helpers included, as
-Metal runs them, and is refused elsewhere (`Translation-SubgroupOperations`): metal2vulkan
-measured KosmicKrisp on the M3 Max and the UHD 630's Windows driver without it, and RADV, ANV,
-NVIDIA and lavapipe with it.
+A fragment function that reads an interpolant at a sample or an offset (`interpolate_at_sample`,
+`interpolate_at_offset`) outside its first block, or after a `discard_fragment` in it, where some
+of the quad's invocations may have left the control flow, is made with the read moved to the
+function's first block, before any instruction of its body, where every invocation of the quad
+runs. A device's sample and offset reads may read the quad's other invocations, and RADV's read
+values that are not the input's where some have left (measured by metal2vulkan on a Radeon RX
+7900 XTX, RADV, Mesa 26.2.6: in full quads of an 8x8 target, a read in a branch or in a loop
+whose trip count differs by column; in a 1x1 target, whose quad holds three helper invocations,
+a read in a loop over `[[sample_mask]]` or in a branch the helpers skip). A read at a constant
+sample or offset is made there and its value held. A read at a run-time sample index reads the
+interpolant there at each of the pipeline's samples, and takes element `index & (n - 1)`, `n` the
+pipeline's sample count. Every invocation makes those reads, whether or not it reaches the
+function's own. Among the translator's refusals (`rt-refused-translation`), three forms of such a
+read stay refused on every device, where Metal makes them (metal2vulkan's
+`Feature::DivergentInterpolation`): a read at a run-time offset, a read in a function that loops
+over its covered samples, and a read at a run-time sample index of an interpolant that is not a
+whole variable. The render pipeline state's creator answers their `NSError`. The same reads in the
+first block, before any discard, are made where they stand.
+
+Among them too, a render pipeline state that fetches a colour attachment of one of the `_sRGB`
+twins of Apple's extended-range formats (`BGR10_XR_sRGB`, `BGRA10_XR_sRGB`,
+`RGB10A8_2P_XR10_sRGB`), or blends onto one, is refused on every device, where Metal makes it
+(`Translation-Format`): Metal's tile holds such an attachment as `half` through the pass, so a
+fetch, and a blend after an earlier draw of the pass wrote it, read that draw's `half`, which the
+device's attachment, holding the format's codes raw, does not keep. A write with blending off is
+made. Of `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10`, whose attachments hold the UNORM codes of
+their bits, the fetch and the blend are made, each with a precision note (metal2vulkan
+37c2dccc50, read from code). A fetch decodes the codes and rounds the value to `half` at each
+draw, where Metal rounds once at the store (`metal2vulkan-degrade-extended-range-fetch`). A blend
+is the device's blend of the codes, with a source term the function corrects to Metal's blend of
+the values, rounded to the field at each draw; `RGB10A8_2P_XR10`'s alpha plane blends its byte
+uncorrected (`metal2vulkan-degrade-extended-range-blend`). Where the corrected source term, or a
+destination factor read from a second output, can leave `[0, 1]`, Vulkan clamps it, so a source
+outside that window stores a code up to 386 from Metal's
+(`metal2vulkan-degrade-extended-range-blend-window`). rt makes textures of three of the six
+formats, each the UNORM codes of its bits, which a function maps to Metal's values: `BGR10_XR` as
+`A2R10G10B10_UNORM`, `BGRA10_XR` as `R16G16B16A16_UNORM`, and `RGB10A8_2P_XR10` as `BGR10_XR`'s
+image of its colour words, with its alpha plane in an `R8_UNORM` image of its own (metal2vulkan's
+`metal::format`, `second_plane`). It makes no texture of the three `_sRGB` twins, which it holds
+raw (`metal::format::ExtendedRange::of`), a form its texture make leaves unmade: nil, counted as
+`rt-refused-texture-format-553`, `-555` and `-551` (rt's `TextureFormat` gap; read from code at
+metal2vulkan ea3ae5c095, `texture.rs`'s `viewed`), so no pass renders one, whatever pipeline state
+the guest made for it. Since metal2vulkan 37c2dccc50, a view of an `RGB10A8_2P_XR10` texture in
+that format, over a texture that holds its alpha plane, is made too: it takes that plane of its
+own levels and slices. Since metal2vulkan ea3ae5c095, a texture of it over plane 0 of a two-plane
+IOSurface that is not a view of a shape's image of the surface's device cache is rt's texture over
+both planes, its colour words over plane 0 and its alpha bytes over plane 1
+(`Buffer::new_ycbcr_texture`; the `rt-unbuilt-iosurface-texture` row above). Still nil for
+`RGB10A8_2P_XR10`: such a texture over plane 1 (`rt-unbuilt-iosurface-texture`,
+`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`), and one over the two planes of shader-write
+usage, Metal's unknown usage among it (rt's `TextureOverBuffer` gap); a view in another pixel
+format, of a texture whose image holds no alpha plane, or that shaders read or a pass renders of a
+texture over a surface's two planes (rt's `TextureView` gap of `SecondPlane`); and a texture or
+view that shaders read through a swizzle other than each channel from itself (rt's `TwoPlaneUse`
+gap of `Swizzle`). A fragment function whose SIMD-group operations read, combine or count other
+lanes is made where the device reports `shaderQuadControl`
+(`VK_KHR_shader_quad_control`), its quads run whole, helpers included, as Metal runs them, and
+is refused elsewhere (`Translation-SubgroupOperations`): metal2vulkan measured KosmicKrisp on
+the M3 Max and the UHD 630's Windows driver without it, and RADV, ANV, NVIDIA and lavapipe with
+it.
 
 Among them too, a compute pipeline state whose kernel reads a visible function table through an
 argument buffer is refused on every device, where Metal makes it: nil and an `NSError` at the
@@ -225,11 +293,42 @@ answer of the create's key is kept for the next runs; the pipeline is stored as 
 dispatch that needs the failed pipeline makes it again at its encode, and where that make fails
 too the platform answers the encode as one it refuses.
 
+A create the guest's bundle answers before the host makes it (a buffer, heap, texture, view,
+sampler, depth/stencil state, event, fence, video session, or a pipeline equal to one the device
+accepted) and that the platform then refuses leaves the guest holding an object that names nothing
+on the host, where Metal would have made it or answered nil at the call
+(`docs/graphics-kext/design.md`, "Guest input the host refuses"). What names it is dropped, each
+use counted `refused-object-named`, and the rest of the command buffer runs. Where the platform
+completes the buffer with no error of its own, the buffer fails with
+`MTLCommandBufferErrorOutOfMemory` (8) where an object it named was refused for memory (rt out of
+device or host memory, or refusing an import of the guest's memory), else with
+`MTLCommandBufferErrorInvalidResource` (9), as rt fails a buffer that uses a memoryless texture
+outside a pass; Metal documents nothing of what such a buffer ran. Where the platform's refusal
+does not say why, its buffers fail with 9 even where memory was the cause: a buffer or heap over
+pages, a resource placed in a heap, a texture over a buffer or an IOSurface, an event, fence,
+sampler, depth/stencil state, video session or pipeline
+(`crates/reims-vgpu/src/graphics/decode/refused.rs`).
+The guest's bundle takes a completion with `RGFX_CB_INTERNAL` and code 8, which a buffer the
+platform itself failed with `MTLCommandBufferErrorOutOfMemory` also carries, as one whose signals
+the host ran, and notes the plain events it signalled at their values, so a later buffer that
+waits on one is not held at its post, where it would otherwise be held, its accesses named only at
+its scheduling.
+A texture whose create was refused, named by its resource id inside an argument buffer, reads as
+zeros, and such a sampler samples as rt's default sampler, the elements rt writes at every index
+no object holds.
+
 ## Memory whose GPU writes Metal drops
 
 | Entry | What runs instead of Metal's answer |
 |---|---|
-| `read-only-pages-written` | Memory whose GPU writes Metal drops (pages a guest process maps read-only, `RGFX_SURFACE_PAGES_READ_ONLY`, and a no-copy buffer or heap of `MTLResourceOptions` bit 24) is made over a copy of its pages, and the pages are never written, so the CPU and the command buffers committed after a GPU write read the pages' bytes, as Metal's GPU drops a kernel's and a blit's writes there (the M3 Max, the 5300M and the UHD 630, dgpu-oracle.md Q38). Documented Metal does not say what a GPU write into such memory does: no header of the macOS 27.2 SDK states it (`MTLDevice.h` says only that `newBufferWithBytesNoCopy:length:options:deallocator:` creates a buffer "by wrapping an existing part of the address space", and bit 24 is no public `MTLResourceOptions` value), so the answer is undefined, and the Macs' measured answers stand in for it (dgpu-oracle.md Q38). A GPU write into memory the guest mapped read-only stays visible until the next commit that uses the copy, where the Macs drop it at the write. A copy of pages that may change is written whole from the pages at each commit that uses it, so within a command buffer, and between command buffers in flight at once, a read after the GPU's write sees the write until the next commit that uses the copy. A copy of unchanging pages (`RGFX_SURFACE_PAGES_UNCHANGING`, a file's own on a volume mounted read-only, anonymous memory with a copy pending, or anonymous memory its process's mapping alone holds) is never copied in, and is written whole again from the pages at each completion of a command buffer that can write it, so a read after the write sees it until that completion (`crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`, "Writes dropped" and "Unchanging pages"). Anonymous memory its mapping alone holds can still take a write another driver started before the app removed write for good, landing after the block was made: the GPU then reads the bytes the pages had as the copy was made, or at the last completion that wrote it again, where Metal's GPU reads the write. The bundle's reading of such memory was checked against the published kernel source through macOS 26.5; later releases are checked by test (`guest/bundle/tools/sole_holder_probe.c`, which the guests' boot checks run). A render pass with an attachment over such a copy completes, its stores and resolves there dropped with the copy's other writes, as over read-only pages on the 5300M and the UHD 630, where the M3 Max faults the command buffer of a pass that stores or resolves into it (`PageFault`): counted at the pass, `rt-copied-store-outs`. A no-copy buffer or heap of bit 24 pinned in a known block that is no such copy stays at the guest's address, where the GPU's writes reach its bytes, as the 5300M's and the UHD 630's reach a bit-24 buffer's writable pages (bit 24 does nothing on the x86 Macs, dgpu-oracle.md Q38) and the M3 Max's do not, counted `rt-no-copy-read-only`, the process's first with a line (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, "Read-only memory") |
+| `read-only-pages-written` | Memory whose GPU writes Metal drops (pages a guest process maps read-only, `RGFX_SURFACE_PAGES_READ_ONLY`, and a no-copy buffer or heap of `MTLResourceOptions` bit 24) is made over a copy of its pages, and the pages are never written, so the CPU and the command buffers committed after a GPU write read the pages' bytes, as Metal's GPU drops a kernel's and a blit's writes there (the M3 Max, the 5300M and the UHD 630, dgpu-oracle.md Q38). Documented Metal does not say what a GPU write into such memory does: no header of the macOS 27.2 SDK states it (`MTLDevice.h` says only that `newBufferWithBytesNoCopy:length:options:deallocator:` creates a buffer "by wrapping an existing part of the address space", and bit 24 is no public `MTLResourceOptions` value), so the answer is undefined, and the Macs' measured answers stand in for it (dgpu-oracle.md Q38). A GPU write into memory the guest mapped read-only stays visible until the next commit that uses the copy, where the Macs drop it at the write. A copy of pages that may change is written whole from the pages at each commit whose uses can write it, and at each commit that uses it from then until the first one after the last such command buffer completed; any other commit writes the chunks its uses reach from the pages, as they are. So within a command buffer, and between command buffers in flight at once, a read after the GPU's write sees the write until the next commit that uses the copy. A copy of unchanging pages (`RGFX_SURFACE_PAGES_UNCHANGING`, a file's own on a volume mounted read-only, anonymous memory with a copy pending, or anonymous memory its process's mapping alone holds) is never copied in, and is written whole again from the pages at each completion of a command buffer that can write it, so a read after the write sees it until that completion (`crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`, "Writes dropped" and "Unchanging pages"). Anonymous memory its mapping alone holds can still take a write another driver started before the app removed write for good, landing after the block was made: the GPU then reads the bytes the pages had as the copy was made, or at the last completion that wrote it again, where Metal's GPU reads the write. The bundle's reading of such memory was checked against the published kernel source through macOS 26.5; later releases are checked by test (`guest/bundle/tools/sole_holder_probe.c`, which the guests' boot checks run). A render pass with an attachment over such a copy completes, its stores and resolves there dropped with the copy's other writes, as over read-only pages on the 5300M and the UHD 630, where the M3 Max faults the command buffer of a pass that stores or resolves into it (`PageFault`): counted at the pass, `rt-copied-store-outs`. A no-copy buffer or heap of bit 24 pinned in a known block that is no such copy stays at the guest's address, where the GPU's writes reach its bytes, as the 5300M's and the UHD 630's reach a bit-24 buffer's writable pages (bit 24 does nothing on the x86 Macs, dgpu-oracle.md Q38) and the M3 Max's do not, counted `rt-no-copy-read-only`, the process's first with a line (`crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs`, "Read-only memory") |
+
+## The guest's host-memory bound
+
+| What runs instead of Metal's answer | Where |
+|---|---|
+| The guest's Shared pool, which holds every Shared buffer and heap the guest's processes make, is a range of guest physical addresses sized at the device's start to the GPU's memory heaps, every heap summed, at most the guest's RAM, the RAM the host's memory map holds (`PoolConfig::sized` in `crates/reims-vgpu/src/pool.rs`); where the host gives no map, the heaps alone. Every block the pool takes is rt's Shared memory, host-visible and host-cached, which is the host's RAM on every GPU, and a driver may hand such memory out past what the host can spare (on an RTX 2080 the driver gave an 8 GiB guest 23.7 GiB of host-visible memory with no refusal, until the host's OOM killer ended the VM), so the guest's RAM bounds it. A take of the pool the range holds no room for is refused: the guest's Metal bundle falls back as it does wherever the pool gives no block (its process's empty and cached slabs let go and the take asked again, then smaller slabs for a small buffer: `guest/bundle/src/RgfxSlabs.hpp`, "THE FALLBACKS"), then answers the create nil, as Metal's `newBuffer` does where the memory runs out; the refused bytes are counted, `pool-full-refused-bytes`, the pool's first refused take with a line at warn that states the range, the guest's RAM, the context and the bytes refused (`crates/reims-vgpu/src/pool/takes.rs`). A Mac pages its GPU's memory past what fits and answers such a create. So past the guest's RAM the guest gets nil where a Mac would page: a known gap, kept against a host run out of memory with the VM killed. The highest Shared total measured over 235 walks of the guests' desktops, browsers, video and benchmarks was 1.38 GiB, against an 8 GiB guest | Shared memory past the guest's RAM |
+| The host memory rt holds for the guest's GPU memory, its Shared allocations (the pool's blocks) and the Private memory it spills to host memory where the GPU's own memory type is full (metal2vulkan-runtime's `Gauges::host_bytes`), is at most the guest's RAM (the RAM the host's memory map holds), on top of that RAM itself: the platform opens rt's device with that limit (`DeviceOptions::host_memory_limit`, from `GraphicsConfig::memory_map` through `ApiPlatform::limit_host_memory`, `crates/reims-vgpu/src/graphics.rs`; `crates/reims-vgpu-vulkan/src/rt_platform/device.rs`, `open`), and where the host gives no map nothing bounds it. The device of the platform's stage helper takes no limit. rt refuses an allocation that would take the memory it holds past the limit before it asks the driver, after it frees its idle allocations (`Limit::HostMemory`): counted `rt-refused-limit`, the highest charge counted `rt-host-bytes-most` and logged as `host_bytes` in the gauges' line. A pool block refused so is a take of the pool refused, which the guest's Metal bundle meets as above, then answers nil (`crates/reims-vgpu/src/pool/rt_blocks.rs`). A refused Private block (a context's `PRIVATE_TAKE`) has the bundle fall back to its own context range (`guest/bundle/src/RgfxObjectModel.cpp`), where the host makes the buffer at rt's address (`rt-gpu-address-unpinned`), which rt refuses too: the buffer is a refused object, and a command buffer that uses it fails with `MTLCommandBufferErrorOutOfMemory` (8) (`crates/reims-vgpu/src/graphics/decode/refused.rs`), where a Mac pages its GPU's memory and runs it. A driver may spill Private memory to host memory past what the host can spare (on an RTX 2080 an 8 GiB guest's Private buffers spilled with no refusal until the process held 20.07 GiB, when the walk stopped it), so the guest's RAM bounds it: the process can hold about twice the guest's RAM for the VM. Outside the bound are rt's staging, its ring blocks, its imports of the guest's pages and the host's own memory, and Private memory in the GPU's Private memory type on an integrated device, which is the host's RAM there: a known gap, which only the driver's device-local heap bounds | Shared memory, and Private memory spilled out of the GPU's own, past the guest's RAM |
 
 ## The loss of the device
 

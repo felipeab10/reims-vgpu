@@ -18,10 +18,11 @@ const AFTER_HELP: &str = if cfg!(windows) {
      `reims-ctl command NAME` prints the QEMU command a VM runs, for scripts of your own."
 };
 
-/// What `reims-ctl --version` says: the package's version and the build's stamp, the commit its
-/// checkout was at, `-dirty` where it had local changes (`build_stamp.rs`).
+/// What `reims-ctl --version` says: the build's version, its commit's date and short hash, and
+/// the build's stamp, the commit its checkout was at, `-dirty` where it had local changes
+/// (`build_stamp.rs`).
 pub const VERSION: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
+    env!("REIMS_CTL_VERSION"),
     " (",
     env!("REIMS_CTL_STAMP"),
     ")"
@@ -83,6 +84,7 @@ pub enum Cmd {
         headless: bool,
     },
     /// Shut a VM down; if the guest has not shut down when the timeout ends, power it off
+    #[command(after_help = STOP_HELP)]
     Stop {
         name: String,
         /// Power off at once
@@ -96,6 +98,22 @@ pub enum Cmd {
     /// Resume a VM that QEMU paused because this host's disk is full, once there is room on it
     /// again: its guest carries on from where it stopped
     Resume { name: String },
+    /// Show which of a running x86-64 VM's displays are plugged in, and plug one in or out
+    ///
+    /// Show which of a running x86-64 VM's four displays are plugged in, and plug one in or
+    /// out while it runs, as a monitor's cable would: macOS sees the display arrive or go, and
+    /// its window opens or closes. A plug waits for macOS to be up with reims-vgpu's drivers:
+    /// before that it says why and plugs nothing. Display 0 stays plugged in. Nothing is saved:
+    /// the next start plugs in the VM's own count of displays (`reims-ctl set NAME --displays N`).
+    Displays {
+        name: String,
+        /// Plug this display in, 1 to 3 (repeatable)
+        #[arg(long, value_name = "N")]
+        connect: Vec<u32>,
+        /// Unplug this display, 1 to 3 (repeatable)
+        #[arg(long, value_name = "N")]
+        disconnect: Vec<u32>,
+    },
     /// Show a VM's settings and state
     Show { name: String },
     /// Change a VM's settings (they apply at its next start)
@@ -111,7 +129,9 @@ pub enum Cmd {
         #[arg(long, value_enum)]
         protocol: Option<view::Protocol>,
     },
-    /// Print the QEMU command that runs a VM, as a shell script
+    /// Print the QEMU command that runs a VM, as a shell script. It first writes the files that
+    /// command reads and only a start would make: the graphics option ROM, and an arm64 VM's boot
+    /// bundle and trimmed auxiliary storage
     Command {
         name: String,
         /// Write it to this file (executable) instead
@@ -136,7 +156,7 @@ pub enum Cmd {
     },
     /// List the GPUs a VM can be given (Linux and Windows)
     Gpus,
-    /// List this host's USB devices, and give a VM some or take them back (Linux)
+    /// List this host's USB devices, and give a VM some or take them back (Linux and Windows)
     #[command(after_help = usb_help())]
     Usb {
         /// The VM whose devices to show or change (without one, this host's devices)
@@ -238,6 +258,22 @@ OpenCore's own pick. About This Mac counts the VM's CPUs rounded up to a power o
 show as 8 cores, and says Unknown where Apple has no name for that many in the family: Core i5 \
 and i7 are named at 2 to 8 CPUs, Core i9 at 5 to 8, Core i3 at 2 to 4, and a Xeon at 1 to 16.";
 
+const STOP_HELP: &str = "\
+Stop presses Control-Option-Command-Power on the guest's keyboard at once, which quits macOS's \
+apps and shuts it down, asking about unsaved documents. Where the guest still runs a third of the \
+timeout in, stop presses the VM's power button and asks macOS to shut down through reims-vgpu's \
+drivers, which run macOS's own shutdown -h now: that shuts down a guest that ignores the keys and \
+the button, as Setup Assistant does. At the timeout stop powers the VM off. With no timeout it \
+asks nothing of the drivers, and waits for the guest.
+
+The drivers add a background item that runs shutdown. On macOS 26, System Settings lists it \
+under General, Login Items & Extensions, App Background Activity, as shutdown, an item from an \
+unidentified developer, and it may be turned off there, which asks for an administrator's \
+password; a stop then shuts the guest down by the keys and the button alone. The item works \
+from the boot after the drivers add it, so a fresh install's first Setup Assistant, and the \
+first boot on drivers that add it, still end in the power-off. arm64 VMs get the keys and the \
+button alone: an arm64 VM's Setup Assistant comes in the boot that would add the item.";
+
 const VIEW_HELP: &str = "\
 For a VM started headless (reims-ctl start NAME --headless) or on a host with no screen, to \
 set macOS up before it has screen sharing or remote login, and to use it. The screen is drawn \
@@ -276,17 +312,24 @@ fn report_help() -> String {
     )
 }
 
-/// What `reims-ctl update --help` ends with: when it builds, [`UPDATE_STALE`], then
-/// [`UPDATE_MIGRATIONS`].
+/// What `reims-ctl update --help` ends with: when it builds, [`UPDATE_PACKAGED`],
+/// [`UPDATE_STALE`], then [`UPDATE_MIGRATIONS`].
 fn update_help() -> String {
     format!(
         "Where the checkout is already at the latest commit of the branch it follows, and \
          reims-ctl and its QEMU were installed from that commit, update builds nothing and says \
-         so; {} in the checkout builds them again anyway.\n\n{UPDATE_STALE}\n\n\
-         {UPDATE_MIGRATIONS}",
+         so; {} in the checkout builds them again anyway.\n\n{UPDATE_PACKAGED}\n\n\
+         {UPDATE_STALE}\n\n{UPDATE_MIGRATIONS}",
         install::INSTALL_SCRIPT
     )
 }
+
+/// Where a system's package installed reims-ctl ([`crate::update::refuse_packaged`]).
+const UPDATE_PACKAGED: &str = "\
+Where reims-ctl and its QEMU are packages of the operating system, as Reims OS installs them, \
+the system's updates replace them: update builds nothing, names the command that updates the \
+system, which packaged.toml beside the package's bin directory gives, and exits with 1, so a \
+script can tell it from an update.";
 
 /// What a reims-ctl open since before an update refuses until it restarts
 /// ([`crate::update::refuse_replaced`]).
@@ -334,15 +377,21 @@ name; --add takes the ID of a device that isn't plugged in, too.
 A device a VM has is the guest's while the VM runs: QEMU takes it from this host's drivers, and \
 macOS in the guest drives it, as a Mac drives a device plugged into it. It comes back to this \
 host when the VM stops, or when you take it back. While the VM runs, --add and --remove attach \
-and detach it at once; either way the VM keeps it for its next start. A VM takes up to {max} \
-devices.
+and detach it at once; either way the VM keeps it for its next start.
+
+An x86-64 VM takes up to {x86} devices, and an arm64 VM up to {arm}. An x86-64 VM given any \
+device starts with room for at least {free} more, so you can add them while it runs; one you add \
+when there's no room left joins the guest at the VM's next start, which makes room again.
 
 A device is known by its vendor and product IDs, so the VM has it in any port. Where this host \
 has two devices with the same IDs, the one you give is known by its port too, and the VM has it \
 only in that port. A device that isn't plugged in joins the guest when it is, and one unplugged \
 comes back when it is plugged in again.
 
-QEMU opens the device's file in /dev/bus/usb, which only root may write unless a udev rule \
+On Windows, QEMU opens a device through UsbDk where UsbDk is installed, and otherwise only one \
+whose Windows driver is WinUSB, libusbK or libusb0, which Zadig can give it.
+
+On Linux, QEMU opens the device's file in /dev/bus/usb, which only root may write unless a udev rule \
 says otherwise. scripts/install-ctl.sh, which reims-ctl update runs, adds {file}, which gives \
 USB devices other than hubs to the kvm group and to the user at this host's screen:
 
@@ -350,7 +399,9 @@ USB devices other than hubs to the kvm group and to the user at this host's scre
 
 Over SSH, without a session at the screen, you need to be in the kvm group (sudo usermod -aG \
 kvm $USER, then log in again).",
-        max = vm::USB_DEVICES_MAX,
+        x86 = crate::usb::devices_max(Profile::Q35X86_64),
+        arm = crate::usb::devices_max(Profile::VmappleArm64),
+        free = crate::usb::FREE_AT_START,
         file = crate::usb::UDEV_RULE_FILE,
         rule = crate::usb::UDEV_RULE,
     )
@@ -430,6 +481,10 @@ fn create_examples_on(host: Host) -> String {
     # One exact release, which installs with no network (13 to 20 GB); with the VM's
     # network off, its installer downloads no update as it installs
     reims-ctl create mac --macos 26.6.2 --offline --network false --start
+
+    # Forward a guest service to this host's network: the guest's file sharing
+    # answers on every interface of this host, at the forwarded port
+    reims-ctl create mac --forward tcp:0.0.0.0:1445-:445
 
     # An installer of your own, such as a recovery image (BaseSystem.dmg)
     reims-ctl create mac --installer {installer}
@@ -727,8 +782,8 @@ pub struct CreateArgs {
     /// directory are on one file system that makes them, else a full copy) or in-place
     #[arg(long, default_value = "copy")]
     pub disk_mode: String,
-    /// Download this macOS from Apple to install: a name (tahoe), a number (26) or latest; with
-    /// --offline, also a release (26.6.2) or a build (25G83)
+    /// Download this macOS from Apple to install, macOS 11 or later: a name (tahoe), a number (26)
+    /// or latest; with --offline, also a release (26.6.2) or a build (25G83)
     #[arg(long, value_name = "VERSION", conflicts_with = "installer")]
     pub macos: Option<String>,
     /// With --macos, an offline installer of one release (13 to 20 GB), which installs with no
@@ -737,6 +792,12 @@ pub struct CreateArgs {
     /// installer downloads no update
     #[arg(long, requires = "macos")]
     pub offline: bool,
+    /// The macOS installer's language, as NVRAM's prev-lang:kbd holds it (`en-US:0`,
+    /// `zh-Hans:252`): its screens come in that language instead of asking which one to use.
+    /// Empty (the default) sets none, so it asks. It shapes the OpenCore image reims-util makes,
+    /// so it is refused with an image of your own (--opencore) and with --ipsw, which sets none
+    #[arg(long, default_value = "", conflicts_with_all = ["opencore", "ipsw"])]
+    pub prev_lang: String,
     /// An installer image of your own, attached as a disk: a raw image, such as a recovery
     /// image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory
     #[arg(long)]
@@ -765,10 +826,29 @@ pub struct CreateArgs {
     #[arg(long, value_name = "N")]
     pub displays: Option<u32>,
     /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points,
+    /// which its display follows, or the shape it keeps, WIDTH:HEIGHT: one for every display, or
+    /// one for each display, comma-separated (2560x1440,16:9); the guest starts a HiDPI desktop
+    /// by itself on a display whose window is at least 3840 pixels wide, and offers one in its
+    /// Displays settings from 2880; on a headless start (start --headless), each display's mode
+    ///
+    /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points,
     /// which its display follows: one size for every display, or one for each display,
-    /// comma-separated (2560x1440,1920x1080); the guest starts a HiDPI desktop by itself on a
+    /// comma-separated (2560x1440,1920x1080). The guest starts a HiDPI desktop by itself on a
     /// display whose window is at least 3840 pixels wide, and offers one in its Displays settings
-    /// from 2880; on a headless start (start --headless), each display's mode
+    /// from 2880. On a headless start (start --headless), it is each display's mode.
+    ///
+    /// A shape, WIDTH:HEIGHT (16:9, 16:10, 4:3, 21:9), keeps the window at that shape: every
+    /// size you drag it to is a whole number of the shape's steps, the least size of its ratio
+    /// that is a multiple of 16 pixels wide and an even number high (16:9 steps by 32x18 pixels,
+    /// 16:10 by 16x10, 4:3 by 16x12, 21:9 by 112x48), so macOS is offered the window's pixels
+    /// whole and its image fills the window. Its Displays settings list sizes of that shape. A
+    /// size the system picks, maximized or full screen, shows the largest size of whole steps
+    /// that fits, centred between black bars. The window opens at the largest size of whole
+    /// steps at most 1080 pixels high (16:9 at 1920x1080, 16:10 at 1728x1080, 4:3 at 1440x1080),
+    /// shrunk by whole steps to fit the screen. A shape whose step is more than 256 pixels either
+    /// way is refused (43:18, 3440x1440's, steps by 688x288), naming the nearest shape that
+    /// works (12:5). 16:9,2560x1440 keeps the first display's window at 16:9 and leaves the
+    /// second's free
     #[arg(long)]
     pub resolution: Option<String>,
     /// Borderless windows that fill their screens, one for each display
@@ -798,6 +878,11 @@ pub struct CreateArgs {
     /// Forward this port on 127.0.0.1 to the guest's SSH port; 0 for none
     #[arg(long)]
     pub ssh_port: Option<u16>,
+    /// Forward a host port into the guest over user networking, as QEMU spells it:
+    /// `tcp:127.0.0.1:2222-:22`, or on every host interface `tcp:0.0.0.0:1445-:445`
+    /// (repeatable)
+    #[arg(long = "forward")]
+    pub forwards: Vec<String>,
     /// Start it once made
     #[arg(long)]
     pub start: bool,
@@ -824,12 +909,26 @@ pub struct SetArgs {
     pub displays: Option<u32>,
     /// The system disk's controller: ahci (SATA), nvme or virtio (virtio-blk, tried with an
     /// installed macOS 26 alone). Once macOS is installed, eject the installer before a move, or
-    /// OpenCore may start it
+    /// OpenCore may start it. A VM made before NVMe was the default moves to NVMe by itself at
+    /// its first start with no installer attached; ahci keeps it on SATA
     #[arg(long)]
     pub disk_controller: Option<String>,
-    /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points:
-    /// one size for every display, or one for each display, comma-separated
-    /// (2560x1440,1920x1080); on a headless start (start --headless), each display's mode
+    /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points, or
+    /// the shape it keeps, WIDTH:HEIGHT: one for every display, or one for each display,
+    /// comma-separated (2560x1440,16:9); on a headless start (start --headless), each display's
+    /// mode
+    ///
+    /// The size each of reims-vgpu's windows opens at, WIDTHxHEIGHT in the desktop's points: one
+    /// size for every display, or one for each display, comma-separated (2560x1440,1920x1080). On
+    /// a headless start (start --headless), it is each display's mode.
+    ///
+    /// A shape, WIDTH:HEIGHT (16:9, 16:10, 4:3, 21:9), keeps the window at that shape: every
+    /// size you drag it to is a whole number of the shape's steps (16:9 steps by 32x18 pixels,
+    /// 16:10 by 16x10, 4:3 by 16x12, 21:9 by 112x48), so macOS is offered the window's pixels
+    /// whole and its image fills the window, and its Displays settings list sizes of that shape.
+    /// It opens at the largest size of whole steps at most 1080 pixels high (16:9 at 1920x1080),
+    /// shrunk to fit the screen. A shape whose step is more than 256 pixels either way is refused
+    /// (43:18 steps by 688x288), naming the nearest shape that works. See reims-ctl create --help
     #[arg(long)]
     pub resolution: Option<String>,
     /// Borderless windows that fill their screens, one for each display
@@ -860,6 +959,10 @@ pub struct SetArgs {
     /// 0 for none
     #[arg(long)]
     pub ssh_port: Option<u16>,
+    /// Replace the forwarded host ports (repeatable, as create's --forward); `none`
+    /// for no forwards
+    #[arg(long = "forward")]
+    pub forwards: Vec<String>,
     /// The network card's MAC, such as 52:54:00:12:34:56
     #[arg(long)]
     pub mac: Option<String>,
@@ -931,6 +1034,14 @@ pub fn main(cli: Cli) -> Result<i32> {
             runtime::stop(&vm, force, t, |s| println!("{name}: {s}"))?;
         }
         Cmd::Resume { name } => println!("{}", runtime::resume(&Registry::load()?.open(&name)?)?),
+        Cmd::Displays {
+            name,
+            connect,
+            disconnect,
+        } => println!(
+            "{}",
+            runtime::displays(&Registry::load()?.open(&name)?, &connect, &disconnect)?
+        ),
         Cmd::Show { name } => show(&Registry::load()?.open(&name)?, host),
         Cmd::Set(a) => set(*a, host)?,
         Cmd::View {
@@ -1031,6 +1142,8 @@ pub fn main(cli: Cli) -> Result<i32> {
             commit,
             shell,
         } => {
+            // The record names the install's commit once the steps below are done
+            // (install::Install::save_around), so a failed one leaves `update` to run again.
             install::Install {
                 repo: repo.clone(),
                 commit,
@@ -1038,27 +1151,30 @@ pub fn main(cli: Cli) -> Result<i32> {
                 installed_at: runtime::now_stamp("%Y-%m-%d %H:%M:%S %z"),
                 shell: shell.unwrap_or_default(),
             }
-            .save()?;
-            // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
-            if Profile::supported_on(host).contains(&Profile::VmappleArm64)
-                && !crate::ambrosia::is_kept()
-            {
-                println!(
-                    "==> Downloading Ambrosia {}, the arm64 VMs' firmware",
-                    crate::ambrosia::VERSION
-                );
-                crate::ambrosia::image()?;
-            }
-            // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
-            // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
-            if host.default_profile() == Some(Profile::Q35X86_64) || reims_util::beside().is_some()
-            {
-                println!(
-                    "==> Installing reims-util at {} (cargo install)",
-                    &reims_util::REV[..7]
-                );
-                reims_util::install(&repo)?;
-            }
+            .save_around(|| {
+                // What an arm64 VM boots on, so its first start needs no network (ambrosia.rs).
+                if Profile::supported_on(host).contains(&Profile::VmappleArm64)
+                    && !crate::ambrosia::is_kept()
+                {
+                    println!(
+                        "==> Downloading Ambrosia {}, the arm64 VMs' firmware",
+                        crate::ambrosia::VERSION
+                    );
+                    crate::ambrosia::image()?;
+                }
+                // What makes a new x86-64 VM's OpenCore image and installer, and on any host one
+                // already beside reims-ctl, moved to the commit reims-ctl pins (reims_util.rs).
+                if host.default_profile() == Some(Profile::Q35X86_64)
+                    || reims_util::beside().is_some()
+                {
+                    println!(
+                        "==> Installing reims-util at {} (cargo install)",
+                        &reims_util::REV[..7]
+                    );
+                    reims_util::install(&repo)?;
+                }
+                Ok(())
+            })?;
         }
     }
     let _ = bool_arg;
@@ -1113,10 +1229,20 @@ pub fn script_comment(vm: &Vm) -> String {
             "With no screen here, it runs headless under -display none".into()
         }
     };
+    // The command has the disk on NVMe where the start moves it there, which only the start
+    // saves (runtime::invocation_for_print).
+    let moved = match &vm.config.q35 {
+        Some(q) if q.moves_to_nvme() => {
+            "\nIts disk is on NVMe here: its settings name no disk controller, so reims-ctl start \
+             moves the disk from SATA to NVMe, and saves that in its settings."
+        }
+        _ => "",
+    };
     format!(
-        "{}: the QEMU command reims-ctl {} runs for this VM.\n{screen}; QMP is at the -qmp socket.",
+        "{}: the QEMU command reims-ctl {} runs for this VM.\n{screen}; QMP is at the -qmp \
+         socket.{moved}",
         vm.name(),
-        env!("CARGO_PKG_VERSION")
+        env!("REIMS_CTL_VERSION")
     )
 }
 
@@ -1273,6 +1399,7 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     });
     s.opencore = abs(&a.opencore);
     s.installer = abs(&a.installer);
+    s.prev_lang = a.prev_lang.trim().to_string();
     s.ipsw = a.ipsw.as_deref().map(|i| {
         if crate::ipsw::is_path(i) {
             paths::absolute(i).display().to_string()
@@ -1300,6 +1427,11 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
     s.audio = a.audio.unwrap_or(true);
     s.network = a.network.unwrap_or(true);
     s.ssh_port = a.ssh_port;
+    s.forwards = a
+        .forwards
+        .iter()
+        .map(|f| vm::Forward::parse(f))
+        .collect::<Result<Vec<_>>>()?;
     // A disk of another format than qcow2 or raw is converted to qcow2 (create::foreign_disk).
     let converts = match (&s.disk, host.default_profile()) {
         (Some(DiskSource::Existing { path, .. }), Some(p)) if !arm64 => create::is_foreign(path, p),
@@ -1317,6 +1449,10 @@ fn create_cmd(a: CreateArgs, host: Host) -> Result<()> {
         }
     })?;
     println!("created {name} in {}", paths::tilde(&vm.dir));
+    let windows = host.os == crate::host::Os::Windows;
+    if let Some(n) = firewall_note(&vm.config.network.forwards, windows) {
+        println!("{name}: {n}");
+    }
     if let Some(steps) = runtime::install_steps(&vm) {
         println!("{steps}");
     }
@@ -1474,17 +1610,52 @@ fn delete(name: &str, keep_files: bool, yes: bool) -> Result<()> {
 }
 
 /// The sizes a VM's windows open at, as [`describe`] says them: one size where every window has
-/// it, else each window's in the displays' order, "2560x1440 and 1920x1080"; the device's own
-/// 1920x1080 for a resolution reims-ctl does not take.
+/// it, else each window's in the displays' order, "2560x1440 and 1920x1080", a window that keeps
+/// a shape named with it, "1920x1080 keeping 16:9"; the device's own 1920x1080 for a resolution
+/// reims-ctl does not take.
 fn window_sizes_named(d: &vm::Display) -> String {
-    let sizes = d.window_sizes().unwrap_or_else(|_| vec![(1920, 1080)]);
-    let named: Vec<String> = sizes.iter().map(|(w, h)| format!("{w}x{h}")).collect();
+    let sizes = (d.window_sizes()).unwrap_or_else(|_| vec![vm::WindowSize::Size(1920, 1080)]);
+    let named: Vec<String> = (sizes.iter())
+        .map(|size| {
+            let (w, h) = size.opening();
+            match size {
+                vm::WindowSize::Size(..) => format!("{w}x{h}"),
+                vm::WindowSize::Shape(..) => format!("{w}x{h} keeping {}", size.named()),
+            }
+        })
+        .collect();
     match named.split_last() {
         Some((last, rest)) if named.iter().any(|s| s != last) => {
             format!("{} and {last}", rest.join(", "))
         }
         _ => named[0].clone(),
     }
+}
+
+/// The system disk's controller as [`describe`] says it: the one it is on, and for a VM whose
+/// settings name none, when a start moves it to NVMe (`Q35::moves_to_nvme`).
+fn controller_named(q: &vm::Q35) -> String {
+    let now = q.controller().describe();
+    match q.disk_controller {
+        Some(_) => now.to_string(),
+        None if q.installer.is_none() => format!("{now}, NVMe from its next start"),
+        None => format!("{now}, NVMe from its first start after its installer is ejected"),
+    }
+}
+
+/// What `create` and `set` say where they take a forward on every interface (0.0.0.0) on a Windows
+/// host, `windows`: other hosts reach it only once QEMU is allowed through Windows' firewall, which
+/// asks as QEMU first listens on every interface and blocks other hosts from it until then
+/// (docs/qemu.md, "x86-64 macOS guests: user networking and the ports forwarded into it").
+/// reims-ctl adds and changes no firewall rule. One sentence however many such forwards; none for
+/// forwards on 127.0.0.1 alone, and none on other hosts.
+pub fn firewall_note(forwards: &[vm::Forward], windows: bool) -> Option<&'static str> {
+    let every_interface = forwards.iter().any(|f| f.bind == vm::ForwardBind::All);
+    (windows && every_interface).then_some(
+        "other hosts reach a forward on every interface (0.0.0.0) only once QEMU is allowed \
+         through Windows' firewall: Windows asks the first time QEMU listens, and blocks it until \
+         it is allowed",
+    )
 }
 
 /// Lines describing a VM, for `show` and the interface's details: its state as QEMU's pid has
@@ -1510,7 +1681,7 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
             format!(
                 "{disk_name} ({}, {})",
                 c.disk_format.as_str(),
-                q.disk_controller.describe()
+                controller_named(q)
             ),
         ),
         None => add("disk", format!("{disk_name} ({})", c.disk_format.as_str())),
@@ -1601,10 +1772,21 @@ pub fn describe(vm: &Vm, host: Host, full: Option<&runtime::DiskFull>) -> Vec<(S
         if !c.network.enabled {
             "off".into()
         } else {
-            match c.network.ssh_port {
-                Some(p) => format!("user, mac {}, ssh on 127.0.0.1:{p}", c.network.mac),
-                None => format!("user, mac {}", c.network.mac),
+            let mut line = format!("user, mac {}", c.network.mac);
+            if let Some(p) = c.network.ssh_port {
+                line.push_str(&format!(", ssh on 127.0.0.1:{p}"));
             }
+            if !c.network.forwards.is_empty() {
+                let forwards = c
+                    .network
+                    .forwards
+                    .iter()
+                    .map(|f| f.hostfwd())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                line.push_str(&format!(", forwards {forwards}"));
+            }
+            line
         },
     );
     if !c.host_disks.is_empty() {
@@ -1769,7 +1951,7 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     if let Some(d) = &a.disk_controller {
         let d = vm::DiskController::parse(d)?;
         match &mut c.q35 {
-            Some(q) => q.disk_controller = d,
+            Some(q) => q.disk_controller = Some(d),
             None => bail!("{}: --disk-controller is for x86-64 VMs", c.name),
         }
     }
@@ -1809,6 +1991,18 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
     if let Some(p) = a.ssh_port {
         c.network.ssh_port = vm::ssh_port(p);
     }
+    if a.forwards.iter().any(|f| f == "none") {
+        if a.forwards.len() != 1 {
+            bail!("--forward none takes no other --forward: it clears every forward");
+        }
+        c.network.forwards.clear();
+    } else if !a.forwards.is_empty() {
+        c.network.forwards = a
+            .forwards
+            .iter()
+            .map(|f| vm::Forward::parse(f))
+            .collect::<Result<Vec<_>>>()?;
+    }
     if let Some(m) = &a.mac {
         c.network.mac = m.clone();
     }
@@ -1835,6 +2029,12 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         ""
     };
     println!("{}: saved{note}", vm.name());
+    let windows = host.os == crate::host::Os::Windows;
+    if !a.forwards.is_empty()
+        && let Some(n) = firewall_note(&vm.config.network.forwards, windows)
+    {
+        println!("{}: {n}", vm.name());
+    }
     // A graphics given makes the OpenCore image for it, where the VM is stopped; while it runs,
     // its next start makes one without reims-vgpu's kexts on another device, and one with this
     // reims-ctl's on reims-vgpu where it holds other builds; it warns of an image that lacks them
@@ -1845,10 +2045,15 @@ fn set(a: SetArgs, host: Host) -> Result<()> {
         if !running {
             match opencore::renew(&mut vm, None, &mut |p| println!("{name}: {p}")) {
                 Ok(s) => println!("{s}"),
-                Err(e) => eprintln!(
-                    "warning: {name}: its OpenCore image is made for other graphics, and a new \
-                     one couldn't be made ({e:#}): reims-ctl update-opencore {name} makes it"
-                ),
+                Err(e) => {
+                    let first =
+                        reims_util::before_update_opencore(reims_util::stale_note().as_deref());
+                    eprintln!(
+                        "warning: {name}: its OpenCore image is made for other graphics, and a \
+                         new one couldn't be made ({e:#}): {first}reims-ctl update-opencore \
+                         {name} makes it"
+                    )
+                }
             }
         } else if let Some(w) = opencore::missing_guest_kexts(&vm) {
             println!("{name}: {w}");
@@ -1925,14 +2130,32 @@ pub const CROSSING: &str = "If your screen is plugged into a different GPU than 
                             link: an RTX 3090 in a PCIe 3.0 x4 slot spends about 16 ms a frame \
                             on it at 3648 x 2039.";
 
-/// `doctor`'s USB passthrough check, on Linux: QEMU's usb-host, and the devices this user may
-/// open, which fail the check only where a VM is given USB devices.
+/// `doctor`'s USB passthrough check: QEMU's usb-host, and the devices this user may open, which
+/// fail the check only where a VM is given USB devices.
 fn usb_check(profile: Profile) -> (bool, String) {
-    let devices = crate::usb::host_devices();
+    // On Windows, with the backend QEMU's libusb opens them through, decided with the listing.
+    #[cfg(windows)]
+    let (devices, backend) = {
+        let (devices, backend) = crate::usb::listing();
+        (devices, format!(" via {}", backend.name()))
+    };
+    #[cfg(not(windows))]
+    let (devices, backend) = (crate::usb::host_devices(), String::new());
+    // Those QEMU can't open; not one holding a disk the host uses, which the guard refuses
+    // whatever its driver.
     let closed: Vec<String> = devices
         .iter()
-        .filter(|d| !d.usable())
-        .map(|d| d.file().display().to_string())
+        .filter(|d| !d.usable() && d.holds().is_none())
+        .map(|d| {
+            #[cfg(windows)]
+            {
+                format!("{} [{}]", d.name, d.id())
+            }
+            #[cfg(not(windows))]
+            {
+                d.file().display().to_string()
+            }
+        })
         .collect();
     let used = Registry::load().is_ok_and(|reg| {
         reg.vms
@@ -1943,6 +2166,21 @@ fn usb_check(profile: Profile) -> (bool, String) {
     let usb_host = install::qemu_binary(profile)
         .ok()
         .and_then(|q| install::has_device(&q, "usb-host"));
+    let unlisted = devices.is_empty().then(crate::usb::unlisted).flatten();
+    usb_verdict(&devices, &closed, &backend, unlisted, used, usb_host)
+}
+
+/// [`usb_check`]'s answer from what it read: the host's devices (`backend` says what lists them),
+/// those QEMU can't open, why none could be listed where none could, whether any VM is given a
+/// USB device, and whether QEMU has usb-host where QEMU is there.
+fn usb_verdict(
+    devices: &[crate::usb::HostDevice],
+    closed: &[String],
+    backend: &str,
+    unlisted: Option<String>,
+    used: bool,
+    usb_host: Option<bool>,
+) -> (bool, String) {
     if usb_host == Some(false) {
         (
             !used,
@@ -1950,13 +2188,18 @@ fn usb_check(profile: Profile) -> (bool, String) {
              update builds one with it"
                 .to_string(),
         )
+    } else if let Some(why) = unlisted {
+        (!used, why)
     } else if devices.is_empty() {
-        (true, "no devices plugged in, other than hubs".to_string())
+        (
+            true,
+            format!("no devices plugged in, other than hubs{backend}"),
+        )
     } else if closed.is_empty() {
         (
             true,
             format!(
-                "{} to pass through (reims-ctl usb)",
+                "{} to pass through{backend} (reims-ctl usb)",
                 plural(devices.len(), "device")
             ),
         )
@@ -1982,12 +2225,14 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
         bail!("{why}");
     }
     let devices = usb::host_devices();
+    // Why none is listed, where QEMU's libusb, which lists them on Windows, can't be loaded.
+    let unlisted = devices.is_empty().then(usb::unlisted).flatten();
     let Some(name) = name else {
         if !add.is_empty() || !remove.is_empty() {
             bail!("name the VM to give the devices to: reims-ctl usb NAME --add DEVICE");
         }
         if devices.is_empty() {
-            println!("No USB devices are plugged into this host, other than hubs.");
+            println!("{}", usb::none_listed(unlisted));
             return Ok(());
         }
         for (i, r) in usb::rows(&[], &devices).iter().enumerate() {
@@ -2047,8 +2292,10 @@ fn usb(host: Host, name: Option<&str>, add: &[String], remove: &[String]) -> Res
         }
     }
     let rows = usb::rows(&vm.config.usb, &devices);
+    if rows.is_empty() || unlisted.is_some() {
+        println!("{}", usb::none_listed(unlisted));
+    }
     if rows.is_empty() {
-        println!("No USB devices are plugged into this host, other than hubs.");
         return Ok(());
     }
     for (i, r) in rows.iter().enumerate() {
@@ -2539,6 +2786,8 @@ fn windows_checks(host: Host, vms: &[Vm], line: &mut dyn FnMut(bool, &str, Strin
             (false, _) => "no output device: VMs run without sound".into(),
         },
     );
+    let (ok, detail) = usb_check(Profile::Q35X86_64);
+    line(ok, "usb", detail);
     let (ok, detail) = desktop_check(
         crate::host::has_screen(&Default::default()),
         "a signed-in desktop, where a VM's window opens",
@@ -2657,6 +2906,33 @@ mod tests {
         assert_eq!(
             window_line("t", &StartWindow::NotShown),
             Some(format!("t: its window has not shown yet; {view}"))
+        );
+    }
+
+    /// doctor's USB line says why the host's USB devices can't be listed, where QEMU's libusb,
+    /// which lists them on Windows, can't be loaded, failing only where a VM is given a device;
+    /// it says none is plugged in only where the listing found none.
+    #[test]
+    fn doctor_says_qemu_is_missing_and_not_that_no_usb_device_is_plugged_in() {
+        let why = "QEMU is not installed (q is missing): run the install";
+        let verdict = |unlisted: Option<&str>, used| {
+            usb_verdict(
+                &[],
+                &[],
+                " via WinUSB",
+                unlisted.map(String::from),
+                used,
+                None,
+            )
+        };
+        assert_eq!(verdict(Some(why), false), (true, why.to_string()));
+        assert_eq!(verdict(Some(why), true), (false, why.to_string()));
+        assert_eq!(
+            verdict(None, true),
+            (
+                true,
+                "no devices plugged in, other than hubs via WinUSB".to_string()
+            )
         );
     }
 
@@ -2889,6 +3165,58 @@ mod tests {
         }
     }
 
+    /// `create` takes the installer's language where given, and none when left out, so a VM
+    /// without it keeps asking; an image of your own and an IPSW restore keep or have no
+    /// language, so `--prev-lang` is refused with them.
+    #[test]
+    fn create_takes_the_installers_language_where_given() {
+        let create = |argv: &[&str]| match Cli::try_parse_from(argv).unwrap().command {
+            Some(Cmd::Create(a)) => *a,
+            _ => unreachable!(),
+        };
+        assert_eq!(
+            create(&["reims-ctl", "create", "t", "--macos", "26"]).prev_lang,
+            ""
+        );
+        assert_eq!(
+            create(&[
+                "reims-ctl",
+                "create",
+                "t",
+                "--macos",
+                "26",
+                "--prev-lang",
+                "zh-Hans:252",
+            ])
+            .prev_lang,
+            "zh-Hans:252"
+        );
+        for argv in [
+            &[
+                "reims-ctl",
+                "create",
+                "t",
+                "--macos",
+                "26",
+                "--opencore",
+                "oc.qcow2",
+                "--prev-lang",
+                "en-US:0",
+            ][..],
+            &[
+                "reims-ctl",
+                "create",
+                "t",
+                "--ipsw",
+                "latest",
+                "--prev-lang",
+                "en-US:0",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(argv).is_err(), "{argv:?}");
+        }
+    }
+
     /// `set --displays` takes 1 to 4 on reims-vgpu, and refuses more than one on VMware SVGA,
     /// which has one; a refused set saves nothing.
     #[test]
@@ -2930,6 +3258,45 @@ mod tests {
         assert_eq!(count(), 1);
     }
 
+    /// A VM's summary says when its SATA disk moves to NVMe: at its next start where its
+    /// settings name no controller, and after its installer is ejected where it has one. `set
+    /// --disk-controller ahci` saves SATA, which then stays, and the summary says SATA alone.
+    #[test]
+    fn the_summary_says_when_a_sata_disk_moves_and_set_ahci_keeps_it() {
+        let env = Env::new("set-disk-controller");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let host = Host::current();
+        let disk = |vm: &Vm| {
+            let said = describe(vm, host, None);
+            said.into_iter().find(|(k, _)| k == "disk").unwrap().1
+        };
+        let mut vm = Vm::load(&dir).unwrap();
+        assert_eq!(
+            disk(&vm),
+            "disk.qcow2 (qcow2, SATA, NVMe from its next start)"
+        );
+        vm.config.q35.as_mut().unwrap().installer = Some("/isos/BaseSystem.img".into());
+        assert_eq!(
+            disk(&vm),
+            "disk.qcow2 (qcow2, SATA, NVMe from its first start after its installer is ejected)"
+        );
+        set(
+            set_args(&["reims-ctl", "set", "t", "--disk-controller", "ahci"]),
+            host,
+        )
+        .unwrap();
+        let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
+        assert!(file.contains("disk_controller = \"ahci\"\n"), "{file}");
+        assert_eq!(disk(&Vm::load(&dir).unwrap()), "disk.qcow2 (qcow2, SATA)");
+        set(
+            set_args(&["reims-ctl", "set", "t", "--disk-controller", "nvme"]),
+            host,
+        )
+        .unwrap();
+        assert_eq!(disk(&Vm::load(&dir).unwrap()), "disk.qcow2 (qcow2, NVMe)");
+    }
+
     /// `set --refresh-rate` takes a number of hertz, which the VM's settings keep and its summary
     /// names, and auto clears it, saving none; 0, a negative rate and what is no number are
     /// refused with a plain message, saving nothing.
@@ -2962,6 +3329,81 @@ mod tests {
         assert_eq!(rate(), None);
         let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
         assert!(!file.contains("refresh"), "{file}");
+    }
+
+    /// `set --forward` replaces a VM's forwards with the ones given, which its summary's network
+    /// line (`show`, and the VM's pane in the interface) names after the SSH port; `--forward none`
+    /// clears them. None beside another forward, a forward over the SSH port and one that does not
+    /// parse are refused, saving nothing.
+    #[test]
+    fn set_replaces_forwards_and_none_clears_them() {
+        let env = Env::new("set-forwards");
+        let dir = env.root.join("vms/t");
+        register("t", &dir, &config(""));
+        let host = Host::current();
+        let set_forwards = |given: &[&str]| {
+            let mut argv = vec!["reims-ctl", "set", "t", "--ssh-port", "2222"];
+            for f in given {
+                argv.extend(["--forward", *f]);
+            }
+            set(set_args(&argv), host)
+        };
+        let network = || {
+            let vm = Vm::load(&dir).unwrap();
+            let line = describe(&vm, host, None)
+                .into_iter()
+                .find(|(k, _)| k == "network")
+                .unwrap()
+                .1;
+            (line, vm.config.network.mac)
+        };
+        set_forwards(&["tcp:0.0.0.0:1445-:445", "udp:127.0.0.1:5353-:5353"]).unwrap();
+        let (line, mac) = network();
+        let both = format!(
+            "user, mac {mac}, ssh on 127.0.0.1:2222, forwards tcp:0.0.0.0:1445-:445, \
+             udp:127.0.0.1:5353-:5353"
+        );
+        assert_eq!(line, both);
+        for (given, refused) in [
+            (
+                &["none", "tcp:127.0.0.1:6000-:22"][..],
+                "--forward none takes no other --forward",
+            ),
+            (&["tcp:0.0.0.0:2222-:22"][..], "is forwarded twice"),
+            (&["tcp:10.0.2.2:6000-:22"][..], "a forward binds 127.0.0.1"),
+        ] {
+            let e = format!("{:#}", set_forwards(given).unwrap_err());
+            assert!(e.contains(refused), "{given:?}: {e}");
+            assert_eq!(network().0, both, "{given:?}");
+        }
+        set_forwards(&["none"]).unwrap();
+        assert_eq!(
+            network().0,
+            format!("user, mac {mac}, ssh on 127.0.0.1:2222")
+        );
+        let file = std::fs::read_to_string(dir.join(vm::CONFIG_FILE)).unwrap();
+        assert!(!file.contains("forwards"), "{file}");
+    }
+
+    /// On Windows, `create` and `set` given a forward on every interface say, once, that other
+    /// hosts reach it only once QEMU is allowed through Windows' firewall; forwards on 127.0.0.1
+    /// alone, and every other host, get nothing.
+    #[test]
+    fn a_forward_on_every_interface_names_windows_firewall_once_on_windows() {
+        let smb = vm::Forward::parse("tcp:0.0.0.0:1445-:445").unwrap();
+        let mdns = vm::Forward::parse("udp:0.0.0.0:5353-:5353").unwrap();
+        let ssh = vm::Forward::parse("tcp:127.0.0.1:2222-:22").unwrap();
+        let note = firewall_note(&[smb], true).unwrap();
+        assert_eq!(
+            note,
+            "other hosts reach a forward on every interface (0.0.0.0) only once QEMU is allowed \
+             through Windows' firewall: Windows asks the first time QEMU listens, and blocks it \
+             until it is allowed"
+        );
+        assert_eq!(firewall_note(&[smb, mdns, ssh], true), Some(note));
+        assert_eq!(firewall_note(&[ssh], true), None);
+        assert_eq!(firewall_note(&[], true), None);
+        assert_eq!(firewall_note(&[smb, mdns], false), None);
     }
 
     /// A VM's summary and its printed command say how many windows it opens: one, as before
@@ -3008,6 +3450,12 @@ mod tests {
         assert!(
             each.starts_with("2, in 2 windows opening at 2560x1440 and 1920x1080, "),
             "{each}"
+        );
+        vm.config.display.resolution = "16:9,2560x1440".into();
+        let shaped = line(&vm).1;
+        assert!(
+            shaped.starts_with("2, in 2 windows opening at 1920x1080 keeping 16:9 and 2560x1440, "),
+            "{shaped}"
         );
         vm.config.display.borderless = true;
         assert_eq!(
@@ -3206,7 +3654,7 @@ mod tests {
     fn a_held_installer_copy_refuses_a_dmg_and_is_said_to_stay() {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        let d = std::env::temp_dir().join(format!("reims-ctl-held-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("reims-ctl-held-copy-{}", std::process::id()));
         std::fs::create_dir_all(d.join("vm")).unwrap();
         let config = r#"
             name = "t"

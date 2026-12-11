@@ -11,10 +11,12 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 use super::*;
 use crate::display::CursorImage;
 
+mod connect;
 mod cursor_color;
 mod displays;
 mod motion;
 mod posting;
+mod stop;
 mod vt;
 
 /// How many times [`eventually`] polls, a millisecond's sleep apart, for a state the device's own
@@ -38,7 +40,9 @@ pub(super) fn eventually(mut done: impl FnMut() -> bool) -> bool {
 /// mode for its next refresh's time and sleeps to it, so a rig hands its device over only once
 /// each display's thread has read this rate ([`TestScreen::paced`]): a rate a test sets after,
 /// as [`rig_of_rates`] does, never paces it, and no refresh of the thread's runs beside the
-/// test's own.
+/// test's own. The thread of a display unplugged, which waits for its plug with no timer
+/// ([`Shared::wait_unplugged`]), reads no rate until its wake: the rig hands it over once it
+/// waits.
 const NEVER_MHZ: u32 = 1;
 
 /// The prefix of the names of the device's refresh threads (`reims-vgpu.graphics-refresh` and
@@ -223,6 +227,13 @@ impl Rig {
 
     /// [`Self::new`], for a device of `count` displays.
     fn of_displays(count: usize) -> Rig {
+        Rig::of_displays_connected(count, None)
+    }
+
+    /// [`Self::of_displays`], the device's displays with a connected state where `connected`
+    /// gives them one (`Device::with_connected_screens`), display `i` plugged in at the start
+    /// where its bit `i` is set.
+    fn of_displays_connected(count: usize, connected: Option<u32>) -> Rig {
         let interrupts = Arc::new(AtomicU32::new(0));
         let presented = Arc::new(Mutex::new(Vec::new()));
         let refreshes = Arc::new(AtomicU32::new(0));
@@ -237,7 +248,7 @@ impl Rig {
             degraded: Arc::clone(&degraded),
             by_display: Arc::clone(&by_display),
         };
-        let mut rig = Rig::with_displays(Box::new(host), Lanes::default(), count);
+        let mut rig = Rig::made(Box::new(host), Lanes::default(), count, connected);
         rig.interrupts = interrupts;
         rig.presented = presented;
         rig.refreshes = refreshes;
@@ -259,15 +270,26 @@ impl Rig {
 
     /// [`Self::with_lanes`], for a device of `count` displays, each screen's mode [`MODE`],
     /// handed over once each display's refresh thread has paced its next refresh by it
-    /// ([`NEVER_MHZ`]).
+    /// ([`NEVER_MHZ`]), or waits unplugged.
     fn with_displays(host: Box<dyn Host>, lanes: Lanes, count: usize) -> Rig {
+        Rig::made(host, lanes, count, None)
+    }
+
+    /// [`Self::with_displays`], with a connected state where `connected` gives one: the region
+    /// then has the scanouts' tail.
+    fn made(host: Box<dyn Host>, lanes: Lanes, count: usize, connected: Option<u32>) -> Rig {
         let mut screens: Vec<ScreenRecord> = (0..count)
             .map(|_| (Arc::new(Mutex::new(MODE)), Arc::new(Mutex::new(Vec::new()))))
             .collect();
         let paced: Vec<Arc<AtomicBool>> = (0..count).map(|_| Arc::default()).collect();
         let interrupts = Arc::new(AtomicU32::new(0));
         let presented = Arc::new(Mutex::new(Vec::new()));
-        let region = Arc::new(Region::new(REGION_SIZE as usize).unwrap());
+        let tail = if connected.is_some() {
+            RGFX_SCANOUTS_SPAN as usize
+        } else {
+            0
+        };
+        let region = Arc::new(Region::with_tail(REGION_SIZE as usize, tail).unwrap());
         let rates = Arc::new(Mutex::new(Vec::new()));
         let fixed = Arc::new(Mutex::new(None));
         let boxed = (screens.iter().enumerate())
@@ -290,11 +312,12 @@ impl Rig {
                 screen
             })
             .collect();
-        let device = Device::with_lanes(region, host, boxed, lanes).unwrap();
+        let device = Device::with_lanes(region, host, boxed, connected, lanes).unwrap();
         for (i, paced) in paced.iter().enumerate() {
+            let waits = || device.shared.displays[i].waiting.load(Ordering::SeqCst);
             assert!(
-                eventually(|| paced.load(Ordering::SeqCst)),
-                "display {i}'s refresh thread never read its screen's mode"
+                eventually(|| paced.load(Ordering::SeqCst) || waits()),
+                "display {i}'s refresh thread neither read its screen's mode nor waits unplugged"
             );
         }
         let (mode, told) = screens.remove(0);
@@ -452,6 +475,42 @@ impl Rig {
         self.region()
             .atomic_u32(RGFX_CONTROL_COMPLETE_OFFSET + 0xc0)
             .store(1, Ordering::SeqCst);
+    }
+
+    /// Waits, [`PATIENCE`] polls at most, for the host to have counted `count` interrupts, and
+    /// fails where it never does or counts more (a rig whose host is the [`TestHost`]). The device
+    /// raises after it publishes the event, on the thread that posts it
+    /// ([`Host::raise_interrupt`]), so a guest that looks at the ring may find the event before
+    /// the raise: a guest that armed the ring waits for the interrupt, and takes the event only
+    /// then. One that takes it inside the post, between its publish and its look at `consumer`,
+    /// is a guest awake that took every record, for which the post arms the ring again and raises
+    /// nothing ([`crate::ring::rearm_or_raise`]).
+    fn interrupts_reach(&self, count: u32) {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        assert!(
+            eventually(|| seen() >= count),
+            "the host counted {} interrupts, never {count}",
+            seen()
+        );
+        assert_eq!(
+            seen(),
+            count,
+            "the host counted more interrupts than {count}"
+        );
+    }
+
+    /// Whether the host's count of interrupts stays `count` over `polls` polls a millisecond's
+    /// sleep apart: what a check that the device raises nothing waits, a span of its own, as a
+    /// raise comes after the event it is for ([`Self::interrupts_reach`]).
+    fn interrupts_stay(&self, count: u32, polls: u32) -> bool {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        for _ in 0..polls {
+            if seen() != count {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        seen() == count
     }
 
     fn told(&self) -> Vec<Told> {
@@ -915,11 +974,11 @@ fn get_displays_answers_the_screen_s_mode() {
             1, 0, 1, 0, 4, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 0
         ]
     );
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 0, "not armed");
+    assert!(rig.interrupts_stay(0, 200), "not armed: nothing raised");
     rig.arm();
     rig.send(get_displays());
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     let armed = rig
         .region()
         .atomic_u32(RGFX_CONTROL_COMPLETE_OFFSET + 0xc0)
@@ -928,7 +987,8 @@ fn get_displays_answers_the_screen_s_mode() {
 }
 
 /// A guest that took `DISPLAY_SCALE` is told the screen's scale between the display's record and
-/// its modes; one that did not gets the answer without it (`get_displays_answers_the_screen_s_mode`)
+/// its modes, and on a screen above 1x is offered the larger mode after the others; one that did
+/// not gets the answer without either (`get_displays_answers_the_screen_s_mode`)
 #[test]
 fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     struct Scales;
@@ -949,9 +1009,9 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
     assert_eq!(
         (header.r#type, header.size, header.seqno),
-        (RGFX_EVT_DISPLAYS, 96, seqno)
+        (RGFX_EVT_DISPLAYS, 104, seqno)
     );
-    let words: Vec<u32> = bytes[16..92]
+    let words: Vec<u32> = bytes[16..104]
         .chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
@@ -959,7 +1019,8 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     assert_eq!(
         words,
         [
-            1, 0, 1, 0, 4, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n
+            1, 0, 1, 0, 5, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 1696,
+            1060, n
         ]
     );
 }
@@ -994,16 +1055,16 @@ fn a_record_taken_before_the_clear_leaves_the_ring_armed() {
     };
     rig.send(get_displays());
     rig.event().unwrap();
-    assert_eq!(
-        rig.interrupts.load(Ordering::SeqCst),
-        0,
-        "taken: nothing raised"
-    );
+    // The post publishes the record, then clears `armed` and arms it again, all under the ring's
+    // lock: once the lock is free, the post is over.
+    drop(rig.device.shared.completion.lock());
     assert_eq!(armed(&rig), 1, "the guest's arm stands");
+    assert!(rig.interrupts_stay(0, 200), "taken: nothing raised");
     take.store(false, Ordering::SeqCst);
     rig.send(get_displays());
+    // The guest that armed and did not take waits for the interrupt (`Rig::interrupts_reach`).
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(armed(&rig), 0);
 }
 
@@ -2402,6 +2463,11 @@ fn a_command_queue_gets_its_own_ring_loop() {
         .store(1, Ordering::SeqCst);
     publish_command_buffer(&rig, QUEUE, 100, 55, true);
 
+    // The guest that armed waits for the interrupt, then takes the record
+    // (`Rig::interrupts_reach`).
+    seen.wait("no vector was raised", |seen| {
+        !seen.vectors.lock().is_empty()
+    });
     // The completion lands on the queue's completion ring, with the submission seqno.
     let done = first_queue_completion(&rig).expect("a CB_COMPLETE on the queue ring");
     assert_eq!(done.header.r#type, RGFX_EVT_CB_COMPLETE);
@@ -4800,6 +4866,123 @@ fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_not
     assert_eq!(taking.routes.lock().len(), 1);
     assert_eq!(*taking.unrouted.lock(), vec![taking.routes.lock()[0].0]);
     assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 0);
+}
+
+/// A guest that took `DOORBELL_ASKS` with its queue `QUEUE`'s create sent while the test holds
+/// the host's lock (QEMU's BQL), so the create's route waits for it inside `route_doorbell` on a
+/// ring-0 thread; the test thread is the lock's owner, as the BQL's holder is. A watchdog ends the
+/// test process where the calls under the lock have not returned within 20 s: a deadlock. The
+/// lock, the create's seqno, and the watchdog's word to stop.
+#[cfg(target_os = "linux")]
+fn routing_under_the_host_s_lock<'a>(
+    taking: &'a Arc<Taking>,
+    rig: &mut Rig,
+    queue: u64,
+) -> (
+    parking_lot::MutexGuard<'a, ()>,
+    u64,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::Builder::new()
+        .name("watchdog".to_owned())
+        .spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(20)).is_err() {
+                eprintln!("the calls under the host's lock never returned: a deadlock");
+                std::process::exit(1);
+            }
+        })
+        .expect("the watchdog starts");
+    let held = taking.host_lock.lock();
+    *taking.host_lock_owner.lock() = Some(std::thread::current().id());
+    let seqno = send_queue_create(rig, queue);
+    assert!(
+        eventually(|| taking.waiting_for_host_lock.load(Ordering::SeqCst) == 1),
+        "the create's route waits for the host's lock"
+    );
+    (held, seqno, done, watchdog)
+}
+
+/// A quiesce the host calls under its lock (QEMU's migration notifier, under the BQL) while a
+/// lane's create waits for that lock inside `route_doorbell` would wait for ever for the lane:
+/// it waits within its bound and is refused, the device left running. Once the host lets its
+/// lock go the create is routed and answered, and a quiesce then stops the device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiesce_while_a_lane_waits_for_the_host_s_lock_is_refused_within_its_bound() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    const WITHIN: Duration = Duration::from_millis(200);
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    rig.device.set_quiesce_within(WITHIN);
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+
+    let asked = now_ns();
+    assert_eq!(rig.device.quiesce(), Err(QuiesceRefused { within: WITHIN }));
+    let waited = Duration::from_nanos(now_ns() - asked);
+    assert!(waited >= WITHIN, "{waited:?}");
+    assert!(!rig.device.is_quiesced(), "left running");
+    assert_eq!(taking.waiting_for_host_lock.load(Ordering::SeqCst), 1);
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    assert_eq!(taking.routes.lock().len(), 1);
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
+    assert!(!rig.device.is_quiesced());
+}
+
+/// A reset that comes while a lane's create waits for the host's lock inside `route_doorbell` is
+/// told to the host only once the lane's job ends, with ring 0's take held meanwhile: a quiesce
+/// the host calls under that lock waits for the take, or for the lane where it tells the reset
+/// itself, within its bound, and is refused, the device left running. Once the host lets its
+/// lock go the ended queue's route goes, and a quiesce, which tells the reset where the control
+/// thread has not, then stops the device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiesce_while_a_reset_waits_for_a_lane_that_waits_for_the_host_s_lock_is_refused() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    const WITHIN: Duration = Duration::from_millis(200);
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    rig.device.set_quiesce_within(WITHIN);
+    let (held, _, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    rig.device.reset();
+
+    let asked = now_ns();
+    assert_eq!(rig.device.quiesce(), Err(QuiesceRefused { within: WITHIN }));
+    let waited = Duration::from_nanos(now_ns() - asked);
+    assert!(waited >= WITHIN, "{waited:?}");
+    assert!(!rig.device.is_quiesced(), "left running");
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(
+        eventually(|| taking.unrouted.lock().len() == 1),
+        "the route the ended queue took is dropped"
+    );
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
 }
 
 /// `mmio_write_taking` writes every register but `DOORBELL` as `mmio_write` does.

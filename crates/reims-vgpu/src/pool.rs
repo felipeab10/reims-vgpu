@@ -21,6 +21,14 @@
 //! again after the pool gave it back is placed and mapped anew, as any block is: its piece went
 //! before it went back.
 //!
+//! Before the pool's taker or a take's worker asks the source for a block, it looks for the
+//! range's room with the pool's lock held, as the pool's thread does to place a block
+//! ([`first_fit`]): where no free address of the range holds the length asked, no block is taken,
+//! so a full range costs the driver no allocation. The ask goes, and the take is refused
+//! (`takes`). A block taken where the range held room may still find it full at its place, filled
+//! while the source made the block: it goes back to the source unmapped, and its take, where one
+//! waits on it, is refused the same way.
+//!
 //! # Headroom and giving blocks back
 //!
 //! A new piece is empty: nothing of the guest's lies in it. The guest's processes take blocks of
@@ -87,6 +95,7 @@ mod host_blocks;
 #[cfg(target_os = "linux")]
 mod host_memory_blocks;
 mod private_blocks;
+pub(crate) use private_blocks::{PrivateBlockSnapshot, PrivateBlocksSnapshot};
 mod rt_blocks;
 mod takes;
 
@@ -128,6 +137,11 @@ use crate::trail;
 /// page, which goes back unmapped (the module doc's "The block source").
 pub const UNALIGNED_CODE: &str = "rt-pool-block-unaligned";
 
+/// The code of the bytes of the guest's takes refused as the pool's range held no room for them
+/// (`takes`; [`PoolConfig::sized`]: at most the guest's RAM), counted by the byte. The first such
+/// take of a boot is logged with the guest's RAM.
+pub const FULL_REFUSED_BYTES_CODE: &str = "pool-full-refused-bytes";
+
 /// The code of the bytes the take workers zeroed through their pieces' mappings (`takes`),
 /// counted by the byte.
 pub const TAKE_ZEROED_BYTES_CODE: &str = "pool-take-zeroed-bytes";
@@ -139,6 +153,10 @@ pub const TAKE_ZERO_PREZEROED_BYTES_CODE: &str = "pool-take-zero-skipped-prezero
 /// The code of the bytes the pool's zeroer zeroed ahead of their takes (`takes`, "Zeros ahead"),
 /// counted by the byte.
 pub const ZEROED_AHEAD_BYTES_CODE: &str = "pool-zeroed-ahead-bytes";
+
+/// The code of the pool's zeroer's writes of a chunk's zeros (`takes`, "Zeros ahead"), counted
+/// by the write, whose bytes [`ZEROED_AHEAD_BYTES_CODE`] counts and time [`ZERO_WRITE_NS_CODE`].
+pub const ZERO_WRITES_CODE: &str = "pool-zero-writes";
 
 /// The code of the nanoseconds the pool's zeroer spent writing its chunks' zeros, on its own
 /// thread with no lock held (`takes`, "Zeros ahead"), counted in all.
@@ -185,6 +203,12 @@ pub const TAKE_CLAIM_WAIT_MAX_NS_CODE: &str = "pool-take-claim-wait-max-ns";
 
 /// The code of the takes answered, whose waits [`TAKE_WAIT_CODES`] count (`takes`).
 pub const TAKE_WAITS_CODE: &str = "pool-take-waits";
+
+/// The code of the takes answered that waited for their worker's zeroing (`takes`): those whose
+/// worker wrote zeros over bytes of their carve that did not read zero yet, counted by the take.
+/// The zeroing part of [`TAKE_WAIT_CODES`] counts every answered take's time there, these and
+/// those whose bytes all read zero already, which wrote none.
+pub const TAKE_ZERO_WAITS_CODE: &str = "pool-take-zero-waits";
 
 /// The codes of the answered takes' waits, from each take's carry-out to its answer (`takes`):
 /// the whole wait, then its parts behind the context's earlier takes, for a piece of the take's
@@ -311,6 +335,47 @@ pub enum BlockError {
     NotHeld,
 }
 
+/// Capture/replay address metadata for a pool or private block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockCapture {
+    pub class: MemoryClass,
+    pub alloc_len: u64,
+    pub offset: u64,
+    pub len: u64,
+    pub gpu_address: u64,
+    pub opaque_buffer_address: u64,
+    pub opaque_memory_address: u64,
+}
+
+/// Snapshot of a single live Shared Pool piece mapped into Guest GPA.
+#[derive(Clone, Debug)]
+pub struct PoolPieceSnapshot {
+    pub gpa: u64,
+    pub len: u64,
+    pub gpu_address: u64,
+    pub capture: Option<BlockCapture>,
+    pub bytes: Vec<u8>,
+}
+
+/// Snapshot of a context's carved sub-block inside a Shared Pool piece.
+#[derive(Clone, Debug)]
+pub struct PoolCarveSnapshot {
+    pub gpa: u64,
+    pub context: u32,
+    pub len: u64,
+    pub serial: u64,
+    pub gpu_address: u64,
+    pub picked_address: bool,
+}
+
+/// Complete snapshot of the Shared Pool.
+#[derive(Clone, Debug, Default)]
+pub struct PoolSnapshot {
+    pub serial: u64,
+    pub pieces: Vec<PoolPieceSnapshot>,
+    pub carves: Vec<PoolCarveSnapshot>,
+}
+
 /// Where the pool's blocks come from (metal2vulkan-runtime's `Device::take_block` and
 /// `release_block`).
 pub trait BlockSource: Send + Sync {
@@ -321,6 +386,27 @@ pub trait BlockSource: Send + Sync {
     /// any more: it goes back to the ready set, with its id, address and host mapping, or is
     /// freed.
     fn release_block(&self, block: BlockId) -> Result<(), BlockError>;
+
+    /// Returns capture/replay metadata for a live block, if supported.
+    fn capture_block(&self, _block: BlockId) -> Option<BlockCapture> {
+        None
+    }
+
+    /// Replays a previously captured block at its exact Vulkan device address.
+    fn take_block_replayed(&self, _cap: BlockCapture) -> Result<BlockInfo, BlockError> {
+        Err(BlockError::OutOfMemory)
+    }
+
+    /// Reads back raw VRAM bytes of a Private block (via GPU staging blit).
+    /// Returns `Ok(None)` when the source has no GPU-backed VRAM (unit-test fakes).
+    fn read_private_block(&self, _block: BlockId) -> Result<Option<Vec<u8>>, BlockError> {
+        Ok(None)
+    }
+
+    /// Uploads raw VRAM bytes into a Private block (via GPU staging blit).
+    fn write_private_block(&self, _block: BlockId, _data: &[u8]) -> Result<(), BlockError> {
+        Ok(())
+    }
 }
 
 /// The guest physical range the host reserved for the pool, with no RAM under it.
@@ -353,16 +439,30 @@ impl PoolConfig {
 
     /// The range a pool takes of `self`, the guest physical addresses the host can give it, on a
     /// GPU whose memory heaps hold `heaps` bytes, every heap summed
-    /// (`GpuDevice::memory_heaps_total`): from `self`'s start, `heaps` rounded up to
-    /// [`PIECE_ALIGN`], at most `self`'s length; `None` for heaps of 0, where no block of the
-    /// pool's could come from the GPU. The range is guest physical addresses, which RAM fills only
-    /// as the pool takes blocks: it bounds the pool by what the GPU's memory can ever hold, and
-    /// the driver, which refuses a block it cannot give, bounds the RAM.
-    pub fn sized(self, heaps: u64) -> Option<PoolConfig> {
+    /// (`GpuDevice::memory_heaps_total`), for a guest of `guest_ram` bytes of RAM where the host
+    /// says (the RAM its memory map holds): from `self`'s start, `heaps`, at most `guest_ram`,
+    /// rounded up to [`PIECE_ALIGN`], at most `self`'s length; `None` for heaps of 0, where no
+    /// block of the pool's could come from the GPU. The range is guest physical addresses, which
+    /// RAM fills only as the pool takes blocks, and every block the pool takes is host-visible
+    /// Shared memory, the host's RAM on every GPU (rt's Shared memory type, host-visible and
+    /// host-cached): so the range bounds the host's RAM the guest's Shared memory holds.
+    ///
+    /// The guest's RAM bounds it as a driver may hand out such memory past what the host can
+    /// spare (on an RTX 2080 the driver gave an 8 GiB guest 23.7 GiB of host-visible memory with
+    /// no refusal, until the host's OOM killer ended the VM): a take past it is refused as the
+    /// range is full (`takes`, [`FULL_REFUSED_BYTES_CODE`]), where a Mac would page. That is a
+    /// known gap, against a host run out of memory with the VM killed (docs/accuracy-ledger.md,
+    /// "The guest's host-memory bound"). Where the host gives no memory map (`guest_ram` `None`),
+    /// the heaps alone bound it. rt's device holds the same bound over the host memory of the
+    /// pool's blocks and of the Private memory it spills out of the GPU's own
+    /// (`ApiPlatform::limit_host_memory`): a block past it is refused as one the host has no
+    /// memory for ([`BlockError::OutOfMemory`]).
+    pub fn sized(self, heaps: u64, guest_ram: Option<u64>) -> Option<PoolConfig> {
         if heaps == 0 {
             return None;
         }
-        let want = heaps
+        let bytes = guest_ram.map_or(heaps, |ram| heaps.min(ram));
+        let want = bytes
             .checked_next_multiple_of(PIECE_ALIGN)
             .unwrap_or(u64::MAX);
         Some(PoolConfig {
@@ -597,7 +697,8 @@ struct State {
     left: Option<Arc<dyn BlockSource>>,
     /// The device was released: the host removed every piece it added.
     closed: bool,
-    /// The pool's thread logged the range's being full once.
+    /// A take the range held no room for was logged, the pool's first: the rest are counted
+    /// alone (`takes`, [`FULL_REFUSED_BYTES_CODE`]).
     full_logged: bool,
 }
 
@@ -628,7 +729,9 @@ struct OwnTake {
 /// Where a take's own block went (`takes`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placed {
-    /// No piece came of it.
+    /// No piece came of it: the range held no room for it.
+    Full,
+    /// No piece came of it: it had no host mapping, or it was not whole host pages.
     Nowhere,
     /// Its piece's address, and the take's carve at the piece's first byte, by number, where the
     /// pool's thread carved it there.
@@ -790,6 +893,9 @@ impl State {
 /// The pool's shared part: what the thread, the device and the holds hold.
 struct Shared {
     range: PoolConfig,
+    /// The guest's RAM that bounds the range ([`PoolConfig::sized`]), where the host gave it,
+    /// which the line of a take the range holds no room for states.
+    guest_ram: Option<u64>,
     host: PoolHost,
     /// [`RELEASE_DELAY`], shorter in the tests.
     release_delay: Duration,
@@ -913,21 +1019,24 @@ impl std::fmt::Debug for Pool {
 }
 
 impl Pool {
-    /// A pool over `range`, timed by `now`, its blocks from `source`, and its thread and taker
+    /// A pool over `range`, which the guest's RAM bounds where the host gave it, `guest_ram`
+    /// ([`PoolConfig::sized`]), timed by `now`, its blocks from `source`, and its thread and taker
     /// started. [`Error::InvalidArgument`] for a range [`PoolConfig::is_valid`] refuses,
     /// [`Error::HostResources`] where a thread is refused.
     pub(crate) fn new(
         range: PoolConfig,
+        guest_ram: Option<u64>,
         host: PoolHost,
         now: PoolNow,
         source: Arc<dyn BlockSource>,
     ) -> Result<Pool, Error> {
-        Pool::with_delay(range, host, RELEASE_DELAY, now, source)
+        Pool::with_delay(range, guest_ram, host, RELEASE_DELAY, now, source)
     }
 
     /// [`Pool::new`], its pieces given back after `release_delay`.
     fn with_delay(
         range: PoolConfig,
+        guest_ram: Option<u64>,
         host: PoolHost,
         release_delay: Duration,
         now: PoolNow,
@@ -938,6 +1047,7 @@ impl Pool {
         }
         let shared = Arc::new(Shared {
             range,
+            guest_ram,
             host,
             release_delay,
             now,
@@ -980,8 +1090,8 @@ impl Pool {
         self.shared.range
     }
 
-    /// Asks for at least `length` more bytes of pool: the pool's taker takes a block, and the
-    /// pool's thread has the host map it. Waits for nothing.
+    /// Asks for at least `length` more bytes of pool: the pool's taker takes a block, where the
+    /// range holds room for it, and the pool's thread has the host map it. Waits for nothing.
     pub fn grow(&self, length: u64) {
         let ask = Ask { length };
         self.shared.state.lock().asks.push_back(ask);
@@ -1107,16 +1217,204 @@ impl Pool {
 
     /// The pieces the guest may use and the host mapped, by address: `(physical_address,
     /// length)`.
-    #[allow(
-        dead_code,
-        reason = "the guest's side of the pool (its ring messages) calls it once it lands"
-    )]
+    #[cfg(test)]
     pub fn live(&self) -> Vec<(u64, u64)> {
         let st = self.shared.state.lock();
-        (st.pieces.iter())
+        st.pieces
+            .iter()
             .filter(|(_, p)| p.mapped == Mapped::Live)
             .map(|(&a, p)| (a, p.block.len))
             .collect()
+    }
+
+    /// Waits until in-flight pool take workers and zeroer are idle. Still busy after 5 s, it
+    /// fails (HostResources), with an error line, so no snapshot reads a pool its workers still
+    /// change.
+    pub(crate) fn quiesce(&self) -> Result<(), Error> {
+        let deadline = (self.shared.now)().saturating_add(Duration::from_secs(5));
+        loop {
+            let busy = {
+                let st = self.shared.state.lock();
+                st.workers > 0 || st.zeroer || st.serving > 0 || !st.asks.is_empty()
+            };
+            if !busy {
+                return Ok(());
+            }
+            if (self.shared.now)() >= deadline {
+                log::error!("pool: snapshot refused: the pool's takes were still busy after 5 s");
+                return Err(Error::HostResources);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The capture of the block of `piece`, the live piece at `gpa`, which a load takes it again
+    /// at its GPU address by. The guest holds the piece's GPU addresses, and a load that took
+    /// another block for it would hand the guest different ones: refused, with an error line,
+    /// where the source gives none.
+    fn piece_capture(
+        source: Option<&Arc<dyn BlockSource>>,
+        gpa: u64,
+        piece: &Piece,
+    ) -> Result<BlockCapture, Error> {
+        source
+            .and_then(|s| s.capture_block(piece.block.id))
+            .ok_or_else(|| {
+                log::error!(
+                    "pool: snapshot refused: the piece at {gpa:#x} has no capture of its block, \
+                     so no load could take it again at its GPU address {:#x}",
+                    piece.block.gpu_address
+                );
+                Error::HostResources
+            })
+    }
+
+    /// Whether the pool's pieces as they are now pass a snapshot's refusal of a live piece whose
+    /// block has no capture ([`Self::export_snapshot`]): refused, with its error line, at the
+    /// first. Waits for the pool's state lock alone.
+    pub(crate) fn snapshot_check(&self) -> Result<(), Error> {
+        let st = self.shared.state.lock();
+        for (&gpa, p) in &st.pieces {
+            if matches!(p.mapped, Mapped::Live | Mapped::Adding) {
+                Self::piece_capture(st.source.as_ref(), gpa, p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Exports all live Shared Pool pieces (with raw bytes & BDA capture metadata) and carves.
+    pub(crate) fn export_snapshot(&self) -> Result<PoolSnapshot, Error> {
+        self.quiesce()?;
+        let st = self.shared.state.lock();
+        let source = st.source.clone();
+        let mut pieces = Vec::new();
+        for (&gpa, p) in &st.pieces {
+            if !matches!(p.mapped, Mapped::Live | Mapped::Adding) {
+                continue;
+            }
+            let cap = Self::piece_capture(source.as_ref(), gpa, p)?;
+            let ptr = p.block.contents.ok_or(Error::HostResources)?;
+            let bytes =
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), p.block.len as usize).to_vec() };
+            pieces.push(PoolPieceSnapshot {
+                gpa,
+                len: p.block.len,
+                gpu_address: p.block.gpu_address,
+                capture: Some(cap),
+                bytes,
+            });
+        }
+        let carves = takes::export_carves(&st.carves);
+        Ok(PoolSnapshot {
+            serial: st.serial,
+            pieces,
+            carves,
+        })
+    }
+
+    /// Restores Shared Pool pieces at their exact GPAs and Vulkan BDAs, and asks host to map them.
+    pub(crate) fn import_snapshot(&self, snap: &PoolSnapshot) -> Result<(), Error> {
+        self.quiesce()?;
+        let source = {
+            let st = self.shared.state.lock();
+            st.source.clone()
+        };
+        let Some(source) = source else {
+            return if snap.pieces.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::HostResources)
+            };
+        };
+        // A piece with no capture would come back in another block, at GPU addresses other than
+        // those the guest holds: refused before any block is taken.
+        if let Some(ps) = snap.pieces.iter().find(|ps| ps.capture.is_none()) {
+            log::error!(
+                "pool: snapshot load refused: the piece at {:#x} has no capture of its block, so \
+                 it cannot be taken again at its GPU address {:#x}",
+                ps.gpa,
+                ps.gpu_address
+            );
+            return Err(Error::InvalidArgument);
+        }
+        // First release any pre-existing empty pieces if any (fresh device has none).
+        let mut restored_pieces: Vec<(u64, BlockInfo)> = Vec::with_capacity(snap.pieces.len());
+        for ps in &snap.pieces {
+            let Some(cap) = ps.capture else {
+                return Err(Error::InvalidArgument);
+            };
+            let blk = source
+                .take_block_replayed(cap)
+                .map_err(|_| Error::HostResources)?;
+            let ptr = blk.contents.ok_or(Error::HostResources)?;
+            if ps.bytes.len() as u64 != blk.len {
+                return Err(Error::InvalidArgument);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(ps.bytes.as_ptr(), ptr.as_ptr(), ps.bytes.len());
+            }
+            restored_pieces.push((ps.gpa, blk));
+        }
+        {
+            let mut st = self.shared.state.lock();
+            st.serial = st.serial.max(snap.serial);
+            for (gpa, blk) in &restored_pieces {
+                let piece_carves = snap
+                    .carves
+                    .iter()
+                    .filter(|c| {
+                        c.gpa
+                            .checked_sub(*gpa)
+                            .is_some_and(|offset| offset < blk.len)
+                    })
+                    .count() as u64;
+                st.by_block.insert(blk.id, *gpa);
+                st.pieces.insert(
+                    *gpa,
+                    Piece {
+                        block: *blk,
+                        mapped: Mapped::Adding,
+                        empty_since: if piece_carves == 0 {
+                            Some((self.shared.now)())
+                        } else {
+                            None
+                        },
+                        holds: 0,
+                        kept: Arc::new(()),
+                        carves: piece_carves,
+                        zeros: takes::Ranges::new(),
+                        zero_pending: false,
+                        going: None,
+                    },
+                );
+            }
+            let state = &mut *st;
+            takes::import_carves(&mut state.carves, &mut state.addresses, &snap.carves);
+        }
+        for (gpa, blk) in &restored_pieces {
+            if let Some(ptr) = blk.contents {
+                (self.shared.host.add)(*gpa, ptr.as_ptr(), blk.len);
+            }
+        }
+        self.shared.wake();
+        Ok(())
+    }
+
+    /// Re-copies snapshotted Shared Pool piece bytes after the load's object replay (so any
+    /// `new_buffer` zero-initialization during replay cannot clobber saved guest/GPU contents).
+    pub(crate) fn restore_bytes(&self, snap: &PoolSnapshot) -> Result<(), Error> {
+        let st = self.shared.state.lock();
+        for ps in &snap.pieces {
+            let piece = st.pieces.get(&ps.gpa).ok_or(Error::HostResources)?;
+            let ptr = piece.block.contents.ok_or(Error::HostResources)?;
+            if ps.bytes.len() as u64 != piece.block.len {
+                return Err(Error::InvalidArgument);
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(ps.bytes.as_ptr(), ptr.as_ptr(), ps.bytes.len());
+            }
+        }
+        Ok(())
     }
 
     /// The device's release: the host removed every piece it added. Ends the pool's thread (which
@@ -1255,7 +1553,8 @@ impl Shared {
 
     /// The pool's taker: takes a Shared block for each ask no take waits on ([`State::asks`]),
     /// oldest first, with the pool's lock let go of, and hands it to the pool's thread to place
-    /// ([`State::ahead`]), until the pool closes. A block it takes once the device's release began
+    /// ([`State::ahead`]), until the pool closes; an ask the range holds no room for goes with no
+    /// block taken (the module doc's "Growth"). A block it takes once the device's release began
     /// goes back with no word to the host, which removed its pieces before the release.
     fn take_ahead(self: &Arc<Self>, source: &dyn BlockSource) {
         let mut st = self.state.lock();
@@ -1267,6 +1566,12 @@ impl Shared {
                 self.changed.wait(&mut st);
                 continue;
             };
+            if first_fit(self.range, &st.pieces, length).is_none() {
+                // The range holds no room for its block: the ask goes, with no block of the
+                // source's. A block taken past here may still find the range full at its place,
+                // filled while the source made it, and goes back ([`Self::fit_piece`]).
+                continue;
+            }
             st.serving = length;
             let block =
                 MutexGuard::unlocked(&mut st, || source.take_block(MemoryClass::Shared, length));
@@ -1324,38 +1629,39 @@ impl Shared {
             && st.waits.contains_key(&take.wait)
         {
             let outcome = match placed {
-                Some((at, _)) => {
+                Ok((at, _)) => {
                     let carved = (st.stands(take.context, take.life))
                         .then(|| st.carve_first(take.context, take.len, at))
                         .flatten();
                     Placed::At(at, carved)
                 }
-                None => Placed::Nowhere,
+                Err(unplaced) => unplaced,
             };
             st.waits.insert(take.wait, Some(outcome));
         }
-        let start = placed.is_some() && st.start_zeroer();
+        let start = placed.is_ok() && st.start_zeroer();
         MutexGuard::unlocked(st, || {
             if start {
                 takes::spawn_zeroer(self);
             }
             // The take waiting on it, where it still does, looks where the piece went.
             self.wake();
-            if let Some((at, contents)) = placed {
+            if let Ok((at, contents)) = placed {
                 (self.host.add)(at, contents.as_ptr(), block.len);
             }
         });
     }
 
     /// [`Self::place`]'s piece: `block`'s, at the lowest free address that holds it, its address
-    /// and host mapping, or `None` where the block went back, the range full or the block not
-    /// whole host pages. The pool's lock `st` holds is let go of where the block goes back.
+    /// and host mapping, or why the block went back: [`Placed::Full`], the range full, or
+    /// [`Placed::Nowhere`], the block not whole host pages. The pool's lock `st` holds is let go
+    /// of where the block goes back.
     fn fit_piece(
         &self,
         st: &mut MutexGuard<'_, State>,
         source: &dyn BlockSource,
         block: BlockInfo,
-    ) -> Option<(u64, NonNull<u8>)> {
+    ) -> Result<(u64, NonNull<u8>), Placed> {
         let back = |st: &mut MutexGuard<'_, State>| {
             MutexGuard::unlocked(st, || {
                 let _ = source.release_block(block.id);
@@ -1363,7 +1669,7 @@ impl Shared {
         };
         let Some(contents) = block.contents else {
             back(st);
-            return None;
+            return Err(Placed::Nowhere);
         };
         let page = OsVm::new().page_size().max(1);
         let at = contents.as_ptr().addr();
@@ -1380,19 +1686,12 @@ impl Shared {
             }
             count_kind(UNALIGNED_CODE);
             back(st);
-            return None;
+            return Err(Placed::Nowhere);
         }
         let Some(at) = first_fit(self.range, &st.pieces, block.len) else {
-            if !std::mem::replace(&mut st.full_logged, true) {
-                log::warn!(
-                    "pool: the range at {:#x} of {} MiB holds no {} MiB more: the block goes back",
-                    self.range.physical_address,
-                    self.range.physical_length >> 20,
-                    block.len >> 20
-                );
-            }
+            // No line: the first take the range refuses writes the pool's one (`takes`).
             back(st);
-            return None;
+            return Err(Placed::Full);
         };
         st.pieces.insert(
             at,
@@ -1409,7 +1708,7 @@ impl Shared {
             },
         );
         st.by_block.insert(block.id, at);
-        Some((at, contents))
+        Ok((at, contents))
     }
 
     /// [`Pool::close`]'s part, once the pool's thread has ended: waits for every hold and keep on

@@ -36,8 +36,10 @@
 //! (2026-11-20, a 64 MiB Shared buffer's): RADV's on the Radeon 780M lie in the upper canonical
 //! half (`0xffff8001_03400000`) and on the RX 550 below 2^46 (`0x1_0340_0000`), Intel's Windows
 //! driver's on the UHD 630 in the upper half (`0xffffb802_03a80000`), and those on the RTX 3090
-//! (NVIDIA) and the Iris Xe (ANV) below 2^46. reims-vgpu's test
-//! `on_vulkan_the_host_s_own_ranges_lie_outside_every_unit` checks it on each device it runs on.
+//! (NVIDIA) and the Iris Xe (ANV) below 2^46. Vulkan promises none of it. reims-vgpu's test
+//! `on_vulkan_the_host_s_own_ranges_lie_outside_every_unit` checks it on each device it runs on,
+//! for a buffer the device makes (a Shared block of rt's), an import of the host's pages
+//! ("Imports") and a Private block of the pool's source: rt's three ways to a block's address.
 //! A no-copy buffer's bytes that a known Shared block maps are a range of that block, with no
 //! import of their own: a Managed buffer's in a slab of the pool or in a pages block's
 //! view, and those of a buffer whose pin no known block keeps, which then lies at the block's
@@ -66,7 +68,7 @@
 //! command buffers read the pages' bytes (measured on the M3 Max, the 5300M and the UHD 630,
 //! docs/graphics-kext/dgpu-oracle.md, Q38); Vulkan has no memory that drops writes, and rt no
 //! read-only import. So such pages are imported as a copy whose GPU writes are dropped, the pages
-//! written whole into it at each commit that uses it (`super::copied`, "Writes dropped"), never by
+//! written into it at each commit that uses it (`super::copied`, "Writes dropped"), never by
 //! their pointer or a dma-buf, which the GPU would write: a pages block's view its process maps
 //! read-only (`import_known`'s `access`), whose address the guest's buffers over the block are
 //! pinned in, and a buffer or heap of option bit 24 with no pin, over a copy of its own. Each such
@@ -126,7 +128,8 @@
 //! platform's are where its device's probe finds them imported so, by rt's own answers: where the
 //! device binds no several dma-bufs behind one buffer (rt's `dma_buf_granule`, `None`, read as the
 //! device is made: `crate::os`'s `learn_dma_buf_granule`), each view more than one dma-buf holds,
-//! from the first; and from rt's first refusal of a view's one dma-buf on, which rt answers only
+//! from the first, counted with its runs (`crate::os`'s `views_past_one_dma_buf`, `super::diag`'s
+//! import paths); and from rt's first refusal of a view's one dma-buf on, which rt answers only
 //! at the call, every view (`crate::os`'s `views_need_files`). Such a view's import then takes
 //! its pointer with nothing mapped again. On NVIDIA's driver rt refuses the first view's one
 //! dma-buf so, by its rule for dma-bufs (it imports one only into a host-visible, host-coherent
@@ -177,7 +180,8 @@
 //! **Answers.** A buffer's resource options are the asked ones without bits 20 and 24, Metal's
 //! default hazard tracking resolved to tracked, as the Vulkan platform's runtime answers them. A
 //! Private buffer's `contents` is NULL. `didModifyRange:` of a Managed buffer is rt's, which copies
-//! the range into the device copy at the next commit; of any other it does nothing, as Metal's.
+//! the range into the device copy at the first commit, on any queue, of a command buffer whose
+//! encoders name the buffer; of any other it does nothing, as Metal's.
 //!
 //! **Refusals.** What Metal refuses is nil, counted as Metal's refusal (`rt-refused-metal`): a
 //! length of 0 or past rt's longest buffer, an option value Metal has none of, a Memoryless
@@ -186,7 +190,9 @@
 //! refuses is nil, counted under rt's kind, but for a linear texture of a shape rt makes no
 //! texture over a buffer of (below). A Private buffer of bytes, which a copy on the GPU
 //! fills, is unbuilt ([`Unbuilt::Buffer`]), and so is a texture over a surface's plane of a format
-//! that reads beside the plane ([`Unbuilt::IosurfaceTexture`]).
+//! that reads beside the plane ([`Unbuilt::IosurfaceTexture`]), but for a texture over plane 0 of
+//! a two-plane surface of the four YCbCr formats rt holds as their planes, which rt makes over
+//! both planes ([`ycbcr_conversion`], which says where they stay unbuilt).
 //!
 //! **Tiled textures** (`newTiledTextureWithDescriptor:offset:bytesPerRow:`): of a 2D texture of
 //! more than one level, a copy of the bytes, taken at its first use (`super::tiled`); of any other,
@@ -233,12 +239,12 @@ use crate::core::platform::Handle as _;
 use crate::core::platform::device::NoCopyDeallocator;
 use crate::core::platform::host_range::HostRange;
 use crate::core::platform::os::Clock as _;
-#[cfg(unix)]
 use crate::core::platform::resource::ExportedMemory;
 use crate::core::platform::resource::{Buffer, GpuResource, MemoryFor};
 use crate::core::platform::types::NsRange;
 use crate::core::platform::values::{
-    BufferDeallocator, BufferDesc, PagesAccess, SurfacePlane, TextureDesc,
+    BufferDeallocator, BufferDesc, NilCause, PagesAccess, SurfaceFacts, SurfaceMatrix,
+    SurfacePlane, TextureDesc,
 };
 use crate::core::raise::death::{DeathId, DeathKind, fatal_with_detail};
 use crate::core::raise::{OnFault, RaiseResult};
@@ -251,7 +257,7 @@ use super::device::RtDevice;
 use super::diag::{Call, ImportPath, InBuffer, Made, Shape};
 use super::texture::{self, RtTexture, refused_metal};
 use super::tiled::{self, Tiled};
-use super::unbuilt::{Unbuilt, refuse_create, rt_refused, rt_refused_create};
+use super::unbuilt::{Unbuilt, refuse_create, rt_refused, rt_refused_create, rt_refused_nil};
 use super::{RtObj, RtPlatform, TextureFields};
 
 /// The log target of the buffers' lines.
@@ -324,14 +330,32 @@ pub const DEFERRED_BUFFER_NS_MOST_CODE: &str = "rt-deferred-buffers-buffer-ns-mo
 /// an allocation of rt's pool, no free range fitting them ([`pool_allocations_here`]).
 pub const DEFERRED_TAKE_ALLOCATION_NS_CODE: &str = "rt-deferred-buffers-take-allocation-ns";
 
-/// The code whose count is the most bytes of rt's Private allocations (`Gauges::
-/// private_allocation_bytes`: the blocks handed out, the free ranges between them and the idle
-/// allocations) seen after a take of a Private block ([`take`]), where they rise: the peak of
-/// the memory the platform's Private blocks hold, as of their takes.
-pub const PRIVATE_ALLOCATION_MOST_CODE: &str = "rt-private-allocation-bytes-most";
+/// The code whose count is the most bytes of rt's pool's Private allocations
+/// (`Gauges::private_allocation_bytes`: the blocks handed out, the free ranges between them and
+/// the idle allocations, process-wide) that a read right after a take of a Private block saw
+/// ([`take`]), counted by its rise over the most a read before saw, so never lowered: one
+/// high-water reading of the pool, taken only at those takes, not a sum of the takes. A rise
+/// that no take sees, such as a texture block's, is not in it: the gauges' log's Private peak
+/// reads more often (`super::device::note_private_peak`), and writes this one beside it in GiB
+/// (`super::gauge_log`).
+pub const PRIVATE_POOL_MOST_AT_TAKE_CODE: &str = "rt-private-pool-bytes-most-at-take";
 
-/// The most bytes of rt's Private allocations seen after a take ([`PRIVATE_ALLOCATION_MOST_CODE`]).
-static PRIVATE_ALLOCATION_MOST: AtomicU64 = AtomicU64::new(0);
+/// The most bytes of rt's pool's Private allocations a read at a take saw
+/// ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]).
+static PRIVATE_POOL_MOST_AT_TAKE: AtomicU64 = AtomicU64::new(0);
+
+/// Counts `now`, the bytes of rt's pool's Private allocations a read at a take saw, by its rise
+/// over `most`, and keeps it in `most` where it rose ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]).
+fn note_pool_at_take(most: &AtomicU64, now: u64) {
+    let was = most.fetch_max(now, Ordering::Relaxed);
+    crate::answer::count_kind_by(PRIVATE_POOL_MOST_AT_TAKE_CODE, now.saturating_sub(was));
+}
+
+/// The most bytes of rt's pool's Private allocations a read at a take saw so far
+/// ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]), for the gauges' log (`super::gauge_log`).
+pub(super) fn private_pool_most_at_take() -> u64 {
+    PRIVATE_POOL_MOST_AT_TAKE.load(Ordering::Relaxed)
+}
 
 /// The codes of the deferred buffers' makes by what they were made for: each [`MemoryFor`]'s, by
 /// its discriminant, then the use's own ([`DEFERRED_ON_USE_CODE`]): the count of makes, and the
@@ -504,7 +528,6 @@ pub struct RtBuffer {
     deallocator: Option<Slot>,
     /// An exportable buffer's export (`super::export`): a deferred one's from its first use
     /// (`super::export`, "Deferred exports").
-    #[cfg(unix)]
     exported: OnceLock<super::export::Exported>,
     /// The copy of host pages it lies over (`super::copied`), which a command buffer that uses it
     /// syncs; `None` for any other.
@@ -523,7 +546,6 @@ struct Deferred {
     making: Mutex<()>,
     /// The export its memory takes as it is made, `None` for none (`super::export`, "Deferred
     /// exports").
-    #[cfg(unix)]
     export: Option<super::export::DeferredExport>,
 }
 
@@ -545,7 +567,6 @@ impl RtBuffer {
     /// the history.
     pub(super) fn fault_address(&self) -> Option<u64> {
         let made = self.rt.get()?;
-        #[cfg(unix)]
         if self.exported.get().is_some() {
             return None;
         }
@@ -559,10 +580,7 @@ impl RtBuffer {
     /// [`fault_address`](Self::fault_address) states.
     pub(super) fn exported_block(&self) -> Option<(u32, u64)> {
         let made = self.rt.get()?;
-        #[cfg(unix)]
         let exported = self.exported.get().is_some();
-        #[cfg(not(unix))]
-        let exported = false;
         exported.then(|| (made.block().get(), made.offset()))
     }
 
@@ -608,7 +626,9 @@ impl RtBuffer {
                 let block = take(&self.device, DEFERRED_SEL, rt::MemoryClass::Private, length);
                 let taken = rt::host_time();
                 let allocations = pool_allocations_here().wrapping_sub(allocated);
-                let made = block.and_then(|block| {
+                // Its cause is the deferred memory's own refusal's (the module's docs, "Deferred
+                // memory"), which the caller answers.
+                let made = block.ok().and_then(|block| {
                     match (self.device.rt()).new_buffer(block.id, 0, length, Some(0)) {
                         Ok(made) => Some(made),
                         Err(error) => {
@@ -650,7 +670,6 @@ impl RtBuffer {
     /// A deferred buffer's memory, exported as its make named (`super::export`, "Deferred
     /// exports"), its export kept; `None` where it names none, or where rt refuses the export,
     /// counted, and the caller makes the memory as any deferred buffer's.
-    #[cfg(unix)]
     fn exported_memory(&self, deferred: &Deferred) -> Option<rt::Buffer> {
         let export = deferred.export.as_ref()?;
         let (made, exported) = export.memory(&self.device, deferred.length)?;
@@ -658,17 +677,10 @@ impl RtBuffer {
         Some(made)
     }
 
-    /// No buffer exports its memory off Unix.
-    #[cfg(not(unix))]
-    fn exported_memory(&self, _: &Deferred) -> Option<rt::Buffer> {
-        None
-    }
-
     /// Its length as an export of its memory names it, the memory made first where it is a
     /// deferred buffer's not made yet: an export is a use of it (`super::export`, "Deferred
     /// exports"). `Err` where it was not made exportable, its memory left as it is, or where rt
     /// refuses the memory.
-    #[cfg(unix)]
     fn exported_length(&self) -> Result<u64, String> {
         let exports = (self.exported.get()).is_some()
             || (self.deferred.as_ref()).is_some_and(|d| d.export.is_some());
@@ -1006,7 +1018,7 @@ pub fn of_length(
     raw: u64,
 ) -> Option<RtObj<RtBuffer>> {
     match options(raw, false) {
-        Ok(o) => made(device, sel, length, o, None, None),
+        Ok(o) => made(device, sel, length, o, None, None).ok(),
         Err(why) => refused_metal(sel, &why),
     }
 }
@@ -1026,12 +1038,12 @@ pub fn scratch_of_length(
         Err(why) => return refused_metal(sel, &why),
     };
     if o.storage != Storage::Shared || length == 0 || length > rt::MAX_BUFFER_LENGTH {
-        return made(device, sel, length, o, None, None);
+        return made(device, sel, length, o, None, None).ok();
     }
     let clock = crate::os::OsClock::new();
     let allocated = pool_allocations_here();
     let began = clock.now_mono();
-    let block = take(device, sel, rt::MemoryClass::Shared, length)?;
+    let block = take(device, sel, rt::MemoryClass::Shared, length).ok()?;
     let taken = clock.now_mono();
     let allocations = pool_allocations_here().wrapping_sub(allocated);
     let made = device.rt().new_buffer(block.id, 0, length, None);
@@ -1153,7 +1165,6 @@ pub fn deferred_of_length(
     let deferred = Deferred {
         length,
         making: Mutex::new(()),
-        #[cfg(unix)]
         export: None,
     };
     deferred_as(device, sel, raw, deferred)
@@ -1162,7 +1173,6 @@ pub fn deferred_of_length(
 /// [`deferred_of_length`]'s buffer whose memory takes `export` as it is made (`super::export`,
 /// "Deferred exports"); where it would not be deferred, the exportable buffer `export` names,
 /// made at once.
-#[cfg(unix)]
 pub(super) fn deferred_exportable(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -1193,11 +1203,10 @@ fn deferred_as(
         Err(why) => return refused_metal(sel, &why),
     };
     if o.storage != Storage::Private || length == 0 || length > rt::MAX_BUFFER_LENGTH {
-        #[cfg(unix)]
         if let Some(export) = &deferred.export {
             return export.exportable(device, length, raw);
         }
-        return made(device, sel, length, o, None, None);
+        return made(device, sel, length, o, None, None).ok();
     }
     crate::answer::count_made(DEFERRED);
     crate::answer::count_made(DEFERRED_UNMADE);
@@ -1210,7 +1219,6 @@ fn deferred_as(
         purgeable: texture::purgeable_state(),
         in_heap: false,
         deallocator: None,
-        #[cfg(unix)]
         exported: OnceLock::new(),
         copied: None,
     }))
@@ -1219,8 +1227,16 @@ fn deferred_as(
 /// `newBufferWithDescriptor:` of `desc` on `device`: a no-copy one as [`over_host_memory`]'s, its
 /// deallocator given the bytes' address and the length; another as [`of_length`]'s, at the
 /// pinned address where it lies in a known block, and holding a copy of the contents where given.
-/// Nil where Metal or rt refuses it, counted, the deallocator then dropped unrun.
-pub fn of_desc(device: &RtObj<RtDevice>, desc: BufferDesc<'_>) -> Option<RtObj<RtBuffer>> {
+/// Nil where Metal or rt refuses it, counted, with what it was for, the deallocator then dropped
+/// unrun.
+pub fn of_desc(
+    device: &RtObj<RtDevice>,
+    desc: BufferDesc<'_>,
+) -> Result<RtObj<RtBuffer>, NilCause> {
+    /// Metal's or rt's refusal, of no memory.
+    fn other<T>(refused: Option<T>) -> Result<T, NilCause> {
+        refused.ok_or(NilCause::Other)
+    }
     const SEL: &str = "newBufferWithDescriptor:";
     let raw = descriptor_options(BUFFER_DESCRIPTOR_OPTIONS, &desc.options);
     let BufferDesc {
@@ -1239,37 +1255,40 @@ pub fn of_desc(device: &RtObj<RtDevice>, desc: BufferDesc<'_>) -> Option<RtObj<R
             if bytes.len() < length {
                 drop(release);
                 let why = format!("contents of {} bytes for {length}", bytes.len());
-                return refused_metal(SEL, &why);
+                return other(refused_metal(SEL, &why));
             }
-            over_host_memory(device, SEL, bytes, length, raw, zero_from, pin, release)
+            over_host_memory_or_cause(device, SEL, bytes, length, raw, zero_from, pin, release)
         }
         (None, true, deallocator) => {
             drop(deallocator);
-            refused_metal(SEL, &"a no-copy buffer of no contents")
+            other(refused_metal(SEL, &"a no-copy buffer of no contents"))
         }
         (_, false, Some(deallocator)) => {
             drop(deallocator);
-            refused_metal(SEL, &"a deallocator of a buffer that is not no-copy")
+            other(refused_metal(
+                SEL,
+                &"a deallocator of a buffer that is not no-copy",
+            ))
         }
         (contents, false, None) => {
             let o = match options(raw, false) {
                 Ok(o) => o,
-                Err(why) => return refused_metal(SEL, &why),
+                Err(why) => return other(refused_metal(SEL, &why)),
             };
             let Some(bytes) = contents else {
                 return made(device, SEL, length, o, pin, zero_from);
             };
             if o.storage == Storage::Private {
                 refuse_create(Unbuilt::Buffer, SEL);
-                return None;
+                return Err(NilCause::Other);
             }
             if bytes.len() != length {
                 let why = format!("contents of {} bytes for {length}", bytes.len());
-                return refused_metal(SEL, &why);
+                return other(refused_metal(SEL, &why));
             }
             let buffer = made(device, SEL, length, o, pin, None)?;
             copy_in(SEL, &buffer, bytes);
-            Some(buffer)
+            Ok(buffer)
         }
     }
 }
@@ -1310,7 +1329,7 @@ fn copy_in(sel: &'static str, buffer: &RtObj<RtBuffer>, bytes: HostRange<'_>) {
 /// A buffer the device makes, of `length` bytes and options `o`, for `sel`: at the guest's `pin`
 /// where it lies in a known block of the buffer's class, zeroed from `zero_from` alone, a Private
 /// one from its first byte; else in blocks of its own, zeroed, a pin counted as not kept (the
-/// module's docs). Nil where Metal or rt refuses it, counted.
+/// module's docs). Nil where Metal or rt refuses it, counted, with what it was for.
 fn made(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -1318,9 +1337,10 @@ fn made(
     o: Options,
     pin: Option<u64>,
     zero_from: Option<u64>,
-) -> Option<RtObj<RtBuffer>> {
+) -> Result<RtObj<RtBuffer>, NilCause> {
     if length == 0 || length > rt::MAX_BUFFER_LENGTH {
-        return refused_metal(sel, &format!("a buffer of {length} bytes"));
+        let refused = refused_metal(sel, &format!("a buffer of {length} bytes"));
+        return refused.ok_or(NilCause::Other);
     }
     if let Some(pin) = pin {
         let zero_from = match o.storage {
@@ -1337,7 +1357,7 @@ fn made(
         Storage::Private => own(device, sel, rt::MemoryClass::Private, length),
         Storage::Managed => own_managed(device, sel, length),
     }?;
-    Some(buffer(device, made, o.answered))
+    Ok(buffer(device, made, o.answered))
 }
 
 /// The buffer's handle, of rt's buffer `rt` answering `options`.
@@ -1364,7 +1384,6 @@ pub(super) fn buffer_of(
         purgeable: texture::purgeable_state(),
         in_heap,
         deallocator,
-        #[cfg(unix)]
         exported: OnceLock::new(),
         copied,
     })
@@ -1372,7 +1391,6 @@ pub(super) fn buffer_of(
 
 /// The handle of an exportable buffer (`super::export`), of rt's buffer `rt` answering `options`,
 /// keeping `exported`.
-#[cfg(unix)]
 pub(super) fn with_export(
     device: &RtObj<RtDevice>,
     rt: rt::Buffer,
@@ -1395,7 +1413,6 @@ pub(super) fn with_export(
 
 /// The options a buffer of the raw options `raw` answers, where they are Private ones Metal takes
 /// for a buffer the device makes; `None` otherwise.
-#[cfg(unix)]
 pub(super) fn private_options(raw: u64) -> Option<u64> {
     let o = options(raw, false).ok()?;
     (o.storage == Storage::Private).then_some(o.answered)
@@ -1431,7 +1448,7 @@ fn in_known(
     o: Options,
     pin: u64,
     zero_from: Option<u64>,
-) -> Option<Option<RtObj<RtBuffer>>> {
+) -> Option<Result<RtObj<RtBuffer>, NilCause>> {
     let class = match o.storage {
         Storage::Shared => rt::MemoryClass::Shared,
         Storage::Private => rt::MemoryClass::Private,
@@ -1443,12 +1460,9 @@ fn in_known(
         // does (the module's docs, "A copy at the refusal point").
         Ok(made) => {
             let placed = (false, super::copied::of(block.id));
-            Some(Some(buffer_of(device, made, o.answered, placed, None)))
+            Some(Ok(buffer_of(device, made, o.answered, placed, None)))
         }
-        Err(error) => {
-            rt_refused_create(sel, &error);
-            Some(None)
-        }
+        Err(error) => Some(Err(rt_refused_nil(sel, &error))),
     }
 }
 
@@ -1464,52 +1478,49 @@ pub(super) fn unaddressed(sel: &'static str, block: rt::BlockId) {
     );
 }
 
-/// A block of `class` for `length` bytes, for `sel`; `None` where rt refuses it, counted. A
-/// Private one's take counts rt's Private allocations where they rise past their most
-/// ([`PRIVATE_ALLOCATION_MOST_CODE`]).
+/// A block of `class` for `length` bytes, for `sel`; what the nil was for where rt refuses it,
+/// counted. A Private one's take counts rt's Private allocations where they rise past their most
+/// ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]), and is a read of the Private peak's
+/// (`super::device::note_private_peak`).
 pub(super) fn take(
     device: &RtObj<RtDevice>,
     sel: &'static str,
     class: rt::MemoryClass,
     length: u64,
-) -> Option<rt::Block> {
+) -> Result<rt::Block, NilCause> {
     match device.rt().take_block(class, length) {
         Ok(block) => {
             if class == rt::MemoryClass::Private {
-                let now = device.rt().counters().gauges().private_allocation_bytes;
-                let was = PRIVATE_ALLOCATION_MOST.fetch_max(now, Ordering::Relaxed);
-                crate::answer::count_kind_by(PRIVATE_ALLOCATION_MOST_CODE, now.saturating_sub(was));
+                let gauges = device.rt().counters().gauges();
+                note_pool_at_take(&PRIVATE_POOL_MOST_AT_TAKE, gauges.private_allocation_bytes);
+                super::device::note_private_peak(&gauges);
             }
-            Some(block)
+            Ok(block)
         }
-        Err(error) => {
-            rt_refused_create(sel, &error);
-            None
-        }
+        Err(error) => Err(rt_refused_nil(sel, &error)),
     }
 }
 
 /// rt's buffer of zeros, of `length` bytes, in a block of `class` of its own, for `sel`, which rt
-/// zeroes; `None` where rt refuses it, counted.
+/// zeroes; what the nil was for where rt refuses it, counted.
 fn own(
     device: &RtObj<RtDevice>,
     sel: &'static str,
     class: rt::MemoryClass,
     length: u64,
-) -> Option<rt::Buffer> {
+) -> Result<rt::Buffer, NilCause> {
     let block = take(device, sel, class, length)?;
-    match device.rt().new_buffer(block.id, 0, length, Some(0)) {
-        Ok(made) => Some(made),
-        Err(error) => {
-            rt_refused_create(sel, &error);
-            None
-        }
-    }
+    (device.rt().new_buffer(block.id, 0, length, Some(0)))
+        .map_err(|error| rt_refused_nil(sel, &error))
 }
 
 /// rt's Managed buffer of zeros, of `length` bytes, its bytes and its device copy (where the GPU
-/// keeps one) in blocks of their own, for `sel`; `None` where rt refuses it, counted.
-fn own_managed(device: &RtObj<RtDevice>, sel: &'static str, length: u64) -> Option<rt::Buffer> {
+/// keeps one) in blocks of their own, for `sel`; what the nil was for where rt refuses it, counted.
+fn own_managed(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    length: u64,
+) -> Result<rt::Buffer, NilCause> {
     let bytes = take(device, sel, rt::MemoryClass::Shared, length)?;
     if let Some(at) = bytes.contents {
         // SAFETY: the block is this call's alone, mapped for its life, and its `len`, the length
@@ -1522,13 +1533,8 @@ fn own_managed(device: &RtObj<RtDevice>, sel: &'static str, length: u64) -> Opti
         false => Some(take(device, sel, rt::MemoryClass::Private, length)?),
     };
     let at = copy.as_ref().map(|copy| (copy.id, 0));
-    match device.rt().new_managed_buffer((bytes.id, 0), at, length, 0) {
-        Ok(made) => Some(made),
-        Err(error) => {
-            rt_refused_create(sel, &error);
-            None
-        }
-    }
+    (device.rt().new_managed_buffer((bytes.id, 0), at, length, 0))
+        .map_err(|error| rt_refused_nil(sel, &error))
 }
 
 /// The slot of a no-copy buffer's deallocator, which runs it once: rt's release of its import, or
@@ -1575,17 +1581,37 @@ pub fn over_host_memory(
     pin: Option<u64>,
     deallocator: Option<NoCopyDeallocator>,
 ) -> Option<RtObj<RtBuffer>> {
+    over_host_memory_or_cause(device, sel, bytes, length, raw, zero_from, pin, deallocator).ok()
+}
+
+/// [`over_host_memory`], with what a nil was for: memory where rt refused the import of the
+/// bytes' pages, or memory for the buffer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the descriptor's no-copy fields, which the creators share"
+)]
+pub fn over_host_memory_or_cause(
+    device: &RtObj<RtDevice>,
+    sel: &'static str,
+    bytes: HostRange<'_>,
+    length: u64,
+    raw: u64,
+    zero_from: Option<u64>,
+    pin: Option<u64>,
+    deallocator: Option<NoCopyDeallocator>,
+) -> Result<RtObj<RtBuffer>, NilCause> {
     let slot: Slot = Arc::new(Mutex::new(deallocator));
     let length = length.min(bytes.len());
     let made = no_copy(device, sel, bytes.ptr(), length, raw, zero_from, pin, &slot);
-    if made.is_none() {
+    if made.is_err() {
         let_go_unrun(&slot);
     }
     made
 }
 
 /// [`over_host_memory`]'s buffer over the `length` bytes at `first`, its deallocator in `slot`.
-/// Where the buffer is not made, the deallocator stays in the slot.
+/// Where the buffer is not made, the deallocator stays in the slot, and the answer is what the
+/// nil was for: memory where rt refused the import of the pages ([`import_pages`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "over_host_memory's arguments and the slot"
@@ -1599,13 +1625,14 @@ fn no_copy(
     zero_from: Option<u64>,
     pin: Option<u64>,
     slot: &Slot,
-) -> Option<RtObj<RtBuffer>> {
+) -> Result<RtObj<RtBuffer>, NilCause> {
     let o = match options(raw, true) {
         Ok(o) => o,
-        Err(why) => return refused_metal(sel, &why),
+        Err(why) => return refused_metal(sel, &why).ok_or(NilCause::Other),
     };
     if length == 0 || length > rt::MAX_BUFFER_LENGTH {
-        return refused_metal(sel, &format!("a buffer of {length} bytes"));
+        let refused = refused_metal(sel, &format!("a buffer of {length} bytes"));
+        return refused.ok_or(NilCause::Other);
     }
     // A Managed buffer's GPU copy, where the GPU keeps one, is what its address is of: at the pin
     // where a known Private block holds it, its bytes then the import of their pages.
@@ -1635,7 +1662,7 @@ fn no_copy(
                         false => PagesAccess::Writable,
                     };
                     let made = import_pages(device, sel, first, length, access, then);
-                    let (block, offset) = made?;
+                    let (block, offset) = made.ok_or(NilCause::Memory)?;
                     (block, offset, None)
                 }
             }
@@ -1648,21 +1675,24 @@ fn no_copy(
     let in_place = o.read_only && !super::copied::drops(block.id);
     let (bytes, storage) = ((&block, offset), o.storage);
     // The deallocator is let go of unrun before the import goes, whose release would run it.
-    let Some(made) = range_of(device, sel, bytes, length, storage, zero_from, copy) else {
-        let_go_unrun(slot);
-        return None;
+    let made = match range_of(device, sel, bytes, length, storage, zero_from, copy) {
+        Ok(made) => made,
+        Err(nil) => {
+            let_go_unrun(slot);
+            return Err(nil);
+        }
     };
     if in_place {
         read_only(sel);
     }
     let placed = (false, super::copied::of(block.id));
-    Some(buffer_of(device, made, o.answered, placed, deallocator))
+    Ok(buffer_of(device, made, o.answered, placed, deallocator))
 }
 
 /// rt's no-copy buffer of `length` bytes at `bytes`, an offset in a block, of `storage`, for `sel`:
 /// Shared over the bytes, or Managed over them with a device copy where the GPU keeps one, at
 /// `copy` (an offset in a known Private block) where given, else in a block of its own, whose
-/// bytes from `zero_from` start as zeros. `None` where rt refuses it, counted.
+/// bytes from `zero_from` start as zeros. What the nil was for where rt refuses it, counted.
 fn range_of(
     device: &RtObj<RtDevice>,
     sel: &'static str,
@@ -1671,7 +1701,7 @@ fn range_of(
     storage: Storage,
     zero_from: Option<u64>,
     copy: Option<(rt::BlockId, u64)>,
-) -> Option<rt::Buffer> {
+) -> Result<rt::Buffer, NilCause> {
     let (block, offset) = bytes;
     let made = match storage {
         Storage::Managed => {
@@ -1690,13 +1720,7 @@ fn range_of(
             (device.rt()).new_buffer(block.id, offset, length, None)
         }
     };
-    match made {
-        Ok(made) => Some(made),
-        Err(error) => {
-            rt_refused_create(sel, &error);
-            None
-        }
-    }
+    made.map_err(|error| rt_refused_nil(sel, &error))
 }
 
 /// rt's import of the host's pages that hold the `length` bytes at `first`, for `sel` (the module's
@@ -2820,11 +2844,49 @@ impl RtObj<RtBuffer> {
         (offset, bytes_per_row): (u64, u64),
         taken: u64,
     ) -> Option<RtObj<RtTexture>> {
-        // A deferred buffer's memory first: nil where rt refuses it, counted.
-        let made = self.made(Some(MemoryFor::Texture))?;
-        let over = |d: &rt::TextureDescriptor, index: Option<u32>| {
+        let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
             made.new_texture(d, index, offset, bytes_per_row)
         };
+        self.texture_made(sel, descriptor, (offset, bytes_per_row), taken, over)
+    }
+
+    /// rt's texture of a two-plane YCbCr format over plane 0 of the surface the buffer stands
+    /// for, as [`Self::texture`] makes one: its luma plane from `planes[0]`'s offset, rows its
+    /// bytes per row apart, its chroma plane from `planes[1]`'s, read by the surface's range and
+    /// matrix `conversion` (rt's `Buffer::new_ycbcr_texture`). Of `RGB10A8_2P_XR10`, its colour
+    /// words from `planes[0]` and its alpha bytes from `planes[1]`, `conversion` unread
+    /// ([`ycbcr_conversion`]). It lies over the first plane's bytes ([`Self::lies_under`]). Nil
+    /// where rt refuses it, counted under rt's kind.
+    fn ycbcr_texture(
+        &self,
+        sel: &'static str,
+        descriptor: &RtObj<TextureFields>,
+        planes: [(u64, u64); 2],
+        conversion: (rt::YCbCrRange, rt::YCbCrMatrix),
+    ) -> Option<RtObj<RtTexture>> {
+        let over = |made: &rt::Buffer, d: &rt::TextureDescriptor, index: Option<u32>| {
+            made.new_ycbcr_texture(d, index, planes, conversion)
+        };
+        self.texture_made(sel, descriptor, planes[0], texture::STORAGE_BITS, over)
+    }
+
+    /// The texture `over` makes of the buffer's rt buffer, rt's descriptor and its index, lying
+    /// from `offset`, rows `bytes_per_row` apart, as [`Self::texture_taking`] says.
+    fn texture_made(
+        &self,
+        sel: &'static str,
+        descriptor: &RtObj<TextureFields>,
+        (offset, bytes_per_row): (u64, u64),
+        taken: u64,
+        over: impl FnOnce(
+            &rt::Buffer,
+            &rt::TextureDescriptor,
+            Option<u32>,
+        ) -> Result<rt::Texture, rt::Error>,
+    ) -> Option<RtObj<RtTexture>> {
+        // A deferred buffer's memory first: nil where rt refuses it, counted.
+        let made = self.made(Some(MemoryFor::Texture))?;
+        let over = |d: &rt::TextureDescriptor, index: Option<u32>| over(made, d, index);
         let held = (self.options, taken);
         let in_buffer = InBuffer {
             bytes_per_row,
@@ -2966,7 +3028,8 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
                 return Ok(());
             }
             // Over a copy, the bytes named are copied in before rt is told: rt fills its device
-            // copy from the copy at the next commit of any command buffer.
+            // copy from the copy at the first commit, on any queue, of a command buffer whose
+            // encoders name the buffer.
             if let Some(copied) = &self.copied
                 && self.gpu_copy_apart()
             {
@@ -3122,20 +3185,18 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
         recorded_answer
     }
 
-    /// An exportable buffer's memory as a new opaque fd (`super::export`), a deferred one's made
-    /// first where it is not yet (`super::export`, "Deferred exports"); `Err` for any other, and
-    /// where rt refused the memory or its export.
-    #[cfg(unix)]
+    /// An exportable buffer's memory as a new opaque handle (`super::export`), a deferred one's
+    /// made first where it is not yet (`super::export`, "Deferred exports"); `Err` for any other,
+    /// and where rt refused the memory or its export.
     fn export_memory(&self) -> Result<ExportedMemory, String> {
         let length = self.exported_length()?;
         let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
-        exported.export(rt::ExportHandle::OpaqueFd, length)
+        exported.export(super::export::opaque_handle(), length)
     }
 
     /// A dma-buf buffer's memory as a new dma-buf (`super::export`), a deferred one's made first
     /// where it is not yet (`super::export`, "Deferred exports"); `Err` for any other, and where
     /// rt refused the memory or its export.
-    #[cfg(unix)]
     fn export_dma_buf(&self) -> Result<ExportedMemory, String> {
         let length = self.exported_length()?;
         let exported = (self.exported.get()).ok_or("the buffer was not made exportable")?;
@@ -3144,7 +3205,6 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
 
     /// rt's acquire of what another API wrote into an exportable buffer's block
     /// (`super::export`, "The acquire"); `Err` for any other buffer, which no other API writes.
-    #[cfg(unix)]
     fn external_write_done(&self) -> Result<(), String> {
         let recorded_call = crate::recorder::rec_call!(crate::recorder::EXTERNAL_WRITE_DONE, self);
         let recorded_answer = crate::recorder::run(|| -> Result<(), String> {
@@ -3162,7 +3222,15 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
     /// as Metal's. A format that reads beside its plane over a surface of two planes or more (a
     /// two-plane YCbCr format the Vulkan platform's runtime reads, a two-plane XR10 one:
     /// `crate::gpu::device::plane_facts_taken`) is unbuilt: nil ([`Unbuilt::IosurfaceTexture`]),
-    /// as rt's texture over a buffer reads one plane. Without facts the texture is the buffer's.
+    /// as rt's texture over a buffer reads one plane; but over plane 0, a format rt holds as its
+    /// planes, `RGB8_420_2P` (540), `RGB8_444_2P` (542), `YCBCR8_444_2P` (503) or
+    /// `YCBCR10_420_2P` (505), is rt's texture over both planes, plane 1 where the facts place it,
+    /// read by the surface's range and matrix ([`ycbcr_conversion`], which says where it stays
+    /// unbuilt), and so is `RGB10A8_2P_XR10` (550), its colour words over plane 0 and its alpha
+    /// bytes over plane 1; each nil where rt refuses it, counted under rt's kind. Metal makes
+    /// such a texture over plane 1 too, which stays unbuilt, and of the sRGB twin
+    /// `RGB10A8_2P_XR10_sRGB` (551), which rt makes none of. Without facts the texture is the
+    /// buffer's.
     fn new_texture_over_surface_plane(
         &self,
         on: OnFault,
@@ -3190,14 +3258,125 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
                 let pf = raw.and_then(|raw| metal2vulkan::metal::PixelFormat::try_from(raw).ok());
                 let beside = pf.and_then(crate::gpu::device::plane_facts_taken);
                 if beside.is_some() && facts.plane_count >= 2 {
-                    refuse_create(Unbuilt::IosurfaceTexture, sel);
-                    return Ok(None);
+                    let conversion = (pf.filter(|_| plane.plane == 0))
+                        .and_then(|pf| ycbcr_conversion(pf, &facts));
+                    let Some(conversion) = conversion else {
+                        refuse_create(Unbuilt::IosurfaceTexture, sel);
+                        return Ok(None);
+                    };
+                    let planes = [
+                        (plane.offset, plane.bytes_per_row),
+                        (facts.chroma_offset, facts.chroma_bytes_per_row),
+                    ];
+                    return Ok(self.ycbcr_texture(sel, descriptor, planes, conversion));
                 }
             }
             Ok(self.texture(sel, descriptor, plane.offset, plane.bytes_per_row))
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
+    }
+}
+
+/// The range and matrix of rt's texture of `pf` over plane 0 of a two-plane surface of `facts`
+/// (rt's `Buffer::new_ycbcr_texture`), for the four formats rt holds as their planes
+/// (`metal2vulkan::metal::format::plane_formats`): `RGB8_420_2P` (540) and `RGB8_444_2P` (542),
+/// whose texels are their codes, and `YCBCR8_444_2P` (503) and `YCBCR10_420_2P` (505), whose
+/// texels are their codes converted by the range and matrix; and for `RGB10A8_2P_XR10` (550),
+/// whose texture reads neither. `None` for any other format, and for 503 or 505 over a surface
+/// whose OSType names no range here or whose matrix has no value here, which stays unbuilt.
+///
+/// `RGB10A8_2P_XR10` (550), a format with a second plane of its own
+/// (`metal2vulkan::metal::format::second_plane`), is rt's texture over both planes over a surface
+/// of any OSType (Metal's are `'b3a8'`): its own image, `BGR10_XR`'s, over plane 0, the colour
+/// words, and an `R8Unorm` texture over plane 1, the alpha bytes, from which a function lowered
+/// for it reads its alpha. rt reads neither the range nor the matrix of it (read from code:
+/// metal2vulkan ea3ae5c095's `new_ycbcr_texture` takes such a format to its `over_two_planes`,
+/// which takes no conversion, and the texture keeps its own word), so it takes video range and
+/// BT.601, which nothing reads. Each plane is in place where the device's linear image lies at
+/// its offset and pitch, and elsewhere rt's counted copy (`rt-over-copies` and its cause's
+/// `rt-over-copies-<cause>`, `super::device`): on the RTX 2080 and 3090 (NVIDIA 620.70.06),
+/// whose linear images render neither plane's format, both planes of a render target are copied
+/// (metal2vulkan's README, measured). rt refuses shader-write usage, Metal's unknown usage among
+/// it, as its gap `TextureOverBuffer` (`rt-refused-gap`), and a view of the texture that shaders
+/// read or a pass renders as its gap `TextureView` of `SecondPlane`. Its sRGB twin,
+/// `RGB10A8_2P_XR10_sRGB` (551), is `None`: rt holds that format raw and makes no texture of it
+/// (its `TextureFormat` gap), so it stays unbuilt.
+///
+/// A linear sample of a converted texture is rt's `PlaneSampleConversion` note: rt filters each
+/// plane, then converts and clamps, where Metal converts and clamps each texel and then filters;
+/// "a nearest sample, a read and a pixel fetch are Metal's texel exactly" (metal2vulkan's
+/// docs/API.md at ce1d6ab05b, read). For `YCBCR10_420_2P` the bound depends on the surface's
+/// range and matrix, and the same docs record two pairs, each over 12 x 6 texels of 10-bit noise
+/// codes under edge, border and repeat addressing and over a smooth gradient. Full range and
+/// BT.601, taken on an `'xf20'` surface with no matrix attached: up to 0.2735 from Metal's sample
+/// on the cards and KosmicKrisp and 0.2732 on lavapipe, and up to 0.0211 over the gradient. Video
+/// range and BT.2020, taken on an `'x420'` surface whose `IOSurfaceYCbCrMatrix` is `ITU_R_2020`:
+/// up to 0.3320 on each, lavapipe among them, and up to 0.0248 over the gradient. The other four
+/// pairs, video range with BT.601 or BT.709 and full range with BT.709 or BT.2020, are not
+/// recorded. Past a border edge its texels are the border colour under both border modes, as
+/// Metal's are, and under clamp to edge and repeat it clamps to its edge (the same docs).
+///
+/// The range is the one CoreVideo's `CVPixelBuffer.h` names for the surface's OSType, of the
+/// format's own layout: `'420v'` video and `'420f'` full range for 8-bit 4:2:0, `'444v'` and
+/// `'444f'` for 8-bit 4:4:4, and `'x420'` and `'xf20'` for 10-bit 4:2:0. The matrix is the
+/// surface's `kIOSurfaceYCbCrMatrix`: `ITU_R_601_4`, `ITU_R_709_2` and `ITU_R_2020` are rt's
+/// BT.601, BT.709 and BT.2020. A `YCBCR8_444_2P` texture over a surface with none reads as BT.601
+/// (measured: metal2vulkan's conformance case `ycbcr-plane-reads`, recorded on an Apple M3 Max
+/// under macOS 27.0.1, 3 runs, reads one over a `'444f'` surface with no matrix as rt's BT.601
+/// conversion of full range, bit for bit), and so does a `YCBCR10_420_2P` texture, of either
+/// range (read from metal2vulkan's conformance suite at ce1d6ab05b: its Metal side gives a
+/// surface of BT.601 no matrix, as a surface with none reads as BT.601 on an Apple M3 Max under
+/// macOS 27.0.1, and its `'xf20'` cases, whose bound is above, sample such a surface). rt has no
+/// value of `SMPTE_240M_1995`, `DCI_P3`, `P3_D65` or any other.
+///
+/// A texture of codes reads neither the range nor the matrix (read from code: metal2vulkan's
+/// `lower::texture::planes` reads them in its conversions alone, and its texel of codes is red
+/// Cr, green Y and blue Cb "whatever the range and matrix"): over a surface of any OSType it takes
+/// the surface's range and matrix where they have rt's values, else video range and BT.601, which
+/// nothing reads.
+fn ycbcr_conversion(
+    pf: metal2vulkan::metal::PixelFormat,
+    facts: &SurfaceFacts,
+) -> Option<(rt::YCbCrRange, rt::YCbCrMatrix)> {
+    use metal2vulkan::metal::PixelFormat as P;
+    // The OSTypes of the format's video and full range, whether its texels are its codes, and
+    // whether a surface with no matrix reads as BT.601 (the doc above).
+    let (video, full, codes, unmatrixed) = match pf {
+        P::RGB84202P => (*b"420v", *b"420f", true, false),
+        P::RGB84442P => (*b"444v", *b"444f", true, false),
+        P::YCBCR84442P => (*b"444v", *b"444f", false, true),
+        P::YCBCR104202P => (*b"x420", *b"xf20", false, true),
+        // RGB10A8_2P_XR10: its texture reads neither (the doc above says why).
+        P::RGB10A82PXR10 => return Some((rt::YCbCrRange::Video, rt::YCbCrMatrix::Bt601)),
+        _ => return None,
+    };
+    let os_type = facts.pixel_format.to_be_bytes();
+    let range = if os_type == video {
+        Some(rt::YCbCrRange::Video)
+    } else if os_type == full {
+        Some(rt::YCbCrRange::Full)
+    } else {
+        None
+    };
+    let matrix = match facts.ycbcr_matrix {
+        None => unmatrixed.then_some(rt::YCbCrMatrix::Bt601),
+        Some(SurfaceMatrix::Itu601) => Some(rt::YCbCrMatrix::Bt601),
+        Some(SurfaceMatrix::Itu709) => Some(rt::YCbCrMatrix::Bt709),
+        Some(SurfaceMatrix::Itu2020) => Some(rt::YCbCrMatrix::Bt2020),
+        Some(
+            SurfaceMatrix::Smpte240M1995
+            | SurfaceMatrix::DciP3
+            | SurfaceMatrix::P3D65
+            | SurfaceMatrix::Other,
+        ) => None,
+    };
+    match codes {
+        true => Some((
+            range.unwrap_or(rt::YCbCrRange::Video),
+            matrix.unwrap_or(rt::YCbCrMatrix::Bt601),
+        )),
+        false => Some((range?, matrix?)),
     }
 }
 
@@ -3215,6 +3394,33 @@ mod tests {
     use crate::core::platform::values::{OptionSet, TextureDesc};
     use crate::core::testkit::DeallocatorWatch;
     use crate::rt_platform::RtRefusal;
+
+    /// The counts line's high-water of rt's pool's Private allocations at the takes of Private
+    /// blocks is named for what it is, `rt-private-pool-bytes-most-at-take`, and counts one
+    /// reading at its highest, never lowered and never a sum of the takes' reads
+    /// ([`PRIVATE_POOL_MOST_AT_TAKE_CODE`]): a lower read leaves it as it was, and a higher one
+    /// raises it to itself.
+    #[test]
+    fn the_private_pool_at_take_counts_its_high_water_not_a_sum() {
+        assert_eq!(
+            PRIVATE_POOL_MOST_AT_TAKE_CODE,
+            "rt-private-pool-bytes-most-at-take"
+        );
+        let count = || {
+            (crate::answer::degradation_counts().into_iter())
+                .find(|(c, _)| c == PRIVATE_POOL_MOST_AT_TAKE_CODE)
+                .map_or(0, |(_, n)| n)
+        };
+        let before = count();
+        let most = AtomicU64::new(0);
+        note_pool_at_take(&most, 3 << 30);
+        note_pool_at_take(&most, 2 << 30);
+        assert_eq!(count() - before, 3 << 30);
+        note_pool_at_take(&most, 5 << 30);
+        note_pool_at_take(&most, 5 << 30);
+        assert_eq!(count() - before, 5 << 30);
+        assert_eq!(most.load(Ordering::Relaxed), 5 << 30);
+    }
 
     /// An import counts live by its path while its release lives, and no longer once the release
     /// runs or drops
@@ -4164,16 +4370,95 @@ mod tests {
         drop((small, long));
     }
 
+    /// On a device the platform made under a host-memory limit
+    /// ([`RtPlatform::set_host_memory_limit`]), on the GPU the test holds: Shared buffers of
+    /// 48 MiB, each longer than the pool's 16 MiB allocations and so in one of its own, are made
+    /// until rt refuses one as it would take the host memory the device holds past the limit
+    /// (rt's `Limit::HostMemory`). rt's charge of that memory (`Gauges::host_bytes`) never passes
+    /// the limit; the nil is for memory ([`NilCause::Memory`]), as Metal's where its memory runs
+    /// out, and counted once under rt's refused limits; and once a buffer made is released, one
+    /// of its length is made again.
+    #[test]
+    fn a_shared_buffer_past_the_host_memory_limit_is_nil_for_memory_on_vulkan() {
+        const LIMIT: u64 = 256 << 20;
+        const LEN: u64 = 48 << 20;
+        let platform = RtPlatform::new();
+        platform.set_host_memory_limit(Some(LIMIT));
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let shared = || BufferDesc {
+            length: LEN,
+            options: vec![OptionSet::ResourceOptions(0)],
+            pinned_gpu_address: None,
+            contents: None,
+            no_copy: false,
+            deallocator: None,
+            zero_from: None,
+        };
+        let make = || device.new_buffer_or_cause(shared()).expect("never a raise");
+        let charge = || device.rt().counters().gauges().host_bytes;
+        let limit = RtRefusal::Limit.code();
+        let before = counted(limit);
+        let most = usize::try_from(LIMIT / LEN).unwrap();
+        let mut made = Vec::new();
+        let refused = loop {
+            assert!(
+                made.len() <= most,
+                "{} buffers of {LEN} bytes made under a limit of {LIMIT}",
+                made.len()
+            );
+            let buffer = make();
+            assert!(charge() <= LIMIT, "rt's charge {} past {LIMIT}", charge());
+            match buffer {
+                Ok(buffer) => made.push(buffer),
+                Err(cause) => break cause,
+            }
+        };
+        println!(
+            "{} buffers of {LEN} bytes made, rt's charge {}",
+            made.len(),
+            charge()
+        );
+        assert_eq!(refused, NilCause::Memory);
+        assert!(!made.is_empty(), "the limit held no buffer of {LEN} bytes");
+        assert_eq!(counted(limit), before + 1);
+        drop(made.pop());
+        // The released buffer's allocation goes idle, which rt frees before it refuses a take.
+        let mut again = None;
+        for _ in 0..1000 {
+            if let Ok(buffer) = make() {
+                again = Some(buffer);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            again.is_some(),
+            "a buffer of {LEN} bytes made again in 10 s"
+        );
+        assert!(charge() <= LIMIT, "rt's charge {} past {LIMIT}", charge());
+        drop((again, made));
+    }
+
     /// Textures over the planes of a two-plane surface a Shared buffer stands for, on the GPU the
     /// test holds: each reads its plane's texels at the plane's offset and rows, the CPU's writes
     /// after it was made among them. Of the surface's facts, Metal's answers: a plane past 0 of a
     /// surface without planes is Metal's refusal, counted, and a plane past the last nil; a
-    /// two-plane YCbCr format over plane 0 is unbuilt, counted; without facts the texture is the
-    /// buffer's.
+    /// two-plane YCbCr format rt does not hold as its planes over plane 0 (`YCBCR8_420_2P`), and
+    /// one it does (`YCBCR10_420_2P`, `ycbcr_conversion`) over plane 1, are unbuilt, counted; over
+    /// plane 0 of an `'x420'` surface with no matrix and of one of BT.709 that one is rt's texture
+    /// over both planes, answering its descriptor, or on a device whose limits hold no
+    /// second-plane array rt's gap, counted, and the test says so; without facts the texture is
+    /// the buffer's. The two-plane XR10 format
+    /// (`RGB10A8_2P_XR10`) over plane 0 of a `'b3a8'` surface's two planes is rt's texture over
+    /// both, of render-target and shader-read usage (0x5), the guest's: it answers its
+    /// descriptor, and a copy out of it moves plane 0's colour words; of shader-write usage
+    /// (0x3) and Metal's unknown usage (0) it is rt's gap `TextureOverBuffer`, counted; over
+    /// plane 1 it is unbuilt, counted.
     #[test]
     fn textures_over_surface_planes_on_vulkan() {
         use crate::core::platform::blit::{BlitCmd, BlitEncoder as _};
         use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+        use crate::core::platform::resource::Texture as _;
         use crate::core::platform::types::{CommandBufferStatus, MtlOrigin, MtlSize};
         use crate::core::platform::values::SurfaceFacts;
 
@@ -4381,13 +4666,395 @@ mod tests {
         assert!(over(descriptor(20, 8, 4), lone).is_none());
         assert_eq!(counted(metal), before.0 + 1);
         assert!(over(descriptor(20, 8, 4), plane(2, 160, Some(facts))).is_none());
-        // YCbCr8_420_2P.
+        // YCBCR8_420_2P, and YCBCR10_420_2P over plane 1.
         assert!(over(descriptor(500, 8, 4), plane(0, 32, Some(facts))).is_none());
+        assert!(over(descriptor(505, 4, 2), plane(1, 160, Some(facts))).is_none());
         assert_eq!(
             (counted(metal), counted(unbuilt)),
-            (before.0 + 1, before.1 + 1)
+            (before.0 + 1, before.1 + 2)
         );
+        // YCBCR10_420_2P over plane 0 of the 'x420' surface with no matrix, and of one of BT.709,
+        // is rt's texture over both planes (`ycbcr_conversion`), or rt's gap on a device whose
+        // limits hold no second-plane array.
+        let bt709 = SurfaceFacts {
+            ycbcr_matrix: Some(SurfaceMatrix::Itu709),
+            ..facts
+        };
+        let (gap, named) = (RtRefusal::Gap.code(), "YCbCrPlanes");
+        let gaps = || crate::rt_platform::diag::gaps_named(named);
+        for (matrix, at) in [("no matrix", facts), ("BT.709", bt709)] {
+            let before_gap = (counted(gap), gaps());
+            match over(descriptor(505, 8, 4), plane(0, 32, Some(at))) {
+                Some(made) => assert_eq!(
+                    (made.pixel_format(), made.width(), made.height()),
+                    (505, 8, 4),
+                    "505 over plane 0 of a surface of {matrix}: its descriptor"
+                ),
+                None => {
+                    assert_eq!(
+                        (counted(gap), gaps()),
+                        (before_gap.0 + 1, before_gap.1 + 1),
+                        "505 over plane 0 of a surface of {matrix}: refused as rt's gap"
+                    );
+                    eprintln!(
+                        "SKIPPED 505 ({matrix}): the device holds no second-plane array; refused, \
+                         counted"
+                    );
+                }
+            }
+        }
+        assert_eq!(counted(unbuilt), before.1 + 2);
         assert!(over(descriptor(20, 8, 4), plane(0, 32, None)).is_some());
+
+        // RGB10A8_2P_XR10 over a 'b3a8' surface's two planes: plane 0, 8 x 4 colour words, 32
+        // bytes in, rows 32 apart, and plane 1, 8 x 4 alpha bytes, where the facts place it.
+        let b3a8 = SurfaceFacts {
+            pixel_format: u32::from_be_bytes(*b"b3a8"),
+            ..facts
+        };
+        let xr10 = |usage| {
+            platform.texture_descriptor(&TextureDesc {
+                pixel_format: 550,
+                width: 8,
+                height: 4,
+                usage,
+                ..TextureDesc::default()
+            })
+        };
+        let made = over(xr10(0x5), plane(0, 32, Some(b3a8)));
+        let made = made.expect("an RGB10A8_2P_XR10 texture over the surface's planes");
+        assert_eq!(
+            (made.pixel_format(), made.width(), made.height()),
+            (550, 8, 4),
+            "its descriptor"
+        );
+        // A copy out of it moves its colour words alone, as Metal's does: plane 0's.
+        let words = of(128);
+        let made_cb = queue.command_buffer(on).expect("never a raise");
+        let made_cb = made_cb.expect("a command buffer");
+        let encoder = made_cb.blit_encoder(on).expect("never a raise");
+        let encoder = encoder.expect("a blit encoder");
+        let cmd = BlitCmd::CopyTextureToBuffer {
+            source_texture: &made,
+            source_slice: 0,
+            source_level: 0,
+            source_origin: MtlOrigin::default(),
+            source_size: MtlSize::new(8, 4, 1),
+            destination_buffer: &words,
+            destination_offset: 0,
+            destination_bytes_per_row: 32,
+            destination_bytes_per_image: 128,
+        };
+        assert_eq!(
+            encoder.encode(on, cmd),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(
+            encoder.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(made_cb.commit(on), Ok(()));
+        assert_eq!(made_cb.wait_until_completed(on), Ok(()));
+        assert_eq!(made_cb.status(), CommandBufferStatus::COMPLETED);
+        let surface_bytes = read(surface.contents(), 4096);
+        let plane_0: Vec<u8> = (0..4_usize)
+            .flat_map(|row| surface_bytes[32 + 32 * row..][..32].to_vec())
+            .collect();
+        assert_eq!(
+            read(words.contents(), 128),
+            plane_0,
+            "plane 0's colour words"
+        );
+        // Shader-write usage, and Metal's unknown usage, which takes it, are rt's gap; over plane
+        // 1 the texture is unbuilt.
+        let (gap, named) = (RtRefusal::Gap.code(), "TextureOverBuffer");
+        let gaps = || crate::rt_platform::diag::gaps_named(named);
+        let before = (counted(gap), gaps(), counted(unbuilt));
+        assert!(over(xr10(0x3), plane(0, 32, Some(b3a8))).is_none());
+        assert!(over(xr10(0x0), plane(0, 32, Some(b3a8))).is_none());
+        assert_eq!(
+            (counted(gap), gaps(), counted(unbuilt)),
+            (before.0 + 2, before.1 + 2, before.2),
+            "shader write and unknown usage: rt's gap"
+        );
+        assert!(over(xr10(0x5), plane(1, 160, Some(b3a8))).is_none());
+        assert_eq!(counted(unbuilt), before.2 + 1, "over plane 1: unbuilt");
+    }
+
+    /// Textures of the four two-plane YCbCr formats rt holds as their planes, over plane 0 of a
+    /// 4 x 2 surface a Shared buffer stands for, on the GPU the test holds: `RGB8_420_2P` over a
+    /// `'420f'` surface, `RGB8_444_2P` over a `'444v'` one of BT.709, `YCBCR8_444_2P` over a
+    /// `'444f'` one with no matrix, and `YCBCR10_420_2P` over an `'x420'` one of BT.2020, an
+    /// `'xf20'` one with no matrix and an `'x420'` one with no matrix. Each is made, answers its
+    /// descriptor, carries the surface's range and matrix in its word, BT.601 where the surface has
+    /// none (`ycbcr_conversion`), and a kernel's nearest samples read Metal's texels of its planes
+    /// (metal2vulkan's `bind::ycbcr_convert`, measured): a format of codes red Cr, green Y and blue
+    /// Cb, exactly; a converted one its conversion, within a step of the kernel's 8-bit packing. A
+    /// converted format over a surface whose OSType or matrix has no value here stays unbuilt,
+    /// counted; a format of codes is made over either, its word video range and BT.601 where the
+    /// surface's have no value. On a device whose limits hold no second-plane array rt refuses
+    /// each make, counted as its gap, and the test says so.
+    #[test]
+    fn ycbcr_textures_over_a_surface_s_luma_plane_on_vulkan() {
+        use metal2vulkan::metal::resource_word::TextureWord;
+
+        use crate::core::platform::command::{CommandBuffer as _, CommandQueue as _};
+        use crate::core::platform::resource::{Library as _, Texture as _};
+        use crate::core::platform::types::MtlSize;
+        use crate::core::platform::values::SamplerDesc;
+        const SAMPLE: &[u8] = include_bytes!("../../../../tests/shaders/compute_sample.metallib");
+        /// The surface's rows, of either plane, and its chroma plane's first byte.
+        const ROW: u64 = 256;
+        const CHROMA_AT: u64 = 2 * ROW;
+        /// Each column's luma code, every row alike, and the chroma plane's one Cb and Cr pair,
+        /// of 8 bits and of 10.
+        const LUMA: [[u16; 4]; 2] = [[16, 100, 180, 235], [64, 400, 720, 940]];
+        const CHROMA: [[u16; 2]; 2] = [[90, 200], [360, 800]];
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let shared = |length: u64| {
+            let made = device.new_buffer_of_length(on, length, 0);
+            made.expect("never a raise").expect("a Shared buffer")
+        };
+        let library = device.new_library(SAMPLE).expect("never a raise");
+        let library = library.expect("a metallib").expect("a library");
+        let function = library.new_function(on, "sample_k").expect("never a raise");
+        let function = function.expect("a function of the table");
+        let state = device.new_compute_pipeline_state_for_function(Some(&function));
+        let state = state.expect("a compute state").expect("a compute state");
+        // Metal's default: nearest filters, clamped to the edge.
+        let sampler = device.new_sampler_state(&SamplerDesc::default());
+        let sampler = sampler.expect("never a raise").expect("a sampler state");
+        // `sample_k`'s 8 samples, packed: column 0's left of the texture, then each column's centre
+        // of the middle row.
+        let sampled = |texture: &RtObj<RtTexture>| -> Vec<u32> {
+            let out = shared(32);
+            let cb = queue.command_buffer(on).expect("never a raise");
+            let cb = cb.expect("a command buffer");
+            let encoder = cb.compute_encoder(on).expect("never a raise");
+            let encoder = encoder.expect("a compute encoder");
+            let cmds = [
+                ComputeCmd::SetComputePipelineState {
+                    state: Some(&state),
+                },
+                ComputeCmd::SetTextures {
+                    textures: &[Some(texture)],
+                    range: NsRange::new(0, 1),
+                },
+                ComputeCmd::SetSamplerStates {
+                    samplers: &[Some(&sampler)],
+                    range: NsRange::new(0, 1),
+                },
+                ComputeCmd::SetBuffers {
+                    buffers: &[Some(&out)],
+                    offsets: &[0],
+                    range: NsRange::new(0, 1),
+                },
+                ComputeCmd::DispatchThreads {
+                    threads_per_grid: MtlSize::new(8, 1, 1),
+                    threads_per_threadgroup: MtlSize::new(8, 1, 1),
+                },
+                ComputeCmd::EndEncoding,
+            ];
+            for cmd in cmds {
+                let encoded = encoder.encode(on, cmd);
+                assert_eq!(encoded.map(crate::core::platform::Encoded::go_on), Ok(()));
+            }
+            assert_eq!(cb.commit(on), Ok(()));
+            assert_eq!(cb.wait_until_completed(on), Ok(()));
+            let bytes = read(out.contents(), 32);
+            let (words, _) = bytes.as_chunks::<4>();
+            words.iter().map(|&w| u32::from_le_bytes(w)).collect()
+        };
+        // A surface of `os_type` and `matrix` for a format of `bits`-bit codes, its chroma plane
+        // `chroma_width` pairs wide and `chroma_height` high: the buffer that stands for it and its
+        // facts.
+        let surface = |os_type: &[u8; 4], matrix, bits: u32, (chroma_width, chroma_height)| {
+            let buffer = shared(4096);
+            let ten = usize::from(bits == 10);
+            let mut bytes = vec![0u8; 4096];
+            let mut put = |at: u64, code: u16| {
+                let at = at.to_usize();
+                match ten {
+                    1 => bytes[at..at + 2].copy_from_slice(&(code << 6).to_le_bytes()),
+                    _ => bytes[at] = u8::try_from(code).expect("a byte code"),
+                }
+            };
+            let unit = 1 + ten.to_u64();
+            for y in 0..2 {
+                for (x, &code) in (0..).zip(&LUMA[ten]) {
+                    put(y * ROW + x * unit, code);
+                }
+            }
+            for y in 0..chroma_height {
+                for x in 0..chroma_width {
+                    let at = CHROMA_AT + y * ROW + 2 * x * unit;
+                    put(at, CHROMA[ten][0]);
+                    put(at + unit, CHROMA[ten][1]);
+                }
+            }
+            // SAFETY: a Shared buffer's contents are mapped, 4096 bytes long.
+            unsafe {
+                let at = buffer.contents().as_ptr::<u8>();
+                at.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+            }
+            let facts = SurfaceFacts {
+                pixel_format: u32::from_be_bytes(*os_type),
+                plane_count: 2,
+                width: 4,
+                height: 2,
+                chroma_offset: CHROMA_AT,
+                chroma_bytes_per_row: ROW,
+                ycbcr_matrix: matrix,
+            };
+            (buffer, facts)
+        };
+        let over = |pixel_format: u64, (buffer, facts): &(RtObj<RtBuffer>, SurfaceFacts)| {
+            let desc = platform.texture_descriptor(&TextureDesc {
+                pixel_format,
+                width: 4,
+                height: 2,
+                usage: 0x1,
+                ..TextureDesc::default()
+            });
+            let at = SurfacePlane {
+                plane: 0,
+                offset: 0,
+                bytes_per_row: ROW,
+                planar: true,
+                facts: Some(*facts),
+            };
+            (buffer.new_texture_over_surface_plane(on, &desc, at)).expect("never a raise")
+        };
+        // Metal's texel of luma code `y` and the chroma pair, packed as `sample_k` packs it: a
+        // format of codes red Cr, green Y and blue Cb; a converted one of the range and matrix,
+        // each channel `v / 2048`, `v = clamp((L + kb Cb' + kr Cr' + 2048) >> 12, 0, 2048)` of the
+        // channel's `(kb, kr)` (metal2vulkan's `bind::ycbcr_convert`, its coefficients for the
+        // pairs used here), a full-range `L` of a code of `b` bits `256 ((32768 Y + m / 2) / m)`,
+        // `m = 2^b - 1`; alpha 1.
+        let texel = |pf: u64, ten: usize, y: u16, conversion| -> u32 {
+            let (range, matrix): (rt::YCbCrRange, rt::YCbCrMatrix) = conversion;
+            let [cb, cr] = CHROMA[ten];
+            if matches!(pf, 540 | 542) {
+                return u32::from(cr) | u32::from(y) << 8 | u32::from(cb) << 16 | 0xff << 24;
+            }
+            let full = range == rt::YCbCrRange::Full;
+            let weights = match (full, matrix) {
+                (true, rt::YCbCrMatrix::Bt601) => [(-8, 11483), (-2816, -5850), (14518, 8)],
+                (false, rt::YCbCrMatrix::Bt601) => [(-9, 13123), (-3218, -6686), (16591, 9)],
+                (false, rt::YCbCrMatrix::Bt2020) => [(0, 13806), (-1540, -5349), (17614, -1)],
+                other => panic!("{pf}: no case of {other:?}"),
+            };
+            let u = 2 - 2 * u32::try_from(ten).expect("0 or 1");
+            let (y, cb, cr) = (
+                i64::from(y),
+                i64::from(cb << u) - 512,
+                i64::from(cr << u) - 512,
+            );
+            let max = (1 << (10 - u)) - 1;
+            let luma = match full {
+                true => 256 * ((32768 * y + max / 2) / max),
+                false => 9576 * ((y << u) - 64),
+            };
+            let channel = |(kb, kr): (i64, i64)| {
+                let v = ((luma + kb * cb + kr * cr + 2048) >> 12).clamp(0, 2048);
+                let byte = (v as f64 / 2048.0 * 255.0).round();
+                u32::from(u8::try_from(byte as i64).expect("a byte"))
+            };
+            let [r, g, b] = weights.map(channel);
+            r | g << 8 | b << 16 | 0xff << 24
+        };
+        let within_a_step = |got: u32, want: u32| {
+            let (got, want) = (got.to_le_bytes(), want.to_le_bytes());
+            got.iter().zip(want).all(|(&g, w)| g.abs_diff(w) <= 1)
+        };
+        // Format, OSType, matrix, the word's range and matrix, bits, chroma pairs across and down.
+        let (video, full) = (rt::YCbCrRange::Video, rt::YCbCrRange::Full);
+        let (bt601, bt709) = (rt::YCbCrMatrix::Bt601, rt::YCbCrMatrix::Bt709);
+        let (bt2020, itu2020) = (rt::YCbCrMatrix::Bt2020, Some(SurfaceMatrix::Itu2020));
+        let cases = [
+            (540, b"420f", None, (full, bt601), 8, (2, 1)),
+            (
+                542,
+                b"444v",
+                Some(SurfaceMatrix::Itu709),
+                (video, bt709),
+                8,
+                (4, 2),
+            ),
+            (503, b"444f", None, (full, bt601), 8, (4, 2)),
+            (505, b"x420", itu2020, (video, bt2020), 10, (2, 1)),
+            (505, b"xf20", None, (full, bt601), 10, (2, 1)),
+            (505, b"x420", None, (video, bt601), 10, (2, 1)),
+        ];
+        let (gap, unbuilt) = (RtRefusal::Gap.code(), Unbuilt::IosurfaceTexture.code());
+        for (pf, os_type, matrix, conversion, bits, chroma) in cases {
+            let held = surface(os_type, matrix, bits, chroma);
+            let before = (
+                counted(gap),
+                crate::rt_platform::diag::gaps_named("YCbCrPlanes"),
+            );
+            let Some(texture) = over(pf, &held) else {
+                assert_eq!(
+                    (
+                        counted(gap),
+                        crate::rt_platform::diag::gaps_named("YCbCrPlanes")
+                    ),
+                    (before.0 + 1, before.1 + 1),
+                    "{pf}: refused as rt's gap"
+                );
+                eprintln!("SKIPPED {pf}: the device holds no second-plane array; refused, counted");
+                continue;
+            };
+            assert_eq!(
+                (texture.pixel_format(), texture.width(), texture.height()),
+                (pf, 4, 2),
+                "{pf}: its descriptor"
+            );
+            let word = TextureWord(texture.rt().gpu_resource_id().word);
+            assert_eq!(
+                word.ycbcr_conversion(),
+                Ok(Some(conversion)),
+                "{pf}: its word"
+            );
+            let ten = usize::from(bits == 10);
+            let want: Vec<u32> = [0, 0, 0, 0, 0, 1, 2, 3]
+                .map(|x| texel(pf, ten, LUMA[ten][x], conversion))
+                .to_vec();
+            let got = sampled(&texture);
+            match pf {
+                540 | 542 => assert_eq!(got, want, "{pf}: its codes"),
+                _ => assert!(
+                    got.iter().zip(&want).all(|(&g, &w)| within_a_step(g, w)),
+                    "{pf}: its texels {got:08x?}, Metal's {want:08x?}"
+                ),
+            }
+        }
+
+        // Over a surface whose OSType names no range for the format, and over one whose matrix rt
+        // has no value of.
+        let before = counted(unbuilt);
+        let odd = [(b"420f", None), (b"444f", Some(SurfaceMatrix::P3D65))];
+        for (os_type, matrix) in odd {
+            assert!(over(503, &surface(os_type, matrix, 8, (4, 2))).is_none());
+            let made = over(542, &surface(os_type, matrix, 8, (4, 2)));
+            if let Some(texture) = made {
+                let word = TextureWord(texture.rt().gpu_resource_id().word);
+                let unread = match os_type {
+                    b"444f" => (full, bt601),
+                    _ => (video, bt601),
+                };
+                assert_eq!(
+                    word.ycbcr_conversion(),
+                    Ok(Some(unread)),
+                    "542 over {os_type:?}"
+                );
+            }
+        }
+        assert_eq!(counted(unbuilt), before + 2, "503 twice, 542 never");
     }
 
     /// On Linux, on the GPU the test holds, where the GPU takes no pointer to a no-copy buffer's
@@ -5155,8 +5822,9 @@ mod tests {
     /// mapping, and its no-copy buffer maps none of its pages from their files again: by its
     /// pointer, or, where rt refuses that (RADV's, of a file's pages), as dma-bufs of the files
     /// behind them, or a copy, none counted as from its files. Nothing set views from their files
-    /// for every view. Its bytes are the pages the view shows. Where the host makes no dma-buf, or
-    /// udmabuf takes 4,096 runs or more, unchecked.
+    /// for every view. The import-paths lines count the view as mapped from its files as too large,
+    /// with its runs as the most. Its bytes are the pages the view shows. Where the host makes no
+    /// dma-buf, or udmabuf takes 4,096 runs or more, unchecked.
     #[cfg(target_os = "linux")]
     #[test]
     fn views_past_one_dma_buf_are_mapped_from_files_where_none_several_bind_on_vulkan() {
@@ -5224,6 +5892,12 @@ mod tests {
         assert!(
             !crate::os::imports_need_files(),
             "views of one dma-buf as before"
+        );
+        let views = format!("; views from files as too large 1 (most {n} runs)");
+        let lines = super::super::diag::paths_lines();
+        assert!(
+            lines.iter().any(|line| line.ends_with(&views)),
+            "the view and its runs on the import-paths lines: {lines:?}"
         );
         assert_eq!((buffer.contents(), buffer.length()), (view, n * page));
         for i in [0, 1, n / 2, n - 1] {
@@ -5441,7 +6115,8 @@ mod tests {
     /// and not as one whose writes reach its bytes. A blit's fill and copy into it complete, and
     /// once their command buffer completed the pages hold the CPU's bytes alone, as after
     /// Metal's; a later command buffer reads those, a CPU write made before its commit among them,
-    /// as each commit that uses the copy writes the whole of the pages into it, counted.
+    /// as the first commit that uses the copy after a command buffer that can write it writes
+    /// the whole of the pages into it, counted.
     /// A render pass that stores into a texture over it completes with its store dropped too,
     /// counted at the pass, as the 5300M and the UHD 630 answer.
     #[test]

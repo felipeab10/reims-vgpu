@@ -17,6 +17,7 @@
 #import "RgfxInterop.h"
 #import "RgfxIOSurface.h"
 #import "RgfxTexture.h"
+#import "RgfxUploads.h"
 #import "RgfxUnsupported.h"
 
 #include <IOKit/IOKitLib.h>
@@ -54,6 +55,9 @@
 #include "../../kext/src/RgfxUserClientABI.hpp"
 #include "RgfxDoorbellPage.hpp"
 
+// The process's GPU time not yet handed to the kext (RgfxCommandObjects.mm).
+extern std::atomic<uint64_t> gRgfxGpuNsPending;
+
 namespace {
 // The largest object-lifecycle message the kext takes (ReimsGraphics::kLifecycleMessageMax):
 // half the control ring.
@@ -74,6 +78,9 @@ struct RgfxKextLink {
 	// The serializer, whose writes waiting go nowhere once the device stopped
 	// (rgfxKextWaitCompletions); null until it is made.
 	RgfxSerializer *serializer = nullptr;
+	// Whether the kext takes the process's GPU time with the completion thread's wait
+	// (kRgfxKextFeatureGpuTime, which it offers on macOS 26 and later alone).
+	bool gpuTime = false;
 };
 
 // The connection of the link at `context`, for a call into the kext, once the destroys the
@@ -434,8 +441,12 @@ RgfxCompletionThread::WaitResult rgfxKextWaitCompletions(void *context, uint64_t
 {
 	io_connect_t conn = rgfxKextConn(context);
 	uint32_t outCount = 1;
-	kern_return_t kr =
-	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, &last, 1, now, &outCount);
+	// The GPU time completed since the last wait goes with it where the kext takes it. The kext
+	// charges it before it sleeps, so a wait a signal breaks has charged it too.
+	const bool gpuTime = static_cast<RgfxKextLink *>(context)->gpuTime;
+	const uint64_t in[2] = {last, gpuTime ? gRgfxGpuNsPending.exchange(0) : 0};
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, in,
+	                                             gpuTime ? 2 : 1, now, &outCount);
 	if (kr == KERN_SUCCESS)
 		return RgfxCompletionThread::kWoke;
 	if (kr == kIOReturnAborted)
@@ -808,7 +819,7 @@ bool rgfxKextQueueOpener(void *context, const RgfxQueueCreate &q)
 // ring id to the device, which (once BAR 0's registers are mapped) writes it to the
 // DOORBELL register. `context` is the device, valid for each ring writer's life (the
 // device owns them).
-@interface RgfxMetalDevice ()
+@interface RgfxMetalDevice () <RgfxCopyReserving>
 - (void)rgfxRingDoorbell:(uint32_t)ringId;
 - (uint64_t)rgfxListenQueue;
 @end
@@ -1081,6 +1092,8 @@ id rgfxTargetDeviceArchitecture()
 	id<MTLCommandQueue> _listenQueue;
 	// The bytes its resources take in this process (currentAllocatedSize), made with it.
 	std::shared_ptr<RgfxAllocationCount> _allocationCount;
+	// The reserve for the CPU's copies whose staging buffer is refused, made as it starts.
+	std::unique_ptr<RgfxCopyReserve> _copyReserve;
 }
 
 RGFX_LOG_UNRECOGNIZED
@@ -1422,14 +1435,32 @@ RGFX_LOG_UNRECOGNIZED
 		             "RGFX: no slab thread; creates zero and frees let slabs go themselves");
 	// A block the kext has no room for is asked again once the slabs the process keeps went.
 	_region->setReclaim(&rgfxRegionReclaim, _slabs.get());
-	// The queues' completions, taken as the kext wakes the thread for them.
+	// The queues' completions, taken as the kext wakes the thread for them; the GPU time goes with
+	// each wait where the kext takes it (kRgfxKextFeatureGpuTime).
+	_link.gpuTime = (_caps.kextFeatures() & kRgfxKextFeatureGpuTime) != 0;
 	_completions = std::make_unique<RgfxCompletionThread>(&rgfxKextWaitCompletions, connContext);
 	if (!_completions->start()) {
 		os_log_error(rgfxLog(), "RGFX: no completion thread; waiters take the rings");
 		RgfxResourceWaitsStop();
 		_completions.reset();
 	}
+	// The reserve for the CPU's copies whose staging buffer the Shared pool refuses, made now,
+	// where it takes nothing from a full pool, and asked of the host (RgfxCopyReserve).
+	_copyReserve = std::make_unique<RgfxCopyReserve>(_region, _serializer, self, _slabs.get(),
+	                                                 _poolSource.get());
 	return self;
+}
+
+// RgfxCopyReserving: the copy runs holding the reserve (RgfxCopyReserve::use), which ends the
+// process where the reserve was refused at the start and again now.
+- (void)rgfxUseCopyReserveFor:(uint64_t)staging
+                         body:(NS_NOESCAPE void (^)(id<MTLBuffer> buffer, uint8_t *bytes,
+                                                     uint64_t size))body
+{
+	// Made by every start that answers a device (each other start answers nil).
+	_copyReserve->use(staging, [&](id<MTLBuffer> buffer, uint8_t *bytes, uint64_t size) {
+		body(buffer, bytes, size);
+	});
 }
 
 // The queue whose completion ring takes the values other processes give this process's shared
