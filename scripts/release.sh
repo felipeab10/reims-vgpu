@@ -27,6 +27,7 @@
 # Variáveis de ambiente:
 #   QEMU_BIN_OVERRIDE=/caminho/qemu-system-x86_64   usa esse QEMU no pacote
 #   CTL_BIN_OVERRIDE=/caminho/reims-ctl             usa esse motor no pacote
+#   UTIL_BIN_OVERRIDE=/caminho/reims-util           usa esse auxiliar no pacote
 #   HELPER_BIN_OVERRIDE=/caminho/reims-vgpu-compile usa esse stage helper no pacote
 # ==============================================================================
 set -euo pipefail
@@ -363,10 +364,28 @@ else
     fi
 fi
 
+# O auxiliar `reims-util` viaja no MESMO pacote do motor. O motor graphics passa
+# `--prev-lang` ao auxiliar ao (re)gerar a EFI; publicar só o motor deixava o
+# `bin/reims-util` antigo sobreviver à atualização e a VM não subia (foi o defeito
+# observado em produção: "unexpected argument '--prev-lang' found").
+UTIL_BIN=""
+if [[ -n "${UTIL_BIN_OVERRIDE:-}" ]]; then
+    UTIL_BIN="${UTIL_BIN_OVERRIDE}"
+else
+    for candidato in \
+        "target/release/reims-util" \
+        "target/x86_64-unknown-linux-gnu/release/reims-util" \
+        "${CACHE_DIR}/ctl-target/release/reims-util"
+    do
+        [[ -f "${candidato}" ]] && { UTIL_BIN="${candidato}"; break; }
+    done
+fi
+
 MISSING=()
 [[ -f "${QEMU_BIN}" ]] || MISSING+=("QEMU (${QEMU_BIN})")
 [[ -f "${GRAPHICS_ROM_BIN}" ]] || MISSING+=("a ROM do ReimsGraphics (firmware/prebuilt/ReimsGraphics.rom)")
 [[ -n "${CTL_BIN}" && -f "${CTL_BIN}" ]] || MISSING+=("o motor reims-ctl (target/release/reims-ctl)")
+[[ -n "${UTIL_BIN}" && -f "${UTIL_BIN}" ]] || MISSING+=("o auxiliar reims-util (target/release/reims-util)")
 [[ -n "${HELPER_BIN}" && -x "${HELPER_BIN}" ]] || MISSING+=("o stage helper reims-vgpu-compile (target/dist-vulkan/bin/, ou build/qemu/)")
 [[ -d "vendor/qemu/pc-bios" ]] || MISSING+=("vendor/qemu/pc-bios/")
 
@@ -380,6 +399,8 @@ if [[ "${#MISSING[@]}" -gt 0 ]]; then
     say ""
     say "Ele também instala o motor. Se só o motor estiver faltando:"
     say "  ${GREEN}cargo build --release -p reims-ctl${NC}"
+    say "E o auxiliar que acompanha o motor:"
+    say "  ${GREEN}cargo build --release -p reims-util${NC}"
     say ""
     say "Depois rode este script de novo: ele encontra o QEMU em"
     say "  build/qemu/qemu-system-x86_64 (make qemu)"
@@ -394,12 +415,14 @@ if [[ "${#MISSING[@]}" -gt 0 ]]; then
     say "Para apontar o QEMU na mão: ${GREEN}QEMU_BIN_OVERRIDE=/caminho/qemu-system-x86_64 $0${NC}"
     say "Para apontar o motor na mão: ${GREEN}CTL_BIN_OVERRIDE=/caminho/reims-ctl $0${NC}"
     say "Para apontar o stage helper na mão: ${GREEN}HELPER_BIN_OVERRIDE=/caminho/${HELPER_NAME} $0${NC}"
+    say "Para apontar o auxiliar na mão: ${GREEN}UTIL_BIN_OVERRIDE=/caminho/reims-util $0${NC}"
     say ""
     say "Nada foi criado nem publicado (a tag seria ${NEXT_TAG})."
     exit 1
 fi
 say "  ✓ QEMU: ${QEMU_BIN} ($(du -h "${QEMU_BIN}" | cut -f1))"
 say "  ✓ Motor: ${CTL_BIN} ($(du -h "${CTL_BIN}" | cut -f1))"
+say "  ✓ Auxiliar: ${UTIL_BIN} ($(du -h "${UTIL_BIN}" | cut -f1))"
 say "  ✓ ROM:  ${GRAPHICS_ROM_BIN} (embutida no reims-ctl)"
 say "  ✓ Helper: ${HELPER_BIN}"
 say "  ✓ pc-bios presente"
@@ -507,6 +530,23 @@ chmod 0755 "${DIST_TMP}/vendor/qemu/build/bin/${HELPER_NAME}"
 cp -a "${CTL_BIN}" "${DIST_TMP}/bin/reims-ctl"
 chmod 0755 "${DIST_TMP}/bin/reims-ctl"
 
+# O auxiliar, ao LADO do motor. O `reims-ctl` procura `reims-util` no próprio
+# diretório e em `$CARGO_HOME/bin`; empacotar os dois juntos é o que garante que
+# a atualização troque o par inteiro, nunca só metade dele.
+cp -a "${UTIL_BIN}" "${DIST_TMP}/bin/reims-util"
+chmod 0755 "${DIST_TMP}/bin/reims-util"
+
+# Procedência verdadeira do pacote. O appliance reescreve este arquivo ao
+# instalar, mas um tarball sozinho não pode mentir sobre o que contém.
+{
+    echo "project=reims-vgpu"
+    echo "release=${NEXT_TAG}"
+    echo "commit=$(git rev-parse HEAD)"
+    echo "reims_ctl_sha256=$(sha256sum "${CTL_BIN}" | cut -d' ' -f1)"
+    echo "reims_util_sha256=$(sha256sum "${UTIL_BIN}" | cut -d' ' -f1)"
+    echo "qemu_sha256=$(sha256sum "${QEMU_BIN}" | cut -d' ' -f1)"
+} > "${DIST_TMP}/SOURCE-PROVENANCE.txt"
+
 # A ROM do device graphics, no caminho que `core.reims_build.prebuilt_graphics_rom`
 # procura e que o reims-ctl repassa ao QEMU pelo `romfile`.
 cp -a "${GRAPHICS_ROM_BIN}" "${DIST_TMP}/firmware/prebuilt/ReimsGraphics.rom"
@@ -545,7 +585,9 @@ for esperado in \
     'vendor/qemu/build/bin/reims-vgpu-compile' \
     'firmware/prebuilt/ReimsGraphics.rom' \
     'vendor/qemu/build/share/qemu/' \
-    'bin/reims-ctl'
+    'bin/reims-ctl' \
+    'bin/reims-util' \
+    'SOURCE-PROVENANCE.txt'
 do
     if [[ "${TAR_LIST}" != *"${esperado}"* ]]; then
         die "o tarball gerado não contém ${esperado}"
@@ -614,6 +656,8 @@ Conteúdo do pacote:
   vendor/qemu/build/share/qemu/              pc-bios do QEMU
   vm/ovmf/                                   firmware UEFI
   bin/reims-ctl                              motor que cria e sobe a VM
+  bin/reims-util                             auxiliar que (re)gera a EFI
+  SOURCE-PROVENANCE.txt                      release, commit e sha256 dos binários
 
 O appliance (vhackintosh) baixa este asset automaticamente:
   appliance/build-iso.sh --release ${NEXT_TAG}
