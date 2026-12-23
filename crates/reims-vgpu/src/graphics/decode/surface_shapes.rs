@@ -22,7 +22,13 @@
 //! A texture takes a shape where it is a 2D texture of one level, one slice and one sample in a
 //! colour format of texels ([`shapes::texel_bytes`]) lying wholly inside the cache's buffer; any
 //! other, and one whose image or view the platform does not make, lies over the buffer as in the
-//! default form, counted (`ShapeCounts::unshaped`).
+//! default form, counted (`ShapeCounts::unshaped`). A two-plane XR10 texture that takes
+//! its surface's alpha bytes ([`xr10_alpha`]) lies over that buffer too: a shape's blits
+//! move only colour words. A render into it refreshes shapes over either plane. On the Vulkan
+//! platform a blit of the format copies its colour words alone, and a render pass writes its
+//! alpha plane as an attachment of its own (read from code at metal2vulkan 1d75f200c1:
+//! `blit.rs`'s `buffer_copy`, whose one use of the second plane is the texel pitch, and
+//! `pass.rs`'s `planes`).
 //!
 //! In the default form a texture over a cache lies over its buffer, and holds a reference to the
 //! shape the per-shape form would give it in the cache's shadow, which has no image: the counts
@@ -205,7 +211,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// ([`UNCACHED_COPIED`]). [`RGFX_STATUS_REFUSED`].
     pub(super) fn refuse_uncached(&self, device: &P::Device, block: u64) -> u32 {
         self.uncache_surface(device, block);
-        let old = (self.shared.surface_views.lock()).released(block, self.platform.vm());
+        let old = (self.shared.surface_views.lock()).released(block);
         drop(old);
         self.surface_caches
             .count_shapes(|c| c.uncached_refused += 1);
@@ -282,6 +288,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         m: &RgfxTextureFromIOSurface,
         block: Option<u64>,
         info: &PixelFormatInfo,
+        has_alpha_plane: bool,
     ) -> RaiseResult<Option<(P::Texture, ShapeUse)>> {
         let caches = &self.surface_caches;
         let Some(block) = block.filter(|&block| caches.shaped() && caches.has(block)) else {
@@ -294,6 +301,9 @@ impl<P: Platform> GraphicsDecoder<P> {
             });
             Ok(None)
         };
+        if has_alpha_plane {
+            return unshaped(|_| {});
+        }
         let Some(key) = self.surface_shape_key(m, info) else {
             return unshaped(|_| {});
         };
@@ -547,6 +557,45 @@ pub(super) fn move_usage(image_format: u64, usage: u64, formats: &[u64]) -> Opti
     takes(flagged).then_some(flagged)
 }
 
+/// The bytes of plane 1 that a read or a render of a surface's `RGB10A8_2P_XR10` reaches.
+/// Over plane 0 the platform makes both planes over the buffer, an alpha byte a texel
+/// in the second. It takes 0x8 alone as ShaderRead. Storage textures, including those
+/// of Unknown usage, keep their shapes as the runtime refuses them over the buffer.
+pub(super) fn xr10_alpha(
+    m: &RgfxTextureFromIOSurface,
+    plane: &super::SurfacePlane,
+) -> Option<std::ops::Range<u64>> {
+    let usage = u64::from(m.desc.usage);
+    if m.desc.pixel_format != 550
+        || plane.plane != 0
+        || takes_storage(m)
+        || (usage != 8 && usage & PLAIN_USAGE == 0)
+    {
+        return None;
+    }
+    let facts = plane.facts?;
+    let width = u64::from(m.desc.width);
+    let pitch = facts.chroma_bytes_per_row;
+    if facts.plane_count < 2 || width == 0 || pitch < width {
+        return None;
+    }
+    let last = u64::from(m.desc.height.checked_sub(1)?);
+    let start = facts.chroma_offset;
+    let last_row = start.checked_add(pitch.checked_mul(last)?)?;
+    Some(start..last_row.checked_add(width)?)
+}
+
+/// The two-plane `RGB10A8_2P_XR10` textures over plane 0 of a surface that the per-shape form made
+/// over its device cache's buffer itself with their alpha bytes ([`xr10_alpha`]), where a shape
+/// would keep only the colour words (the module doc). Counted at each make; no degradation, a
+/// record of how often a boot takes the path.
+pub(super) const XR10_BOTH_PLANES: &str = "rt-surface-xr10-both-planes";
+
+/// The views in their texture's own format that the platform made of a texture
+/// [`XR10_BOTH_PLANES`] counts, or of a view of one. Counted at each make; no degradation, a
+/// record. A view the platform refuses is not counted here, but under its refusal's code.
+pub(super) const XR10_BOTH_PLANES_VIEWS: &str = "rt-surface-xr10-both-planes-views";
+
 /// Whether the texture `m` asks takes storage (`shapes`, "The shape"), and so may be written
 /// where it is bound: its usage is Unknown or holds `ShaderWrite` or `ShaderAtomic`.
 fn takes_storage(m: &RgfxTextureFromIOSurface) -> bool {
@@ -581,8 +630,9 @@ mod tests {
     use super::super::surface_cache::tests::{
         NO_REACH, blit_with, blits_with, buffer_bytes, cache_id, cached, complete_round,
         complete_staged, copies, counted, download, download_answered, encoder_message,
-        encoder_with, fail_staged, pages_id, queues, ram_bytes, reading, release, surface_texture,
-        surface_texture_as, surface_textures, surfaces_message, use_flagged, use_surfaces,
+        encoder_with, fail_staged, lock_while_read, pages_id, queues, ram_at, ram_bytes, reading,
+        release, surface_texture, surface_texture_as, surface_textures, surfaces_message,
+        use_flagged, use_surfaces,
     };
     use super::super::surface_pages::tests::{BLOCK, HOLD_AT, Rig, one_plane, rig};
     use super::*;
@@ -730,6 +780,211 @@ mod tests {
     fn texture(r: &mut Rig, obj_id: u64, format: u32, size: (u32, u32)) {
         let message = surface_texture(obj_id, 10, format, size);
         assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+    }
+
+    /// A surface's colour words over buffer 10, with the alpha bytes of its second plane
+    /// where given. Each plane is 32 by 8 texels at a 128-byte pitch.
+    fn xr10(usage: u32, plane: u32, alpha: Option<(u64, u64)>) -> Vec<u8> {
+        use super::super::surface_cache::tests::with_facts;
+        use reims_vgpu_graphics::wire::{
+            RGFX_SURFACE_FACTS_OFFSET, RGFX_YCBCR_MATRIX_NONE, RgfxSurfaceFacts,
+        };
+        use zerocopy::FromBytes as _;
+        let mut message = surface_texture_as(30, 10, 550, (32, 8), (usage, 0));
+        let m = RgfxTextureFromIOSurface::mut_from_bytes(&mut message).unwrap();
+        m.plane = plane;
+        m.offset = u64::from(plane) * 2048;
+        if let Some(at) = alpha {
+            message = with_facts(message, (32, 8), at);
+            let tail = &mut message[RGFX_SURFACE_FACTS_OFFSET as usize..];
+            let facts = RgfxSurfaceFacts::mut_from_bytes(tail).unwrap();
+            facts.surface_pixel_format = u32::from_be_bytes(*b"b3a8");
+            facts.ycbcr_matrix = RGFX_YCBCR_MATRIX_NONE;
+        }
+        message
+    }
+
+    /// The two-plane XR10 texture over plane zero of a surface lies over the buffer itself
+    /// where the platform takes both planes. A shape's blits move the colour words alone.
+    /// The platform is asked plane 0 with the surface's facts, which give it plane 1, the
+    /// alpha bytes, at 2048 with a 128-byte pitch: a texture over plane 0 alone fails it.
+    #[test]
+    fn an_xr10_surface_takes_both_planes_where_a_shape_would_keep_only_colour() {
+        use reims_vgpu_vulkan::core::platform::values::SurfaceFacts;
+        let both = Some((2048, 128));
+        // Plane 0 at 0, rows 128 apart, of a surface with planes, its alpha plane given.
+        let asked = vec![
+            Arg::U64(0),
+            Arg::U64(0),
+            Arg::U64(128),
+            Arg::Bool(true),
+            Arg::val(&Some(SurfaceFacts {
+                pixel_format: u32::from_be_bytes(*b"b3a8"),
+                plane_count: 2,
+                width: 32,
+                height: 8,
+                chroma_offset: 2048,
+                chroma_bytes_per_row: 128,
+                ycbcr_matrix: None,
+            })),
+        ];
+        for (usage, plane, alpha, over) in [
+            (1, 0, both, true),
+            (4, 0, both, true),
+            (5, 0, both, true),
+            (8, 0, both, true),
+            (0x15, 0, both, true),
+            (0x10005, 0, both, true),
+            (0, 0, both, false),
+            (2, 0, both, false),
+            (3, 0, both, false),
+            (7, 0, both, false),
+            (0x25, 0, both, false),
+            (5, 1, both, false),
+            (5, 0, None, false),
+            (5, 0, Some((2048, 16)), false),
+            (5, 0, Some((1 << 30, 128)), false),
+            (5, 0, Some((u64::MAX - 1, 128)), false),
+            (5, 0, Some((2048, u64::MAX)), false),
+        ] {
+            let (mut r, made) = shaped_made();
+            let mark = r.p.call_log().mark();
+            let message = xr10(usage, plane, alpha);
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let calls = r.p.call_log().since(mark);
+            let label = (usage, plane, alpha);
+            assert_eq!(made.lock().is_empty(), over, "{label:?}");
+            assert_eq!(!surface_textures(&calls).is_empty(), over, "{label:?}");
+            if over {
+                let asked_of: Vec<_> = (calls.iter())
+                    .filter(|c| c.sel == "newTextureWithDescriptor:iosurface:plane:")
+                    .map(|c| c.args[1..].to_vec())
+                    .collect();
+                assert_eq!(asked_of, std::slice::from_ref(&asked), "{label:?}");
+            }
+        }
+    }
+
+    /// A clear of the two-plane texture reaches the colour and alpha shapes at the end of
+    /// the encoder, leaving an image in the gap between the two alone. A blit moves only
+    /// colour words.
+    #[test]
+    fn an_xr10_surface_clear_reaches_both_planes_and_a_blit_only_the_first() {
+        use super::super::surface_cache::tests::encoder_begin;
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_ENCODER_BEGIN_RENDER, RgfxRenderPassColorAttachment, RgfxRenderPassDesc,
+        };
+        use zerocopy::{FromBytes as _, IntoBytes as _};
+
+        let mut r = shaped();
+        let cache = cache_id(&r);
+        assert_eq!(
+            r.dec
+                .decode(&r.device, &xr10(5, 0, Some((2048, 128))))
+                .unwrap(),
+            Ok(())
+        );
+        let colour = texture_image(&mut r, 21, 80, (32, 8));
+        let mut at = |id, offset, plane| {
+            let mut message = surface_texture_as(id, 10, 10, (32, 8), (1, 0));
+            let m = RgfxTextureFromIOSurface::mut_from_bytes(&mut message).unwrap();
+            m.offset = offset;
+            m.plane = plane;
+            let mark = r.p.call_log().mark();
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            views(&r.p.call_log().since(mark))[0].0
+        };
+        let gap = at(22, 1024, 0);
+        let alpha = at(23, 2048, 1);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        let pass = RgfxRenderPassDesc {
+            color_count: 1,
+            ..RgfxRenderPassDesc::default()
+        };
+        let attachment = RgfxRenderPassColorAttachment {
+            texture_obj_id: 30,
+            load_action: 2,  // Clear
+            store_action: 1, // Store
+            clear_color_bits: [0, 0, 0, 0.25f64.to_bits()],
+            ..RgfxRenderPassColorAttachment::default()
+        };
+        let mut body = pass.as_bytes().to_vec();
+        body.extend_from_slice(attachment.as_bytes());
+        let message = encoder_begin(0x101, true, (RGFX_OP_ENCODER_BEGIN_RENDER, &body), &[]);
+        let refreshed = |calls: &[Call]| {
+            let mut list: Vec<_> = fills(calls)
+                .into_iter()
+                .filter(|f| [colour, gap, alpha].contains(&f.2))
+                .collect();
+            list.sort_unstable();
+            list
+        };
+        let mark = r.p.call_log().mark();
+        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+        assert_eq!(
+            refreshed(&r.p.call_log().since(mark)),
+            [(cache, 0, colour), (cache, 2048, alpha)]
+        );
+        r.p.world().complete_all(CompleteOn::Caller);
+
+        let mark = r.p.call_log().mark();
+        write(&mut r, 0x102, 30, (32, 8));
+        assert_eq!(refreshed(&r.p.call_log().since(mark)), [(cache, 0, colour)]);
+    }
+
+    /// Each two-plane XR10 texture the per-shape form makes over the buffer with its alpha bytes
+    /// is counted ([`XR10_BOTH_PLANES`]), usage 0x8 alone among them; one over plane 1, or of
+    /// storage usage, which takes its shape, is not.
+    #[test]
+    fn an_xr10_surface_texture_over_both_planes_is_counted() {
+        let both = Some((2048, 128));
+        for (usage, plane, counted) in [(5, 0, 1), (8, 0, 1), (5, 1, 0), (3, 0, 0)] {
+            let mut r = shaped();
+            let before = crate::platform::counted(XR10_BOTH_PLANES);
+            let message = xr10(usage, plane, both);
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let now = crate::platform::counted(XR10_BOTH_PLANES);
+            assert_eq!(now - before, counted, "{:?}", (usage, plane));
+        }
+    }
+
+    /// A view in its own format of a two-plane XR10 texture over the buffer, and one of that
+    /// view, are counted ([`XR10_BOTH_PLANES_VIEWS`]); a view in its own format of the
+    /// texture's shape, where its storage usage took one, is not.
+    #[test]
+    fn an_xr10_surface_texture_s_own_format_views_are_counted() {
+        use reims_vgpu_graphics::wire::{RGFX_CMD_TEXTURE_VIEW, RgfxMsgHeader, RgfxTextureView};
+        use zerocopy::IntoBytes as _;
+        let view = |obj_id: u64, parent_obj_id: u64, pixel_format: u32| RgfxTextureView {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_TEXTURE_VIEW,
+                size: size_of::<RgfxTextureView>() as u32,
+                seqno: 0,
+            },
+            obj_id,
+            parent_obj_id,
+            resource_id: 0x40 + obj_id,
+            pixel_format,
+            ..RgfxTextureView::default()
+        };
+        let both = Some((2048, 128));
+        for (usage, views, counted) in [
+            (5, [(31, 30, 550), (32, 31, 550)], 2),
+            (3, [(31, 30, 550), (32, 31, 550)], 0),
+        ] {
+            let mut r = shaped();
+            let message = xr10(usage, 0, both);
+            assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+            let before = crate::platform::counted(XR10_BOTH_PLANES_VIEWS);
+            for (obj_id, parent, format) in views {
+                let message = view(obj_id, parent, format);
+                assert_eq!(r.dec.decode(&r.device, message.as_bytes()).unwrap(), Ok(()));
+            }
+            let now = crate::platform::counted(XR10_BOTH_PLANES_VIEWS);
+            assert_eq!(now - before, counted, "usage {usage:#x}");
+        }
     }
 
     /// [`texture`], and the image of its shape, which its view is of.
@@ -8027,5 +8282,140 @@ mod tests {
             lacking,
             "none dropped"
         );
+    }
+
+    /// Where the caches' copies are staged, a new shape of a cache whose buffer lacks the pages
+    /// fills straight from them through a piece the host's CPU reads them into, with the caches'
+    /// lock let go of (`surface_cache`'s `OwedRead`): another thread takes the lock while the read
+    /// is held
+    #[test]
+    fn a_staged_straight_fill_of_a_new_shape_reads_the_pages_with_the_lock_let_go_of() {
+        let mut r = shaped_staged();
+        texture(&mut r, 21, 80, (32, 8));
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
+        complete_staged(&r);
+        texture(&mut r, 22, 80, (16, 4));
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let (reached, free, ()) = lock_while_read(&caches, ram_at(&r, 1, 2), || {
+            use_surfaces(&mut r, 1, 0x101, &[(BLOCK, 2, false)]);
+        });
+        complete_staged(&r);
+        assert_eq!(
+            (reached, free),
+            (true, true),
+            "(the new shape's fill read the pages, the lock was free meanwhile)"
+        );
+        assert_eq!(r.dec.caches().counts().shapes.straight_fills, 2);
+    }
+
+    /// Where the caches' copies are staged, a texture made over a cache's buffer that lacks the
+    /// pages has the buffer take them through a piece the host's CPU reads them into, with the
+    /// caches' lock let go of (`surface_cache`'s `OwedRead`): another thread takes the lock while
+    /// the read is held
+    #[test]
+    fn a_staged_refill_for_a_texture_over_the_buffer_reads_the_pages_with_the_lock_let_go_of() {
+        use reims_vgpu_graphics::wire::{
+            RGFX_CMD_TEXTURE_FROM_BUFFER, RgfxMsgHeader, RgfxTextureDescriptor,
+            RgfxTextureFromBuffer,
+        };
+        use zerocopy::IntoBytes as _;
+        let mut r = shaped_staged();
+        texture_image(&mut r, 21, 80, (32, 8));
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        let m = RgfxTextureFromBuffer {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_TEXTURE_FROM_BUFFER,
+                size: size_of::<RgfxTextureFromBuffer>() as u32,
+                seqno: 0,
+            },
+            obj_id: 30,
+            resource_id: 0x41,
+            buffer_obj_id: 10,
+            offset: 0,
+            bytes_per_row: 64 * 4,
+            desc: RgfxTextureDescriptor {
+                pixel_format: 80,
+                texture_type: 2,
+                width: 64,
+                height: 16,
+                depth: 1,
+                mipmap_level_count: 1,
+                array_length: 1,
+                sample_count: 1,
+                usage: 1,
+                ..RgfxTextureDescriptor::default()
+            },
+        };
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let (reached, free, decoded) = lock_while_read(&caches, ram_at(&r, 1, 2), || {
+            r.dec.decode(&r.device, m.as_bytes()).unwrap()
+        });
+        assert_eq!(decoded, Ok(()));
+        complete_staged(&r);
+        assert_eq!(
+            (reached, free),
+            (true, true),
+            "(the buffer's refill read the pages, the lock was free meanwhile)"
+        );
+        let counts = r.dec.caches().counts();
+        assert_eq!((counts.buffer_refills, counts.buffer_refills_named), (1, 1));
+    }
+
+    /// Where the caches' copies are staged, a download of a cache whose buffer lacks the pages,
+    /// and whose shapes go into the buffer first, has the buffer take the pages through a piece
+    /// the host's CPU reads them into, with the caches' lock let go of (`surface_cache`'s
+    /// `OwedRead`): another thread takes the lock while the read is held
+    #[test]
+    fn a_staged_download_s_refill_reads_the_pages_with_the_lock_let_go_of() {
+        let mut r = shaped_staged();
+        r.dec.surface_caches.set_no_straight_downloads();
+        writable_at(&mut r, 25, 64);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
+        complete_staged(&r);
+        shader_writes(&mut r, 0x101, 25);
+        complete_staged(&r);
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let (reached, free, done) =
+            lock_while_read(&caches, ram_at(&r, 1, 2), || download(&r, BLOCK));
+        complete_staged(&r);
+        assert!(done.load(Ordering::SeqCst), "answered");
+        assert_eq!(
+            (reached, free),
+            (true, true),
+            "(the download's refill read the pages, the lock was free meanwhile)"
+        );
+        assert_eq!(r.dec.caches().counts().buffer_refills, 1);
+    }
+
+    /// Where the caches' copies are staged, a guest's synchronize of a texture over a cache whose
+    /// buffer lacks the pages has the buffer take them, inside the guest's blit encoder, through a
+    /// piece the host's CPU reads them into with the caches' lock let go of, before the guest's
+    /// command buffer is committed (`surface_cache`'s `OwedRead`): another thread takes the lock
+    /// while the read is held
+    #[test]
+    fn a_staged_synchronize_s_refill_reads_the_pages_with_the_lock_let_go_of() {
+        let mut r = shaped_staged();
+        texture_image(&mut r, 21, 80, (32, 8));
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        complete_staged(&r);
+        source(&mut r);
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let (reached, free, ()) = lock_while_read(&caches, ram_at(&r, 1, 2), || {
+            blits_with(
+                &mut r,
+                0x101,
+                true,
+                &[write_op(21, (32, 8)), sync_op(21, false)],
+            );
+        });
+        complete_staged(&r);
+        assert_eq!(
+            (reached, free),
+            (true, true),
+            "(the synchronize's refill read the pages, the lock was free meanwhile)"
+        );
+        let counts = r.dec.caches().counts();
+        assert_eq!((counts.synchronized, counts.buffer_refills), (1, 1));
     }
 }

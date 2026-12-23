@@ -140,6 +140,26 @@ pub(crate) struct PresentQueue<P: Platform> {
     /// The queues' progress and the presents waiting, under one lock, so a completion and a
     /// present never miss each other.
     state: Mutex<State<P>>,
+    /// The tests can stop one present after it has read its writers' rings.
+    #[cfg(test)]
+    pub(super) before_push: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+/// The writers whose rings we have read, kept until the present joins the FIFO.
+enum Published {
+    None,
+    One((RgfxSurfaceWriter, CompletionPoster)),
+    Many(Vec<(RgfxSurfaceWriter, CompletionPoster)>),
+}
+
+impl Published {
+    fn writers(&self) -> &[(RgfxSurfaceWriter, CompletionPoster)] {
+        match self {
+            Self::None => &[],
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many,
+        }
+    }
 }
 
 /// [`PresentQueue`]'s state.
@@ -190,6 +210,8 @@ impl<P: Platform> PresentQueue<P> {
         let waiting = presented.iter().map(|_| VecDeque::new()).collect();
         PresentQueue {
             presented,
+            #[cfg(test)]
+            before_push: Mutex::new(None),
             state: Mutex::new(State {
                 finished: HashMap::new(),
                 apart: HashMap::new(),
@@ -272,6 +294,16 @@ impl<P: Platform> PresentQueue<P> {
         self.state.lock().queues.insert(queue, poster);
     }
 
+    /// Advances the finished watermark for a restored queue so pre-suspend surface writers never stall.
+    pub(crate) fn restore_finished(&self, queue: u64, seqno: u64) {
+        if seqno == 0 {
+            return;
+        }
+        let mut st = self.state.lock();
+        let done = st.finished.entry(queue).or_insert(0);
+        *done = (*done).max(seqno);
+    }
+
     /// Shows IOSurface `id`'s `texture` (`None`: the scanout) on display `display`, with the
     /// colour stages `color` sets, once each command buffer in `writers` has finished, and
     /// `fill`, its surface's device cache's fill, where it has one, and every present of the
@@ -297,7 +329,6 @@ impl<P: Platform> PresentQueue<P> {
             return;
         };
         let taken = presented.answers.taken();
-        let writers = self.published(writers);
         self.push(
             display,
             Waiting {
@@ -344,10 +375,28 @@ impl<P: Platform> PresentQueue<P> {
     /// `waiting` joins display `display`'s presents, which are shown as they are ready. Where the
     /// late-show lines are on, a fill it waits for that is done already is seen done now.
     fn push(&self, display: usize, mut waiting: Waiting<P>) {
+        let published = self.published_with_posters(&waiting.writers);
+        #[cfg(test)]
+        if let Some(stop) = self.before_push.lock().take() {
+            stop();
+        }
         if late_lines() && waiting.fill.as_ref().is_some_and(FillWait::done) {
             waiting.fill_done = self.now();
         }
         let mut state = self.state.lock();
+        // A queue or its context may have gone while we read the rings. Then `forget`
+        // missed this present, and another queue may have taken the writer's id. Check
+        // the posters with the state held through the push, reusing the writers' space.
+        waiting.writers.clear();
+        for (writer, poster) in published.writers() {
+            if state
+                .queues
+                .get(&writer.queue_obj_id)
+                .is_some_and(|q| q.posts_as(poster))
+            {
+                waiting.writers.push(*writer);
+            }
+        }
         let Some(presents) = state.waiting.get_mut(display) else {
             return;
         };
@@ -462,42 +511,55 @@ impl<P: Platform> PresentQueue<P> {
         }
     }
 
-    /// `writers`, less each of a queue the host does not hold ([`Self::queue_made`] to
-    /// [`Self::queue_gone`], [`Self::context_gone`] or [`Self::reset`]), and each whose seqno is
-    /// past every seqno its queue's ring has published.
-    fn published(&self, writers: Vec<RgfxSurfaceWriter>) -> Vec<RgfxSurfaceWriter> {
-        if writers.is_empty() {
-            return writers;
-        }
-        let posters: Vec<Option<CompletionPoster>> = {
-            let state = self.state.lock();
-            (writers.iter())
-                .map(|w| state.queues.get(&w.queue_obj_id).cloned())
-                .collect()
-        };
+    /// Checks the writers alone, counting allocations in the tests.
+    #[cfg(test)]
+    pub(super) fn published(&self, mut writers: Vec<RgfxSurfaceWriter>) -> Vec<RgfxSurfaceWriter> {
+        let published = self.published_with_posters(&writers);
+        writers.clear();
+        writers.extend(published.writers().iter().map(|(w, _)| *w));
         writers
-            .into_iter()
-            .zip(posters)
-            .filter(|(w, poster)| {
-                let Some(poster) = poster else {
-                    return false;
-                };
-                let published = poster.published_seqno();
-                let named = published.is_none_or(|published| w.seqno <= published);
-                if !named {
-                    log::warn!(
-                        target: "reims_vgpu::graphics",
-                        "a present's writer names seqno {} of queue {:#x}, past the {} its ring \
-                         has published: it holds nothing",
-                        w.seqno,
-                        w.queue_obj_id,
-                        published.unwrap_or_default()
-                    );
+    }
+
+    /// The writers of queues the host holds, each with its queue's poster, less those
+    /// past what their rings have published. Reading a ring can wait on a take, so
+    /// keep the posters past the state lock. A single writer fits on the stack.
+    fn published_with_posters(&self, writers: &[RgfxSurfaceWriter]) -> Published {
+        let named = |(w, poster): &(RgfxSurfaceWriter, CompletionPoster)| {
+            let published = poster.published_seqno();
+            let named = published.is_none_or(|published| w.seqno <= published);
+            if !named {
+                log::warn!(
+                    target: "reims_vgpu::graphics",
+                    "a present's writer names seqno {} of queue {:#x}, past the {} its ring \
+                     has published: it holds nothing",
+                    w.seqno,
+                    w.queue_obj_id,
+                    published.unwrap_or_default()
+                );
+            }
+            named
+        };
+        match writers {
+            [] => Published::None,
+            [w] => self
+                .queue_poster(w.queue_obj_id)
+                .map(|p| (*w, p))
+                .filter(named)
+                .map_or(Published::None, Published::One),
+            _ => {
+                let mut many = Vec::with_capacity(writers.len());
+                {
+                    let state = self.state.lock();
+                    for w in writers {
+                        if let Some(poster) = state.queues.get(&w.queue_obj_id) {
+                            many.push((*w, poster.clone()));
+                        }
+                    }
                 }
-                named
-            })
-            .map(|(w, _)| w)
-            .collect()
+                many.retain(named);
+                Published::Many(many)
+            }
+        }
     }
 
     /// The poster onto queue `queue`'s completion ring, while the host holds the queue: where a
@@ -507,7 +569,9 @@ impl<P: Platform> PresentQueue<P> {
         self.state.lock().queues.get(&queue).cloned()
     }
 
-    /// Queue `queue` is gone: nothing more of it finishes.
+    /// Queue `queue` is gone: no present waits for it from now on. A buffer of it begun before may
+    /// still finish ([`Self::finished`]), and its mark then stays until the queue's context closes
+    /// or the device resets.
     pub(crate) fn queue_gone(&self, queue: u64) {
         self.state.lock().queues.remove(&queue);
         self.forget(|q| q == queue);
@@ -617,6 +681,12 @@ impl<P: Platform> PresentQueue<P> {
         gone
     }
 
+    /// Holds the presents' lock so a test can check which destroys wait for it.
+    #[cfg(test)]
+    pub(crate) fn hold_state(&self) -> impl Drop + '_ {
+        self.state.lock()
+    }
+
     /// The presents not yet shown, of every display (for the tests).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> usize {
@@ -689,6 +759,10 @@ pub(crate) struct PresentAnswers<A> {
 struct AnswersState<A> {
     /// The device's refreshes so far.
     refreshes: u64,
+    /// The device's grid's period as of its last refresh, once there was one: the window's
+    /// direct route's refresh (`super::direct`), Linux's alone.
+    #[cfg(target_os = "linux")]
+    refresh_period: Option<Duration>,
     /// When the host was told of the last of them.
     last_refresh: Option<MonoTime>,
     /// The number the next present shown takes.
@@ -1102,6 +1176,13 @@ pub(crate) struct Taken {
     since_refresh: Option<Duration>,
 }
 
+impl Taken {
+    /// When the present was taken, on the platform's monotonic clock.
+    pub(crate) fn at(&self) -> MonoTime {
+        self.at
+    }
+}
+
 /// What an answer's timing line says ([`PresentAnswers::refreshed`],
 /// [`PresentAnswers::answered_at_show`]).
 struct Timing {
@@ -1186,6 +1267,8 @@ impl<A> PresentAnswers<A> {
             state: Mutex::new(AnswersState {
                 refreshes: 0,
                 last_refresh: None,
+                #[cfg(target_os = "linux")]
+                refresh_period: None,
                 next: 0,
                 owed: VecDeque::new(),
                 reading: Vec::new(),
@@ -1220,8 +1303,9 @@ impl<A: Answer> PresentAnswers<A> {
         }
     }
 
-    /// A present `taken` then is shown; the window will draw it.
-    pub(crate) fn shown(&self, answer: A, taken: Taken) {
+    /// A present `taken` then is shown; the window will draw it. When it is shown, as its timing
+    /// line reads it.
+    pub(crate) fn shown(&self, answer: A, taken: Taken) -> MonoTime {
         let shown = (self.now)();
         let mut state = self.state.lock();
         state.next += 1;
@@ -1232,6 +1316,7 @@ impl<A: Answer> PresentAnswers<A> {
             shown,
             drawn: None,
         });
+        shown
     }
 
     /// A present `taken` then is shown on a display with no window to draw it (a headless
@@ -1255,6 +1340,14 @@ impl<A: Answer> PresentAnswers<A> {
             timing.log();
         }
         super::summary::answered(taken.at, at, at);
+    }
+
+    /// A refresh's length, once the device refreshed: the period of the device's grid at its last
+    /// refresh, the rate the guest's mode runs at, never one measured gap between two refreshes,
+    /// which a refresh thread woken late for one tick and on time for the next makes short.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refresh_period(&self) -> Option<Duration> {
+        self.state.lock().refresh_period
     }
 
     /// The window draws the latest present: it takes every present shown so far that no draw
@@ -1311,8 +1404,12 @@ impl<A: Answer> PresentAnswers<A> {
     /// first, but those after one whose surface a window draw that holds answers may read. The
     /// guest completes its transactions oldest first, and an answer frees the surfaces of the
     /// presents before it for the guest to draw into, never its own: none is given while a write
-    /// of one of those surfaces could still run before a window draw that reads it.
-    pub(crate) fn refreshed(&self) {
+    /// of one of those surfaces could still run before a window draw that reads it. `period` is
+    /// the device's grid's (`reims_vgpu_graphics`'s `Host::refreshed`): a refresh's length, on
+    /// Linux (`refresh_period`).
+    pub(crate) fn refreshed(&self, period: Duration) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = period;
         let at = (self.now)();
         let timed = log::log_enabled!(target: TIMING, log::Level::Debug);
         let summed = super::summary::on();
@@ -1321,6 +1418,10 @@ impl<A: Answer> PresentAnswers<A> {
         let answers: Vec<A> = {
             let mut state = self.state.lock();
             state.refreshes += 1;
+            #[cfg(target_os = "linux")]
+            {
+                state.refresh_period = Some(period);
+            }
             state.last_refresh = Some(at);
             let now = state.refreshes;
             // The latest present a draw that holds may read: those after it wait for the draw.
@@ -1379,6 +1480,9 @@ mod tests {
         PresentAnswers, Ran, TIMING, Taken, handled, with_handled,
     };
 
+    /// The device's grid's period, a refresh's length.
+    const PERIOD: Duration = Duration::from_nanos(16_666_667);
+
     /// An answer that records the refresh it was given at.
     struct Recorded {
         frame: usize,
@@ -1391,6 +1495,30 @@ mod tests {
             let at = *self.refresh.lock();
             self.log.lock().push((self.frame, at));
         }
+    }
+
+    /// A refresh's length is the period of the device's grid that the refresh thread stepped
+    /// by, known from the first refresh, however close two refreshes come on the host's clock
+    /// (a refresh thread woken late for one tick and on time for the next)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn on_linux_a_refresh_s_length_is_the_grid_s_period_not_the_gap_between_two() {
+        let clock = Arc::new(AtomicU64::new(0));
+        let answers = PresentAnswers::<Recorded>::new(Box::new({
+            let clock = Arc::clone(&clock);
+            move || MonoTime::from_nanos(clock.load(Ordering::SeqCst))
+        }));
+        assert_eq!(answers.refresh_period(), None);
+        clock.store(1_000_000_000, Ordering::SeqCst);
+        answers.refreshed(PERIOD);
+        assert_eq!(
+            answers.refresh_period(),
+            Some(PERIOD),
+            "known from the first"
+        );
+        clock.store(1_000_001_000, Ordering::SeqCst);
+        answers.refreshed(PERIOD);
+        assert_eq!(answers.refresh_period(), Some(PERIOD), "not the gap");
     }
 
     /// How the window treats each frame in [`guest_at_the_limit`].
@@ -1417,7 +1545,7 @@ mod tests {
         let mut late = Drawing::default();
         for r in 1..=refreshes {
             *refresh.lock() = r;
-            answers.refreshed();
+            answers.refreshed(PERIOD);
             // The draw of the frame before lets go only now, just after this refresh.
             answers.let_go(std::mem::take(&mut late), LetGo::Finished);
             let unanswered = shown_at.len() - log.lock().len();
@@ -1547,7 +1675,7 @@ mod tests {
             }
             if tick % TICKS == 0 {
                 *refresh.lock() = tick / TICKS;
-                answers.refreshed();
+                answers.refreshed(PERIOD);
             }
             // Frame f draws into surface f % SURFACES, which frame f - SURFACES showed last: free
             // once a present after that one is answered, with at most two unanswered.
@@ -1639,7 +1767,7 @@ mod tests {
         answers.shown(rec(1), answers.taken());
         for r in 1..=3 {
             *refresh.lock() = r;
-            answers.refreshed();
+            answers.refreshed(PERIOD);
         }
         assert_eq!(
             *log.lock(),
@@ -1648,7 +1776,7 @@ mod tests {
         );
         answers.let_go(drawing, LetGo::Scheduled);
         *refresh.lock() = 4;
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         assert_eq!(*log.lock(), [(0, 1), (1, 4)]);
     }
 
@@ -1672,7 +1800,7 @@ mod tests {
         answers.let_go(second, LetGo::Scheduled);
         for r in 1..=3 {
             *refresh.lock() = r;
-            answers.refreshed();
+            answers.refreshed(PERIOD);
         }
         assert_eq!(
             *log.lock(),
@@ -1681,7 +1809,7 @@ mod tests {
         );
         answers.let_go(first, LetGo::Finished);
         *refresh.lock() = 4;
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         assert_eq!(*log.lock(), [(0, 1), (1, 4), (2, 4)]);
     }
 
@@ -1702,7 +1830,7 @@ mod tests {
             answers.taken(),
         );
         *refresh.lock() = 1;
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         assert_eq!(*log.lock(), [(0, 1)]);
         answers.let_go(drawing, LetGo::Finished);
     }
@@ -1729,21 +1857,21 @@ mod tests {
         answers.shown(rec(0), answers.taken());
         let drawing = answers.drawn();
         answers.let_go(drawing, LetGo::Scheduled);
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         // Taken after refresh 1, never drawn: answered at the next refresh.
         answers.shown(rec(1), answers.taken());
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         // Taken after refresh 2, its draw not yet let go at the next.
         answers.shown(rec(2), answers.taken());
         let drawing = answers.drawn();
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         answers.let_go(drawing, LetGo::Scheduled);
         // Taken after refresh 3, its draw finished at once (a surface a write may reach around
         // the platform's queue).
         answers.shown(rec(3), answers.taken());
         let drawing = answers.drawn();
         answers.let_go(drawing, LetGo::Finished);
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         let lines: Vec<String> = (logs.take().into_iter())
             .filter(|(level, target, _)| *level == log::Level::Debug && target == TIMING)
             .map(|(_, _, line)| line)
@@ -1792,10 +1920,10 @@ mod tests {
         assert_eq!(*log.lock(), [(0, 0)]);
         // Taken after refresh 1, shown after refresh 2: answered at its show, no refresh later.
         *refresh.lock() = 1;
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         let taken = answers.taken();
         *refresh.lock() = 2;
-        answers.refreshed();
+        answers.refreshed(PERIOD);
         answers.answered_at_show(rec(1), taken);
         assert_eq!(*log.lock(), [(0, 0), (1, 2)]);
         let lines: Vec<String> = (logs.take().into_iter())

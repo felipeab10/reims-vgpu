@@ -98,7 +98,7 @@ table is retired and not reused.
 | D47 | The library is a plain library: `cargo xtask dist` writes a static library, a shared library, the header and a pkg-config package, `reims-vgpu.pc` (11.3). | A host links it the way it links its other dependencies; QEMU links the archive, so its binary needs no rpath. |
 | D49 | The device's cursor callbacks run on one display thread per process, a core `SerialQueue`, in the order the device queued them; every other callback runs synchronously on the thread the device calls it on (10; api.md section 5). | The API has no dispatch queues or blocks, and a host's console takes the cursor in one order. |
 | D50 | `core::testkit` (the fake platform, its models and harnesses) is compiled only under `cfg(any(test, feature = "testkit"))`, and only dev-dependencies turn the `testkit` feature on, never a default; `cargo xtask testkit` checks both (13.1). | No product build can name the fake platform or a test harness. |
-| D51 | The device's window is the library's: a crate of its own, `reims-vgpu-window`, between the platform and the API, which knows nothing of devices (2.2). A device created with a window config gets an AppKit window on macOS (or SDL3's with `REIMS_VGPU_WINDOW_IMPL=sdl`), into whose `CAMetalLayer` drawable the guest's scanout is drawn on the GPU, and whose input goes to the host's window callbacks; on Linux an SDL3 window, into whose Vulkan swapchain's image the scanout is drawn the same way. **Threads:** the window's AppKit side and callbacks run on the process's main thread, one at a time across every window, and must not block; the library reaches that thread only through blocks it posts to the main run loop, the application's start alone, and never waits for it. On Linux they run on a UI thread of the library's own, `reims-vgpu.ui`, and the main thread is never used (7.3). Each window draws on a render thread of its own, which nothing joins. **Size:** the window keeps the size the person gives it, and the device offers the guest first the window's size in pixels (its width rounded down to a multiple of 16, so a BGRA8 row of the mode's width starts and ends on a 64-byte line, and its height to even), then the smaller modes of its ratio at a Mac's steps, every one at the refresh rate of the host screen it opened on; at a smaller mode the window keeps its size and draws the guest's frame scaled to fill it. What the window does for the person at the host is `features.md`'s register. | A host may create its device on the main thread before that thread runs its run loop, so a create or release that waited for the main thread would hang (the window crate's `native/macos/main_thread.rs`). |
+| D51 | The device's window is the library's: a crate of its own, `reims-vgpu-window`, between the platform and the API, which knows nothing of devices (2.2). A device created with a window config gets an AppKit window on macOS (or SDL3's with `REIMS_VGPU_WINDOW_IMPL=sdl`), into whose `CAMetalLayer` drawable the guest's scanout is drawn on the GPU, and whose input goes to the host's window callbacks; on Linux an SDL3 window, into whose Vulkan swapchain's image the scanout is drawn the same way. **Threads:** the window's AppKit side and callbacks run on the process's main thread, one at a time across every window, and must not block; the library reaches that thread only through blocks it posts to the main run loop, the application's start alone, and never waits for it. On Linux they run on a UI thread of the library's own, `reims-vgpu.ui`, and the main thread is never used (7.3). Each window draws on a render thread of its own, which nothing joins. **Size:** the window keeps the size the person gives it, and the device offers the guest first the window's size in pixels (its width rounded down to a multiple of 16, so a BGRA8 row of the mode's width starts and ends on a 64-byte line, and its height to even), then the smaller modes of its ratio at a Mac's steps, every one at the refresh rate of the host screen it is on (the one it opens on, until the window system says it is on another); at a smaller mode the window keeps its size and draws the guest's frame scaled to fill it. What the window does for the person at the host is `features.md`'s register. | A host may create its device on the main thread before that thread runs its run loop, so a create or release that waited for the main thread would hang (the window crate's `native/macos/main_thread.rs`). |
 
 Retired with Apple's paravirtualized device and its protocol: D10 to D13, D15, D20, D21, D23,
 D26, D28, D40 and D48.
@@ -189,7 +189,11 @@ reims-vgpu-graphics, reims-vgpu-video-*  <-  reims-vgpu  <-  reims-vgpu-c  <-  Q
     `sdl/` and what only Linux has in `native/linux.rs`), on Wayland or X11, built from SDL's
     pinned source release with its video subsystem alone and linked statically (`sdl3-sys`), and
     drawn through Vulkan on rt's device, the process's one. SDL runs on the library's thread
-    `reims-vgpu.ui` (7.3).
+    `reims-vgpu.ui` (7.3). SDL leaves a driver or option out, with no error, where the build host
+    lacks its headers, so a Linux build fails where the SDL it links lacks a piece the window
+    needs (its X11 and Wayland drivers, Xcursor, XInput2, XRandR, libdecor and Vulkan support),
+    naming each: the crate's build script reads SDL's build configuration (`build.rs`,
+    `build/sdl_config.rs`).
   - It holds two `#[link]`s of its own: Carbon's (`KBGetLayoutType` and `LMGetKbdType`, for the
     ISO keyboard check) and AppKit's (the `NSApp` global). SkyLight's hot-key functions are looked
     up with `dlsym`, since the package's link line cannot name a private framework.
@@ -525,8 +529,10 @@ so a block that takes a recursive lock its caller holds would re-enter it.
   with the first window or the first look at the host's screens, where SDL's video is initialized
   and every SDL call but a render thread's Vulkan surface is made: the window's opening, changes and
   end, its input and the host's window callbacks, one at a time. The process's main thread is never
-  used or waited for. The render thread presents on a queue made for presenting, which the runtime
-  keeps apart from the guest's queues where the device has one to spare.
+  used or waited for. The render thread presents on the one queue the runtime submits all its work
+  on, under the lock every submission of the runtime takes, on every device. Nothing presents on
+  another queue: a present on a second queue of the family the runtime submits on lost the device
+  on GTX 10-series cards ([lessons.md](lessons.md)).
 - On Linux with glibc, the heap's trim thread (`reims-vgpu.heap-trim`, 256 KiB, started by the
   platform). It starts at the first pipeline make of 250 ms or more, and never ends. After such a
   make it hands back to Linux the heap that the make's translation left free, one trim at a time
@@ -597,9 +603,9 @@ code:
   honour faults it the same way, except one to an object whose create the host refused, whose uses
   are dropped (`decode/refused.rs`).
 - **The window's draw** imports the region's pages under the scanout as a no-copy buffer on the
-  platform and blits the scanout out of it into each drawable, on the GPU, with no copy on the CPU
-  (`sink.rs`); the buffer's deallocator holds the region, so it stays mapped until the GPU has let
-  the buffer go, after the device and the window.
+  platform and draws the scanout from it into each drawable by a render pass, on the GPU, with no
+  copy on the CPU and none into the drawable (`sink.rs`); the buffer's deallocator holds the
+  region, so it stays mapped until the GPU has let the buffer go, after the device and the window.
 
 ---
 
@@ -626,13 +632,15 @@ The Rust API is owned Rust types over the device, which the C API wraps one to o
 - **The window** (`window.rs`, D51). A `WindowConfig` makes the device's `Window` (the window
   crate's), which keeps its size: the device offers the guest the window's size in pixels, its
   width rounded down to a multiple of 16 and its height to even, as its first mode, then the
-  smaller modes of its ratio (`reims-vgpu-graphics`' `display::offered_modes`), and tells the
-  guest when the person resizes it. At a smaller mode the window's draw scales the frame to fill
-  it (`graphics/sink.rs`, "Sizes"). Once the device exists the window gets
+  smaller modes of its ratio, and on a screen above 1x one larger mode, 4/3 of its width
+  (`reims-vgpu-graphics`' `display::offered_modes`), and tells the guest when the person resizes
+  it. At a smaller or the larger mode the window's draw scales the frame to fill it
+  (`graphics/sink.rs`, "Sizes"). Once the device exists the window gets
   its sink. `graphics/rt_window.rs`'s sink (`RtScanoutSink`) makes a presenter over a swapchain
   of the window's surface (on macOS one of its `CAMetalLayer`) on rt's device
   (`rt_platform/swapchain.rs`), which draws into the swapchain's next image, commits, and presents
-  the image on rt's presenting queue once the command buffer is scheduled.
+  the image on rt's presenting queue, the one queue rt submits all its work on, once the command
+  buffer is scheduled.
   The guest's cursor is the host's cursor over the image, shown while the guest shows its cursor.
 - There is no host-object layer: no Metal device, dispatch queue or Objective-C type crosses the
   API as a config, handle or callback a host passes.
@@ -857,6 +865,7 @@ Before a branch merges: the paths' check (`cargo xtask paths`: every path `git l
 reims-ctl and reims-restore workspaces' among them, checks out on Windows, with no device name
 Windows keeps, such as `aux.rs`, no character it refuses, no name ending in a dot or a space and no
 two paths that differ only by case), the testkit manifest check (D50), `header --check` (11.2),
+`codes --check` (the degradation-code register, [degradation-codes.md](degradation-codes.md)),
 the prebuilt records' checks (the option ROM's and the guest's kext set's), `cargo fmt --check`,
 `clippy -D warnings` over every target, once with every feature and once with the tested features
 without the default ones, `cargo nextest run --workspace --no-fail-fast` (each test in its own
@@ -955,9 +964,9 @@ write-back.
 
 The guest's Shared pool (`pool.rs`, api.md "The guest's Shared pool") is a range of guest physical
 addresses with no RAM under it. The host names the addresses it can give in the config, and the
-device takes as many as its GPU device's memory heaps hold, every heap summed (`pool_range` in
-`graphics.rs`, `PoolConfig::sized`, the sum from `GpuDevice::memory_heaps_total`), which the host
-then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
+device takes as many as its GPU device's memory heaps hold, every heap summed, at most the guest's
+RAM that the config's memory map holds (`pool_range` in `graphics.rs`, `PoolConfig::sized`, the
+sum from `GpuDevice::memory_heaps_total`), which the host then reserves (`rvg_graphics_device_pool_range`). The pool's taker takes Shared blocks from its
 block source for the pool's own asks, and a take that fits no piece takes a block of its own length
 on its context's take worker, so only that take waits for the source's allocation. The pool's thread
 places each block, the takes' first, at the range's lowest free 2 MiB-aligned address, carves a

@@ -58,7 +58,7 @@ use crate::core::raise::{OnFault, RaiseResult};
 use crate::core::sync::Mutex;
 
 use super::command::{Kept, OpenMark};
-use super::copied::Used;
+use super::copied::{CHUNK, Used};
 use super::diag::Use;
 use super::fault::{EncoderKind, EncoderNames, Naming, Operands};
 use super::unbuilt::{RtRefusal, Unbuilt, refuse, refused_as, rt_refused_texture};
@@ -139,19 +139,23 @@ impl RtBlitEncoder {
             } => (Some(source_texture), Some(destination_texture)),
             BlitCmd::GenerateMipmaps {
                 texture: Some(texture),
+            } => {
+                self.kept.takes().used(texture);
+                self.kept.copies().texture(texture, true);
+                (None, None)
             }
-            | BlitCmd::SynchronizeResource {
+            BlitCmd::SynchronizeResource {
                 resource: Some(ResourceRef::Texture(texture)),
             }
             | BlitCmd::SynchronizeTexture { texture, .. } => {
                 self.kept.takes().used(texture);
-                self.kept.copies().add(texture.copied(), true);
+                self.kept.copies().texture_synchronized(texture);
                 (None, None)
             }
             BlitCmd::SynchronizeResource {
                 resource: Some(ResourceRef::Buffer(buffer)),
             } => {
-                self.kept.copies().buffer(buffer);
+                self.kept.copies().buffer_synchronized(buffer);
                 (None, None)
             }
             _ => (None, None),
@@ -402,7 +406,9 @@ fn copy_texture(
 /// `place`, of the aspect `option` names, for `sel`: from the buffer into the texture where
 /// `into` holds, else from the texture into the buffer. A copy rt refuses names its kind, the
 /// texture and its place and the buffer's layout in the process's first line of its kind
-/// ([`super::unbuilt::refusal_detail`]), and is counted with the command ([`report`]).
+/// ([`super::unbuilt::refusal_detail`]), and is counted with the command ([`report`]). A copy
+/// into the buffer from a level past the first of a tiled texture, through a view of it too, is
+/// counted ([`TILED_LEVEL_READS_CODE`]).
 fn copy_bytes(
     e: &mut rt::BlitCommandEncoder,
     (sel, used): (&'static str, &Used),
@@ -440,22 +446,62 @@ fn copy_bytes(
         super::unbuilt::refusal_detail(sel, &error, Some(&what));
         Stop::Rt(error)
     })?;
+    if !into
+        && let Some(first) = texture.made().tiled_level()
+        && first.saturating_add(place.level) >= 1
+    {
+        tiled_level_read(sel, texture, first.saturating_add(place.level));
+    }
     if buffer.copied().is_some() {
         match buffer_image_ranges(texture.rt().descriptor(), size, lies, option) {
             Some(ranges) => used.buffer_ranges(buffer, !into, ranges),
-            None => used.add(buffer.copied(), !into),
+            None if into => used.buffer_read(buffer),
+            None => used.buffer(buffer),
         }
     }
     Ok(())
 }
 
-/// The buffer bytes of an accepted image copy, excluding padding between rows and images.
+/// The code of a blit's copy into a buffer from a level past the first of a tiled texture
+/// (`super::buffer`'s docs, "Tiled textures"), through a view of it too, the level counted as
+/// the texture's, counted per copy carried out. The guest's driver answers `getBytes:` of such a
+/// level by such a copy, which reads the level's image, so the count bounds those reads from
+/// above, an app's own copies counted too. The x86 Macs answer
+/// that `getBytes:` apart (docs/graphics-kext/dgpu-oracle.md, Q11): the AMD makes the level from
+/// the buffer's bytes as they lie, and the Intel 630 reads what its copy held, as the copy here
+/// does. The process's first such copy logs a line with the texture's format and size and the
+/// level.
+pub const TILED_LEVEL_READS_CODE: &str = "rt-tiled-level-reads";
+
+/// Counts a copy into a buffer from level `level` (past the first) of the tiled texture `texture`
+/// is, or is a view of, for `sel` ([`TILED_LEVEL_READS_CODE`]); the process's first logs its line.
+fn tiled_level_read(sel: &'static str, texture: &RtTexture, level: u32) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    crate::answer::count_kind(TILED_LEVEL_READS_CODE);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let d = texture.rt().descriptor();
+        log::warn!(
+            target: "reims_vgpu_vulkan::rt_platform",
+            "{sel}: a copy into a buffer from level {level} of a tiled texture of {:?}, {}x{}: the \
+             guest's getBytes of a later level or an app's own copy, which the x86 Macs answer \
+             apart ({TILED_LEVEL_READS_CODE}), counted from here",
+            d.pixel_format,
+            d.width,
+            d.height,
+        );
+    }
+}
+
+/// Byte ranges covering exactly the chunks the accepted copy reaches. Only the sync of a copy
+/// uses these ranges. The blit itself retains the original offset, pitches and region.
 fn buffer_image_ranges(
     desc: &rt::TextureDescriptor,
     [width, mut height, mut depth]: [u32; 3],
     layout: rt::BufferLayout,
     option: rt::BlitOption,
 ) -> Option<impl Iterator<Item = Range<u64>>> {
+    use crate::core::num::ToU64 as _;
+
     if height == 0
         && matches!(
             desc.texture_type,
@@ -488,12 +534,19 @@ fn buffer_image_ranges(
     } else {
         u64::from(depth)
     };
+    // A gap shorter than one chunk cannot hide a whole untouched chunk, even after the
+    // buffer's offset in its copy is added. Stop at the last row's end, before its padding.
+    let chunk = CHUNK.to_u64();
     let mut run = row;
-    if images > 0 && (rows == 1 || layout.bytes_per_row == row) {
-        run = row.checked_mul(rows)?;
+    if images > 0 && (rows == 1 || layout.bytes_per_row.saturating_sub(row) < chunk) {
+        run = (rows - 1)
+            .checked_mul(layout.bytes_per_row)?
+            .checked_add(row)?;
         rows = 1;
-        if images == 1 || layout.bytes_per_image == run {
-            run = run.checked_mul(images)?;
+        if images == 1 || layout.bytes_per_image.saturating_sub(run) < chunk {
+            run = (images - 1)
+                .checked_mul(layout.bytes_per_image)?
+                .checked_add(run)?;
             images = 1;
         }
     }
@@ -644,6 +697,9 @@ fn encode(
     let sel = cmd.selector();
     match cmd {
         BlitCmd::EndEncoding => {}
+        // rt's, which records nothing: rt runs the encoder's commands after the queue's work
+        // encoded before them, all stages after all stages (render.rs's arm says how).
+        BlitCmd::BarrierAfterQueueStages { .. } => e.barrier_after_queue_stages(),
         BlitCmd::CopyBufferToTexture {
             source_buffer,
             source_offset,
@@ -910,17 +966,18 @@ fn encode(
     Ok(())
 }
 
-/// Counts the command `sel` that `stopped` stopped, if any, under its kind: Metal's refusal, the
-/// unbuilt piece's code, or rt's refusal's kind (a texture's pixel format's own).
-pub(super) fn report(sel: &'static str, stopped: Option<Stop>) {
+/// Counts the command `sel` that `stopped` stopped under its kind: Metal's refusal, the unbuilt
+/// piece's code, or rt's refusal's kind (a texture's pixel format's own). Called for a refused
+/// command alone: one rt records counts nothing.
+#[cold]
+pub(super) fn report(sel: &'static str, stopped: Stop) {
     match stopped {
-        None => {}
-        Some(Stop::Metal(what)) => refused_as(sel, RtRefusal::Refused, &what),
-        Some(Stop::Unbuilt(piece)) => refuse(piece, sel),
-        Some(Stop::Rt(error)) => {
+        Stop::Metal(what) => refused_as(sel, RtRefusal::Refused, &what),
+        Stop::Unbuilt(piece) => refuse(piece, sel),
+        Stop::Rt(error) => {
             rt_refused_texture(sel, &error);
         }
-        Some(Stop::Counted) => {}
+        Stop::Counted => {}
     }
 }
 
@@ -949,12 +1006,11 @@ impl BlitEncoder<RtPlatform> for RtObj<RtBlitEncoder> {
                 open.naming.end();
             }
             drop(open);
-            let encoded = match stopped {
-                None => Encoded::RECORDED,
-                Some(_) => Encoded::REFUSED,
+            let Some(stop) = stopped else {
+                return Ok(Encoded::RECORDED);
             };
-            report(sel, stopped);
-            Ok(encoded)
+            report(sel, stop);
+            Ok(Encoded::REFUSED)
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
@@ -1045,20 +1101,15 @@ mod tests {
         assert_eq!(ranges, Some(vec![]));
     }
 
-    /// A 3D copy reaches each row of each image, its padding between rows and between images
-    /// left out; rows with no padding join into one range an image, and images with none into
-    /// one range.
+    /// Gaps inside a chunk need no separate ranges. A copy never reaches past its last row.
     #[test]
-    fn a_3d_copy_reaches_its_rows_and_images_but_their_padding() {
+    fn a_3d_copy_joins_rows_and_images_over_small_gaps() {
         let rgba = (rt::TextureType::Type3D, rt::PixelFormat::RGBA8Unorm);
         // 4 texels of 4 bytes a row, 2 rows an image, 2 images.
         let padded = ranges_of(rgba, [4, 2, 2], (8, 32, 128), NONE);
-        assert_eq!(
-            padded,
-            Some(vec![(8, 24), (40, 56), (136, 152), (168, 184)])
-        );
+        assert_eq!(padded, Some(vec![(8, 184)]));
         let images_padded = ranges_of(rgba, [4, 2, 2], (8, 16, 64), NONE);
-        assert_eq!(images_padded, Some(vec![(8, 40), (72, 104)]));
+        assert_eq!(images_padded, Some(vec![(8, 104)]));
         let dense = ranges_of(rgba, [4, 2, 2], (8, 16, 32), NONE);
         assert_eq!(dense, Some(vec![(8, 72)]));
         let no_depth = ranges_of(rgba, [4, 2, 0], (8, 16, 32), NONE);
@@ -1069,6 +1120,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_whole_chunk_of_padding_separates_rows_and_images() {
+        let r8 = (rt::TextureType::Type3D, rt::PixelFormat::R8Unorm);
+        let chunk = CHUNK.to_u64();
+        let at = chunk - 16;
+        let pitch = chunk + 16;
+        // The first row or image ends at a chunk boundary. Exactly one chunk fits the
+        // gap at this pitch. One byte less leaves both sides of the gap consecutive.
+        for (size, row, image) in [([16, 2, 1], pitch, 0), ([8, 2, 2], 8, pitch)] {
+            let ranges = ranges_of(r8, size, (at, row, image), NONE);
+            assert_eq!(ranges, Some(vec![(at, chunk), (2 * chunk, 2 * chunk + 16)]));
+        }
+        let joined = Some(vec![(at, 2 * chunk + 15)]);
+        assert_eq!(ranges_of(r8, [16, 2, 1], (at, pitch - 1, 0), NONE), joined);
+        assert_eq!(ranges_of(r8, [8, 2, 2], (at, 8, pitch - 1), NONE), joined);
+    }
+
     /// A compressed format's copy reaches whole blocks: at a mip's edge, a region not a
     /// multiple of the block covers each block it reaches, rows of blocks `per_row` apart.
     #[test]
@@ -1076,7 +1144,7 @@ mod tests {
         let bc1 = (rt::TextureType::Type2D, rt::PixelFormat::BC1RGBA);
         // 6x6 texels: 2x2 blocks of 4x4 texels, 8 bytes each, 16 bytes a row of blocks.
         let padded = ranges_of(bc1, [6, 6, 1], (0, 64, 0), NONE);
-        assert_eq!(padded, Some(vec![(0, 16), (64, 80)]));
+        assert_eq!(padded, Some(vec![(0, 80)]));
         let dense = ranges_of(bc1, [6, 6, 1], (0, 16, 0), NONE);
         assert_eq!(dense, Some(vec![(0, 32)]));
         // A 2x2 level's one block.
@@ -1094,7 +1162,7 @@ mod tests {
         use rt::PixelFormat::{Depth16Unorm, Depth32Float, Depth32FloatStencil8, Stencil8};
         let two_d = rt::TextureType::Type2D;
         // 4x2 texels, rows 64 bytes apart: each row's bytes, 4 texels' of the aspect.
-        let rows = |bytes: u64| Some(vec![(0, 4 * bytes), (64, 64 + 4 * bytes)]);
+        let rows = |bytes: u64| Some(vec![(0, 64 + 4 * bytes)]);
         for (format, option, bytes) in [
             (Depth16Unorm, NONE, 2),
             (Depth16Unorm, DepthFromDepthStencil, 2),

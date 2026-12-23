@@ -66,6 +66,10 @@ impl Runtime for GatedRuntime {
         StdRuntime.wait_until(cv, rings, deadline)
     }
 
+    fn sleep_until(&self, deadline: MonoTime) {
+        StdRuntime.sleep_until(deadline);
+    }
+
     fn exit_step_at(&self, _site: &'static Location<'static>) -> Option<ExitStep> {
         // Counted before the gate is read, as the host's gate counts: either the hook sees this
         // step, or this step sees the gate closed.
@@ -78,7 +82,16 @@ impl Runtime for GatedRuntime {
     }
 
     fn arm_exit(&self) {
+        #[cfg(unix)]
         // SAFETY: a plain function that never unwinds.
         assert_eq!(unsafe { libc::atexit(close_the_gate) }, 0);
+        #[cfg(windows)]
+        {
+            unsafe extern "C" {
+                fn atexit(func: extern "C" fn()) -> std::ffi::c_int;
+            }
+            // SAFETY: a plain function that never unwinds.
+            assert_eq!(unsafe { atexit(close_the_gate) }, 0);
+        }
     }
 }

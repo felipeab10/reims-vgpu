@@ -12,7 +12,8 @@
  * its own context's, not for another's held in its work. Of the encoder: that H.264 encode is
  * listed and its contexts made only where the host encodes it, that its pixel pools are given and
  * freed by kind, and that a frame is sent with the settings AppleGVA's records give and its access
- * unit published in AppleGVA's ring as it is queried done, a failed one failing the next schedule.
+ * unit published in AppleGVA's ring as it is queried done, a failed one failing the next schedule,
+ * and that an HEVC-with-alpha stream's colour layer is published with a VPS of two layers.
  *
  * Exits 0 and prints a one-line summary when every check passes; aborts on the first failure.
  */
@@ -26,6 +27,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -260,7 +262,13 @@ uint32_t g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP | 1u << RGFX_VIDEO_RATE_VBR;
 uint32_t g_hevcEncodeProfiles = RGFX_VIDEO_HEVC_MAIN | RGFX_VIDEO_HEVC_MAIN_10;
 // The stand-in host's encoders' flags (RgfxVideoEncodeCaps::flags): frames coded in place, as the
 // hosts' arms code them, where a check does not change them.
-uint32_t g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE;
+uint32_t g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE | RGFX_VIDEO_ENCODE_CAP_INTERACTIVE;
+#if defined(__x86_64__)
+// The Darwin release the stand-in answers the driver (rgfx::video::darwinRelease, x86-64 alone):
+// 25, macOS 26, the release the low-latency H.264 pair is offered on, where a check does not
+// change it.
+int g_darwin = 25;
+#endif
 // Each encode the driver sends, as it sent it.
 struct SentEncode {
 	FakeSession *session;
@@ -338,6 +346,10 @@ RgfxVideoDecodeCaps decodeCaps(uint32_t codec)
 {
 	return codec == RGFX_VIDEO_CODEC_HEVC && g_hostDecodes ? g_decodeCaps : RgfxVideoDecodeCaps{};
 }
+
+#if defined(__x86_64__)
+int darwinRelease() { return g_darwin; }
+#endif
 
 RgfxVideoEncodeCaps encodeCaps(uint32_t codec)
 {
@@ -1656,17 +1668,20 @@ const char *g_self;
 // encoder of `hevcProfiles`.
 void checkListedOn(bool encodes, uint32_t rates, int want, int wantHevc, const char *what,
                    uint32_t hevcProfiles = RGFX_VIDEO_HEVC_MAIN | RGFX_VIDEO_HEVC_MAIN_10,
-                   uint32_t flags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE)
+                   uint32_t flags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE, int darwin = 25)
 {
-	char encodesArg[4], ratesArg[16], wantArg[4], wantHevcArg[4], profilesArg[16], flagsArg[16];
+	char encodesArg[4], ratesArg[16], wantArg[4], wantHevcArg[4], profilesArg[16], flagsArg[16],
+	    darwinArg[8];
 	std::snprintf(encodesArg, sizeof encodesArg, "%d", encodes ? 1 : 0);
 	std::snprintf(ratesArg, sizeof ratesArg, "%u", rates);
 	std::snprintf(wantArg, sizeof wantArg, "%d", want);
 	std::snprintf(wantHevcArg, sizeof wantHevcArg, "%d", wantHevc);
 	std::snprintf(profilesArg, sizeof profilesArg, "%u", hevcProfiles);
 	std::snprintf(flagsArg, sizeof flagsArg, "%u", flags);
+	std::snprintf(darwinArg, sizeof darwinArg, "%d", darwin);
 	char *const argv[] = {const_cast<char *>(g_self), const_cast<char *>("listed"), encodesArg,
-	                      ratesArg, wantArg, wantHevcArg, profilesArg, flagsArg, nullptr};
+	                      ratesArg, wantArg, wantHevcArg, profilesArg, flagsArg, darwinArg,
+	                      nullptr};
 	pid_t pid = 0;
 	CHECK(posix_spawn(&pid, g_self, nullptr, nullptr, argv, environ) == 0, "%s: no child", what);
 	int status = 0;
@@ -1682,6 +1697,9 @@ int listedChild(char **argv)
 	g_encodeRates = (uint32_t)std::strtoul(argv[3], nullptr, 10);
 	g_hevcEncodeProfiles = (uint32_t)std::strtoul(argv[6], nullptr, 10);
 	g_encodeFlags = (uint32_t)std::strtoul(argv[7], nullptr, 10);
+#if defined(__x86_64__)
+	g_darwin = std::atoi(argv[8]);
+#endif
 	void *table = nullptr;
 	uint8_t params[64] = {}, identity[64] = {};
 	if (AVD_CreateAVDAccelerator(&table, params, identity) != 0 || !table)
@@ -1692,6 +1710,16 @@ int listedChild(char **argv)
 	if (listed(kFunctionEncode, kEncodeHevc) != wantHevc ||
 	    listed(kFunctionProcess, kProcessFrameStatistics) != wantHevc)
 		return 3;
+	// The low-latency pair: on an x86-64 guest of macOS 26 or later (Darwin 25), where the host
+	// encodes H.264 at a constant QP with guest-chosen references.
+	bool split = false;
+#if defined(__x86_64__)
+	split = g_darwin >= 25 && g_hostEncodes && (g_encodeRates & (1u << RGFX_VIDEO_RATE_CQP)) &&
+	        (g_encodeFlags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE);
+#endif
+	if (listed(kFunctionEncode, 0x40) != split || listed(kFunctionEncode, 0x80) != split ||
+	    listed(kFunctionProcess, 0x800) != split)
+		return 4;
 	return listed(kFunctionEncode, kEncodeH264) == std::atoi(argv[4]) ? 0 : 1;
 }
 
@@ -1712,6 +1740,15 @@ void checkEncodeListedApart()
 	checkListedOn(true, 1u << RGFX_VIDEO_RATE_VBR, 1, 0,
 	              "H.264 encode not listed once, or HEVC encode listed, with no constant QP");
 	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 1, "H.264 or HEVC encode not listed once");
+	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "interactive H.264 without in-place",
+	              RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE);
+	checkListedOn(true, 1u << RGFX_VIDEO_RATE_VBR, 1, 0, "interactive H.264 without CQP",
+	              RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE);
+	// The low-latency pair is keyed by the guest's release, Darwin 25 (macOS 26) on, never by a
+	// build: listed on 25 and 26 (x86-64), not on 24.
+	for (int darwin : {24, 25, 26})
+		checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "interactive H.264 by release",
+		              RGFX_VIDEO_HEVC_MAIN, RGFX_VIDEO_ENCODE_CAP_INTERACTIVE, darwin);
 	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "HEVC encode listed of Main alone",
 	              RGFX_VIDEO_HEVC_MAIN);
 	checkListedOn(true, 1u << RGFX_VIDEO_RATE_CQP, 1, 0, "HEVC encode listed of Main 10 alone",
@@ -1820,7 +1857,7 @@ void checkEncodeCreate()
 	      "an H.264 encode on a host that codes no frame in place refused");
 	ContextDelete del = {1, 0, &h264};
 	CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
-	g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE;
+	g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE | RGFX_VIDEO_ENCODE_CAP_INTERACTIVE;
 }
 
 // AllocatePixelBufferPool gives an encoder's pools of kinds 0xe and 0x1b: a buffer of the product
@@ -1841,6 +1878,13 @@ void checkPixelPools()
 		return callOn(driver, kAllocatePixelBufferPool, &p);
 	};
 	std::vector<uint64_t> qp, other;
+	if (listed(kFunctionEncode, 0x80)) {
+		std::vector<uint64_t> live;
+		CHECK(pool(0x10, 1, 1024, 576, live) == kOk && live[0], "interactive pool");
+		CHECK(pool(0x10, 5, 512, 512, live) == kBadArgument, "interactive pool count");
+		CHECK(pool(0x10, 1, 16384, 16384, live) == kBadArgument, "interactive pool size");
+		CHECK(callOn(driver, kFreePixelBufferPool, (const void *)0x10) == kOk, "interactive free");
+	}
 	CHECK(pool(0xe, 3, 128, 64, qp) == kOk, "a pool of kind 0xe");
 	CHECK(qp[0] && qp[1] && qp[2] && qp[0] != qp[1] && qp[1] != qp[2] && qp[0] != qp[2],
 	      "the pool's addresses");
@@ -1883,6 +1927,8 @@ struct H264Encode {
 	uint8_t rate[0x40] = {};
 	uint8_t length[0x80] = {};
 	uint8_t parameters[0x340] = {};
+	uint8_t sliceHeader[0x40] = {};
+	const void *sliceTable[1] = {};
 
 	H264Encode(std::vector<uint8_t> record, const rgfx::video::h264::Pps &p, IOSurfaceRef source,
 	           uint32_t capacity, uint32_t start, uint32_t nalType, uint32_t mode, uint32_t qp)
@@ -1902,6 +1948,17 @@ struct H264Encode {
 		std::memcpy(rate, &mode, 4);
 		std::memcpy(rate + 0x10, &qp, 4);
 		std::memcpy(rate + 0x24, fps, sizeof fps);
+	}
+	// Names one slice header (P+0x308 its count, P+0x318 the table of where each lies), of
+	// pic_order_cnt_lsb `lsb` (at +0x20).
+	void slice(uint32_t lsb)
+	{
+		const uint32_t count = 1;
+		sliceTable[0] = sliceHeader;
+		const void *at = sliceTable;
+		std::memcpy(parameters + 0x308, &count, 4);
+		std::memcpy(parameters + 0x318, &at, 8);
+		std::memcpy(sliceHeader + 0x20, &lsb, 4);
 	}
 	uint32_t end() const { return u32(parameters + 0x10); }
 	uint32_t bits() const { return u32(length + 0x6c); }
@@ -2077,12 +2134,312 @@ void checkEncodeFrames()
 	g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP | 1u << RGFX_VIDEO_RATE_VBR;
 }
 
+// The x86-64 interactive path schedules analysis and the final pass separately.
+// Only the first token is queried. The second pass must publish a complete
+// Annex-B access unit before its schedule returns, without touching field_50.
+void checkInteractiveProfile(uint32_t idc, uint32_t profile, bool cabac)
+{
+	using namespace rgfx::video::h264;
+	if (!listed(kFunctionEncode, 0x80))
+		return;
+	g_encodes.clear();
+	g_encodeWork.clear();
+	void *analysis = nullptr, *final = nullptr;
+	CHECK(makeEncode(&analysis, 640, 480, 0x40) == kOk && analysis, "analysis context");
+	CHECK(makeEncode(&final, 640, 480, 0x80) == kOk && final, "final context");
+	uint8_t *ring = (uint8_t *)allocate(g_driver, 0, 4096);
+	CHECK(ring, "interactive bitstream ring");
+	IOSurfaceRef source = canvas(640, 480, '420v');
+	Sps sps = {};
+	sps.field_000 = 1;
+	sps.profile_idc = idc;
+	sps.level_idc = 30;
+	sps.chroma_format_idc = 1;
+	sps.log2_max_pic_order_cnt_lsb_minus4 = 2;
+	sps.max_num_ref_frames = 1;
+	sps.pic_width_in_mbs_minus1 = 39;
+	sps.pic_height_in_map_units_minus1 = 29;
+	sps.frame_mbs_only_flag = sps.direct_8x8_inference_flag = 1;
+	auto record = spsRecordOn12(sps);
+	Pps pps = {};
+	pps.field_000 = 1;
+	pps.entropy_coding_mode_flag = cabac;
+	uint8_t parameters[0x490] = {}, slice[0xdf8] = {};
+	const void *table[] = {slice};
+	uint64_t untouched = 0x123456789abcdef0ull;
+	uint32_t length = 999, nal[4] = {0, 0, 1, 5}, count = 1;
+	auto point = [&](size_t offset, const void *address) {
+		std::memcpy(parameters + offset, &address, sizeof address);
+	};
+	point(0x40, source);
+	point(0x50, &untouched);
+	point(0x458, record.data());
+	point(0x460, &pps);
+	std::memcpy(parameters + 0x468, &count, 4);
+	point(0x470, nal);
+	point(0x478, table);
+	point(0x488, &length);
+	int32_t delta = 10;
+	std::memcpy(slice + 0xdf4, &delta, 4);
+	void *token = nullptr;
+	auto schedule = [&](uint64_t sub, void *context) {
+		Command command = {};
+		command.function_id = kFunctionEncode;
+		command.sub_id = sub;
+		command.context = context;
+		command.parameters = parameters;
+		const Command *list[] = {&command};
+		token = nullptr;
+		CommandList cl = {1, 0, list};
+		TokenList tl = {1, 0, &token};
+		return call(kSchedule, &cl, &tl);
+	};
+	CHECK(schedule(0x40, analysis) == kOk && token && queryEncode(token) == kQueryDone &&
+	          g_encodes.empty() && length == 999, "analysis sent work or touched the final pass");
+	g_accessUnit = {0, 0, 0, 1, 0x67, 0x64, 0x80, 0, 0, 1, 0x68, 0x80,
+	                0, 0, 1, 6, 0x80, 0, 0, 1, 0x65, 0x80};
+	const uint8_t want[] = {0, 0, 0, 1, 0x27, 0x64, 0x80, 0, 0, 1, 0x28, 0x80, 0, 0, 1, 0x25, 0x80};
+	CHECK(schedule(0x80, final) == kOk && token && length == sizeof want &&
+	          !std::memcmp(ring, want, length), "interactive IDR publication");
+	CHECK(g_encodes.size() == 1 && g_encodes[0].forceKeyframe &&
+	          g_encodes[0].settings.qp_i == 36, "interactive settings");
+	CHECK(g_encodes[0].settings.profile == profile &&
+	          g_encodes[0].settings.entropy == (cabac ? RGFX_VIDEO_ENTROPY_CABAC : RGFX_VIDEO_ENTROPY_CAVLC),
+	      "profile or entropy mismatch, idc %u", idc);
+	ring[0] = 42;
+	CHECK(queryEncode(token) == kQueryDone && ring[0] == 42, "output republished");
+	nal[3] = 1;
+	g_accessUnit = {0, 0, 1, 0x41, 0x80, 0, 0, 1, 0x01, 0x80};
+	CHECK(schedule(0x80, final) == kOk && length == 10 && ring[3] == 0x21 && ring[8] == 1 &&
+	          !g_encodes.back().forceKeyframe && g_encodes.back().frameIndex == 1, "P frame");
+	for (auto malformed : std::vector<std::vector<uint8_t>>{
+	         {}, {0, 0, 1}, {0, 0, 1, 0x67, 0x80}, {0, 0, 1, 0xff, 0x80},
+	         {0, 0, 1, 0x05, 0x80}, std::vector<uint8_t>(4097, 0x41)}) {
+		g_accessUnit = malformed;
+		length = 111;
+		CHECK(schedule(0x80, final) == kNotSent && length == 0, "malformed unit delivered");
+	}
+	g_accessUnit = {0, 0, 1, 0x41, 0x80};
+	g_encodeStatus = RGFX_VIDEO_ENCODE_FAILED;
+	CHECK(schedule(0x80, final) == kNotSent && !length, "failed encode delivered");
+	g_encodeStatus = RGFX_VIDEO_ENCODE_OK;
+	g_verdict = -1;
+	CHECK(schedule(0x80, final) == kNotSent && !length, "failed wait delivered");
+	g_verdict = 1;
+	delta = 26;
+	std::memcpy(slice + 0xdf4, &delta, 4);
+	CHECK(schedule(0x80, final) == kNotSent && !length, "QP over 51 sent");
+	delta = -26;
+	std::memcpy(slice + 0xdf4, &delta, 4);
+	CHECK(schedule(0x80, final) == kOk && length == 5 && !g_encodes.back().settings.qp_p,
+	      "signed QP delta");
+	// The next reference follows a disposable picture in the same session.
+	const auto base = g_encodes.back();
+	nal[2] = 0;
+	g_accessUnit = {0, 0, 1, 1, 0x80};
+	CHECK(schedule(0x80, final) == kOk && length == 5 && ring[3] == 1, "disposable P picture");
+	const auto disposable = g_encodes.back();
+	CHECK(disposable.settings.flags == (RGFX_VIDEO_ENCODE_INTERACTIVE | RGFX_VIDEO_ENCODE_NON_REFERENCE) &&
+	          !disposable.forceKeyframe && disposable.session == base.session &&
+	          disposable.frameIndex == base.frameIndex + 1, "non-reference settings");
+	nal[2] = 1;
+	g_accessUnit = {0, 0, 1, 0x41, 0x80};
+	CHECK(schedule(0x80, final) == kOk && ring[3] == 0x21 &&
+	          g_encodes.back().settings.flags == RGFX_VIDEO_ENCODE_INTERACTIVE &&
+	          g_encodes.back().frameIndex == base.frameIndex + 2, "next reference picture");
+	// A block not of the layout measured is refused and nothing is written into it: not its length,
+	// not the ring, and nothing goes to the host.
+	const size_t sent = g_encodes.size();
+	length = 777;
+	ring[0] = 42;
+	const uint32_t noPool = 7;
+	std::memcpy(parameters + 0x20, &noPool, sizeof noPool);
+	CHECK(schedule(0x80, final) == kNotSent && length == 777 && ring[0] == 42 &&
+	          g_encodes.size() == sent, "a block naming no buffer of the driver's written into");
+	const uint32_t pool0 = 0;
+	std::memcpy(parameters + 0x20, &pool0, sizeof pool0);
+	nal[3] = 7;
+	CHECK(schedule(0x80, final) == kNotSent && length == 777 && ring[0] == 42 &&
+	          g_encodes.size() == sent, "a NAL record of no coded slice taken");
+	nal[3] = 1;
+	nal[2] = 4;
+	CHECK(schedule(0x80, final) == kNotSent && length == 777 && g_encodes.size() == sent,
+	      "a nal_ref_idc above 3 taken");
+	nal[2] = 1;
+	point(0x478, nullptr);
+	CHECK(schedule(0x80, final) == kNotSent && length == 777 && g_encodes.size() == sent,
+	      "missing slice table");
+	CHECK(untouched == 0x123456789abcdef0ull, "field_50 overwritten");
+	for (void *c : {analysis, final}) {
+		ContextDelete del = {1, 0, &c};
+		CHECK(call(kDeleteContexts, &del) == kOk, "interactive context release");
+	}
+	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, nullptr) == kOk, "interactive ring release");
+	CFRelease(source);
+	g_accessUnit.clear();
+}
+
+void checkInteractiveH264()
+{
+	checkInteractiveProfile(66, RGFX_VIDEO_H264_BASELINE, false);
+	checkInteractiveProfile(77, RGFX_VIDEO_H264_MAIN, false);
+	checkInteractiveProfile(77, RGFX_VIDEO_H264_MAIN, true);
+	checkInteractiveProfile(100, RGFX_VIDEO_H264_HIGH, false);
+	checkInteractiveProfile(100, RGFX_VIDEO_H264_HIGH, true);
+}
+
+// An H.264 stream AppleGVA may code out of display order, as its SPS says (POC type 0 and no VUI,
+// or a VUI of no bitstream_restriction_flag or of a max_num_reorder_frames above 0), is sent in
+// the order it is coded to a host that takes it so (RGFX_VIDEO_ENCODE_CAP_REORDERED): each frame
+// marked RGFX_VIDEO_ENCODE_REORDERED, at its place in display order, half its slice header's
+// pic_order_cnt_lsb past its IDR picture's, the lsb taken past its wrap; an IDR picture, and a
+// picture whose slice headers the command does not name, after every frame sent. Sent as before,
+// unmarked and counting up whatever their slice headers say: a stream whose VUI says it codes in
+// display order (bitstream_restriction_flag 1, max_num_reorder_frames 0), one of POC type 2, and
+// every stream to a host without the flag. A stream that turns to coding order at an IDR picture,
+// or back, goes on from the frames sent before it. On macOS 11's layout the VUI sits 8 bytes
+// earlier, as the rest of the record does.
+void checkEncodeInCodingOrder()
+{
+	using namespace rgfx::video::h264;
+	g_hostEncodes = true;
+	g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP;
+	g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE | RGFX_VIDEO_ENCODE_CAP_REORDERED;
+	g_encodes.clear();
+	g_encodeWork.clear();
+	constexpr uint32_t kRing = 0x1000, kIdr = 5, kNonIdr = 1;
+	CHECK(allocate(g_driver, 0, kRing) != 0, "the bitstream ring refused");
+	IOSurfaceRef source = canvas(640, 480);
+	Sps sps = {};
+	sps.field_000 = 1;
+	sps.profile_idc = 100;
+	sps.level_idc = 30;
+	sps.chroma_format_idc = 1;
+	sps.log2_max_pic_order_cnt_lsb_minus4 = 0;
+	sps.max_num_ref_frames = 2;
+	sps.pic_width_in_mbs_minus1 = 39;
+	sps.pic_height_in_map_units_minus1 = 29;
+	sps.frame_mbs_only_flag = 1;
+	sps.direct_8x8_inference_flag = 1;
+	sps.vui_parameters_present_flag = 1;
+	Pps pps = {};
+	pps.field_000 = 1;
+	pps.entropy_coding_mode_flag = 1;
+	g_accessUnit.assign(16, 0x11);
+	// The record of `s` on 12's layout or later, or on 11's, its VUI's bitstream_restriction_flag
+	// `restriction` and max_num_reorder_frames `reorder`.
+	auto record = [](const Sps &s, bool on11, uint32_t restriction, uint32_t reorder) {
+		std::vector<uint8_t> r = on11 ? spsRecordOn11(s) : spsRecordOn12(s);
+		const size_t vui = on11 ? sizeof(Sps) - 8 : sizeof(Sps);
+		r.resize(vui + 0x400, 0);
+		std::memcpy(r.data() + vui + 0x3a4, &restriction, 4);
+		std::memcpy(r.data() + vui + 0x3bc, &reorder, 4);
+		return r;
+	};
+	const std::vector<uint8_t> reorders = record(sps, false, 0, 0),
+	                           inOrder = record(sps, false, 1, 0),
+	                           moreFrames = record(sps, false, 1, 1);
+	// Sends a frame of NAL unit type `nal`, of slice header lsb `lsb` (none where negative), on
+	// `context`, of SPS record `r`, and has it done: the encode sent for it.
+	auto send = [&](void *context, const std::vector<uint8_t> &r, uint32_t nal, int lsb) {
+		H264Encode e(r, pps, source, kRing, 0, nal, 0, 26);
+		if (lsb >= 0)
+			e.slice((uint32_t)lsb);
+		void *token = nullptr;
+		CHECK(scheduleEncode(context, e, &token) == kOk && token, "a frame of lsb %d not scheduled",
+		      lsb);
+		CHECK(queryEncode(token) == kQueryDone, "a frame of lsb %d not done", lsb);
+		return g_encodes.back();
+	};
+	struct Frame {
+		uint32_t nal;
+		int lsb;
+		uint64_t index;
+		bool reordered;
+	};
+	// Sends `frames` on a new context, each of the record `records` gives it: each one's encode
+	// at its index, marked where it is reordered, a keyframe where it is IDR.
+	auto stream = [&](const char *what, std::initializer_list<Frame> frames,
+	                  const std::function<const std::vector<uint8_t> &(size_t)> &records) {
+		void *context = nullptr;
+		CHECK(makeEncode(&context, 640, 480) == kOk, "a create of %s", what);
+		size_t n = 0;
+		for (const Frame &f : frames) {
+			const SentEncode e = send(context, records(n), f.nal, f.lsb);
+			const bool marked = (e.settings.flags & RGFX_VIDEO_ENCODE_REORDERED) != 0;
+			CHECK(e.frameIndex == f.index && marked == f.reordered &&
+			          e.forceKeyframe == (f.nal == kIdr),
+			      "%s, frame %zu (lsb %d): frame %llu, marked %d, keyframe %d", what, n, f.lsb,
+			      (unsigned long long)e.frameIndex, marked, e.forceKeyframe);
+			n++;
+		}
+		ContextDelete del = {1, 0, &context};
+		CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+	};
+	auto all = [](const std::vector<uint8_t> &r) {
+		return [&r](size_t) -> const std::vector<uint8_t> & { return r; };
+	};
+	// I0 P2 B1 P4 B3 P6 B5 P8 B7 P10 B9, the lsb wrapping at 16, then a picture of no slice
+	// header, then a second IDR picture and its P and B pictures.
+	stream("a stream that reorders",
+	       {{kIdr, 0, 0, true},      {kNonIdr, 4, 2, true},  {kNonIdr, 2, 1, true},
+	        {kNonIdr, 8, 4, true},   {kNonIdr, 6, 3, true},  {kNonIdr, 12, 6, true},
+	        {kNonIdr, 10, 5, true},  {kNonIdr, 0, 8, true},  {kNonIdr, 14, 7, true},
+	        {kNonIdr, 4, 10, true},  {kNonIdr, 2, 9, true},  {kNonIdr, -1, 11, true},
+	        {kIdr, 0, 12, true},     {kNonIdr, 4, 14, true}, {kNonIdr, 2, 13, true}},
+	       all(reorders));
+	stream("a stream of more than no frame reordered",
+	       {{kIdr, 0, 0, true}, {kNonIdr, 4, 2, true}, {kNonIdr, 2, 1, true}}, all(moreFrames));
+	// A stream in display order, then from its second IDR picture one that reorders, then from
+	// its third one in display order again.
+	stream("a stream that turns to coding order and back",
+	       {{kIdr, 0, 0, false},
+	        {kNonIdr, 4, 1, false},
+	        {kNonIdr, 2, 2, false},
+	        {kIdr, 0, 3, true},
+	        {kNonIdr, 4, 5, true},
+	        {kNonIdr, 2, 4, true},
+	        {kIdr, 0, 6, false},
+	        {kNonIdr, 2, 7, false}},
+	       [&](size_t n) -> const std::vector<uint8_t> & {
+		       return n >= 3 && n < 6 ? reorders : inOrder;
+	       });
+	// A VUI not present: its record's words are not read.
+	Sps noVui = sps;
+	noVui.vui_parameters_present_flag = 0;
+	const std::vector<uint8_t> noVuiRecord = record(noVui, false, 1, 0);
+	stream("a stream of no VUI", {{kIdr, 0, 0, true}, {kNonIdr, 4, 2, true}, {kNonIdr, 2, 1, true}},
+	       all(noVuiRecord));
+	Sps type2 = sps;
+	type2.pic_order_cnt_type = 2;
+	const std::vector<uint8_t> type2Record = record(type2, false, 0, 0);
+	stream("a stream of POC type 2",
+	       {{kIdr, 0, 0, false}, {kNonIdr, 4, 1, false}, {kNonIdr, 2, 2, false}}, all(type2Record));
+	// On macOS 11's layout.
+	const std::vector<uint8_t> on11InOrder = record(sps, true, 1, 0),
+	                           on11Reorders = record(sps, true, 0, 0);
+	stream("a stream in display order on 11's layout",
+	       {{kIdr, 0, 0, false}, {kNonIdr, 4, 1, false}, {kNonIdr, 2, 2, false}}, all(on11InOrder));
+	stream("a stream that reorders on 11's layout",
+	       {{kIdr, 0, 0, true}, {kNonIdr, 4, 2, true}, {kNonIdr, 2, 1, true}}, all(on11Reorders));
+	// A host that takes frames in display order only.
+	g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE;
+	stream("a stream that reorders to a host in display order",
+	       {{kIdr, 0, 0, false}, {kNonIdr, 4, 1, false}, {kNonIdr, 2, 2, false}}, all(reorders));
+	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, (const void *)0) == kOk,
+	      "FreeBitstreamBufferPool");
+	CFRelease(source);
+	g_accessUnit.clear();
+	g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP | 1u << RGFX_VIDEO_RATE_VBR;
+}
+
 // An HEVC encode command's parameters as the HEVC encoder plug-in's Intel driver class fills
 // them, as far as the driver reads and writes them: the source surface (P+0x10), the NAL unit type
 // the plug-in chose (P+0x33c), its slice QP (P+0x3d8), and the words the access unit's length is
 // published as (P+0x3a0, P+0x3a8), which the plug-in zeroes before each encode.
 struct HevcEncode {
 	uint8_t parameters[0x800] = {};
+	uint8_t spsRecord[0xf3c + 4 * 8] = {};
 
 	HevcEncode(IOSurfaceRef source, uint32_t nalType, uint32_t qp, uint32_t poc)
 	{
@@ -2090,6 +2447,17 @@ struct HevcEncode {
 		std::memcpy(parameters + 0x10, &source, 8);
 		std::memcpy(parameters + 0x33c, &nalType, 4);
 		std::memcpy(parameters + 0x3d8, &qp, 4);
+	}
+	// Names the plug-in's SPS (P+0x320) of `subLayers` sub-layers, its highest's
+	// sps_max_num_reorder_pics `reorder` (sps_max_sub_layers_minus1 at +0x4, each sub-layer's
+	// reorder count from +0xf3c).
+	void sps(uint32_t subLayers, uint32_t reorder)
+	{
+		const uint32_t minus1 = subLayers - 1;
+		const void *at = spsRecord;
+		std::memcpy(spsRecord + 0x4, &minus1, 4);
+		std::memcpy(spsRecord + 0xf3c + 4 * minus1, &reorder, 4);
+		std::memcpy(parameters + 0x320, &at, 8);
 	}
 	uint64_t begin() const { return u64(parameters + 0x3a0); }
 	uint64_t size() const { return u64(parameters + 0x3a8) - begin(); }
@@ -2282,6 +2650,121 @@ void checkHevcEncodeFrames()
 	g_encodeRates = kCqpVbr;
 }
 
+// An HEVC-with-alpha stream's colour layer's access unit is published with its VPS written as
+// two layers (withAlphaVps, h265::alphaVps), and no other access unit is:
+// - of two live HEVC encodes of one size, the alpha layer's (a '420f' source, P+0x3cc and +0x42c
+//   0), sent first as AVAssetWriter sends it, is published as the host wrote it, and the colour
+//   layer's (a '420v' source, 3 and 0x0101) with the two-layer VPS in place of the host's, the
+//   rest of it the same, the access unit's length grown by the VPS's;
+// - the colour layer's access unit with no VPS, and one whose VPS written again would not fit its
+//   buffer, the alpha layer live beside it, is published as the host wrote it;
+// - the colour layer alone, once the alpha layer's context is deleted, beside an alpha layer of
+//   another size, and beside plain HEVC from a '420f' source (a colour layer's words), is
+//   published as the host wrote it.
+void checkHevcWithAlpha()
+{
+	g_hostEncodes = true;
+	g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP;
+	g_encodes.clear();
+	g_encodeWork.clear();
+	const uint8_t *buffer = (const uint8_t *)allocate(g_driver, 0, 0x1000);
+	CHECK(buffer, "the bitstream buffer refused");
+	// A host's IDR access unit: its single-layer VPS, SPS (of a 640x360 picture coded 640x384),
+	// PPS and slice. The driver pairs the layers by their sources' size, 640x480 below.
+	auto bytes = [](std::initializer_list<uint8_t> b) { return std::vector<uint8_t>(b); };
+	const std::vector<uint8_t> vps = bytes({0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x40, 0x00,
+	                                        0x00, 0x03, 0x00, 0xb0, 0x00, 0x00, 0x03, 0x00, 0x00,
+	                                        0x03, 0x00, 0x3f, 0x2c, 0x09}),
+	                           sps = bytes({0x42, 0x01, 0x01, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00,
+	                                        0xb0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x3f,
+	                                        0xa0, 0x05, 0x02, 0x01, 0x81, 0xf1, 0xb9, 0x4b, 0x4a,
+	                                        0x42, 0x11, 0xb9, 0x00, 0x80, 0x00, 0x00, 0x03, 0x00,
+	                                        0x80, 0x00, 0x00, 0x0f, 0x04}),
+	                           pps = bytes({0x44, 0x01, 0xc0, 0xf3, 0xe0, 0xcd, 0x90}),
+	                           idr = bytes({0x26, 0x01, 0xaf, 0x13, 0x77, 0x03, 0x11});
+	std::vector<uint8_t> twoLayers;
+	CHECK(rgfx::video::h265::alphaVps(vps.data(), vps.size(), sps.data(), sps.size(), twoLayers),
+	      "the host's VPS refused");
+	auto au = [&](const std::vector<uint8_t> *first) {
+		std::vector<uint8_t> out;
+		if (first)
+			out = *first;
+		for (const auto *nal : {&vps, &sps, &pps, &idr}) {
+			if (nal == &vps && first)
+				continue;
+			out.insert(out.end(), {0, 0, 0, 1});
+			out.insert(out.end(), nal->begin(), nal->end());
+		}
+		return out;
+	};
+	g_accessUnit = au(nullptr);
+	const std::vector<uint8_t> asWritten = g_accessUnit, withAlpha = au(&twoLayers);
+	IOSurfaceRef colourSource = canvas(640, 480, '420v'), alphaSource = canvas(640, 480, '420f'),
+	             smallAlpha = canvas(320, 240, '420f'), fullSource = canvas(640, 480, '420f');
+	auto colourWords = [](HevcEncode &e) {
+		const uint32_t a = 3, b = 0x0101;
+		std::memcpy(e.parameters + 0x3cc, &a, 4);
+		std::memcpy(e.parameters + 0x42c, &b, 4);
+	};
+	// Sends a frame of `source` on `context`, its words a colour layer's or not, and checks the
+	// access unit published is `want`.
+	auto sends = [&](void *context, IOSurfaceRef source, bool colour,
+	                 const std::vector<uint8_t> &want, const char *what) {
+		HevcEncode e(source, 19, 24, 0);
+		if (colour)
+			colourWords(e);
+		void *token = nullptr;
+		CHECK(scheduleHevcEncode(context, e, &token) == kOk && token, "%s not scheduled", what);
+		CHECK(queryEncode(token) == kQueryDone, "%s not done", what);
+		CHECK(e.begin() == 0 && e.size() == want.size() &&
+		          std::memcmp(buffer, want.data(), want.size()) == 0,
+		      "%s: %llu bytes published, not %zu as wanted", what, (unsigned long long)e.size(),
+		      want.size());
+	};
+	void *colour = nullptr, *alpha = nullptr;
+	CHECK(makeEncode(&colour, 640, 480, kEncodeHevc) == kOk, "the colour layer's create");
+	CHECK(makeEncode(&alpha, 640, 480, kEncodeHevc) == kOk, "the alpha layer's create");
+	sends(alpha, alphaSource, false, asWritten, "the alpha layer's frame");
+	sends(colour, colourSource, true, withAlpha, "the colour layer's frame");
+	sends(alpha, alphaSource, false, asWritten, "the alpha layer's second frame");
+	sends(colour, colourSource, true, withAlpha, "the colour layer's second frame");
+	// A trailing picture's access unit, which holds no VPS.
+	const std::vector<uint8_t> trail = bytes({0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x2f, 0x11});
+	g_accessUnit = trail;
+	sends(colour, colourSource, true, trail, "the colour layer's frame with no VPS");
+	// The IDR access unit, its slice's data out to the end of the buffer, whole pages.
+	const size_t page = (size_t)getpagesize(), room = (0x1000 + page - 1) & ~(page - 1);
+	std::vector<uint8_t> filling = asWritten;
+	filling.resize(room, 0xaa);
+	g_accessUnit = filling;
+	sends(colour, colourSource, true, filling, "the colour layer's frame that fills its buffer");
+	g_accessUnit = asWritten;
+	auto remove = [](void *&context) {
+		ContextDelete del = {1, 0, &context};
+		CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+		context = nullptr;
+	};
+	remove(alpha);
+	sends(colour, colourSource, true, asWritten, "the colour layer's frame alone");
+	CHECK(makeEncode(&alpha, 320, 240, kEncodeHevc) == kOk, "a smaller alpha layer's create");
+	g_accessUnit = asWritten;
+	sends(alpha, smallAlpha, false, asWritten, "the smaller alpha layer's frame");
+	sends(colour, colourSource, true, asWritten, "the colour layer's frame beside a smaller alpha");
+	remove(alpha);
+	void *full = nullptr;
+	CHECK(makeEncode(&full, 640, 480, kEncodeHevc) == kOk, "a full-range HEVC encode's create");
+	sends(full, fullSource, true, asWritten, "a full-range frame");
+	sends(colour, colourSource, true, asWritten, "the colour layer's frame beside full range");
+	remove(full);
+	remove(colour);
+	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, (const void *)0) == kOk,
+	      "FreeBitstreamBufferPool");
+	for (IOSurfaceRef s : {colourSource, alphaSource, smallAlpha, fullSource})
+		CFRelease(s);
+	g_accessUnit.clear();
+	g_encodeRates = kCqpVbr;
+}
+
 // The plug-in's frame coded again (hevcCodesAgain): a command of the last frame's order count and
 // source, of a P picture, is sent in place of it (RGFX_VIDEO_ENCODE_IN_PLACE), with its frame
 // index, at its own QP. Not in place: a new order count from the same surface, the same order
@@ -2358,6 +2841,101 @@ void checkHevcCodesAgain()
 	g_encodeRates = kCqpVbr;
 }
 
+// An HEVC stream the plug-in may code out of display order, as the SPS its IRAP pictures name says
+// (its highest sub-layer's sps_max_num_reorder_pics above 0, or no SPS named), is sent in the
+// order it is coded to a host that takes it so (RGFX_VIDEO_ENCODE_CAP_REORDERED): each frame
+// marked RGFX_VIDEO_ENCODE_REORDERED, at its place in display order, its order count's distance
+// past its keyframe's; an IRAP picture (IDR or CRA, whose count goes on) after every frame sent;
+// a frame coded again in place at its own place. Sent as before, unmarked and counting up
+// whatever their order counts: a stream whose SPS says no frame is reordered, and every stream to
+// a host without the flag. A stream that turns to coding order at an IRAP picture goes on from
+// the frames sent before it.
+void checkHevcEncodeInCodingOrder()
+{
+	g_hostEncodes = true;
+	g_encodeRates = 1u << RGFX_VIDEO_RATE_CQP;
+	g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE | RGFX_VIDEO_ENCODE_CAP_REORDERED;
+	g_encodes.clear();
+	g_encodeWork.clear();
+	CHECK(allocate(g_driver, 0, 0x1000) != 0, "the bitstream buffer refused");
+	IOSurfaceRef source = canvas(640, 480, '420v');
+	const uint8_t trail[] = {0, 0, 0, 1, 0x02, 0x01, 0xd0, 0x2a, 0x05};
+	g_accessUnit.assign(trail, trail + sizeof trail);
+	constexpr uint32_t kIdr = 19, kCra = 21, kTrailR = 1, kTrailN = 0;
+	struct Frame {
+		uint32_t nal;
+		uint32_t poc;
+		uint32_t qp;
+		// The SPS an IRAP picture names: its sub-layers (none named where 0) and its highest's
+		// reorder count.
+		uint32_t subLayers, reorder;
+		uint64_t index;
+		bool reordered, inPlace;
+	};
+	// Sends `frames` on a new context, each done: each one's encode at its index, marked where it
+	// is reordered, a keyframe where it is IRAP, in place where it is coded again.
+	auto stream = [&](const char *what, std::initializer_list<Frame> frames) {
+		void *context = nullptr;
+		CHECK(makeEncode(&context, 640, 480, kEncodeHevc) == kOk, "a create of %s", what);
+		size_t n = 0;
+		for (const Frame &f : frames) {
+			HevcEncode h(source, f.nal, f.qp, f.poc);
+			if (f.subLayers)
+				h.sps(f.subLayers, f.reorder);
+			void *token = nullptr;
+			CHECK(scheduleHevcEncode(context, h, &token) == kOk && token,
+			      "%s, frame %zu not scheduled", what, n);
+			CHECK(queryEncode(token) == kQueryDone, "%s, frame %zu not done", what, n);
+			const SentEncode &e = g_encodes.back();
+			const bool marked = (e.settings.flags & RGFX_VIDEO_ENCODE_REORDERED) != 0;
+			CHECK(e.frameIndex == f.index && marked == f.reordered && e.inPlace == f.inPlace &&
+			          e.forceKeyframe == (f.nal == kIdr || f.nal == kCra),
+			      "%s, frame %zu (order count %u): frame %llu, marked %d, in place %d, keyframe %d",
+			      what, n, f.poc, (unsigned long long)e.frameIndex, marked, e.inPlace,
+			      e.forceKeyframe);
+			n++;
+		}
+		ContextDelete del = {1, 0, &context};
+		CHECK(call(kDeleteContexts, &del) == kOk, "DeleteContexts");
+	};
+	// I0 P2 B1 P4 B3, B3 again at a higher QP, P5, then a CRA picture whose count goes on and its
+	// P and B pictures, then an IDR picture of an SPS of three sub-layers and its P and B pictures.
+	stream("a stream that reorders", {{kIdr, 0, 30, 1, 1, 0, true, false},
+	                                  {kTrailR, 2, 30, 0, 0, 2, true, false},
+	                                  {kTrailN, 1, 30, 0, 0, 1, true, false},
+	                                  {kTrailR, 4, 30, 0, 0, 4, true, false},
+	                                  {kTrailN, 3, 30, 0, 0, 3, true, false},
+	                                  {kTrailN, 3, 33, 0, 0, 3, true, true},
+	                                  {kTrailR, 5, 30, 0, 0, 5, true, false},
+	                                  {kCra, 6, 30, 1, 1, 6, true, false},
+	                                  {kTrailR, 8, 30, 0, 0, 8, true, false},
+	                                  {kTrailN, 7, 30, 0, 0, 7, true, false},
+	                                  {kIdr, 0, 30, 3, 1, 9, true, false},
+	                                  {kTrailR, 2, 30, 0, 0, 11, true, false},
+	                                  {kTrailN, 1, 30, 0, 0, 10, true, false}});
+	stream("a stream of no SPS named", {{kIdr, 0, 30, 0, 0, 0, true, false},
+	                                    {kTrailR, 2, 30, 0, 0, 2, true, false},
+	                                    {kTrailN, 1, 30, 0, 0, 1, true, false}});
+	// A stream in display order, then from its second IDR picture one that reorders.
+	stream("a stream that turns to coding order", {{kIdr, 0, 30, 1, 0, 0, false, false},
+	                                                {kTrailR, 2, 30, 0, 0, 1, false, false},
+	                                                {kTrailR, 1, 30, 0, 0, 2, false, false},
+	                                                {kIdr, 0, 30, 1, 1, 3, true, false},
+	                                                {kTrailR, 2, 30, 0, 0, 5, true, false},
+	                                                {kTrailN, 1, 30, 0, 0, 4, true, false}});
+	// A host that takes frames in display order only.
+	g_encodeFlags = RGFX_VIDEO_ENCODE_CAP_IN_PLACE;
+	stream("a stream that reorders to a host in display order",
+	       {{kIdr, 0, 30, 1, 1, 0, false, false},
+	        {kTrailR, 2, 30, 0, 0, 1, false, false},
+	        {kTrailN, 1, 30, 0, 0, 2, false, false}});
+	CHECK(callOn(g_driver, kFreeBitstreamBufferPool, (const void *)0) == kOk,
+	      "FreeBitstreamBufferPool");
+	CFRelease(source);
+	g_accessUnit.clear();
+	g_encodeRates = kCqpVbr;
+}
+
 // Runs a check, naming it first where VIDEO_TESTS_TRACE is set, so a crash names its check.
 #define RUN(check)                                       \
 	do {                                             \
@@ -2368,7 +2946,7 @@ void checkHevcCodesAgain()
 
 int main(int argc, char **argv)
 {
-	if (argc == 8 && std::strcmp(argv[1], "listed") == 0)
+	if (argc == 9 && std::strcmp(argv[1], "listed") == 0)
 		return listedChild(argv);
 	g_self = argv[0];
 	RUN(checkEncodeListedApart);
@@ -2397,8 +2975,12 @@ int main(int argc, char **argv)
 	RUN(checkEncodeCreate);
 	RUN(checkPixelPools);
 	RUN(checkEncodeFrames);
+	RUN(checkInteractiveH264);
 	RUN(checkHevcEncodeFrames);
 	RUN(checkHevcCodesAgain);
+	RUN(checkHevcWithAlpha);
+	RUN(checkEncodeInCodingOrder);
+	RUN(checkHevcEncodeInCodingOrder);
 	std::printf("video_driver_tests: %d checks passed\n", g_checks);
 	return 0;
 }

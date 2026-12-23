@@ -53,8 +53,10 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 /// `RGFX_CMD_BUFFER_CREATE` through `serializer` (which picks the objId and GPU
 /// address). `device` is the owning shell (nil in a unit test). A Shared or Managed
 /// one has contents of its own, zeroed; a Private one has none (`contents` answers
-/// NULL). Returns nil if `serializer` is null (a buffer must have a route) or the
-/// backing cannot be allocated.
+/// NULL). Where the control ring batches, the create is held to go with the messages
+/// around it (RgfxSerializer::createBuffer). Returns nil if `serializer` is null (a
+/// buffer must have a route), no GPU address is left for it, the route refused its
+/// create, or the backing cannot be allocated.
 + (nullable instancetype)bufferWithLength:(NSUInteger)length
                                   options:(MTLResourceOptions)options
                                    device:(nullable id<MTLDevice>)device
@@ -73,6 +75,17 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
                                               deallocator:(nullable void (^)(void))deallocator
                                                    device:(nullable id<MTLDevice>)device
                                                serializer:(nullable RgfxSerializer *)serializer;
+
+/// As bufferOverHostMemoryWithContents:..., for the bundle's own buffer over a region block that
+/// only its own blits name by id (RgfxCopyReserve): at the host's own GPU address, so it picks
+/// none of the context's addresses (RgfxSerializer::createBufferOverHostMemoryAtHostAddress), and
+/// its gpuAddress answers 0. No deallocator: the block is its maker's.
++ (nullable instancetype)bufferOverRegionAtHostAddress:(void *)contents
+                                          regionOffset:(uint64_t)regionOffset
+                                                length:(NSUInteger)length
+                                               options:(MTLResourceOptions)options
+                                                device:(nullable id<MTLDevice>)device
+                                            serializer:(nullable RgfxSerializer *)serializer;
 
 /// Creates a Shared buffer of `length` bytes over an IOSurface's own pages, those the shared
 /// block at `blockOffset` (its holders' part `blockSize` bytes) has the host use in place,
@@ -201,6 +214,18 @@ static inline BOOL RgfxMakesNoResourceOf(MTLResourceOptions options)
 @end
 
 NS_ASSUME_NONNULL_END
+
+/// The CPU's address of `buffer`'s memory, as its `contents` answers, for the bundle's own reads: a
+/// function, which ARC does not extend. Metal's -contents returns a pointer into its receiver
+/// (NS_RETURNS_INNER_POINTER), and ARC keeps a receiver read from a local variable or a parameter
+/// alive for that pointer by retaining and autoreleasing it before the message: the buffer, and the
+/// slab or pool memory it holds, then lives until the calling thread's autorelease pool drains,
+/// which on an app's thread with no pool of its own is when the thread ends: a loop there making
+/// and freeing Managed textures kept every texture's CPU copy (tests/bundle_autorelease_check.py
+/// fails such a send). The caller keeps the buffer while it uses the pointer, in an object that
+/// holds it or in a variable of precise lifetime (NS_VALID_UNTIL_END_OF_SCOPE). NULL for nil and
+/// for a Private buffer; another class's buffer (a test's) answers its own -contents.
+void *_Nullable RgfxBufferContents(__unsafe_unretained id<MTLBuffer> _Nullable buffer);
 
 #ifdef __cplusplus
 /// The copy of app memory `resource` reaches: a no-copy buffer's, or that of the buffer under

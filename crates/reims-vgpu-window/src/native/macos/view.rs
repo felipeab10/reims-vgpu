@@ -308,6 +308,11 @@ impl DisplayView {
         self.ivars().window.surface().take_layer()
     }
 
+    /// The last layout ([`DisplayView::relayout`]).
+    pub(crate) fn layout(&self) -> Layout {
+        self.ivars().layout.get()
+    }
+
     /// Lays the image out again, for the view's size, its window's backing scale and screen, and
     /// the guest's mode; a changed layout goes to the render thread, and moves the cursor's
     /// rectangle.
@@ -324,11 +329,12 @@ impl DisplayView {
             _ => Insets::default(),
         };
         let bounds = msg::get("bounds", || self.bounds()).size;
-        let layout = geometry::layout(
+        let layout = geometry::layout_shaped(
             (bounds.width, bounds.height),
             scale,
             insets,
             ivars.window.mode(),
+            ivars.window.shape(),
         );
         let layer = &ivars.layer;
         if msg::get("contentsScale", || layer.contentsScale()) != scale {
@@ -567,6 +573,11 @@ impl DisplayView {
     /// ([`Window::filled_screen`]).
     pub(crate) fn fills(&self, screen: Option<crate::screens::HostScreen>) {
         self.ivars().window.fills(screen);
+    }
+
+    /// Tells the window the host screen it is on now, where it is titled ([`Window::is_on`]).
+    pub(crate) fn is_on(&self, screen: Option<crate::screens::HostScreen>) {
+        self.ivars().window.is_on(screen);
     }
 
     /// The window is closing, or about to: every key held goes up, and a game's lock lets the

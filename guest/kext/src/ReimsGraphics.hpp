@@ -68,6 +68,7 @@ typedef graft_iomfb_word RgfxIOMFBWord;
 #include "RgfxHiddenCursor.hpp"
 #include "RgfxPipeClients.hpp"
 #include "RgfxPointerOver.hpp"
+#include "RgfxPassWanted.hpp"
 #include "RgfxRingRoom.hpp"
 #include "RgfxScanoutOwner.hpp"
 #include "RgfxSharedPipelines.hpp"
@@ -86,6 +87,13 @@ inline IOReturn rgfxWaitReturn(RgfxWaitEnd end)
 class RgfxAccelerator;
 class RgfxPointerDevice;
 class AppleVideoToolboxParavirtualizationDriver;
+
+// The service the kext publishes, once a boot, where the host asks the guest to shut down
+// (RgfxStopRequest.hpp): a child of display 0's framebuffer that a launchd job RgfxGate writes
+// matches by its class, and which does nothing itself.
+class RgfxStopRequestService : public IOService {
+	OSDeclareDefaultStructors(RgfxStopRequestService);
+};
 
 // The display front end each architecture's WindowServer drives: an IOFramebuffer on x86-64, and
 // on arm64, where WindowServer opens no IOFramebuffer, an IOMobileFramebuffer, the subclass of
@@ -332,7 +340,7 @@ public:
 	void unlockCursorSlot() { IOLockUnlock((isHead() ? device : this)->cursorLock); }
 	// Room on the control ring for a post that found it full (RgfxRingRoom.hpp): roomMark, read
 	// before the post's look, is the work loop's passes so far; waitForRoom sleeps until a pass
-	// after `mark` (each device interrupt makes one: the host has moved on), its backstop or
+	// after `mark` (each device interrupt counts as one: the host has moved on), its backstop or
 	// `deadline` (mach_absolute_time), and answers false once `deadline` has passed or the
 	// device is not ready. Thread context only, never on the work loop.
 	UInt64 roomMark() const;
@@ -353,7 +361,8 @@ public:
 	// `filter`, which the vector's filter calls as each interrupt arrives, at primary interrupt
 	// context with interrupts disabled and queueFilterLock held, so it takes only spin locks
 	// taken with interrupts disabled elsewhere, and neither blocks nor allocates. So the
-	// accelerator looks at its queues' completion rings twice per interrupt (RgfxQueueWakes.hpp).
+	// accelerator looks at its queues' completion rings at every interrupt, and again in each pass
+	// the interrupt runs (RgfxQueueWakes.hpp, RgfxPassWanted.hpp).
 	// nullptr clears both; once it returns, no filter call holds the old target.
 	typedef void (*QueueInterruptHook)(OSObject *target);
 	void setQueueInterrupt(OSObject *target, QueueInterruptHook hook, QueueInterruptHook filter);
@@ -549,18 +558,24 @@ private:
 	                 UInt64 *waiterSeqno);
 	bool publishLocked();
 	void ringControl();
+	// Logs ring 0's count line where it is due (RgfxRingPosts.hpp): the work loop's.
+	void noteRingPosts();
 	IOReturn command(UInt32 type, const void *message, UInt32 size);
 	void kickWorkLoop();
 
 	// The work loop: the completion ring and what follows from it.
 	static void serviceAction(OSObject *owner, IOInterruptEventSource *sender, int count);
 	// The vector's filter, at primary interrupt context: the accelerator's look at its queues'
-	// completion rings (queueFilter), and then the work loop's pass, as for every interrupt.
+	// completion rings (queueFilter), then why the work loop's pass is wanted (RgfxPassWanted.hpp),
+	// counted (RgfxVectorCounts.hpp); the pass runs, as for every interrupt.
 	static bool filterAction(OSObject *owner, IOFilterInterruptEventSource *sender);
 	void service();
 	// What service() sends for one display's framebuffer `fb`: the connect interrupt a change
-	// waited with, its SET_VBLANK and its SET_DISPLAY_POWER.
-	void serviceDisplay(ReimsGraphics *fb);
+	// waited with, its SET_VBLANK and its SET_DISPLAY_POWER. Answers kServiceDid where it fired or
+	// tried to post anything, and kServiceNoRoom where a post found no room.
+	static constexpr UInt32 kServiceDid = 1u << 0;
+	static constexpr UInt32 kServiceNoRoom = 1u << 1;
+	UInt32 serviceDisplay(ReimsGraphics *fb);
 	// Display 0's framebuffer and the heads, each retained, into `out` (RGFX_DISPLAYS_MAX of room),
 	// by display: their count. releaseDisplays lets them go.
 	UInt32 copyDisplays(ReimsGraphics **out);
@@ -569,7 +584,7 @@ private:
 	// display 0 where one is, whatever id the device gives it.
 	UInt32 drivenIndex(UInt32 id) const { return displayCount > 1 ? id : 0; }
 	void takeCompletions();
-	static IOReturn takeAction(OSObject *owner, void *, void *, void *, void *);
+	static IOReturn takeAction(OSObject *owner, void *waiter, void *, void *, void *);
 	void lookForAnswer(const LifecycleWaiter *w);
 	// Takes the completion ring's records up to the producer `end`, and stores the consumer where
 	// it moved.
@@ -610,6 +625,11 @@ private:
 	// This framebuffer's display's scanout room (rgfxDisplayRoom), and its length.
 	RgfxRoom scanoutRoom() const;
 	UInt64 scanoutLimit() const;
+	// The memory of the `length` bytes of a scanout room at region offset `offset`: BAR 2's, or
+	// BAR 5's from RGFX_SCANOUTS_OFFSET (rgfxDisplayRoom); and a kernel mapping of them,
+	// write-back. Null where the framebuffer has no such memory.
+	IODeviceMemory *roomMemory(UInt64 offset, UInt64 length) const;
+	IOMemoryMap *mapRoom(UInt64 offset, UInt64 length) const;
 	IOReturn setScanout(const Mode &mode);
 	// The boot screen in the scanout, black, once the display first shows a surface (handleEvent).
 	void clearBootScreen();
@@ -622,6 +642,9 @@ private:
 	volatile UInt8 *registers;
 	IODeviceMemory *region;
 	UInt64 regionSize;
+	// BAR 5, the scanouts of displays 1 and up, where the framebuffer took DISPLAY_CONNECT
+	// (displayConnectTaken); null otherwise. A head holds display 0's.
+	IODeviceMemory *scanouts;
 	IOMemoryMap *ringMap;
 	volatile UInt8 *rings;
 	// Ring 0's submit data from kRgfxControlWcFrom, write-combined (RgfxControlRing.hpp): null
@@ -657,10 +680,16 @@ private:
 	// (RgfxCompletionArm.hpp): the work loop's alone.
 	UInt64 consumed;
 	UInt64 armedAt;
+	// The records the completion ring's takes handled (drainEvents), the work loop's gate's alone:
+	// a waiter's take reads how many it took (takeAction).
+	UInt64 eventsTaken;
 
 	// The control ring's room (roomMark, waitForRoom): the work loop's passes, which it moves
 	// at each, and the posts waiting for room, which a pass wakes under stateLock. Atomic.
 	RgfxRingRoom room;
+	// What the work loop's pass leaves for the vector's filter (RgfxPassWanted.hpp): the control
+	// completion ring's count its last take left, and whether a post of its own found no room.
+	RgfxPassWords passWords;
 	// The host took SUBMIT_ROOM (askForRoom), set before `ready`.
 	bool submitRoom;
 	// The host took DISPLAY_COLOR (displayColor), set before `ready`.
@@ -676,6 +705,14 @@ private:
 	// The host took DISPLAY_RATE (DRIVER_FEATURES_EXT): each mode set tells it the mode's rate
 	// (setScanout), set before `ready`.
 	bool displayRateTaken;
+	// The host took DISPLAY_CONNECT (DRIVER_FEATURES_EXT): it lists every display, connected or
+	// not, and displays 1 and up scan out in BAR 5 (scanouts, rgfxDisplayRoom); set before
+	// `ready`.
+	bool displayConnectTaken;
+	// The host took STOP_REQUEST (DRIVER_FEATURES_EXT): a STOP_REQUEST event publishes the
+	// RgfxStopRequestService (stopRequested), set before `ready`; and whether it has this boot.
+	bool stopRequestTaken;
+	bool stopRequestPublished;
 	// The host took HOST_TIME: each VBLANK reads the host's clock for the refreshes' times
 	// (vblankClock), set before `ready`.
 	bool hostTime;
@@ -824,6 +861,10 @@ private:
 	static void lookAtHiddenCursor(thread_call_param_t self, thread_call_param_t);
 	// This framebuffer's shared cursor state's place, as WindowServer last wrote it.
 	RgfxSharedCursorAt sharedCursorAt() const;
+	// Whether the scanout's room may hold what an owner drew, for a new owner's open to zero
+	// (RgfxScanoutOwner.hpp, newUserClient): marked by each listing that has the display plugged
+	// in (takeListing), under stateLock.
+	RgfxRoomWrites roomWrites;
 #endif
 	// The kext's VideoToolbox service (RgfxVtService.hpp), display 0's alone: whether the
 	// host took VT_MESSAGES, set at the start's features; the service, published once the
@@ -862,6 +903,9 @@ private:
 	bool startPointer();
 	void freePointer();
 	void pointerOver(const volatile UInt8 *payload, UInt32 size);
+	// The host asked the guest to shut down (RGFX_EVT_STOP_REQUEST): publishes, once a boot, the
+	// service RgfxGate's launchd job matches (RgfxStopRequest.hpp).
+	void stopRequested();
 	static void movePointer(thread_call_param_t self, thread_call_param_t);
 	// Each driven display's rectangle in WindowServer's global space that the host may be told,
 	// by display id (`placed`): on x86-64 each framebuffer's bounding rectangle, where WindowServer

@@ -116,10 +116,11 @@ use reims_vgpu_graphics::wire::{
 use reims_vgpu_video::codec::{PictureStart, vp9};
 use reims_vgpu_video::core::backend::BackendError as VideoError;
 use reims_vgpu_video::core::device_memory::{
-    DeviceImports, GuestTarget, MemoryIdentity, TargetPlane,
+    DeviceImports, DeviceMemory, GuestTarget, MemoryIdentity, TargetPlane,
 };
 use reims_vgpu_video::core::device_wait::KeptMark;
 use reims_vgpu_video::core::runtime::Runtime;
+use reims_vgpu_video::core::surfaces::SurfaceLayout;
 use reims_vgpu_video::nvidia::{
     AnnexBCodec, AnnexBDecoder, AnnexBPicture, ChromaFormat, DecodeCapabilities, DevicePlane,
     EncodeProfileSupport, Gpu, GpuSelector, ImportedBuffer, MemoryPlane, NvdecCodec, ReadPlane,
@@ -202,6 +203,8 @@ pub(crate) struct NvidiaGpu {
     pub(crate) vendor_id: u32,
     /// The GPU's PCI domain, bus, device and function; `None` where the device lists none.
     pub(crate) pci: Option<(u32, u32, u32, u32)>,
+    /// The GPU's Windows LUID, where the platform device answers one.
+    pub(crate) luid: Option<[u8; 8]>,
 }
 
 /// NVDEC's video for `device`'s sessions, whose GPU is `gpu`: the one they share, made on first
@@ -273,21 +276,51 @@ impl<P: Platform> NvidiaVideo<P> {
             );
             return None;
         }
-        let Some((domain, bus, slot, function)) = facts.pci else {
-            log::info!("hardware video: not on {NAME}: the GPU lists no PCI address");
-            return None;
-        };
-        let address = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
         // Every session kind's threads and waits in the NVIDIA crate run on `runtime`, an
         // encoder's made before any decoder's too, and the crate arms the runtime's exit gate as
         // CUDA loads, as a VA display takes its runtime as it opens.
-        reims_vgpu_video::nvidia::use_runtime(runtime);
-        let gpu = match Gpu::open(&GpuSelector::PciBusId(address.clone())) {
-            Ok(gpu) => Arc::new(gpu),
-            Err(error) => {
-                log::info!(
-                    "hardware video: not on {NAME}: CUDA opens no GPU at {address} ({error})"
-                );
+        let (address, gpu) = match (facts.pci, facts.luid) {
+            (Some((domain, bus, slot, function)), luid) => {
+                let pci = format!("{domain:04x}:{bus:02x}:{slot:02x}.{function:x}");
+                reims_vgpu_video::nvidia::use_runtime(runtime);
+                match Gpu::open(&GpuSelector::PciBusId(pci.clone())) {
+                    Ok(gpu) => (pci, Arc::new(gpu)),
+                    Err(pci_err) => match luid {
+                        Some(luid) => match Gpu::open(&GpuSelector::Luid(luid)) {
+                            Ok(gpu) => (gpu.info().pci_bus_id.clone(), Arc::new(gpu)),
+                            Err(luid_err) => {
+                                log::info!(
+                                    "hardware video: not on {NAME}: CUDA opens no GPU at {pci} \
+                                     ({pci_err}) or LUID {luid:02x?} ({luid_err})"
+                                );
+                                return None;
+                            }
+                        },
+                        None => {
+                            log::info!(
+                                "hardware video: not on {NAME}: CUDA opens no GPU at {pci} \
+                                 ({pci_err})"
+                            );
+                            return None;
+                        }
+                    },
+                }
+            }
+            (None, Some(luid)) => {
+                reims_vgpu_video::nvidia::use_runtime(runtime);
+                match Gpu::open(&GpuSelector::Luid(luid)) {
+                    Ok(gpu) => (gpu.info().pci_bus_id.clone(), Arc::new(gpu)),
+                    Err(error) => {
+                        log::info!(
+                            "hardware video: not on {NAME}: CUDA opens no GPU for LUID \
+                             {luid:02x?} ({error})"
+                        );
+                        return None;
+                    }
+                }
+            }
+            (None, None) => {
+                log::info!("hardware video: not on {NAME}: the GPU lists no PCI address or LUID");
                 return None;
             }
         };
@@ -490,9 +523,13 @@ fn import<P: Platform>(buffer: &P::Buffer, gpu: &Arc<Gpu>) -> Result<ImportedBuf
 
 /// The memory `exported` names imported on `gpu`; `Err` says why not.
 fn import_exported(exported: ExportedMemory, gpu: &Arc<Gpu>) -> Result<ImportedBuffer, String> {
+    #[cfg(unix)]
+    let handle = exported.fd;
+    #[cfg(windows)]
+    let handle = exported.handle;
     ImportedBuffer::import(
         gpu,
-        exported.fd,
+        handle,
         exported.allocation_size,
         exported.offset,
         exported.length,
@@ -1355,8 +1392,7 @@ impl<P: Platform> NvGuestDecoder<P> {
                 .crop_within(x, y, width, height)
                 .map_err(VideoError::Unsupported)?;
         }
-        let target =
-            GuestTarget::new(&output.layout, output.memory).map_err(VideoError::Unsupported)?;
+        let target = landing_target(&output.layout, output.memory)?;
         let sample = picture.bytes_per_sample();
         if target.pixel_format().bytes_per_sample() != sample {
             return Err(VideoError::Unsupported(format!(
@@ -1545,6 +1581,19 @@ impl<P: Platform> Drop for NvGuestDecoder<P> {
     }
 }
 
+/// The target a picture lands in: `layout` over `memory`, each plane bounded by its last row's
+/// samples ([`GuestTarget::of_copies`]), as every way the arm lands a picture writes each row's
+/// samples alone: CUDA's copies (`AnnexBPicture::write_into`, bounded so again), the 4:4:4
+/// gather's words ([`gathers`]) and the CPU's copy ([`copy_planes`], [`interleave_planes`]). So
+/// a tile of the surface's bottom row right of its first column, whose whole last row runs past
+/// the surface, lands as any picture. `Unsupported` says why not.
+fn landing_target<'a>(
+    layout: &SurfaceLayout,
+    memory: &'a dyn DeviceMemory,
+) -> Result<GuestTarget<'a>, VideoError> {
+    GuestTarget::of_copies(layout, memory).map_err(VideoError::Unsupported)
+}
+
 /// Copies the rows `read` holds, luma then chroma, into `planes` of `surface`, the surface's
 /// bytes from its first: each row as far as the plane's rows hold it, as many rows as both have.
 /// `Err` says where a plane's rows lie past the surface, or that `read` is not two planes;
@@ -1671,7 +1720,8 @@ fn copy_rows(
     }
 }
 
-/// What a VideoToolbox decoder sees of `error`: a stream that does not decode, or whose picture
+/// What a VideoToolbox decoder sees of `error`: a picture that predicts from a reference the
+/// decoder does not hold as a missing reference; a stream that does not decode, or whose picture
 /// NVDEC failed, as bad data; one NVDEC cannot decode as unsupported; a leading picture the
 /// stream's random access skips as skipped; and the rest as the decoder's malfunction, a
 /// picture smaller than NVDEC decodes among them, as Apple's decoders answer a size they do not
@@ -1679,6 +1729,7 @@ fn copy_rows(
 fn video_error(error: reims_vgpu_video::nvidia::Error) -> VideoError {
     use reims_vgpu_video::nvidia::Error;
     match error {
+        Error::MissingReference(_) => VideoError::MissingReference(error.to_string()),
         Error::Bitstream(_) | Error::Picture(_) | Error::DecodeFailed(_) => {
             VideoError::BadData(error.to_string())
         }

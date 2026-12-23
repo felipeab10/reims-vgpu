@@ -3,7 +3,8 @@
  * include/reims_vgpu.h, linked to the library's dynamic library, and run by tests/c_harness.rs.
  * It drives the API end to end on the library's platform, as a C host does: a graphics device
  * with no window, its registers, region, doorbell, control ring, cursor and display read, its
- * refusals, the files behind its memory map's ranges, and each table's one destroy.
+ * refusals, the files behind its memory map's ranges, its state's save and load, and each table's
+ * one destroy; and the Wi-Fi chip model's device.
  *
  * Every rvg_ function the header declares is called at least once (tests/c_harness.rs checks
  * that). The device checks need a GPU the Vulkan platform runs on (over MoltenVK on a Mac).
@@ -136,9 +137,10 @@ static void check_graphics(void) {
                                NULL,
                                NULL,
                                NULL,
+                               NULL,
                                NULL};
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, 0, NULL, 0, 0, 0, 0, 0, NULL};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 2, 0, NULL, 0, 0, 0, 0, 0, NULL, 0};
     RvgGraphicsDevice *d = NULL;
     graphics_destroyed = 0;
     graphics_raised = 0;
@@ -220,6 +222,8 @@ static void check_graphics(void) {
     rvg_graphics_device_mmio_write_taking(d, 0x020, 0x40000);
     rvg_graphics_device_doorbell_write(d, 0, 0x40000);
     CHECK(rvg_graphics_device_mmio_read(d, 0x010) == 1);
+    /* A guest that took no STOP_REQUEST (FEATURES_EXT bit 5) is not asked to shut down. */
+    CHECK(rvg_graphics_device_request_stop(d) == 0);
     /* The display read back: a NULL buffer asks its size, 1920 x 1080 with no window, and with
      * no scanout it shows black, B, G, R, A. */
     uint32_t width = 0, height = 0;
@@ -253,9 +257,11 @@ static void check_graphics(void) {
 
 /* A graphics device of two displays with no windows: it offers MULTI_DISPLAY, FEATURES_HI's bit
  * 16; each display reads back, black with no scanout, at 1920 x 1080, and has its cursor at
- * (0, 0); a display past the count is refused with a size of 0 x 0; and the configs the library
- * refuses (more than RVG_GRAPHICS_DISPLAYS_MAX displays, display windows with no window), each
- * with its table's one destroy. */
+ * (0, 0); a display past the count is refused with a size of 0 x 0; it has no scanouts and no
+ * plug. The same device with a connected state offers DISPLAY_CONNECT, FEATURES_EXT's bit 4, has
+ * its scanouts open from the guest's take to a reset, and plugs display 1 in and out. And the
+ * configs the library refuses (more than RVG_GRAPHICS_DISPLAYS_MAX displays, display windows with
+ * no window), each with its table's one destroy. */
 static _Atomic int displays_destroyed;
 
 static void check_displays(void) {
@@ -265,7 +271,7 @@ static void check_displays(void) {
     cb.ctx = &displays_destroyed;
     cb.destroy = on_graphics_destroy;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, 2, NULL, 0, 0, 0, 0, 0, NULL};
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, 2, NULL, 0, 0, 0, 0, 0, NULL, 0};
     RvgGraphicsDevice *d = NULL;
     displays_destroyed = 0;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
@@ -297,8 +303,42 @@ static void check_displays(void) {
     CHECK_STATUS(rvg_graphics_device_read_display_at(d, 2, pixel, sizeof pixel, &width, &height),
                  RVG_ERR_INVALID_ARGUMENT);
     CHECK(width == 0 && height == 0);
+    /* Without a connected state: no scanouts, never open, no plug. */
+    uint64_t scanouts_size = 7;
+    CHECK(rvg_graphics_device_scanouts(d, &scanouts_size) == NULL && scanouts_size == 0);
+    CHECK(rvg_graphics_device_scanouts_open(d) == 0);
+    CHECK(!((rvg_graphics_device_mmio_read(d, 0x058) >> 4) & 1)); /* FEATURES_EXT: no DISPLAY_CONNECT */
+    CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 1), RVG_ERR_INVALID_ARGUMENT);
     rvg_graphics_device_release(d);
     CHECK(wait_for(&displays_destroyed, 1));
+
+    /* With one, display 0 plugged in: DISPLAY_CONNECT offered, BAR 5's scanouts open from the
+     * guest's take, and displays 1 and up plugged in and out from then; display 0 never out. */
+    c.connected_displays = 1;
+    d = NULL;
+    CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
+    CHECK(d != NULL);
+    if (d) {
+        CHECK((rvg_graphics_device_mmio_read(d, 0x058) >> 4) & 1);
+        CHECK(rvg_graphics_device_scanouts(d, &scanouts_size) != NULL);
+        CHECK(scanouts_size == 256u << 20);
+        CHECK(rvg_graphics_device_scanouts_open(d) == 0);
+        /* No plug before the guest's take: it would not see the display. */
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 1), RVG_ERR_INVALID_ARGUMENT);
+        rvg_graphics_device_mmio_write_taking(d, 0x05c, 1u << 4); /* DRIVER_FEATURES_EXT */
+        CHECK(rvg_graphics_device_scanouts_open(d) == 1);
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 1), RVG_OK);
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 0), RVG_OK);
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 0, 0), RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 2, 1), RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 2), RVG_ERR_INVALID_ARGUMENT);
+        rvg_graphics_device_reset(d);
+        CHECK(rvg_graphics_device_scanouts_open(d) == 0);
+        CHECK_STATUS(rvg_graphics_device_set_display_connected(d, 1, 1), RVG_ERR_INVALID_ARGUMENT);
+        rvg_graphics_device_release(d);
+        CHECK(wait_for(&displays_destroyed, 2));
+    }
+    c.connected_displays = 0;
 
     d = (RvgGraphicsDevice *)0x1;
     c.display_count = RVG_GRAPHICS_DISPLAYS_MAX + 1;
@@ -307,8 +347,79 @@ static void check_displays(void) {
     c.display_count = 2;
     c.display_windows = none;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
-    CHECK(displays_destroyed == 3);
+    CHECK(displays_destroyed == 4);
     CHECK(d == (RvgGraphicsDevice *)0x1);
+}
+
+/* A device's state saved and loaded, as QEMU's migration does, on devices with no window and no
+ * guest RAM, so no pool piece or Private block. The first is quiesced and unquiesced, and its
+ * state saved: refused with no place for the bytes, then saved on the device the host quiesced
+ * first, as QEMU's migration notifier does, which the host then unquiesces. It is released, and
+ * a second device, as in the process a migration starts, loads the bytes: refused with none, or
+ * one short, then loaded. The bytes are freed. Each device answers its registers after, and its
+ * release ends its table. */
+static _Atomic int snapshot_destroyed;
+
+static void check_snapshot(void) {
+    RvgGraphicsCallbacks cb;
+    memset(&cb, 0, sizeof cb);
+    cb.struct_size = sizeof cb;
+    cb.ctx = &snapshot_destroyed;
+    cb.destroy = on_graphics_destroy;
+    RvgGraphicsDeviceConfig c = {
+        sizeof c, &cb, NULL, NULL, NULL, RVG_GUEST_ARCH_X86_64, 0, 0, NULL, 0, 0, 0, 0, 0, NULL, 0};
+    RvgGraphicsDevice *d = NULL;
+    snapshot_destroyed = 0;
+    CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
+    CHECK(d != NULL);
+    if (!d) {
+        return;
+    }
+    /* A NULL device is an invalid argument to each snapshot call; a device whose guest holds
+     * nothing passes the check, which stops nothing. */
+    CHECK_STATUS(rvg_graphics_device_snapshot_check(NULL), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_quiesce(NULL), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_unquiesce(NULL), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_snapshot_check(d), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_quiesce(d), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_unquiesce(d), RVG_OK);
+    CHECK(rvg_graphics_device_mmio_read(d, 0x000) == 0x58464752); /* MAGIC, "RGFX" */
+    uint8_t *data = NULL;
+    size_t len = 0;
+    CHECK_STATUS(rvg_graphics_device_snapshot_save(d, NULL, &len), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_snapshot_save(d, &data, NULL), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_graphics_device_snapshot_save(NULL, &data, &len), RVG_ERR_INVALID_ARGUMENT);
+    CHECK(data == NULL && len == 0);
+    CHECK_STATUS(rvg_graphics_device_quiesce(d), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_snapshot_save(d, &data, &len), RVG_OK);
+    CHECK_STATUS(rvg_graphics_device_unquiesce(d), RVG_OK);
+    CHECK(data != NULL && len > 0);
+    CHECK(rvg_graphics_device_mmio_read(d, 0x000) == 0x58464752);
+    rvg_graphics_device_release(d);
+    CHECK(wait_for(&snapshot_destroyed, 1));
+
+    d = NULL;
+    CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
+    CHECK(d != NULL);
+    if (d && data && len > 0) {
+        CHECK_STATUS(rvg_graphics_device_snapshot_load(d, NULL, len), RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_snapshot_load(NULL, data, len), RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_snapshot_load(d, data, 0), RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_snapshot_load(d, data, len - 1),
+                     RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_snapshot_load(d, data, len), RVG_OK);
+        CHECK(rvg_graphics_device_mmio_read(d, 0x000) == 0x58464752);
+        CHECK(rvg_graphics_device_mmio_read(d, 0x010) == 0);
+    }
+    if (data) {
+        rvg_graphics_snapshot_free(data, len);
+    }
+    /* No buffer: nothing to free. */
+    rvg_graphics_snapshot_free(NULL, 0);
+    if (d) {
+        rvg_graphics_device_release(d);
+        CHECK(wait_for(&snapshot_destroyed, 2));
+    }
 }
 
 #if defined(_WIN32)
@@ -404,7 +515,7 @@ static void check_memory_files(void) {
     cb.ctx = &files_destroyed;
     cb.destroy = on_graphics_destroy;
     RvgGraphicsDeviceConfig c = {
-        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, 0, NULL, 0, 0, 0, 0, 0, NULL};
+        sizeof c, &cb, NULL, &map, &file, RVG_GUEST_ARCH_X86_64, 0, 0, NULL, 0, 0, 0, 0, 0, NULL, 0};
     files_destroyed = 0;
     RvgGraphicsDevice *d = NULL;
     CHECK_STATUS(rvg_graphics_device_create(&c, &d), RVG_OK);
@@ -442,6 +553,95 @@ static void check_memory_files(void) {
     ram_unmap(shared, length, ram_file);
 }
 
+/* The Wi-Fi chip model: refused without its DMA, made with it; its chip number read through its
+ * registers, a config write, a RAM write, its reset and counts, and one destroy at its release. */
+static _Atomic int wireless_destroyed;
+
+static void on_wireless_destroy(void *ctx) {
+    (void)ctx;
+    wireless_destroyed++;
+}
+
+static bool on_wireless_read(void *ctx, uint64_t address, uint8_t *buf, size_t len) {
+    (void)ctx;
+    (void)address;
+    memset(buf, 0, len);
+    return true;
+}
+
+static bool on_wireless_write(void *ctx, uint64_t address, const uint8_t *data, size_t len) {
+    (void)ctx;
+    (void)address;
+    (void)data;
+    (void)len;
+    return true;
+}
+
+static void check_wireless(void) {
+    RvgWirelessCallbacks cb = {sizeof cb, NULL, on_wireless_destroy, on_wireless_read, NULL, NULL};
+    RvgWirelessDeviceConfig c = {sizeof c, &cb, {2, 0, 0, 0, 0, 1}, 0x1234, 0, 0, 0x5678, 4};
+    RvgWirelessDevice *d = NULL;
+    CHECK_STATUS(rvg_wireless_device_create(NULL, &d), RVG_ERR_INVALID_ARGUMENT);
+    CHECK_STATUS(rvg_wireless_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
+    CHECK(wireless_destroyed == 1);
+    cb.dma_write = on_wireless_write;
+    CHECK_STATUS(rvg_wireless_device_create(&c, &d), RVG_OK);
+    CHECK((rvg_wireless_device_mmio_read(d, RVG_WIRELESS_PCI_BAR_REGISTERS, 0, 4) & 0xffff) ==
+          0x5678);
+    rvg_wireless_device_config_write(d, RVG_WIRELESS_CONFIG_WINDOW_A, 0x18000000u, 4);
+    rvg_wireless_device_mmio_write(d, RVG_WIRELESS_PCI_BAR_MEMORY, 0x160000, 1, 4);
+    rvg_wireless_device_reset(d);
+    rvg_wireless_device_write_counts(d);
+    rvg_wireless_device_release(d);
+    CHECK(wireless_destroyed == 2);
+    rvg_wireless_device_release(NULL);
+}
+
+/* The Bluetooth controller model: refused without a config, with an all-zero address or with an
+ * identity that is not a static random address, each refusal running its table's destroy once;
+ * made with an address and an identity, and without bytes_waiting, so that it answers alone; HCI
+ * Reset sent on the line answers its Command Complete, which waits for the guest until read; a
+ * BTRS call through the method registers, its reset and counts, and one destroy at its release. */
+static _Atomic int bluetooth_destroyed;
+
+static void on_bluetooth_destroy(void *ctx) {
+    (void)ctx;
+    bluetooth_destroyed++;
+}
+
+static void check_bluetooth(void) {
+    RvgBluetoothCallbacks cb = {sizeof cb, NULL, on_bluetooth_destroy, NULL};
+    RvgBluetoothDeviceConfig c = {sizeof c, {0, 0, 0, 0, 0, 0}, &cb, {0, 0, 0, 0, 0, 0}};
+    RvgBluetoothDevice *d = NULL;
+    static const uint8_t reset[] = {0x01, 0x03, 0x0c, 0x00};
+    static const uint8_t complete[] = {0x04, 0x0e, 0x04, 0x01, 0x03, 0x0c, 0x00};
+    uint8_t buf[16];
+    CHECK_STATUS(rvg_bluetooth_device_create(NULL, &d), RVG_ERR_INVALID_ARGUMENT);
+    CHECK(bluetooth_destroyed == 0);
+    CHECK_STATUS(rvg_bluetooth_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
+    CHECK(bluetooth_destroyed == 1);
+    c.address[0] = 2;
+    c.address[5] = 1;
+    /* The top two bits of its last byte clear: not a static random address. */
+    c.identity[0] = 1;
+    CHECK_STATUS(rvg_bluetooth_device_create(&c, &d), RVG_ERR_INVALID_ARGUMENT);
+    CHECK(bluetooth_destroyed == 2);
+    c.identity[5] = 0xc0;
+    CHECK_STATUS(rvg_bluetooth_device_create(&c, &d), RVG_OK);
+    rvg_bluetooth_device_write(d, reset, sizeof reset);
+    CHECK(rvg_bluetooth_device_pending(d) == sizeof complete);
+    CHECK(rvg_bluetooth_device_read(d, buf, sizeof buf) == sizeof complete);
+    CHECK(memcmp(buf, complete, sizeof complete) == 0);
+    CHECK(rvg_bluetooth_device_pending(d) == 0);
+    rvg_bluetooth_device_config_write(d, RVG_BLUETOOTH_CONFIG_METHOD_ARGC, 0, 4);
+    rvg_bluetooth_device_config_write(d, RVG_BLUETOOTH_CONFIG_METHOD_NAME, 0x53525442u, 4);
+    rvg_bluetooth_device_reset(d);
+    rvg_bluetooth_device_write_counts(d);
+    rvg_bluetooth_device_release(d);
+    CHECK(bluetooth_destroyed == 3);
+    rvg_bluetooth_device_release(NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "die-null") == 0) {
         rvg_graphics_device_reset(NULL);
@@ -452,6 +652,9 @@ int main(int argc, char **argv) {
     check_graphics();
     check_memory_files();
     check_displays();
+    check_snapshot();
+    check_wireless();
+    check_bluetooth();
     /* As QEMU does when reims-ctl's report asks for them while the guest runs: the degradation
      * counts on stderr now, where they changed since the library last wrote them. */
     rvg_write_counts();

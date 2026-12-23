@@ -63,7 +63,7 @@ IOReturn RgfxAcceleratorUserClient::openWindow()
 		IOLockUnlock(windowLock);
 		return kIOReturnSuccess;
 	}
-	const UInt64 size = owner->getRegionSize() & ~(kRgfxWindowPage - 1);
+	const UInt64 size = owner->windowSpan() & ~(kRgfxWindowPage - 1);
 	// Made here, on the process's thread, so the process owns it and its footprint counts the
 	// pages it reads there (RgfxWindowSpans.hpp).
 	IOBufferMemoryDescriptor *memory = size ? IOBufferMemoryDescriptor::inTaskWithOptions(
@@ -101,13 +101,14 @@ void RgfxAcceleratorUserClient::closeWindow()
 	// The window's range goes, every span mapped in it with it.
 	OSSafeReleaseNULL(map);
 	OSSafeReleaseNULL(memory);
-	const UInt64 n = grants, ns = grantNs, r = revokes, rns = revokeNs;
-	grants = grantNs = revokes = revokeNs = 0;
+	const UInt64 n = grants, ns = grantNs, most = grantMaxNs, r = revokes, rns = revokeNs,
+	             rmost = revokeMaxNs;
+	grants = grantNs = grantMaxNs = revokes = revokeNs = revokeMaxNs = 0;
 	IOLockUnlock(windowLock);
 	if (n || r)
-		IOLog("RgfxAccelerator: context %u's window: %llu spans mapped in (%llu us), %llu "
-		      "taken back (%llu us)\n",
-		      context, n, ns / 1000, r, rns / 1000);
+		IOLog("RgfxAccelerator: context %u's window: %llu spans mapped in (%llu us, max %llu us a "
+		      "span), %llu taken back (%llu us, max %llu us a span)\n",
+		      context, n, ns / 1000, most / 1000, r, rns / 1000, rmost / 1000);
 }
 
 void RgfxAcceleratorUserClient::openDoorbellPage()
@@ -144,19 +145,25 @@ IOReturn RgfxAcceleratorUserClient::mapSpan(UInt64 offset, UInt64 length, bool w
 		return kIOReturnNotReady;
 	// A write-combined span from the region's descriptor of its own, and every other span from
 	// the region's (RgfxAccelerator::copyWriteCombinedRegion says why); where the first is
-	// missing, as on arm64 (RgfxRegionMapping.hpp), the span is mapped write-back.
-	IODeviceMemory *region =
-	    owner && writeCombined ? owner->copyWriteCombinedRegion() : nullptr;
-	const bool combined = region != nullptr;
-	if (!region)
+	// missing, as on arm64 (RgfxRegionMapping.hpp), the span is mapped write-back. A span from
+	// RGFX_SCANOUTS_OFFSET, a scanout of display 1 and up, is BAR 5's, write-back.
+	const bool tail = offset >= RGFX_SCANOUTS_OFFSET;
+	IODeviceMemory *region = nullptr;
+	if (owner && tail)
+		region = owner->copyScanouts();
+	else if (owner && writeCombined)
+		region = owner->copyWriteCombinedRegion();
+	const bool combined = !tail && region != nullptr;
+	if (!region && !tail)
 		region = owner ? owner->copyRegion() : nullptr;
 	if (!region)
 		return kIOReturnNotReady;
+	const UInt64 from = tail ? offset - RGFX_SCANOUTS_OFFSET : offset;
 	IOReturn r = kIOReturnSuccess;
 	IOLockLock(windowLock);
 	if (!windowMap) {
 		r = kIOReturnNotOpen;
-	} else if (!rgfxWindowSpan(windowSize, offset, length) || offset + length > region->getLength()) {
+	} else if (!rgfxWindowSpan(windowSize, offset, length) || from + length > region->getLength()) {
 		r = kIOReturnBadArgument;
 	} else {
 		const UInt64 start = mach_absolute_time();
@@ -166,12 +173,15 @@ IOReturn RgfxAcceleratorUserClient::mapSpan(UInt64 offset, UInt64 length, bool w
 		// write-combined (PCD and PAT, the guest PAT's WC).
 		const IOOptionBits cache = combined ? kIOMapWriteCombineCache : kIOMapCopybackCache;
 		IOMemoryMap *map = region->createMappingInTask(task, windowBase + offset,
-		                                               kIOMapOverwrite | cache, offset, length);
+		                                               kIOMapOverwrite | cache, from, length);
 		if (map) {
 			// The mapping stays: an overwrite mapping is never taken down by its release.
 			map->release();
 			grants++;
-			grantNs += nanosecondsSince(start);
+			const UInt64 took = nanosecondsSince(start);
+			grantNs += took;
+			if (took > grantMaxNs)
+				grantMaxNs = took;
 		} else {
 			r = kIOReturnNoMemory;
 		}
@@ -197,7 +207,10 @@ void RgfxAcceleratorUserClient::unmapSpan(UInt64 offset, UInt64 length)
 		if (map) {
 			map->release();
 			revokes++;
-			revokeNs += nanosecondsSince(start);
+			const UInt64 took = nanosecondsSince(start);
+			revokeNs += took;
+			if (took > revokeMaxNs)
+				revokeMaxNs = took;
 		} else {
 			// The span stays mapped, and the process could reach what goes there next: its
 			// window goes instead, and the process reaches nothing of the region from now on.

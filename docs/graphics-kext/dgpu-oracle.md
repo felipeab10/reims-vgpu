@@ -21,6 +21,8 @@ and `oracle_twinwrites`; the upload costs (Q17) are `guest/bundle/tools/upload_p
 - **Intel**: Intel UHD Graphics 630 in the same Mac. It drives the Mac's display.
 - **M3**: Apple M3 Max, Mac15,9, macOS 27.0.1 (26A434), arm64. It ran only the probes where it
   shows the gap.
+- **M4 Pro**: Apple M4 Pro, macOS 27.2.1, arm64, for Q55 alone: the measurement of the author of
+  the change that relies on it, with a probe of the author's own, not one of ours.
 
 The two x86 GPUs agree on every coherence question except the ones named, so "x86" below
 means both.
@@ -79,6 +81,10 @@ agreed:
 - *(class 3: the M3's are real too)* **GPU times are real.** `GPUStartTime`/`GPUEndTime` are on
   the host clock on x86. The host sends the platform's GPU times in each completion, where it
   sent 0 for both (Q7).
+- *(class 3)* **A failed command buffer's GPU times are its run.** A buffer that ends with an
+  error its GPU ran into answers real times on all three Macs, spanning what the GPU ran of it;
+  only the watchdog's timeout spans 0 (Q54, Q8). The host's record carries the times the
+  platform gives a failed buffer as it gives them.
 
 ## Q1: IOSurface-backed textures
 
@@ -335,14 +341,20 @@ Probe: `oracle_passes DEVICE features`.
 | raster-order-group pipeline | made (`areRasterOrderGroupsSupported` 1) | made (1) | made (1) |
 | `supportsTileShaders`, `supportsImageBlocks` (SPI) | 0, 0 | 0, 0 | 1, 1 |
 
-Our stack: metal2vulkan's runtime refuses a memoryless texture at its create (`Gap::MemorylessTexture`,
-at pin 208360ab6d), so our device answers nil to it, counted under `rt-refused-gap`
-(`rt_platform/unbuilt.rs`, `rt_refused_texture_create`). The lane answers `isFramebufferReadSupported`
+Our stack: an x86-64 guest's bundle ends the process at a memoryless texture's descriptor with
+Metal's words, as both x86 GPUs do (`guest/bundle/src/RgfxTexture.mm`,
+`rgfxEndAtInvalidTextureDescriptor`), so none reaches the host. An arm64 guest, whose texture
+rules are an Apple GPU's, sends one, and metal2vulkan's runtime makes it, an image in device memory
+of its own as a Private texture's (from pin 19faf24364; before it, the runtime refused it,
+`Gap::MemorylessTexture`, and the device answered nil). Where it answers otherwise than Metal is
+in [accuracy-ledger.md](../accuracy-ledger.md), "What the platform has not built, and what rt
+refuses". One placed in a heap is made too, at any offset, taking none of the heap, as the M3's
+is. The lane answers `isFramebufferReadSupported`
 no to an x86-64 guest, as AMD does *(class 2: the Vulkan platform's fetch costs most)*, and the
 host GPU's answer to an arm64 guest, as the M3 does (`device_info.rs`, `lane_flags`). It answers
 `supportsTileShaders` and `supportsImageBlocks` no, as both x86 GPUs do (4ee4bcaf0). **Relaxation: none.** With no
 Apple family claimed, guests should ask for none of these; a guest that makes a memoryless
-texture ends on x86 and is answered nil by ours.
+texture ends on x86, and on arm64 is made by ours.
 
 ## Q6: hazard tracking
 
@@ -499,8 +511,11 @@ The timeout's error, on both: domain `MTLCommandBufferErrorDomain`, code 2,
 `NSLocalizedDescription` "Caused GPU Timeout Error (00000002:kIOAccelCommandBufferCallbackErrorTimeout)",
 and, with `MTLCommandBufferErrorOptionEncoderExecutionStatus`, `MTLCommandBufferEncoderInfoErrorKey`
 naming the encoder with status 2. No `NSUnderlyingErrorKey`: x86 has no nested IOGPU error for
-it. `GPUStartTime` and `GPUEndTime` are 0. The Intel kernel's writes were lost; the AMD kernel's
-were kept. An 8 s kernel completes on both.
+it. Its GPU span (`GPUEndTime` less `GPUStartTime`, the one GPU time the probe prints) is 0.0 ms
+on both, where an 8 s kernel that completed spans 8039.0 ms (AMD) and 7288.1 ms (Intel); whether
+both times are 0 or equal is not measured. A buffer that fails in any other way measured spans
+its GPU's run (Q54). The Intel kernel's writes were lost; the AMD kernel's were kept. An 8 s
+kernel completes on both.
 
 Our stack: the bundle's code 2 carries the M3's "Caused GPU Hang Error
 (00000003:kIOGPUCommandBufferCallbackErrorHang)", and code 9 an underlying
@@ -686,7 +701,40 @@ and `replaceRegion:` of level 0 address the buffer, and a `replaceRegion:` of le
 tiled form also sends `TEXTURE_DID_MODIFY_DATA`. The CPU's level 1 and up differ between the two
 GPUs *(class 2)*; the bundle reads and writes them in the device's copy by a blit, so a
 `replaceRegion:` of level 1 or up reaches the GPU's use until the copy is taken again, which
-neither x86 Mac's does. No app is known to write those levels by the CPU.
+neither x86 Mac's does. No app is known to write those levels by the CPU. The host counts each
+blit from a tiled texture's level 1 or up into a buffer (`rt-tiled-level-reads`): the bundle's
+`getBytes:` of such a level is one, so the count bounds how often the two GPUs' answers could
+part.
+
+A tiled texture of one level is the same copy (metal2vulkan's conformance probe
+`linear_texture_pitches.m`, the AMD 5300M and the Intel 630 under macOS 26.7.1): it follows the
+buffer's bytes until its first GPU use, and from then on is a copy, which a CPU write with no call
+does not reach and which takes the bytes again after a `didModifyData` or a `replaceRegion:` of
+level 0; a GPU write into it never reaches the buffer, so `getBytes:`, which reads the buffer, does
+not show it *(class 3)*. The same probe made it over a Managed buffer on the 630, whose memory is
+unified, of storage Managed, while the 5300M, which keeps a device copy of a Managed buffer,
+answered nil; over a Private buffer both answered nil *(class 2 for the Managed buffer)*. Our stack:
+every texture the tiled SPI makes is the host's platform's tiled form, of one level too
+(metal2vulkan's `Buffer::new_tiled_texture`), carried as above. The bundle makes one over a Managed
+buffer where its device answers `hasUnifiedMemory`, the host's own answer, as the 630 does, and
+answers nil elsewhere, as the 5300M does (RgfxBuffer.mm); the platform makes it over the same
+buffers. The runtime's tiled form makes the levels past the first at each take: a filterable
+format's by its blits' linear filter, as `generateMipmaps` makes them; an integer format's each the
+bottom-right texel of the 2x2 above it, the AMD's answer, where the 630 takes their mean rounded
+half up; and `RGB9E5Float`'s zero, the AMD's answer, where the 630 makes texels that are neither
+zero nor a mean (metal2vulkan's conformance probe `linear_texture_pitches.m`, its `tiledint`
+records, the same GPUs and macOS) *(class 2)*, each such texture counted under rt's note of them
+(`Buffer::TILED_LEVELS_NOTE`). Metal's validation ends the make of a block-compressed, depth or
+stencil format over a buffer, at one level and more, on both GPUs (the same probe's `tiledfmt`
+records: `BC1_RGBA`, `Depth32Float`, `Depth16Unorm` and `Stencil8`), and Apple's page for the public
+form takes a colour format alone *(class 1)*: the device answers nil, each such make counted by its
+class (`rt-tiled-refused-compressed`, `rt-tiled-refused-depth`, `rt-tiled-refused-stencil`). With
+the validation layer off, Metal makes the `BC1_RGBA` texture, and the depth and stencil ones of a
+Private descriptor (the same records). A format whose levels the runtime's blits do not make on the
+host's GPU (an integer one whose blits the GPU does not take, a float one it does not filter, or one
+the image holds through a conversion), or of a shape the runtime makes none over a buffer of, is the
+platform's own take of level 0 alone, its later levels not made, where both x86 Macs make every
+level *(class 4)*, each such make counted (`rt-tiled-levels-gap`).
 
 *(class 2: the tiled forms are x86's alone.)* WindowServer's tiled backings use the buffer's SPI
 (RgfxBuffer.mm). Our stack: the public form ends the process at more than one level with
@@ -1501,9 +1549,12 @@ process.
   received port as its destination (`IOObjectGetClass`) kills the process (SIGKILL) before it
   answers.
 
-**Ours** (design.md, "Shared events across processes"): the port is a connection of the kext's
-(the kext can link no call that gives a process a port of its own objects), the handle Metal's own
-over it, and both processes' events one host event, so GPU signals and waits, CPU sets, waits and
+**Ours** (design.md, "Shared events across processes"): the port is a token IOSurface's Mach port
+where the kext names events by token, else a connection of the kext's (the kext can link no call
+that gives a process a port of its own objects), whose send right the kernel makes immovable, so a
+Mach message that carries it, XPC's among them, ends the sender with `EXC_GUARD`
+(`kGUARD_EXC_IMMOVABLE`; measured on an x86-64 macOS 26.7.2 guest, `oracle_events`' `xpc`,
+`xpc.event`, `spawn`, `kill` and `xpc.service`); the handle is Metal's own over the port, and both processes' events one host event, so GPU signals and waits, CPU sets, waits and
 listeners work across them, and the references, labels, refusals and coding are as measured. The
 port outlives a maker killed with SIGKILL, as measured: the host event lives as long as the port.
 Before it calls on a port it was handed, the bundle asks `IOConnectAddClient` of it to its own
@@ -2073,7 +2124,7 @@ libforms2 and libforms3), as Metal's does: neither has a function to refuse here
 
 Values that leave a present argument's index undecided are refused too (12-03, a probe of
 `guest/bundle/tests/undecided_locations.metal`'s functions, compiled from source on the 5300M of
-macbook-pro-2019 under macOS 26.7.1 and on the M3 Max under macOS 27.0.1, the same 110 answers): an
+a 2019 MacBook Pro under macOS 26.7.1 and on the M3 Max under macOS 27.0.1, the same 110 answers): an
 index a required constant without a value gives, of a buffer, threadgroup memory, a texture, an
 array of textures or a sampler, of a kernel, a vertex or a fragment function, used or not (an
 optional constant read as an index was not probed; the bundle takes it the same way). Metal answers
@@ -2279,7 +2330,7 @@ unchanged. The M3 Max keeps the GPU's writes out under bit 24 and over read-only
 
 What our stack does, on every host: the rt platform makes read-only memory (a no-copy buffer or
 heap of bit 24, and pages the process maps read-only) over a copy of its pages whose GPU writes
-it drops, the pages written whole into the copy at each commit that uses it, so the CPU and the
+it drops, the pages written into the copy at each commit that uses it, so the CPU and the
 command buffers committed after a GPU write read the pages' bytes (accuracy-ledger.md,
 `read-only-pages-written`; `crates/reims-vgpu-vulkan/src/rt_platform/copied.rs`, "Writes
 dropped"). Every GPU write into it completes, dropped: a kernel's and a blit's, as the M3 Max's
@@ -2376,7 +2427,7 @@ refusal; a blit into one from a buffer completes *(class 4: Metal stores them; t
 to metal2vulkan)*. Through an argument buffer the runtime refuses a write of every two-plane
 YCbCr texture, of 503, 507, 542 and 545, whose slot writes it stores, and of 500, whose slot
 writes it drops as Metal does, among them, ending the process at the dispatch *(class 4: the M3
-Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on ms01's Iris
+Max stores them as through a slot, below; metal2vulkan takes them on)*. Measured on an Iris
 Xe (ANV), m3-max-29517 and m3-max-29593, over
 textures made as the device makes them over a guest's surface plane
 (`gpu::ycbcr::plane_writes`). Only an arm64 guest reaches it: the x86 guests' bundle ends the
@@ -2893,8 +2944,8 @@ Probe: `oracle_aliasbuf DEVICE 16`, 12-02: the AMD Radeon Pro 5300M (m3-max-8020
 UHD Graphics 630 (m3-max-80202) under macOS 26.7.1 (25G241), the M3 Max under macOS 27.0.1
 (26A434, m3-max-80204). It asks whether Metal orders a GPU write through one resource before a
 read through another resource over the same memory, as the host's runtime holds two imports of
-the same guest pages for two pages blocks that overlap (`decode::surface_pages::overlaps`), which
-its hazard tracking does not tie together. Two Shared buffers, A and B, made by
+the same guest pages for two pages blocks that overlap (`decode::surface_pages`, "Pages blocks"),
+which its hazard tracking does not tie together. Two Shared buffers, A and B, made by
 `newBufferWithBytesNoCopy:` over one `vm_allocate`d range of 256 KiB, with the device's hazard
 tracking unless a case says Untracked. Each run the CPU sets every word to 0x11111111; a kernel
 that spins 65536 rounds a thread writes word i through the writer's buffer, and the reader copies
@@ -2918,7 +2969,7 @@ tracking is the resources', and the Macs differ past it *(class 2)*.
 What our stack does *(class 2: the M3's answer)*: the rt platform's hazard tracking is its
 imports', and two pages blocks over some of the same guest pages are two imports, which it does
 not tie together, so a read through one in flight with a write through the other is not ordered
-after it, as on the M3 (`decode::surface_pages::overlaps`, counted `pages-block-overlaps`).
+after it, as on the M3 (`decode::surface_pages`, "Pages blocks").
 ## Q52: where the bundle answered nil or refused and Metal may end the process
 
 Probe: `oracle_aborts DEVICE`, 12-02, every case in a child process of its own, Metal's validation
@@ -2998,6 +3049,80 @@ compute or render encoder let go without its end ends it at its `dealloc`, in Me
 parallel encoder's sub-encoder let go so ends it at the parallel encoder's end, which holds its
 sub-encoders to then, as the M3 does, where the x86 Macs end it at its release *(class 2)*. The
 calls each Mac lets through with an encoder open are carried as before.
+
+## Q54: the GPU times of a command buffer that ends with an error
+
+Probe: `oracle_failways DEVICE plain SHAPE OPTIONS`, whose report gives each command buffer's
+`GPUStartTime` and `GPUEndTime` as raw doubles, 12-10, the shapes `prot` (options 2 and 0x10),
+`late` with 0x10 and `late` with 2, two runs each, each in a process of its own: the M3 Max under
+macOS 27.0.1 (m3-max-97117) and the AMD 5300M and the Intel 630 under macOS 26.7.1
+(m3-max-97118, one job holding both GPUs). The backing is `plain`, so no store faults; nothing
+hangs. Each process's next two buffers, on the same queue and on a new one, complete: the
+controls. Spans are `GPUEndTime` less `GPUStartTime`, in ms.
+
+| the buffer | AMD | Intel 630 | M3 |
+|---|---|---|---|
+| encoders made under options 2 or 0x10 (Q39) | Error, code 16, e0 ran: 0.0527 to 0.0770 | Error, code 16, every encoder ran: 0.0963 to 0.0979 | Error, code 16 (2) or 1 (0x10), e0 ran: 0.0089 to 0.0094 |
+| options 0x10 set after every encoder | Completed: 0.1511 to 0.1523 | Completed: 0.1068 to 0.1075 | Error, code 1, every encoder ran: 0.0251 to 0.0255 |
+| options 2 set after every encoder (the control) | Completed: 0.1514 to 0.1533 | Completed: 0.1072 to 0.1073 | Completed: 0.0249 to 0.0255 |
+| the next buffers, one marker encoder each | Completed: 0.0142 to 0.0178 | Completed: 0.0248 to 0.0255 | Completed: 0.0070 to 0.0094 |
+| one kernel past the watchdog (Q8, `oracle_errors DEVICE timeout`) | Error, code 2, after 20.2 s: 0.0 | Error, code 2, after 16.1 s: 0.0 | not run |
+
+A failed buffer's `GPUStartTime` and `GPUEndTime` are on the host clock with its neighbours'
+(the M3's first `prot 2` run: start 782091.663975875 s, end 782091.663985250 s; the next buffer
+on its queue 782091.664458500 to 782091.664465542 s), and span the run its GPU made: the M3's
+buffer that failed with every encoder run spans what the same buffer that completed spans, and
+the Intel's, which runs every encoder before it fails, spans most of its completed form's. Only
+the watchdog's timeout spans 0 *(class 3)*.
+
+`InvalidResource` was measured on the M3 Max under macOS 27.0.1 alone, in metal2vulkan's
+conformance cases `command-buffer-error-times` and `command-buffer-error-work`, five runs each,
+whose records are `crates/metal2vulkan-conformance/recordings/command-buffer-error-times.json`
+and `command-buffer-error-work.json` in that repository (at 6560f75410). Each case commits one
+buffer with a fill, a blit from a `Memoryless` texture and a fill, each in an encoder of its
+own, then a buffer of one fill on the same queue. The first buffer reports status Error with
+`InvalidResource`, a positive `GPUStartTime` and `GPUEndTime`, the end at or after the start, and
+a span that is not zero; the next buffer completes, with times of the same shape. The records
+keep only that shape, not the times. Which of the failed buffer's other work lands is undefined
+in Metal's documentation. The M3 Max kept the work and the event signals up to the buffer's last
+event signal before the failing encoder and dropped the rest: with no signal in the buffer,
+neither fill landed; with a shared event signalled after the first fill's encoder and after the
+last encoder, the first fill landed and the event read the first signal's value, and the second
+fill and the second signal did not land.
+
+What our stack does: the host's `CB_COMPLETE` carries the GPU times the platform gives a failed
+buffer as it gives them, 0 for each where it gives none: one whose work never ran, or that a
+reset cut (`graphics/completion.rs`, held by `decode/cmdbuf.rs`'s
+`a_failed_buffer_s_record_keeps_the_gpu_times_its_platform_gave`). The bundle answers them as it
+answers a completed buffer's (`rgfxNoteGPUTimes:`). Which of a buffer's other work lands once it
+ends with `InvalidResource` is not emulated: the Vulkan platform's runtime records nothing for
+the refused command and runs every other command of the buffer, its event signals included, as
+it runs a buffer that completes (metal2vulkan's `docs/API.md`, its accepted differences).
+
+## Q55: a wait for a shared event whose value is already reached
+
+Measured by the author of the change that relies on it, on the M4 Pro under macOS 27.2.1, with a
+probe of the author's own; no probe of `guest/bundle/tools/oracle` ran it, and the 5300M, the 630
+and the M3 were not measured. Unclassed: one Mac measured it.
+
+- A blit that waits for 3 and then 4 on a shared event already at 4 returned from
+  `commitAndWaitUntilSubmitted` in 0.06 ms (the median of 12), where a blit with no wait
+  returned in 0.07 ms.
+- A blit that waits for 3 and then 5 on the same event returned after the CPU set the event to
+  5, 58.5 ms (the median).
+- A later blit on the same queue waited for that set too.
+
+So a wait already reached holds up neither the buffer's submission nor its queue, and one not
+yet reached holds both, as Q7's buffer that waits on an event does. Whether an event's value can
+fall below a wait it reached was not measured.
+
+What our stack does: a buffer whose every wait is for a shared event the host holds at or past
+the wait's value as the host takes the buffer gets its `CB_SUBMITTED` at its take, as a buffer
+with no wait does, and holds no later buffer of its queue; a wait for a private event, an event
+the host refused, an unknown one or a value not yet reached holds the buffer and its queue until
+its scheduling (`decode/cmdbuf.rs`'s module docs and `take`, held by
+`a_reached_shared_event_wait_leaves_the_queue_free` and
+`the_take_keeps_reached_and_unreadable_waits_distinct`). The walk still encodes every wait.
 
 ## Not measured
 

@@ -20,10 +20,12 @@ Linux, and under TCG on x86-64 Linux and Windows. `scripts/install-ctl.sh`
 builds the `qemu-system-aarch64` it runs on each of those hosts, beside
 `qemu-system-x86_64` on x86-64 Linux and Windows. Each VM needs one boot
 before it is ready: macOS makes its Data volume at its first boot and
-resets the VM, and `reims-restore finish-eacs DIR` then makes it bootable
-for Setup Assistant, or, where that boot failed or left its request for the
-Data volume behind, readies it for one more first boot
-(`crates/reims-restore/docs/design.md`, "The Data volume, by EACS").
+resets the VM. reims-ctl runs that boot with `-no-reboot` and a second QMP
+socket, waits there for QEMU's SHUTDOWN at the reset, and starts the VM
+again, which first finishes it so that its next boot unlocks the Data
+volume, or, where that boot failed or left its request for the Data volume
+behind, readies it for one more first boot (`crates/reims-ctl/src/first_boot.rs`,
+`crates/reims-restore/docs/design.md`, "The Data volume, by EACS").
 
 No test runs QEMU, so a VM boot is the only check of QEMU's side of the
 API ([lessons.md](lessons.md)). Each measurement below names its host and
@@ -64,7 +66,7 @@ is newer than `build/qemu/config-host.mak`, as QEMU's own Makefile
 configures again. Then ninja builds `qemu-system-x86_64`, at its own default
 parallelism or a caller's `-jN` (QEMU's Makefile, called with no `-j`, hands
 ninja `-j1`), and has meson regenerate `build.ninja` where a meson file
-changed. **Measured** on um870 (16 threads, vendor/qemu 1422502b,
+changed. **Measured** on a Ryzen 7 8745H (16 threads, vendor/qemu 1422502b,
 2026-11-13): a clean `make qemu` after the library's dist built
 QEMU's 1951 steps in 310 s through QEMU's Makefile at `-j1`, and in 59 s
 through ninja at its default, to the same binary. configure fetches meson subprojects (`dtc`,
@@ -148,8 +150,9 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | the `displays` property, 1 to 4 (1 by default, others refused at realize): display i is head i, with a console, a window under `-display none` and a cursor of its own; console i reads display i (`rvg_graphics_device_read_display_at`), so QMP's `screendump` of head i saves it ("The reims-graphics device", below) | `010bf827` |
 | a window's pointer at its display's last column or row goes to the guest's tablet as the tablet's maximum, on every display and both axes (`reims_pointer_axis`, `hw/display/reims-pointer.h`): QEMU scales [0, size] over the tablet's range, so the pixel itself, size - 1, put a macOS guest's cursor at 2014.92 of 2016 pixels, never in the last column, and the maximum puts it at 2015.98, on that display with another beside it ("The reims-graphics device", below); `tests/unit/test-reims-pointer.c` checks the values. A contributor's PR 24 (the first two commits) also gave a hidden Dock relative pulses through a second, motion-only `usb-mouse` (`dock-pressure`) and the maximum to one display's x alone (`tablet-right-edge-head`), both opt-in; the last two commits remove both, as the tablet alone showed every Dock the pulses did | `ba62be0d`, `72759d28`, `3ea8ab3b`, `2f7c68a7` |
 | the device's `x-write-counts` property: a set to true over QMP (`qom-set`, on `/machine/peripheral/gfx` as reims-ctl names the device) has the library write its degradation counts into QEMU's log then (`rvg_write_counts`), where they changed since it last wrote them; `reims-ctl report` sets it on a running VM before it zips the VM's logs | `b057a987` |
+| the device's `x-stop-request` property: a set to true over QMP asks the guest to shut down through the device (`rvg_graphics_device_request_stop`, docs/graphics-kext/design.md, "The stop request"), and fails where the guest's driver did not take the wire's `STOP_REQUEST`; `reims-ctl stop` sets it beside the power button, a third of its timeout in | `996b026a` |
 | file-backed guest RAM (the memfd of `reims-ctl`'s VMs) mapped 2 MiB-aligned on Linux, as anonymous RAM is | `5e83e90dc2` |
-| shared file-backed guest RAM of base pages (the memfd of `reims-ctl`'s VMs) collapsed into huge pages (`MADV_COLLAPSE`) once its prealloc has run, with a line saying how much of it the collapse put on them; the device's realize fails on a Linux host below 7.2, naming its release ("Linux hosts: guest RAM's pages and the kernel's release", below) | `695ad62c`, `458f4b7b` |
+| shared file-backed guest RAM of base pages (the memfd of `reims-ctl`'s VMs) collapsed into huge pages (`MADV_COLLAPSE`), with a line saying how much of it the collapse put on them: by the prealloc's own threads, each populating its band of the RAM's whole 2 MiB units and then collapsing that band, where no `prealloc-context` places the prealloc and the kernel has `MADV_POPULATE_WRITE`, and otherwise on one thread once its prealloc has run; the device's realize fails on a Linux host below 7.2, naming its release ("Linux hosts: guest RAM's pages and the kernel's release", below) | `695ad62c`, `458f4b7b`, `3a5c026d` |
 | `isa-applesmc` answers GET_KEY_BY_INDEX, listing its keys by name and 0xb8 past the last, so the key walk macOS 15.4 and later make at boot ends ("x86-64 macOS guests: the SMC", below) | `83de566436` |
 | QMP's `screendump` in PPM, its default format, writes rows of width × 3 bytes. Upstream's wrote each row with its line buffer's stride, which pixman rounds up to 4 bytes, so a display whose width is not a multiple of 4 (a window of 3662 × 2039 pixels) read back sheared, its colours rotating from row to row; PNG's rows were right. `tests/qtest/display-screendump-test.c` dumps `bochs-display` at widths of 64, 66 and 67 | `e1360002ad` |
 | QMP's and HMP's `screendump` copy the console's surface under the BQL, then encode and write the copy on a thread of the pool with the BQL let go (`thread_pool_submit_co`), so a vCPU that touches a device the BQL guards no longer waits out the encode: a PNG of 2880x1620 takes about 120 ms on a Mac mini 2018 ("The reims-graphics device", below) | `500d30fb` |
@@ -157,7 +160,7 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | `vmapple` ("arm64 guests", below): patches 1 to 6 of the RFC v7 series "vmapple: make it work on the latest macOS release" (Mohamed Mediouni), and the branch's commits for HVF's ISV=0 data aborts and in-kernel vGIC, the secondary CPUs' pointer authentication keys, macOS 14 and later and macOS 27 guests, the AES engine's refusal without a crypto library, and `usb-vmapple-tablet`, Virtualization.framework's USB pointing device | `00eb197889`, `4d4daab1a0`, `1161969f05`, `d24cde8e6e`, `ab4c3018f4`, `d10ee1dd7b`, `1d0776ac53`, `3deaf0f735`, `74d5134fb9`, `29043c9b34`, `eb67b81577`, `743bbba8f9`, `ffca79f534`, `6a54a097bd`, `eae5dd4a5c`, `4a39ef8d54`, `d01f28c9ed`, `93f9f40cdc`, `5c42f3fce4` |
 | apple-gfx, Apple's paravirtualized GPU device on the library, with its windows, its option ROM, its IOSurface device and the VideoToolbox and M2 scaler devices, removed: `vmapple`, whose display was `apple-gfx-mmio`, stayed in the tree unbuilt until the next row's commits; the option that finds the library is `reims_vgpu` (`--enable-reims-vgpu`) | `96e1b470` |
 | `vmapple` for Ambrosia, built by default in an `aarch64-softmmu` build again: the machine without apple-gfx's display; no kernel-entry hook (the firmware makes macOS's kernel-entry changes, so AVPBooter boots only macOS 12 and 13 guests); RAM at 4 GiB, with the PCIe MMIO window from 0x50000000 below it for 1 GiB BARs (AVPBooter does not boot on this layout); TCG with the `max` CPU and a 24 MHz generic timer; the guest's write to its DMA configuration doorbell at 0x4ffff8 ignored, which panicked a macOS 27.0.1 kernel under TCG; and `virtio-net-pci` without its control queue in the machine's defaults, since one boot in four to six of a macOS 26 or 27 guest missed the completion of its first control command and never started DHCP | `15989559`, `b6821b78`, `981994e8`, `c629d147`, `42e7766d`, `1b3509f3` |
-| BAR 2 is one RAM region with no dirty log and no `scanout_written` callback: the library's window draws the scanout again at each refresh while it shows no presented surface | `7365f20e` |
+| BAR 2 is one RAM region over the library's mapping. While a display's window shows the guest's scanout, the device answers the library's `scanout_written` from `DIRTY_MEMORY_VGA` logging on the scanout's BAR, which it keeps on only during such a watch: the callback, on the display's refresh thread, takes no BQL and answers from a main-loop BH's last look at the log, one refresh late; each look takes one snapshot per BAR over every watched span, in whole host pages, as HVF re-protects the range it clears; a span counts as written when it is new, when the log starts and when its BAR moves or is mapped; each log's stop logs one line per BAR with how long it ran, its looks, the host pages they found written and the BAR's page count (under HVF, the bound of what the log's start costs), and reads nothing of the log. Under WHPX, whose log marks every page written, the window draws the scanout at every refresh up to the library's cap of 60 a second (docs/api.md, "The scanout's watch") | `7365f20e`, `4812b33f`, `46ad3c97`, `0dfbc9d2`, `c143c2f4` |
 | `vmapple`'s second clock, `vmapple-rtc` at 0x30240000 as Virtualization.framework has it: a 64-bit microsecond count from the Unix epoch that follows `-rtc`, an ID register reading 0xf001 and no interrupt, beside the PL031. macOS 14 and later keep their RTC offset in it; without it each boot logs "RTC reset likely" and steps the clock back to the disk's last write until a time server answers. macOS 12 and 13 have no driver for it | `665035aa` |
 | `vmapple`'s `max` CPU offers no SME by default under TCG (an optional compat default: under HVF the CPU gets its `sme` property only as its vCPU starts, after the default would apply, so HVF's CPU keeps what the host gives; `-cpu max,sme=on` turns it back on): TCG's streaming vectors reach 2048 bits, and a macOS 14.6.1 kernel sizes each thread's SME state zone from the longest, 74328 bytes, and panics with "zone_create: element size too large". 15.6.1, 26.6.2 and 27.0.1 boot either way; an M1 to M3 under HVF offers no SME | `a25cd13a`, `d4489ead` |
 | `vmapple` under KVM on an arm64 Linux host: KVM passes the guest's PSCI CPU_ON calls to QEMU (an SMCCC filter, `KVM_ARM_VM_SMCCC_FILTER`, Linux 6.4 and later; at `-smp` above 1 a kernel without it is fatal), which starts the CPU through `arm_set_cpu_on()` as under HVF and TCG, so its secondary CPUs take the boot CPU's pointer authentication keys (`cpu-on-copies-pauth-keys`) instead of KVM's reset values; and its CPUs get no PMU (vmapple initializes none, and KVM runs no vCPU with one uninitialized) and PSCI 1.1, which macOS's ApplePSCI takes where it refuses the 1.3 current kernels give. Tested by the Asahi Linux experiment on an M2 Pro (Linux 6.19.14, macOS 27.2.1, `-smp 4`); under HVF and TCG nothing changes | `3d06c211`, `8dda3627`, `055cc6c4` |
@@ -179,11 +182,12 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | WHPX answers CPUID leaf 4 from the CPU model: its exit list lacked the leaf, so Hyper-V answered it with no cache levels, and macOS panicked 1.3 s into boot ("Windows hosts", below) | `cc128f0e` |
 | on Windows, shared RAM (`memory-backend-ram,share=on`, any RAM_SHARED block) is a view of a section the paging file backs, whose handle the RAMBlock keeps (`qemu_ram_get_section`); `qemu_win32_map_alloc` passes a size's high 32 bits ("Windows hosts: guest RAM in a section", below) | `6c2cae16` |
 | `reims-graphics-pci` on Windows: meson looks for the library there too, the memory walk passes each range of RAM that is a view of a section with the section's handle and the range's offset in it, and the control ring's doorbell is the EventNotifier's event | `a86885f8` |
-| the `dsound` audiodev plays where Windows has no recording device: its capture object is optional, where realize failed without one and QEMU exited ("Could not initialize DirectSoundCapture"); an input voice then fails to initialize, and reims-ctl gives such a host's input device a `none` audiodev of its own ("Windows hosts: sound", below) | `e435673c` |
+| the `dsound` audiodev opens no device at its realize, so QEMU starts whatever sound devices Windows has, where it exited without an output device, and before `e435673c` without a recording device too ("Could not initialize DirectSoundCapture"). Each voice opens its direction's default device as it starts, the voices of a direction sharing one; a voice whose device can't be opened, or whose buffer or device is lost, logs one "unavailable" line, tries again at most once a second, and logs one "recovered" line when it plays again. Meanwhile an output voice drops the guest's audio at its rate by the virtual clock, and an input voice gives the guest nothing. reims-ctl still gives the input device a `none` audiodev of its own where Windows has no recording device, and the VM's sound `none` where it has no output device ("Windows hosts: sound", below) | `e435673c`, `e887a6a1` |
 | WHPX on a host that is not Intel's intercepts the #GP of an MSR access (`intercept-msr-gp`, on by default there): an Intel guest's write of a 64-bit IA32_SYSENTER_ESP or _EIP gives Hyper-V the low 32 bits (QEMU's CPU state keeps all 64 until the vCPU's next full register read, and a read Hyper-V answers itself gives the low 32), and QEMU answers MISC_ENABLE, FEATURE_CONTROL and PLATFORM_INFO, which Hyper-V on AMD answers with #GP: macOS panicked on the first two at boot ("Windows hosts", below) | `40257041` |
 | WHPX offers the guest no TSC deadline timer where Hyper-V refuses its register (`WHvX64RegisterTscDeadline`): the CPU model's `tsc-deadline` is filtered out as a feature the host lacks, and a macOS guest arms the local APIC's timer ("Windows hosts", below). It asks at init, of the one vCPU of a partition made for the question and deleted after it, which has the guest's partition's local APIC emulation, nested virtualization and processor feature banks: after a vCPU 0 made and deleted on the guest's own partition, Windows 10 19045 refused to make the guest's vCPU 0 (reported on that release). Where a step of that partition fails, QEMU warns, naming the step, and offers the timer | `c3704402`, "whpx: probe TSC deadline on throwaway partition and guard WHvResetPartition", `8b67676b` |
 | WHPX resets the partition (`WHvResetPartition`, at vCPU 0's reset-level put) only where Windows has the call: Windows 10 lacks it, and there a reset puts each vCPU's registers alone, where QEMU called the missing entry point and crashed at the machine's first reset (reported on Windows 10 22H2, 19045) | "whpx: probe TSC deadline on throwaway partition and guard WHvResetPartition" |
 | WHPX with kernel-irqchip, where the host's processor features offer nested virtualization but Hyper-V refuses the partition's `NestedVirtualization` property (`WHV_E_UNKNOWN_PROPERTY`, reported on Windows 11 24H2 hosts), warns and goes on with the banks' `NestedVirtSupport` cleared, where QEMU exited | "whpx: make nested virtualization property failure non-fatal", `30d11097` |
+| WHPX's accelerator takes `nested-virt` (OnOffAuto, on by default): off asks Hyper-V for no `NestedVirtualization` on the partition and clears `NestedVirtSupport` from the processor features it is given, where QEMU asked for it wherever kernel-irqchip was on and the host offered it ("Windows hosts", below) | `767eaed1` |
 | on Windows, the `file` driver's thread-pool requests (what reims-ctl's disks use: aio=threads, cache=writeback) answer a failed ReadFile or WriteFile with its error, where a failed read came back as zeros with success; a failed flush frees its request; a truncate sets the end of file without the handle's shared file pointer, which a request finishing between the two calls could move; requests run as coroutines; buffered files take requests at any alignment, where they were aligned to the volume's sector. aio=native's IOCP completion, AioContext moves and direct I/O are fixed in the same change and unused by reims-ctl. A full host disk now pauses the VM, as on Linux (contributor's PR 22, taken whole; measured on a Windows host's USB NVMe system disk, the commit gives the rows) | `2655904c`, `da50fbf9` |
 | on Windows a coroutine's fiber reserves its 1 MiB stack and commits 64 KiB of it at first (`CreateFiberEx`), the rest as the stack grows into it, where `CreateFiber` committed the whole stack, and a NULL fiber, which the host's spent commit charge gave, crashed in `SwitchToFiber`; a fiber that cannot be made, or a thread that cannot become one, is reported (`error_report`) before QEMU aborts, and a thread that already is a fiber is taken as it is (`GetCurrentFiber`) | "util/coroutine-windows: reserve 1 MiB stack with 64 KiB initial commit and check fiber creation", `2d8960b8` |
 | WHPX writes an MMIO exit's aligned 32-bit store itself where it is a `MOV r/m32, r32` or `MOV r/m32, imm32` in 64-bit mode, with no prefix but a REX without REX.W, through a base, a SIB or RIP, decoded from the exit's instruction bytes (`whpx_decode_mov_store32`, `target/i386/whpx/whpx-mmio.h`): it reads only the registers the store names, takes the store only where its address is the exit's guest virtual address, 4-aligned and at the guest physical address's place in its page, writes the 4 bytes and moves RIP past the store, with no page walk and no full register sync. Every other exit goes to the emulator as before, as does a store while the vCPU single-steps, is debugged, is in an interrupt shadow, has an interruption pending or has registers QEMU changed; a write the memory system refuses (`MEMTX_ACCESS_ERROR`) leaves RIP at the store, as the emulator does. `tests/unit/test-whpx-mmio.c` holds the decoder and the address check on any host | "whpx: fast-path aligned 32-bit MMIO MOV stores", `2517812e`, `30d11097` |
@@ -196,8 +200,14 @@ virtio device (`d151bcd9`, upstream's `b501f21312`).
 | the x86 CPU's `x-avx512-xstate` property (off by default) lists the AVX-512 state components (opmask, ZMM_Hi256, Hi16_ZMM) in CPUID leaf 0xD whatever leaf 7 says, so a guest may turn them on in XCR0 while its feature bits say no AVX-512; the accelerator's filter drops them where the host lacks them ("x86-64 macOS guests: the CPU model", below) | `c3e40185` |
 | `nvme` and `nvme-ns` take `rerror` and `werror` (AUTO, so a `-drive`'s apply; they forced report on their drive before), and a failed Read, Write, Write Zeroes, Flush or Dataset Management on an I/O queue of a namespace that is not zoned follows the drive's action: under `-drive`'s default `werror=enospc` a write that finds the host's disk full is held with no completion, QEMU pauses the VM (`io-error`, the drive's `io-status` `nospace`), and the resume runs it again, as AHCI and virtio-blk do; upstream's completed it to the guest with Write Fault. Other commands and errors complete with their error as before (qtests `enospc-pauses`, `enospc-reset`, `eio-reports`) | `51d47e28` |
 | `pflash_cfi01` (an x86-64 guest's OVMF variables): a program or erase whose write to the drive fails under the drive's stop action (`-drive`'s default `werror=enospc`; `if=pflash` takes no `werror`) marks its bytes and pauses the VM (`io-error`, the drive's `io-status` `nospace`), and the resume writes them again from the flash's memory; upstream's logged "Could not update PFLASH" and went on, so the file lost the change, which was gone at the next start. Other errors log the line as before (qtest `pflash-cfi01-test`) | `1e223049`, `0beafad0` |
-| WHPX with kernel-irqchip=off keeps the TPR an emulated instruction writes (a read-modify-write of the xAPIC's TPR, an x2APIC WRMSR): `whpx_set_registers` takes the APIC's TPR as CR8's only where it writes CR8, so `whpx_vcpu_pre_run` writes the new TPR to CR8, where the next exit put CR8's old TPR back into the APIC and undid the guest's write (measured with a guest of our own on the Windows mini: 0x00 read back for 0x50 written, 3 of 3) | `79d47edf` |
+| WHPX with kernel-irqchip=off keeps the TPR an emulated instruction writes (a read-modify-write of the xAPIC's TPR, an x2APIC WRMSR): `whpx_set_registers` takes the APIC's TPR as CR8's only where it writes CR8, so `whpx_vcpu_pre_run` writes the new TPR to CR8, where the next exit put CR8's old TPR back into the APIC and undid the guest's write (measured with a guest of our own on a Windows host: 0x00 read back for 0x50 written, 3 of 3) | `79d47edf` |
 | configuring QEMU on a Windows host without Developer Mode or an administrator's rights copies the install tree's entries into `qemu-bundle` where `os.symlink` is refused (WinError 1314), where `scripts/symlink-install-tree.py` stopped the configure step; an entry built after it is left out of the bundle, which only a run from the build tree reads (`ninja install`, which `scripts/install-ctl.sh` runs, installs from the build); `tests/symlink-install-tree` runs the script with `os.symlink` refused | `82840252`, `d20c59a1` |
+| on Windows, a memory backend's `prealloc` touches the guest's pages in up to `prealloc-threads` threads, at most 64, each taking a contiguous share of the pages (`util/oslib-win32.c`), where it touched them on one thread; each touch still writes a zero to the page's first byte, as before, and an asynchronous prealloc is still done before the call returns | `c352e26f` |
+| qemu-vdagent carries PNG and TIFF images (`QEMU_CLIPBOARD_TYPE_PNG`, `QEMU_CLIPBOARD_TYPE_TIFF`, VD_AGENT_CLIPBOARD_IMAGE_PNG/TIFF) in a buffer of up to 64 MiB, where it carried text in 1 MiB; and resets the clipboard serial only while its peer is not yet registered, as spice-vdagentd announces its capabilities twice, and the reset at the second closed the port, which the macOS agent never reopens, so its clipboard stayed dead | `10b1bdf7` |
+| on Windows, `-object win32-clipboard`, a clipboard peer that bridges QEMU's clipboard to the Windows clipboard with no display front end (`-display none`, as reims-ctl runs QEMU): text as CF_UNICODETEXT, images to the guest as PNG from the Windows "PNG" format or CF_DIB, and from the guest as both, converted with the Windows Imaging Component (`ui/win32-clipboard.c`) | `44ac7aec` |
+| a qcow2 node writes an L2 table back only once a completed flush of the image's file covers every write its entries depend on (the refcount blocks written for them, and the data, zero and COW writes of each request linked into them), as before; the flush that satisfies that dependency is now made with the node's lock (`s->lock`) dropped. Each table cache records the file's write generation when its dependency is set and after its last write, and an entry write skips the dependency flush where a completed flush already covers them (`qcow2_cache_dependency_state`), on every path, cache eviction included. Flush-to-os writes the refcount cache under the lock, drops it, flushes the file and checks again, at most four times, then writes the caches as before; any state it does not name keeps the flush under the lock, as does an external data file. A compressed cluster's dependency is raised once its data is written, as its L2 entry is linked first. On an image that keeps discarded clusters (`discard-no-unref=on`), the writes after a discard made the next guest flush hold the lock, and every other request on the disk, for that sync: 29.4 s and 34.1 s on a filesystem over an iSCSI LUN after the guest wrote 4 GB (job `m3-max-102673`), and 30.9 s with a sync before the lock (`f7ac0f00`, job `m3-max-102876`). iotest 122's writeback case arms its failing flush at `flush_to_os`; `tests/qcow2-dependency-flush` rebuilds the image as a host crash could leave it at each L2 table write, from a blklogwrites log, and reads each cluster back | `f7ac0f00`, `2e4cbe08`, `f5ec68eb`, `d0421f26`, `f14c21a5`, `f784646d`, `3f8d8066` |
+| on a Linux host each KVM vCPU thread and the main loop ask the kernel for a 100 us CPU slice (`sched_setattr`), keeping their policy and nice, with `SCHED_FLAG_RESET_ON_FORK`, so every thread they start begins at the kernel's slice ("The wake slice", below); a refusal is a warning on stderr, once for each class of thread, and each thread's ask is the trace event `qemu_thread_wake_slice` | `f4fda782`, `31d53121`, `18b48704` |
+| the iotests' `check`, with no `SOCK_DIR` set, makes its socket directory as `/tmp/s-xxxxxxxx` where `/tmp` exists, so a test's socket paths stay within the 107 bytes a UNIX socket's path holds (`tests/qemu-iotests/testenv.py`) | `cdca5bf3` |
 
 The branch's other commits are the apple-gfx work `96e1b470` removes, and
 `cfaadbfa09`, an HVF workaround that `478c28ff70` reverts, upstream having
@@ -246,16 +256,20 @@ is its transport:
   Linux a shared mapping of a memfd of the library's, on macOS private
   anonymous memory), as one RAM region over the mapping: the control rings,
   below `RVG_GRAPHICS_ALLOCATIONS_OFFSET` (0x400000), and the guest's
-  allocations from there. It has no dirty log: the library's window draws
-  the guest's scanout again at each of the display's refreshes while it
-  shows no presented surface.
+  allocations from there. While a display's window shows the guest's
+  scanout, the device keeps `DIRTY_MEMORY_VGA` logging on the scanout's BAR
+  and answers the library's `scanout_written` from the log, so the window
+  draws the scanout again only at a refresh after the guest wrote it, at
+  most 60 times a second; with no such watch, neither BAR logs (docs/api.md,
+  "The scanout's watch").
 - **The guest's Shared pool**: at realize the device reserves guest
   physical addresses with no RAM under them, as many as the host GPU's
-  memory heaps hold, every heap summed. It offers the library the room from
+  memory heaps hold, every heap summed, at most the guest's RAM (the
+  library's `PoolConfig::sized`). It offers the library the room from
   the host bridge's `pci-hole64-end` rounded up to 1 GiB (0xac0000000, 43
   GiB, on `reims-ctl`'s 8 GiB q35 machine) to three quarters of the guest's
   physical address space, and under KVM and WHPX at most to the end of the
-  host's (CPUID 0x80000008's bits, 39 on the Windows mini's Coffee Lake
+  host's (CPUID 0x80000008's bits, 39 on a Windows host's Coffee Lake
   against the guest's default 40), which they refuse to map past, in whole
   GiB, and after the create reserves the
   range the library took of it (`rvg_graphics_device_pool_range`,
@@ -292,21 +306,22 @@ is its transport:
   of a removal run on the library's thread, outside the BQL
   (`whpx_map_ahead`, `whpx_unmap_before_del`), and the listener skips them.
   The teardown takes every piece out before the library's release.
-- The memory heaps that size the pool's range, measured 11-18 with
-  `vulkaninfo`, summed: 47.48 GiB on ms01's RTX 3090 (24 GiB of its own,
-  a 23.24 GiB host heap and a 0.24 GiB window) and 46.10 GiB on um870's;
-  23.24 GiB on ms01's Iris Xe, its one heap; 30.11 GiB on um790's
-  RTX 2080, 38.56 GiB on its RX 7900 XTX, and 16.58 GiB on its 780M,
+- The memory heaps that size the pool's range (at most the guest's RAM),
+  measured 11-18 with
+  `vulkaninfo`, summed: 47.48 GiB on one RTX 3090 (24 GiB of its own,
+  a 23.24 GiB host heap and a 0.24 GiB window) and 46.10 GiB on another;
+  23.24 GiB on an Iris Xe, its one heap; 30.11 GiB on an RTX 2080, and
+  in the same host 38.56 GiB on an RX 7900 XTX and 16.58 GiB on a 780M,
   where RADV splits the APU's memory into a 5.53 GiB host heap and an
-  11.05 GiB device-local one over the same memory (16.57 GiB on um870's);
-  17.61 GiB on gem10's RX 550. A boot on um870's 780M (11-18, 26.7.2)
+  11.05 GiB device-local one over the same memory (16.57 GiB on another host's);
+  17.61 GiB on an RX 550. A boot on a 780M (11-18, 26.7.2)
   logged 16972 MiB of heaps and took 16974 MiB at 0xac0000000, of a room
   of 742400 MiB (725 GiB, to three quarters of the guest's 40 address
   bits), and QEMU reserved to 0xf00000000: that room clamps none of these
   GPUs' sums.
 - Measured 11-17 with the pool's measurement arm (the vCPUs' BQL waits from
   a piece's ask to 20 ms past its add or removal; a 4-thread spinner in the
-  guest; macOS 26.7.2). On um790's 780M under KVM, adds of 256 MiB, 256 MiB
+  guest; macOS 26.7.2). On a Radeon 780M under KVM, adds of 256 MiB, 256 MiB
   and 1 GiB held the BQL 0.56, 1.87 and 0.90 ms (`KVM_SET_USER_MEMORY_REGION`
   0.02-1.05 ms for each address space, `need_inhibit` 0), and a 1 GiB
   removal 2.1 ms (its slot's delete 1.7 ms); the vCPUs waited for the BQL
@@ -362,7 +377,7 @@ is its transport:
 
   | host, accelerator | | N = 0 | N = 500 | N = 2,000 |
   |---|---|---|---|---|
-  | um790 (Ryzen 7 7840HS), KVM | before | 137 / 89 | 2,686 / 813 | 21,034 / 2,799 |
+  | Ryzen 7 7840HS, KVM | before | 137 / 89 | 2,686 / 813 | 21,034 / 2,799 |
   | | after, one ask | 80 / 88 | 217 / 227 | 745 / 779 |
   | | after, runs of 8 | 26 / 34 | 47 / 55 | 119 / 121 |
   | M3 Max, HVF | before | 49 / 24 | 2,773 / 409 | 13,527 / 1,759 |
@@ -390,9 +405,9 @@ is its transport:
   rows, and an ask in a run of 8 31 / 40, 12 / 9 and 25 / 11 us. Most of a
   lone ask there is the commit's fixed part: the three flat views' renders
   and, under KVM, the two slot ioctls. For scale, the runtime's own 16 MiB
-  Shared block costs 1,495 us to allocate, map and first touch on um790's
+  Shared block costs 1,495 us to allocate, map and first touch on a
   780M (RADV, m3-max-48804) and 719 us on the M3 Max (MoltenVK 1.4.2,
-  m3-max-48803), the median of 20, and 1,160 us on the mini's UHD 630
+  m3-max-48803), the median of 20, and 1,160 us on a UHD 630 under Windows
   (m3-max-48865), the median of the 7 of 20 that its driver did not hand
   back from a block freed just before.
 - A piece the runtime holds for reuse keeps its region in the guest's
@@ -427,8 +442,8 @@ is its transport:
   `reims_graphics_prefault_*` traces give each piece's slices, cuts, wall
   and thread CPU time, each pause's wait, and the thread's totals at the
   device's teardown.
-- Measured 11-18 under KVM with the walk harness on um870's 3090 (the pool
-  mapped at 2 MiB) and um790's 780M (at 4 KiB), with the populate
+- Measured 11-18 under KVM with the walk harness on an RTX 3090 (the pool
+  mapped at 2 MiB) and a Radeon 780M (at 4 KiB), with the populate
   (m3-max-49953, 49954, 49970, 49971) and without it (49663, 49683, 49701,
   49962, 50036): the populate fills a 256 MiB piece in 22-31 ms of its
   thread's wall time, 85-119 us of CPU a MiB, and the guest takes no fault
@@ -445,7 +460,7 @@ is its transport:
   the first piece's address space 0 once): too few to tell from chance. The
   boot, the desktop, a window's drag and a GPU benchmark took the same time
   with and without the populate, within the walks' spread, and KVM's master
-  clock stayed on across a guest reboot. Under WHPX on the mini's UHD 630,
+  clock stayed on across a guest reboot. Under WHPX on a UHD 630,
   with QEMU at memory priority 5 (m3-max-50095), 256, 548 and 1024 MiB
   populated in 40, 71 and 119 ms, and an add or a removal held the BQL
   88-236 us.
@@ -487,14 +502,14 @@ is its transport:
   BQL, waited as long: a build that logged the BQL's waits found a vCPU
   waiting 127 ms at 0x806492b4 while a full-screen present loop stalled
   133-283 ms (measured 11-16).
-- Measured on the mini (UHD 630, macOS 26.7.2, present_probe full screen
+- Measured on a Windows host (UHD 630, macOS 26.7.2, present_probe full screen
   with a PNG screendump at +6 s, runs 2 to 6; run 1 meets the guest's
   burst of work after login): with none of the three changes, gap max
   128-148 ms at each screendump; with the interrupts alone 116.6-133.7 ms,
   the vCPUs waiting 111-123 ms for the BQL in `whpx_vcpu_pre_run`; with the
   interrupts and `whpx_vcpu_pre_run`, 116.7-157.9 ms in 4 of 5 runs and
   33.8 ms in one. Under KVM, without the screendump's change, the same
-  screendump cost no frame (ms01's Iris Xe, 33.3-33.7 ms).
+  screendump cost no frame (an Iris Xe, 33.3-33.7 ms).
 - **Displays:** the `displays` property gives the device 1 to 4 displays
   (`RvgGraphicsDeviceConfig`'s `display_count`), 1 by default; realize
   refuses 0 and anything above 4. Display i is head i of QEMU's UI, with a
@@ -518,7 +533,14 @@ is its transport:
   pixel per host point,
   shrunk to fit the screen; then the window keeps the size the person gives
   it, and the display offers the guest that size in pixels at the host
-  screen's rate. On a KDE Wayland desktop of 3840x2160 at 2.1x, 1829x1029
+  screen's rate. An entry may be a shape, `<width>:<height>`
+  (`resolution=16:9,,2560x1440` keeps display 0's window at 16:9 and leaves
+  display 1's free): the window takes sizes in whole steps of the shape
+  alone (16:9's step is 32x18 pixels), opening at the largest at most 1080
+  pixels high, and with no window the display's mode is that size. A shape
+  whose step is more than `RVG_WINDOW_RATIO_STEP_MAX` (256) pixels either
+  way is refused at realize (43:18 steps by 688x288). On a KDE Wayland
+  desktop of 3840x2160 at 2.1x, 1829x1029
   points, `resolution=1280x720` opened the window at 1280x720 points, and a
   macOS 26.7.2 guest ran 2688x1512; `2560x1440` and the default opened it
   shrunk to 1744x981 points, the guest at 3662x2039 (**measured**). Its
@@ -610,6 +632,30 @@ is its transport:
   stays to the exit and drops their events once the console is closed;
   until `baa655fe` the teardown deleted it, and such a callback ended QEMU
   with SIGSEGV at its quit (read from the code; no run reached it).
+- **Migration, and its known limit:** the device blocks no migration. It
+  saves and loads its state through `rvg_graphics_device_snapshot_save` and
+  `rvg_graphics_device_snapshot_load`, and quiesces the device from a
+  migration's setup to its end or failure; a quiesce whose device work under
+  way has not ended after 5 s fails the migration there. Suspend to a file is
+  refused at this build. The library refuses the save while the guest holds
+  any GPU object or registered IOSurface pages, because it records none of
+  them: a load would have to give the guest's objects their old GPU
+  addresses, and metal2vulkan's runtime gives no block back at its old
+  address. It refuses the save, too, while a block release the guest asked
+  for is not yet answered, since a snapshot records no answer owed. It
+  refuses the save the same way on a device with a connected state while a
+  display after display 0 is plugged in, or once one was plugged in while
+  the guest held BAR 5, since a snapshot carries neither which displays are
+  plugged in nor BAR 5's scanout rooms
+  ([graphics-kext/design.md](graphics-kext/design.md), "Snapshots"). The
+  device's migration notifier asks the library for these refusals at the
+  migration's setup (`rvg_graphics_device_snapshot_check`), before it
+  quiesces the device and before QEMU writes any of the guest's RAM, so the
+  migration fails there with the library's `snapshot refused` error line and
+  the guest runs on; the save asks every refusal again. On Linux KVM,
+  reims-ctl's VMs never reach these refusals: their `-cpu` has an invariant
+  TSC (`+invtsc`) and no fixed `tsc-frequency`, so KVM refuses the migration
+  first.
 - **The machine:** macOS places every 64-bit prefetchable BAR below 4 GiB,
   where a 1 GiB BAR needs the window to start at or below 0x4000_0000. So a
   q35 machine with the device keeps at most 1 GiB of the guest's RAM below
@@ -750,13 +796,48 @@ upstream `5bf888673e0d`, read from v7.2's `drivers/dma-buf/udmabuf.c`).
 QEMU puts the guest's RAM, the memfd of `reims-ctl`'s VMs, on 2 MiB pages: it
 advises it `MADV_HUGEPAGE` (`ram_block_add`, `system/physmem.c`), as it does
 the device's RAM from the library's memory (the region, BAR 2, and each piece
-of the Shared pool), and collapses it once its prealloc has run
-(`host_memory_backend_collapse`, `backends/hostmem.c`). The backend logs one
-line saying how many of the RAM's bytes the collapse put on huge pages, in
-how long, and its first failure. The share a host gets depends on its free
+of the Shared pool), and collapses it into huge pages as it preallocates it:
+each of the prealloc's threads populates its band of the RAM, a share of its
+whole 2 MiB units, and then collapses that band
+(`qemu_prealloc_mem_collapse`, `util/oslib-posix.c`, which
+`backends/hostmem.c` calls). The backend logs one line saying how many of the
+RAM's bytes the collapse put on huge pages, in how long (the longest band's
+collapse), and its first failure, then the number of threads and how long
+their prealloc and collapse took. The share a host gets depends on its free
 memory as the VM starts, and the line says what it got.
 
-Measured on msi-5080 (macos-26, 16 GiB, a drag and a UFO test, 2026-10-27),
+**Measured**: the collapse on the prealloc's bands (`3a5c026d`) against one
+pass after the prealloc (`c143c2f4`). Each arm was started paused (`-S`) with
+reims-ctl's own command line. The host was a Ryzen 7 8745H with 16 CPUs
+(CachyOS, Linux 7.3.8; `enabled` always, `shmem_enabled` advise, `defrag`
+defer+madvise), running an 8 GiB VM with 8 vCPUs and 16 prealloc threads,
+with the RTX 3090 holding the device. Before each start, 16 GiB of the
+host's NVMe was read to `/dev/null`, filling the job's 12 GiB memory cgroup
+with page cache. Each run made one warm-up start, which is left out, then
+four starts of each arm in the order A B B A A B B A:
+- m3-max-100361: the time from QEMU's start to its first vCPU thread is
+  equal. One pass took 760 to 780 ms (median 770), and the bands 740 to
+  780 ms (median 760): the bands' slowest is not below one pass's fastest,
+  and the ranges overlap. Every start of both arms put all of the RAM on
+  huge pages. The bands' prealloc and collapse took 628 to 636 ms, against
+  5 to 6 ms for the one pass's collapse after its prealloc, and neither
+  showed in the time to the first vCPU. Before each start, 4.8 to 5.4 GiB
+  of the host's free memory was in 2 MiB or larger blocks.
+- m3-max-100312, an earlier run of the same job, in which only the time to
+  the first vCPU was misread. There the collapse fell short of the whole
+  RAM on 5 of its 9 starts, the warm-up among them ("Cannot allocate
+  memory"), although 7.3 to 8.0 GiB of free memory was in 2 MiB or larger
+  blocks before each judged start. The share on huge pages had a median of
+  98.66% after one pass (100, 96.95, 97.31, 100) and 99.51% after the bands
+  (100, 100, 99.02, 99.02).
+
+The bands gain no time, and showed a larger share once, where collapses fell
+short. They are kept as a built, correct change that is neutral, at the
+cost of one more commit on the QEMU fork and a move of `vendor/qemu`. They
+go if a later census of starts on a host where collapses fall short shows
+the bands' share not above one pass's.
+
+Measured on an RTX 5080 Laptop host (macos-26, 16 GiB, a drag and a UFO test, 2026-10-27),
 with the RAM on huge pages from the THP settings at a fault: KVM mapped about
 10 GiB of the guest at 2 MiB, and the vCPUs' time a frame was 6-7% lower than
 on 4 KiB pages at the same frame rate.
@@ -764,9 +845,11 @@ on 4 KiB pages at the same frame rate.
 ### Linux hosts: guest RAM resident from the start
 
 `reims-ctl` has QEMU allocate the guest's RAM whole as it starts
-(`prealloc=on` on the memfd backend), with as many threads as the guest has
-vCPUs (`prealloc-threads`). Without it, the guest's first touch of a page
-faults on a vCPU, and KVM resolves the fault through `get_user_pages`, which
+(`prealloc=on` on the memfd backend), with as many threads as the host has
+CPUs (`prealloc-threads`; QEMU takes at most the host's online CPUs, 32,
+and one thread for each 64 MiB of the RAM). Without it, the guest's first
+touch of a page faults on a vCPU, and KVM resolves the fault through
+`get_user_pages`, which
 holds the process's mmap lock for read. Where the host backs the memfd with
 transparent huge pages (above), that fault allocates a 2 MiB page, and with
 `defrag` at `madvise` (the kernel's default) and QEMU's `MADV_HUGEPAGE` it
@@ -776,7 +859,7 @@ thread that asks for the lock for write meanwhile (glibc growing a heap by
 `mprotect`, a view's `mmap`) waits behind the fault, and every later reader
 waits behind it, the other vCPUs' faults among them.
 
-Measured on msi-5080 (CachyOS, Linux 7.2.8; transparent huge pages
+Measured on an RTX 5080 Laptop host (CachyOS, Linux 7.2.8; transparent huge pages
 `enabled` always, `defrag` madvise, `shmem_enabled` advise;
 `compaction_proactiveness` 0; macos-26, 16 GiB, 8 vCPUs; Safari playing the
 4K HEVC clips one, two and three at once; 2026-11-08), two boots each way:
@@ -793,23 +876,27 @@ Measured on msi-5080 (CachyOS, Linux 7.2.8; transparent huge pages
   without prealloc).
 
 Through `reims-ctl`, installed by `scripts/install-ctl.sh` (macos-26.7.2,
-8 GiB, 8 vCPUs; 2026-11-08): on um870 (Radeon 780M) QEMU reached its first
+8 GiB, 8 vCPUs; 2026-11-08): on a Ryzen 7 8745H host (Radeon 780M) QEMU reached its first
 vCPU thread 0.53 s after its start and `reims-ctl start` returned in 0.8 s;
-on ms01 (Iris Xe) `start` returned in 8.9 s. Both reached the desktop with
+on a Core i9-13900H host (Iris Xe) `start` returned in 8.9 s. Both reached the desktop with
 all of the guest's RAM in 2 MiB pages.
 
 A host without the free memory for a VM's RAM now refuses the VM as QEMU
 starts, where before it overcommitted: the kernel kills QEMU during the
 allocation, and `reims-ctl start` says what the VM needs and what the host
-has available (seen with an 8 GiB VM in a 3 GiB memory cgroup on um870).
+has available (seen with an 8 GiB VM in a 3 GiB memory cgroup).
 
 ### Linux hosts: `vm.max_map_count`
 
 On Linux the library's views of guest memory take kernel mappings, which
 count against `vm.max_map_count` (the kernel's default is 65,530; some
-distributions raise it). An x86-64 macOS guest hands out its pages
-in 16 KiB clumps laid backwards, and a mapping of a file runs only forwards,
-so a view mapped from the guest's files takes a mapping per 4 KiB page.
+distributions raise it). An x86-64 macOS 15 or 26 guest hands out its pages
+in clumps laid backwards where nothing reverses them, of 16 KiB at the stock
+clump size and of 64 KiB under the `clump_size=16` that new OpenCore images
+set (RgfxGate reverses them:
+[docs/graphics-kext/design.md](graphics-kext/design.md), "Free-page order
+(x86-64)"), and a mapping of a file runs only forwards, so a view mapped from
+the guest's files then takes a mapping per 4 KiB page.
 Measured on an RTX 5080 Laptop GPU host (Linux 7.2.8, `vm.max_map_count`
 1,048,576) with a 16 GiB macOS 26.6.1 guest at 3840x2160 HiDPI on 2026-10-27:
 - 99.97% of the views' mappings were single 4 KiB pages;
@@ -844,8 +931,11 @@ mapping, which no kernel pin takes:
     and through dma-bufs past that.
   - It binds no several dma-bufs behind one buffer (rt's `dma_buf_granule`
     is `None`, read as the device is made), so a view more than one dma-buf
-    holds (udmabuf's defaults: 1,024 runs, 64 MiB) is mapped from its files
-    from the first (`vm.rs`, `past_one_dma_buf`).
+    holds (udmabuf's defaults: 1,024 runs, and 64 MiB on Linux 7.2, no byte
+    limit from 7.3) is mapped from its files from the first (`vm.rs`,
+    `past_one_dma_buf`), counted with the most runs of one at the end of
+    each `rt-diag import-paths` line (`views from files as too large N
+    (most M runs)`).
 - **ANV** imports a view's pages as a dma-buf of the files behind them from
   metal2vulkan d122da6ae3 on: rt takes the first type the query offers that is
   listed, device-local, host-visible and host-coherent, type 1 on the Iris
@@ -854,7 +944,7 @@ mapping, which no kernel pin takes:
   file's pages too, so a view of one run goes by its pointer, held as
   below. It binds no several dma-bufs behind one buffer either, so a view
   more than one dma-buf holds is mapped from its files from the first and
-  imported by its pointer (`vm.rs`, `past_one_dma_buf`).
+  imported by its pointer (`vm.rs`, `past_one_dma_buf`), counted as above.
 - **An import whose pages cannot be mapped so**, within 8,192 mappings of
   the budget, or whose pointer and dma-buf rt both refuse, is made over a
   copy: a Shared block of rt's own that holds the pages' bytes, synced by
@@ -933,10 +1023,38 @@ one 1920x1080 display on an RTX 3090 host, where every import is host
 memory: at the idle desktop, 829 imports, the largest 63.3 MiB, 19 of more
 than 1024 runs of file pages and the most 16,201 (4 KiB pieces); with Safari
 open on wikipedia.org, 4,551 imports and 29 of more than 1024 runs. At
-udmabuf's defaults (1024 runs, 64 MiB) the 16,201-run import is 16 chunks. On
-a Radeon 780M at those defaults the same guest cold-boots to its desktop, and
-Safari loads wikipedia.org and quits, with none of 5,119 dma-buf requests
-refused: 5,095 took one dma-buf, and the rest 2 to 16.
+udmabuf's defaults (1024 runs, and 64 MiB on Linux 7.2, the oldest the device
+runs on, no byte limit from 7.3: `size_limit_mb` is `INT_MAX` there, read in
+upstream `drivers/dma-buf/udmabuf.c`) the 16,201-run import is 16 chunks, cut
+by `list_limit` alone. On a Radeon 780M at its kernel's defaults the same
+guest cold-boots to its desktop, and Safari loads wikipedia.org and quits,
+with none of 5,119 dma-buf requests refused: 5,095 took one dma-buf, and the
+rest 2 to 16.
+
+### Linux hosts: udmabuf's `list_limit`
+
+ANV binds no several dma-bufs behind one buffer (above), so a view of guest
+pages in more runs than udmabuf's `list_limit` is mapped from its files and
+imported by its pointer, and where the view is a surface's pages, each make
+of a texture in place over that import copies the bytes under the texture
+out and back (a restoring make,
+`crates/reims-vgpu-vulkan/src/rt_platform/device.rs`, "Its restoring makes'
+waits"). **Measured** on an Iris Xe (Mesa 26.2.6's ANV, Linux
+7.3.1-1-cachyos) with a colour-grading benchmark of about 153 s in an x86-64
+macOS 26.7.2 guest, two runs at each limit, alternated (potluck job
+`m3-max-96592`, 2026-12-09). At the kernel's default of 1,024, the guest's
+14 to 15 MiB window surfaces, each in more than 1,024 runs, were imported by
+their pointer. In each run, boot included, 206 and 196 restoring makes
+copied 4.07 and 3.44 GB, waited 3.15 and 2.86 s for the GPU work ahead of
+them, and spent 2.56 and 2.01 s in their spans (1.3 to 1.7% of the
+benchmark's time), and QEMU held up to 36,563 mappings. At 32,768 ANV took
+each of those surfaces as one dma-buf, refusing none: 82 and 53 restoring
+makes copied 60 MB a run and spent 0.11 and 0.06 s in their spans, and QEMU
+held up to 1,871 mappings. The benchmark's time and frame rate stayed the
+same (152 to 154 s, 3.9 to 4.0 frames a second at either limit): the GPU's
+work bounds it. The library reads the limit as the host has it and asks no
+host to change it. Reims OS sets it to 32,768 at each start
+(`os/pkg/reims-vgpu/PKGBUILD`).
 
 ### Linux hosts: Intel GPUs without a shared last-level cache
 
@@ -969,7 +1087,7 @@ to mid-command-buffer, and on Gen12.0 turns preemption off during a draw. So
 one draw or one thread group that runs past the timeout is reset, where a
 command buffer of many runs on (**read from code**, Linux 7.0).
 
-**Measured** on `homelab-ms01-1` (Raptor Lake-P's Iris Xe, 96 EUs, GuC
+**Measured** on a Raptor Lake-P's Iris Xe (96 EUs, GuC
 70.49.4, Linux 7.3.1, Mesa 26.2.6, iHD 26.3.5; KDE Plasma on the same GPU),
 2026-11-16, x86-64 macOS 26.7.2 booted cold at master 818868564 with 8 vCPUs
 and 8 GiB, through Safari's scroll, WebGL and video pages, H.264 and HEVC in
@@ -1060,30 +1178,38 @@ directory (qcow2 for a new disk), on QEMU's defaults (`cache=writeback`,
 `aio=threads`) but for a qcow2 image's L2 cache, which may grow to 32 MiB
 (`l2-cache-size=32M`: QEMU's own limit on Linux, and 8 MiB on Windows,
 which maps 64 GiB of a disk of 64 KiB clusters, half a new disk; QEMU
-keeps it to what the image's size needs). It is on AHCI unless the VM's
-settings choose NVMe or virtio, each of which adds `discard=unmap`, virtio
-with an iothread of its own. On AHCI
-the guest's flush (FLUSH CACHE EXT) is not queued: an x86-64 macOS 26.7.2
-guest started no other disk command while one ran, over 1,069 to 1,368
+keeps it to what the image's size needs). It is on NVMe for a VM
+reims-ctl makes. A VM whose settings name no controller, as those of a VM
+made before NVMe was the default do, has it on AHCI until a start with no
+installer attached moves it to NVMe and names NVMe in the settings; settings
+that name another controller keep it ("x86-64 macOS guests: the disk on
+NVMe"). AHCI drops the TRIMs the guest sends (QEMU's default
+`discard=ignore`). NVMe and virtio pass them to a qcow2 image of version 3,
+which keeps their clusters (`discard=unmap,discard-no-unref=on`, "x86-64
+macOS guests: the disk on NVMe"); for any other image NVMe drops them and
+virtio passes them on freeing their clusters. Virtio has an iothread of its
+own. On AHCI the guest's flush (FLUSH CACHE
+EXT) is not queued: an x86-64 macOS 26.7.2 guest started no other disk
+command while one ran, over 1,069 to 1,368
 flushes a boot. On NVMe it went on reading and writing during its flushes
 (4,870 to 17,485 commands a boot).
 
 **Measured** on two CachyOS hosts (Linux 7.3.3; `/home` on btrfs,
 `compress=zstd:1,ssd,discard=async`), each cold-booting macOS 26.7.2 on the
 Radeon 780M from a reflink clone of the same disk, through a Safari page
-load, a window resize and a scroll (2026-11-11 and 12; on um790 jobs
-m3-max-19441, 19474, 19602, 19604 and 19714, on um870 19679 and 19697). A
+load, a window resize and a scroll (2026-11-11 and 12; on the first host below jobs
+m3-max-19441, 19474, 19602, 19604 and 19714, on the second 19679 and 19697). A
 wait below is a span of 300 ms or more in which none of the guest's
 outstanding disk commands completed, given per boot as a count and the
 total time:
-- On `homelab-um790-xtx-1`'s Lexar NM620 (DRAM-less), a single read, of the
+- On the first host's Lexar NM620 (DRAM-less), a single read, of the
   image's data or of btrfs's metadata, took 0.3 to 2.0 s now and then, and
   once every request on the device took 1.66 s at the same time. A guest
   command waits behind such a read, and a guest flush also waits behind
   btrfs's transaction commit, which comes every 30 s and took up to 2.5 s
   there. On QEMU's defaults six boots had 0, 0, 1 (0.44 s), 2 (0.94 s),
   2 (2.76 s) and 6 waits (3.91 s).
-- On `homelab-um870-1`'s Samsung 970 EVO Plus, the SSD took at most 9 ms
+- On the second host's Samsung 970 EVO Plus, the SSD took at most 9 ms
   over a read, and no guest write took over 69 ms nor a flush over 177 ms.
   Six boots on AHCI, two of them on qcow2 overlays, had no wait but one
   0.33 s read 2 s into a boot, in the firmware; two on NVMe had none.
@@ -1104,7 +1230,8 @@ same jobs:
   no longer hit the host's page cache, so more of them met the SSD's slow
   reads: 29 and 16 of the guest's reads took over 500 ms in a boot, against
   0 or 1 on the defaults.
-- NVMe: 4 waits (2.51 s) and 7 (7.72 s). The guest's TRIMs reach btrfs as
+- NVMe, with `discard=unmap` on its drive as reims-ctl gave it then:
+  4 waits (2.51 s) and 7 (7.72 s). The guest's TRIMs reach btrfs as
   punched holes, one of which waited 831 ms for the image's inode lock.
 
 What NVMe does gain is the boot: the guest answered SSH 9 to 10 s after
@@ -1129,7 +1256,7 @@ on reflink clones with `restrict=on`, `m3-max-29907` and `m3-max-29908`). A
 probe in the guest sleeps 2 ms, then times a syscall, a CPUID or its wake
 of a thread blocked as long, and KVM's and the scheduler's tracepoints on
 the host time the same halts. Each figure is a p50.
-- On `homelab-um870-1` (Ryzen 7 8745H, Linux 7.3.3; `acpi_idle`, whose C3
+- On a Ryzen 7 8745H (Linux 7.3.3; `acpi_idle`, whose C3
   is entered by I/O port 0x415 with a declared exit latency of 350 µs;
   kvm_amd's `avic` off), a vCPU halted for 2.8 ms reached VM entry 48 to
   52 µs after the host's `sched_waking`, from C3 in 85 and 93% of the
@@ -1139,14 +1266,14 @@ the host time the same halts. Each figure is a p50.
   in 39 to 43 µs; and VM entry came 16 to 17 µs after the switch-in. In the
   guest the thread's wake took 25 to 29 µs, and the first CPUID 4.2 to
   4.6 µs, against 1.9 µs after 200 µs asleep and 0.24 µs on the host itself.
-- On `homelab-ms01-1` (Core i9-13900H, Linux 7.3.1; `intel_idle`, with C2
+- On a Core i9-13900H (Linux 7.3.1; `intel_idle`, with C2
   at MWAIT 0x21 and C3 at 0x60; kvm_intel's APICv on, IPI virtualization
   off), the same halts reached VM entry 20 to 23 µs after `sched_waking`,
   30 and 48% of them from C3. In the guest the wake took 5.1 to 5.9 µs and
   the first CPUID 1.0 to 1.25 µs, as after 200 µs asleep.
 - The guest's first syscall after 2 ms asleep costs no more than the host's
-  own: 3.0 to 4.1 µs on um870, where Linux's takes 4.2 to 4.4 µs (1.0 µs
-  back to back), and 0.6 to 0.7 µs on ms01, where Linux's takes 1.7 µs
+  own: 3.0 to 4.1 µs on the 8745H, where Linux's takes 4.2 to 4.4 µs (1.0 µs
+  back to back), and 0.6 to 0.7 µs on the 13900H, where Linux's takes 1.7 µs
   (0.25 µs). macOS on a MacBook Pro's Core i7-9750H takes 3.3 µs (1.2 µs;
   job `m3-max-29818`).
 
@@ -1157,61 +1284,61 @@ and 200 µs again: 30 s of the idle desktop, 40 s of Safari playing H.264
 kcall_split, which times the guest's commit of a Metal command buffer after
 its thread slept (medians of 500). Then Geekbench 7.1.0's Metal timed pass,
 one cold boot per value, in the order 200 µs, 4 ms, 1 ms, 200 µs. Jobs
-`m3-max-30079` on um870's Radeon 780M and `m3-max-29946` on ms01's Iris
+`m3-max-30079` on the 8745H's Radeon 780M and `m3-max-29946` on the 13900H's Iris
 Xe, 2026-11-14. Package W is RAPL's package energy over the window or the
 pass; poll CPUs is KVM's own halt-poll time.
 
 | host | `halt_poll_ns` | GB total s | vCPU CPUs | poll CPUs | package W |
 |---|---|---|---|---|---|
-| um870 | 200 µs | 173.1 | 0.53 | 0.026 | 16.8 |
-| um870 | 4 ms | 170.1 | 1.02 | 0.562 | 21.1 |
-| um870 | 1 ms | 172.5 | 0.66 | 0.179 | 18.4 |
-| um870 | 200 µs | 174.1 | 0.52 | 0.025 | 17.1 |
-| ms01 | 200 µs | 286.6 | 0.48 | 0.025 | 37.4 |
-| ms01 | 4 ms | 285.7 | 0.96 | 0.533 | 38.3 |
-| ms01 | 1 ms | 286.3 | 0.56 | 0.105 | 38.1 |
-| ms01 | 200 µs | 286.3 | 0.47 | 0.025 | 34.7 |
+| 8745H | 200 µs | 173.1 | 0.53 | 0.026 | 16.8 |
+| 8745H | 4 ms | 170.1 | 1.02 | 0.562 | 21.1 |
+| 8745H | 1 ms | 172.5 | 0.66 | 0.179 | 18.4 |
+| 8745H | 200 µs | 174.1 | 0.52 | 0.025 | 17.1 |
+| 13900H | 200 µs | 286.6 | 0.48 | 0.025 | 37.4 |
+| 13900H | 4 ms | 285.7 | 0.96 | 0.533 | 38.3 |
+| 13900H | 1 ms | 286.3 | 0.56 | 0.105 | 38.1 |
+| 13900H | 200 µs | 286.3 | 0.47 | 0.025 | 34.7 |
 
 | host | `halt_poll_ns` | video W | vCPU CPUs | poll CPUs | wake after 2 ms, µs | CPUID after 2 ms, µs | `single.sleep` / `tex1.sleep` commit, µs |
 |---|---|---|---|---|---|---|---|
-| um870 | 200 µs | 7.74 | 0.50 | 0.055 | 29.1 | 4.18 | 19.8 / 47.6 |
-| um870 | 1 ms | 7.53 | 0.65 | 0.267 | 28.5 | 4.04 | 24.4 / 49.6 |
-| um870 | 4 ms | 24.72 | 2.95 | 2.107 | 4.9 | 1.16 | 15.5 / 34.9 |
-| um870 | 200 µs | 7.38 | 0.50 | 0.053 | 25.0 | 4.50 | 24.0 / 52.0 |
-| ms01 | 200 µs | 23.4 | 0.38 | 0.057 | 5.72 | 1.25 | 13.4 / 37.6 |
-| ms01 | 1 ms | 24.0 | 0.52 | 0.274 | 6.15 | 1.20 | 12.0 / 27.4 |
-| ms01 | 4 ms | 41.2 | 4.27 | 2.651 | 4.46 | 1.10 | 8.0 / 18.7 |
-| ms01 | 200 µs | 25.0 | 0.44 | 0.084 | 5.86 | 1.00 | 12.8 / 29.1 |
+| 8745H | 200 µs | 7.74 | 0.50 | 0.055 | 29.1 | 4.18 | 19.8 / 47.6 |
+| 8745H | 1 ms | 7.53 | 0.65 | 0.267 | 28.5 | 4.04 | 24.4 / 49.6 |
+| 8745H | 4 ms | 24.72 | 2.95 | 2.107 | 4.9 | 1.16 | 15.5 / 34.9 |
+| 8745H | 200 µs | 7.38 | 0.50 | 0.053 | 25.0 | 4.50 | 24.0 / 52.0 |
+| 13900H | 200 µs | 23.4 | 0.38 | 0.057 | 5.72 | 1.25 | 13.4 / 37.6 |
+| 13900H | 1 ms | 24.0 | 0.52 | 0.274 | 6.15 | 1.20 | 12.0 / 27.4 |
+| 13900H | 4 ms | 41.2 | 4.27 | 2.651 | 4.46 | 1.10 | 8.0 / 18.7 |
+| 13900H | 200 µs | 25.0 | 0.44 | 0.084 | 5.86 | 1.00 | 12.8 / 29.1 |
 
-Safari presented 474 to 491 frames in each 10 s file on um870 at every
-value, and 487 to 491 on ms01, but for the boot's first file. The idle
-desktop drew 3.2 to 3.8 W on um870 at every value, but for the second
-200 µs window's 9.8 W, in which the guest kept 0.64 vCPUs busy. On ms01 it
+Safari presented 474 to 491 frames in each 10 s file on the 8745H at every
+value, and 487 to 491 on the 13900H, but for the boot's first file. The idle
+desktop drew 3.2 to 3.8 W on the 8745H at every value, but for the second
+200 µs window's 9.8 W, in which the guest kept 0.64 vCPUs busy. On the 13900H it
 drew 18.5 and 19.5 W at 200 µs, 22.3 W at 1 ms and 23.7 W at 4 ms, with
 0.25 CPUs polling.
 
 No value beats KVM's default on either host. At 4 ms the guest's cold wake
-is gone, a slept commit is 4 to 19 µs shorter, and um870's Geekbench pass
+is gone, a slept commit is 4 to 19 µs shorter, and the 8745H's Geekbench pass
 is 1.7 to 2.3% shorter (in its Background Blur, Face Tracking, Super
-Resolution and Feature Matching workloads), ms01's no shorter. For that the
-host polls half a CPU more over the pass, 4 W more on um870, and 2.1 to
+Resolution and Feature Matching workloads), the 13900H's no shorter. For that the
+host polls half a CPU more over the pass, 4 W more on the 8745H, and 2.1 to
 2.7 CPUs while Safari plays a video, 16 to 18 W more on both hosts. At
 1 ms the probe's 2 ms halts outlast the window, so its wake is unchanged;
 the Geekbench totals fall inside or 0.6 s beside the two 200 µs passes'
 spread; and the host polls 0.2 CPUs more during the video, and draws 1.3 to
-1.6 W more over um870's pass.
+1.6 W more over the 8745H's pass.
 
 `-overcommit cpu-pm=on` lets the guest's HLT, MWAIT and PAUSE run without
 exits, so each vCPU keeps a host CPU busy while the guest idles: in boots
-of jobs `m3-max-29907` and `m3-max-29908`, 7.98 CPUs on um870, its package
+of jobs `m3-max-29907` and `m3-max-29908`, 7.98 CPUs on the 8745H, its package
 at 5.97 W where the idle windows without it drew 3.2 to 4.0 W, and 8.0 CPUs
-on ms01, at 20.1 W where they drew 16.8 to 19.5 W but for one of 23.8 W.
-On um870 the cold costs stay: the guest's 2 ms wake took 22 µs and its
+on the 13900H, at 20.1 W where they drew 16.8 to 19.5 W but for one of 23.8 W.
+On the 8745H the cold costs stay: the guest's 2 ms wake took 22 µs and its
 CPUID after 2 ms 4.1 µs.
 
 ## Windows hosts
 
-Windows hosts are being brought up on homelab-mac-mini-2018 (Windows 11
+Windows hosts are being brought up on a Mac mini 2018 (Windows 11
 26H2, i7-8700B, 64 GiB, Intel UHD 630), where `scripts/install.ps1`
 installs reims-ctl as README.md says ("Windows hosts: installing", below).
 QEMU builds there in MSYS2's CLANG64 environment (clang and lld; QEMU builds on
@@ -1224,7 +1351,7 @@ runs x86-64 guests under WHPX, the Windows Hypervisor Platform
   --enable-gtk --enable-slirp --disable-rust --disable-docs --disable-werror
 ```
 
-**Measured** on the mini (2026-11-15, clang 23.1.5): configure took 169 s
+**Measured** on the Windows host (2026-11-15, clang 23.1.5): configure took 169 s
 and `ninja -j12` 349 s for a clean build; the binary's accelerators are tcg
 and whpx. Without a `reims-vgpu.pc` on its `PKG_CONFIG_PATH`, configure finds
 no library ("Run-time dependency reims-vgpu found: NO") and leaves
@@ -1250,12 +1377,38 @@ the library and `ninja -j12 qemu-system-x86_64.exe` 293 s, beside SDL
   (`osfmk/i386/cpu_threads.c:198`, zero divisor), under `-cpu host` and
   `kernel-irqchip=off` alike.
 - **The host's CPUID.** WHPX offers the guest no invariant TSC (CPUID
-  80000007h EDX bit 8) and no ARAT (06h EAX bit 2) on the mini, so `check`
+  80000007h EDX bit 8) and no ARAT (06h EAX bit 2) on the Windows host, so `check`
   warns about both. macOS boots without them: its kernel takes the TSC
   deadline timer, at 3.19 GHz.
 - **No `dump-guest-core=off`.** QEMU refuses it on Windows ("Dumping guest
   memory cannot be disabled on this host") and exits, so a Windows host's
   `-machine` leaves it out.
+- **Nested virtualization.** `reims-ctl` runs an x86-64 VM on
+  `-accel whpx,nested-virt=off` where the QEMU it runs lists `nested-virt`
+  in `-object whpx-accel,help`, and on `-accel whpx` where it does not, as a
+  QEMU ends at its start on an accelerator property it does not know.
+  Without the switch, QEMU gives the partition nested virtualization
+  wherever the host's processor features offer it (`NestedVirtSupport`,
+  which the Windows host's i7-8700B (Mac mini 2018, Windows 11 build 26300)
+  reports). The guest has no VMX either way: WHPX answers CPUID leaf 1 from
+  QEMU's CPU model, whose bit is clear in `reims-ctl`'s
+  `Skylake-Client-noTSX-IBRS`, and `reims-ctl` adds `vmx=on` only on a Linux
+  host whose KVM offers it.
+  **Measured** on that host (2026-12-07, reims-ctl `57b71e38`, QEMU at
+  `cb715e98`), six cold boots of a macOS 26.7.2 guest on the reims-graphics
+  device, alternating `-accel whpx` and the switch in `reims-ctl`'s command,
+  three of each (medians, and the spread: the largest less the smallest,
+  over the median):
+  - QEMU's start to the Dock: 31.71 s (4.3%) without the switch and 30.97 s
+    (1.3%) with it;
+  - a CPU loop in one process per vCPU, timed by the guest: 5.56 s (13.9%)
+    and 5.35 s (4.8%); in one process, 4.59 s both ways.
+
+  Both gaps, 2.4% and 3.8%, lie inside the spread of the boots without the
+  switch: no gain is shown, on one host.
+- **`ssd` stays at its default.** `ssd=off` would give the partition no
+  separate security domain and the guest none of the processor features
+  IBRS, STIBP, IBPB, SSBD, IBRS_ALL and PSFD (`target/i386/whpx/whpx-all.c`).
 - **An AMD host.** Hyper-V on a Ryzen 5 5600G (Windows 11 Pro 26200, an
   RTX 3060 beside its Radeon iGPU) answers with #GP what an Intel guest
   does there that AMD's CPU does not, and macOS stopped at the Apple logo
@@ -1298,7 +1451,18 @@ Hypervisor Platform on from an elevated PowerShell where it is off (Windows
 then needs a restart), clones the repository into `%USERPROFILE%\reims-vgpu`
 where it runs from no checkout, brings MSYS2's packages up to date
 (`pacman -Syuu`, twice), and runs `scripts/install-ctl.sh --yes` in MSYS2's
-CLANG64 shell. That installs its MSYS2 packages with pacman and, where
+CLANG64 shell. Run from no checkout again, it finds that clone, and where
+the clone has the channel's branch checked out with no changes of its own
+(the build's `Cargo.lock` aside, and vendor/qemu's commit) and the remote
+branch has its commit, it says the commit it moves from and the one it
+moves to and runs install-ctl.sh with `--update` too, the pull
+`reims-ctl update` runs, which also fetches vendor/qemu at the new commit's.
+Anywhere else (another branch, changes, no remote branch, a fetch that
+fails, commits the remote lacks) it says why in one line and builds the
+clone as it is (`Test-CloneUpdate`). Run from a checkout, it builds that
+checkout as it is. install-ctl.sh installs its MSYS2 packages with pacman, in up to three
+tries 5 seconds apart (a download from MSYS2's mirrors can stall, which
+fails pacman's whole transaction), and, where
 there is no rustup, rustup with the `x86_64-pc-windows-gnullvm` host, whose
 builds link with CLANG64's clang and lld; it builds the library's dist tree
 and QEMU, `qemu-system-x86_64` for x86-64 VMs and `qemu-system-aarch64` for
@@ -1331,7 +1495,7 @@ same variable skips install-ctl.sh's checks of the host for VMs (KVM,
 `/dev/udmabuf`, `vm.max_map_count`, `min_ttl_ms`, the USB udev rule and the
 kvm group), and on a Mac it skips nothing (each script's header).
 
-**Measured** on the mini (2026-11-16, `m3-max-36191`), in a scratch MSYS2
+**Measured** on the Windows host (2026-11-16, `m3-max-36191`), in a scratch MSYS2
 extracted from MSYS2's base archive (its package list of 2026-09-27, so the
 update step had work to do) and a scratch user profile with rustup's
 `rustup-init` run there beforehand:
@@ -1351,7 +1515,7 @@ update step had work to do) and a scratch user profile with rustup's
   tried it for a minute, the move of QEMU's staged install failed once with
   "Permission denied" (`m3-max-36159`).
 
-**Measured** on the mini (2026-11-16, `m3-max-36662`), with a scratch user
+**Measured** on the Windows host (2026-11-16, `m3-max-36662`), with a scratch user
 profile whose rustup `rustup-init` made with the `x86_64-pc-windows-msvc`
 default host and the stable toolchain as its default, as a Windows user's
 usually is: install-ctl.sh took 943 s (the library's release build 6 min
@@ -1360,13 +1524,50 @@ user's toolchains. `rustup default` still named
 `stable-x86_64-pc-windows-msvc` afterwards, and the user's PATH and rustup's
 uninstall entry were as before. reims-ctl.exe and reims-util.exe import the
 Universal CRT's `api-ms-win-crt-*` and no `VCRUNTIME140.dll`, which an MSVC
-build imports. `doctor` passed every line. The mini's own rustup has the
+build imports. `doctor` passed every line. The Windows host's own rustup has the
 MSVC default host too, with Visual Studio 18's build tools, so builds for
 that host link there; no host here lacks them.
 
 install.ps1's winget and hypervisor-platform steps ran only as dry runs
 (`-DryRun`, with `REIMS_INSTALL_PRETEND_MISSING` naming each step's check as
 failed): no clean PC has run them.
+
+### Windows hosts: the guest's disk
+
+On a Windows host every drive takes QEMU's thread pool (`aio=threads`, the
+`file` driver's default) with the host's cache kept, as on Linux and macOS:
+no drive names an AIO. The fork's pool runs each request as one blocking
+`ReadFile` or `WriteFile` on a thread of the pool, a request of many
+segments (an NVMe transfer's 4 KiB pages) gathered into one call through a
+buffer of the thread's own (`block/file-win32.c`), and retries a call
+Windows refuses for want of a resource for up to 10 s.
+
+QEMU's native AIO (`aio=native`, `block/win32-aio.c`, overlapped requests
+completed through an I/O completion port on the event loop) was measured
+against that pool with the guest's disk on NVMe: an x86-64 macOS 26 guest on
+a Windows 11 26H2 host (Intel UHD 630), two rounds of each, arms alternated.
+
+| measure | thread pool | native AIO |
+|---|---|---|
+| sequential write, MB/s | 535.5 | 547.8 (+2.3%) |
+| sequential read, MB/s | 2848.2 | 1443.6 (-49.3%) |
+| random 4 KiB read, queue depth 1, IOPS | 4032 | 3996 (-0.9%) |
+| random 4 KiB read, queue depth 32, IOPS | 6913.5 | 6028 (-12.8%) |
+| random 4 KiB write, queue depth 1, IOPS | 4994 | 4259 (-14.7%) |
+| random 4 KiB write, queue depth 32, IOPS | 4325.5 | 4465 (+3.2%) |
+
+App launches were within each other's spread (5.83 s against 6.05 s). An
+earlier measurement on SATA, against QEMU's synchronous pool before the
+fork's, had native AIO ahead; against the fork's pool on SATA it is not
+measured.
+
+The space the guest frees stays in the image's file on a Windows host. NVMe
+drops the guest's TRIMs there, and virtio passes them on, freeing their
+clusters in the image for its next writes; but QEMU's `block/file-win32.c`
+has no discard, so no TRIM punches the file. reims-ctl gives a Windows host's
+disk no `discard-no-unref`, which keeps a TRIMmed cluster in the image marked
+to read as zeros ("x86-64 macOS guests: the disk on NVMe"): it is not run,
+as no Windows host has booted with it.
 
 ### Windows hosts: guest RAM in a section
 
@@ -1384,7 +1585,7 @@ guest. The guest's RAM is one block, so
 `-machine q35,memory-backend=ram -object memory-backend-ram,id=ram,size=4096M,share=on`
 makes one section of it.
 
-**Measured** on the mini (2026-11-15), booting Sequoia's recovery image
+**Measured** on the Windows host (2026-11-15), booting Sequoia's recovery image
 (Darwin 24.4.0) on a 15.8.2 VM's OpenCore and OVMF under WHPX, with
 vmware-svga, 6 vCPUs, 4 GiB and `-display gtk`, each run with the machine
 to itself, QMP screendumps every 15 s, then QEMU's CPU time and memory read
@@ -1402,7 +1603,7 @@ to itself, QMP screendumps every 15 s, then QEMU's CPU time and memory read
 ### Windows hosts: first touch and the working set
 
 What a guest page costs the host under WHPX the first time the guest touches
-it, and whether Windows keeps it. **Measured** on the mini (2026-11-18,
+it, and whether Windows keeps it. **Measured** on the Windows host (2026-11-18,
 development f55cab82f, a macOS 26.7.2 guest with 8 vCPUs and 16 GiB, on the
 reims-graphics device). A probe in the guest touched one byte in each 4 KiB
 page of the memory it took. A tool on the host counted QEMU's page faults
@@ -1414,7 +1615,7 @@ as a user's shell starts it, except where this section says otherwise
 
 The table gives what a touch cost the vCPU that made it, a page being
 4 KiB and a MiB 256 pages. The idle column is boots A and B (`m3-max-49843`,
-`m3-max-49859`), the only ones with the mini to themselves. QEMU ran at
+`m3-max-49859`), the only ones with the host to themselves. QEMU ran at
 priority 4 in them, and their host faults per page show that no page they
 timed was one Windows had taken out. The loaded column is boot H
 (`m3-max-50047`), at priority 5 beside another job's build, which made
@@ -1462,6 +1663,13 @@ guest's other vCPUs faulted the rest of the process back too.
   (200 KiB and 1.38 MiB), and potluck's job object sets no working-set
   limit. A Windows job that boots a guest or times anything sets its shell
   to memory priority 5 first ([lessons.md](lessons.md)).
+- **Not touched at start.** reims-ctl asks no `prealloc` of the RAM
+  backend on Windows, so the first touches above run on the guest's vCPUs.
+  vendor/qemu's Windows prealloc (`util/oslib-win32.c`) would touch the
+  pages as QEMU starts, in `prealloc-threads` threads, and leave every page
+  resident and dirty from then on, so a host short of RAM would page out
+  pages the guest never touched; what that saves a guest and costs such a
+  host is not measured yet.
 
 ### Windows hosts: the Shared pool
 
@@ -1469,9 +1677,9 @@ An x86-64 guest on a Windows host takes its buffers' slabs from the device's
 Shared pool, as on Linux and macOS
 ([graphics-kext/design.md](graphics-kext/design.md), "The Shared pool").
 What a pool block costs it under WHPX beside a region block was
-**measured** on the mini (2026-11-19). The guest was macOS 26.7.2 with 8
+**measured** on the Windows host (2026-11-19). The guest was macOS 26.7.2 with 8
 vCPUs and 16 GiB on the reims-graphics device, under QEMU at memory
-priority 5, each boot with the mini to itself. The build was development
+priority 5, each boot with the host to itself. The build was development
 2b61416c7 with the pool offered (on) and as it was (off), both with timing
 logs added.
 
@@ -1506,7 +1714,7 @@ The means with the pool on, against off:
   the 3D page 3.4% more;
 - each p95 was within 1.1% of off's.
 
-The p99 was about 233 ms in every window of both arms: on the mini, 1.6 to
+The p99 was about 233 ms in every window of both arms: on the Windows host, 1.6 to
 2.3% of present intervals ran past 41.7 ms, up to about 235 ms, pool or no
 pool.
 
@@ -1527,7 +1735,7 @@ once, in 5 rounds that rotate the kinds. The table gives each rate's median in M
   region's alone ran 6,795 to 11,574 MB/s for one thread's store across the
   four boots, and 22,846 to 32,050 for 8 threads' loads.
 - On Linux the same probe put the pool within 5% of the region
-  (homelab-um790-xtx-1 under KVM, `m3-max-51954`). One thread stored 28,531
+  (a Ryzen 7 7840HS under KVM, `m3-max-51954`). One thread stored 28,531
   MB/s into the pool and 29,991 into the region, and 8 threads loaded 77,731
   and 78,000. There, QEMU madvised each piece HUGEPAGE, as it does, and none
   to all of a piece was in huge pages, against 202 of the region's 268 MiB
@@ -1548,11 +1756,12 @@ add's answer.
 
 Of the Windows build's audio backends (none, dbus, dsound, wav, as
 `reims-ctl doctor` lists them), `dsound` plays on the host's own devices,
-and is reims-ctl's default there. Its realize, as QEMU starts, opens
-Windows' default output and recording devices; QEMU exits where the output
-device fails, and before `e435673c` where the recording device fails too
-(read from code: `audio/dsoundaudio.c`, `audio_dsound_realize`).
-**Measured** on the mini (2026-11-16, `m3-max-36142`, QEMU at `979d171c`,
+and is reims-ctl's default there. Until vendor/qemu `e887a6a1` its
+realize, as QEMU started, opened Windows' default output and recording
+devices, and QEMU exited where the output device failed, and before
+`e435673c` where the recording device failed too (read from code:
+`audio/dsoundaudio.c`, `audio_dsound_realize`).
+**Measured** on the Windows host (2026-11-16, `m3-max-36142`, QEMU at `979d171c`,
 realized paused): it has two output devices and no recording device
 (`waveOutGetNumDevs` 2, `waveInGetNumDevs` 0), and QEMU exited with "Could
 not initialize DirectSoundCapture" on `dsound`, on `dsound` with
@@ -1561,20 +1770,72 @@ device alike; on `none` it realized. So none of these options avoided it,
 and the walk's VM started only on `wav` (`m3-max-35999`, where three
 `afplay` pings in the guest grew `qemu.wav` from 442 KB to 1.66 MB).
 
-From `e435673c` the recording device is optional: where it can't be
-opened, `dsound` plays and logs the failure, and an input voice on it then
-fails to initialize (read from code). `reims-ctl` counts Windows' devices
+From `e435673c` the recording device was optional: where it couldn't be
+opened, `dsound` played and logged the failure, and an input voice on it
+then failed to initialize (read from code). `reims-ctl` counts Windows' devices
 as `waveOutGetNumDevs` and `waveInGetNumDevs` do at each start
 (`os::sound_devices`), and routes a VM on `dsound` by them
 (`qemu::sound_routing`): with no recording device the input device,
 `audioin`, gets an audiodev of its own, `none`, and the guest records
 silence; with no output device the VM's sound is all `none`. The start
 says so, and `doctor` says which devices there are.
-**Measured** on the mini (2026-11-16, `m3-max-36258`, QEMU at
+**Measured** on the Windows host (2026-11-16, `m3-max-36258`, QEMU at
 `e435673c`): the three runs above that exited all realized, and a VM on
 `dsound` started with its input device on `none`, the start warning so. The
 guest listed an output and an input "Apple Virtual Sound Device", and
 `afplay` of a system sound exited 0 (no one listened at the host).
+
+From vendor/qemu `e887a6a1`, `dsound` opens no device at its realize, which
+loads `dsound.dll` and finds `DirectSoundCreate` and
+`DirectSoundCaptureCreate` in it. Each voice opens its direction's default
+device as it starts, and the voices of a direction share it (read from code:
+`audio/dsoundaudio.c`, `audio/dsound_template.h`). So QEMU starts on `dsound`
+whatever devices Windows has, and reims-ctl's routing above is unchanged.
+- A voice whose device can't be opened, or whose buffer or device is lost,
+  logs one line, "dsound: playback buffer unavailable (HRESULT ...)" or
+  "dsound: capture buffer unavailable (HRESULT ...)", and tries again at
+  most once a second (`DSOUND_RETRY_NS`). When it works again it logs
+  "dsound: playback buffer recovered" (or "capture buffer recovered").
+- A lost playback buffer is restored in place where DirectSound restores
+  it; a capture buffer is made again. An error that names the device
+  (`DSERR_NODRIVER`, `DSERR_BUFFERLOST`, `AUDCLNT_E_DEVICE_INVALIDATED`,
+  `DSERR_INVALIDCALL`, `DSERR_GENERIC` and a few more) closes the device the
+  direction's voices share, and each voice opens the next one.
+- While it has no device, an output voice drops the guest's audio at the
+  voice's rate by the virtual clock, so the guest's stream keeps its pace
+  and nothing plays; an input voice gives the guest no audio at all, not
+  silence.
+
+**Measured** on the Windows host (2026-12-08, job `m3-max-93512`, a program
+of ours calling `DirectSoundCaptureCreate` as the backend does, on the host
+with no recording device): each call failed with `DSERR_NODRIVER` in 95 µs
+at the median (p10 94.4 µs, p90 98.8 µs, at most 129 µs, over 100 calls),
+and a process's first call took 47 to 53 ms. So a capture voice's retry
+costs about 0.1 ms a second. An output device's open (`DirectSoundCreate`
+and its cooperative level), which a voice makes when its device comes back,
+took 3.9 ms at the median.
+
+**Measured** on the Windows host (2026-12-08, job `m3-max-93518`, QEMU at
+`e887a6a1`, reims-ctl's command for a 26.7.2 x86-64 guest, a two-tone sine
+at -70 dBFS played by `afplay`), from QEMU's log, its `virtio_snd_*` traces
+and its audio session's peak meter:
+- From QEMU's start to the Dock and through a 30 s tone, QEMU logged no
+  `dsound:` line. The guest completed 11 to 12 periods a second, and QEMU's
+  session on the default output was active at the tone's level.
+- With a 70 s tone playing, the default output was moved to the host's
+  other output and back, and then the output QEMU played on was disabled
+  for 10 s and enabled again (by the Sound control panel's own calls).
+  QEMU logged nothing: Windows moved its session to the other output and
+  back.
+- With both outputs disabled for 6 s, QEMU logged "playback buffer
+  unavailable (HRESULT 0x88780096)", `DSERR_BUFFERLOST`, once. The guest
+  went on completing 10 to 12 periods a second, and its 70 s tone took
+  70.8 s. Less than 0.5 s after the outputs came back, QEMU logged
+  "playback buffer recovered", and its session was active at the tone's
+  level again.
+- With no output device, a `DirectSoundCreate` of our own program failed
+  with `DSERR_NODRIVER` in 163 µs at the median (10 calls, after a first of
+  10.4 ms), so an output voice's retry costs about 0.16 ms a second.
 
 On `dsound`, a guest's sound clicked: QEMU wrote audio into the part of
 DirectSound's buffer that DirectSound had already mixed. **Measured** on the
@@ -1658,7 +1919,7 @@ timer run 30 ms late, but the 61 ms already held the timer's wait, so that
 counted the timer twice. With the kick a post waits at most 3.6 ms for its
 write, and the reserve covers the guest's spread and a cursor step.
 
-**Measured** on the mini, the same way (2026-11-24 and 25; 200 s at rest,
+**Measured** on the Windows host, the same way (2026-11-24 and 25; 200 s at rest,
 then 200 s busy). Where the stream starts on the guest's 41.67 ms grid
 decides how near the reserve the later posts come, and a run starts where
 it happens to. So each run's trace was also replayed from every post as the
@@ -1682,13 +1943,13 @@ not found. In `m3-max-73711`, whose busy run had no click, the guest's
 `coreaudiod` logged no overload, skip or glitch; `m3-max-73700` did not
 read that log. A fill's median moves with the start phase as well as the
 reserve: 97.3 to 104.0 ms at 60 ms. The busy phase of `m3-max-73673` is not
-counted: another job ran on the mini beside it, the timer's runs came up to
+counted: another job ran on the Windows host beside it, the timer's runs came up to
 47.6 ms apart, and the guest's posts strayed up to 491 ms from their pace.
 It had 131 clicks and 18 gaps.
 
 On a Linux host, with the kick, the guest's sound had no click and the
 timer kept its period (no run without the kick was made there to compare).
-**Measured** on `homelab-gem10-1` (2026-11-25, job `m3-max-73666`,
+**Measured** on a Ryzen 7 7840HS host (2026-11-25, job `m3-max-73666`,
 vendor/qemu `4d205af8`): a 26.7.2 x86-64 guest with reims-ctl's sound
 (`pipewire`) played the same tone into PipeWire's default sink, the node's
 analog output, whose monitor `parec` recorded.
@@ -1728,12 +1989,12 @@ posts and its device's clock (read from code: `audio/dsound-ring.h`,
 
 A first build of the trim moved DirectSound's own frequency
 (`IDirectSoundBuffer_SetFrequency`, with `DSBCAPS_CTRLFREQUENCY`), and it
-clicked. **Measured** on the mini (2026-12-02, job `m3-max-78976`): 33 to
+clicked. **Measured** on the Windows host (2026-12-02, job `m3-max-78976`): 33 to
 42 ms after each change of the frequency, of any size, the audio moved by 4
 to 19 us, a phase step of up to 0.12 rad at 997 Hz with no change in level.
 35 of the 56 changes at rest crossed the click threshold, 10.8 a minute.
 
-**Measured** on the mini (2026-12-02), as above: 200 s at rest, 200 s busy,
+**Measured** on the Windows host (2026-12-02), as above: 200 s at rest, 200 s busy,
 then 840 s at rest with the device forced 10 Hz fast (+227 ppm). A scratch
 build of each vendor/qemu, never landed, set the buffer's DirectSound
 frequency 10 Hz over its own as the stream started, for the forced drift,
@@ -1760,7 +2021,7 @@ the unexplained skip of `m3-max-73700` above. A period now waits about
 On a Linux host the guest's audio waits less before PipeWire takes it:
 23.8 ms at the median and 52.9 at p99 at rest, from a post's arrival to
 PipeWire's read of its first frame from its ring (job `m3-max-78884`,
-`homelab-gem10-1`, the same guest), with PipeWire's quantum of 256 frames at
+the same host and guest), with PipeWire's quantum of 256 frames at
 48 kHz (5.3 ms) after it. In a run where one more period sat queued in the
 device (`m3-max-78761`), it was 44.6 ms at the median.
 
@@ -1784,6 +2045,56 @@ guest component of ours that reports it ([known-issues.md](known-issues.md),
 
 What `reims-ctl`'s q35 command gives an x86-64 macOS guest, and why
 (`crates/reims-ctl/src/qemu.rs`).
+
+### x86-64 macOS guests: user networking and the ports forwarded into it
+
+An x86-64 guest's network card is one `virtio-net-pci` at slot 3 on QEMU
+user networking, IPv6 off (`netdev` in `qemu.rs`). With networking off the
+machine gets no card at all (`-nic none`): without it QEMU would give q35
+its default user-networking e1000e at slot 1, where the root port sits.
+
+Host ports reach the guest through that one netdev, as `hostfwd`s: the SSH
+port's, on 127.0.0.1 alone (`--ssh-port`, 0 for none), and the forwards a VM
+was given (`--forward`, repeatable in `create` and `set`; `set --forward
+none` clears them):
+
+```sh
+--forward tcp:0.0.0.0:1445-:445    # a guest service, from the host's network
+--forward udp:127.0.0.1:5353-:5353 # this host only
+```
+
+A forward binds 127.0.0.1 or every interface (0.0.0.0), never one picked
+interface address, which goes stale when the host's network changes; it
+speaks tcp or udp. Forwards are saved with the VM (`[[network.forwards]]`
+rows in its `vm.toml`) and refused where QEMU could not take them: a port
+of 0, and one host port under one protocol forwarded twice, the SSH port's
+included. Held while networking is off, they are not made, and are made
+again when it is on. An arm64 VM's netdev is this one, forwards included
+("arm64 guests", below). `show` and the VM's pane in the TUI name them
+after the SSH port (both print `describe` in `cli.rs`); the TUI's edit
+form does not edit them yet, and keeps them. `set --forward` on a running
+VM saves them for its next start, as `set` does every setting (it says
+`saved (at its next start)`): the running QEMU keeps the forwards it
+started with.
+
+QEMU ends a start whose host port it cannot bind, naming the rule alone
+(`Could not set up host forwarding rule 'tcp:0.0.0.0:445-:445'`). The
+start's message then names the port, the forward or SSH port that takes
+it, and why, from one bind of that port made once QEMU has ended: another
+program or VM holds it, or, on Linux, the port is below
+`net.ipv4.ip_unprivileged_port_start` and takes a right the user lacks
+(`forward_note` in `runtime.rs`). On Windows a forward on every interface
+is not bound for this, as a listen of reims-ctl's own there can raise the
+firewall's prompt for it.
+
+On Windows the firewall holds a forward on every interface from QEMU's
+first start (measured on Windows 11 with the firewall on, on a Private
+network): as QEMU listens on 0.0.0.0, Windows Defender Firewall shows its
+"Windows Security" dialog for that QEMU and adds two inbound Block rules
+for its program path, `TCP Query User{...}` and `UDP Query User{...}` on
+the network's profile, before any answer. While they stand, the forward
+answers on the host itself, and a connection from another host times out.
+Forwards on 127.0.0.1 alone raise no dialog and add no rule.
 
 ### x86-64 macOS guests: USB input on xHCI
 
@@ -1818,13 +2129,44 @@ RTX 5080 Laptop GPU host).
 
 **Unknown**: guests before macOS 26 on `qemu-xhci`.
 
+**Measured**: the controller's interrupters. A macOS 26.7.2 guest (8 vCPUs,
+KVM on a Ryzen 7 8745H host) had its keyboard and tablet on `qemu-xhci` as
+reims-ctl gives them. Each of its MMIO accesses was traced in the host's
+kernel for 120 s at the idle desktop and for 120 s while an OpenGL scene
+rendered:
+- At QEMU's 16 interrupters (m3-max-99895), the guest puts 8 MSI-X vectors
+  to use. It completes 41.5 interrupt transfers a second, nearly all of
+  them the keyboard's, and on each one it makes 26.4 MMIO exits to QEMU,
+  all under QEMU's big lock. About 23 of them read or write the IMAN and
+  ERDP registers of the 8 interrupters it set up; the rest read USBSTS and
+  read and write a doorbell. The exits take 557 µs a transfer at idle and
+  412 µs while the scene renders.
+- With `msix=off` (m3-max-99990), every event goes to interrupter 0 on the
+  pin interrupt. The guest still walks its 8 interrupters, and reads each
+  IMAN about twice as often (interrupter 0's five times a transfer): 37.4
+  exits a transfer, 753 µs at idle.
+- With QEMU changed to show 1 or 2 interrupters (HCSPARAMS1's MaxIntrs and
+  an MSI-X table of that size; this change is not in `vendor/qemu`), the
+  guest leaves `qemu-xhci` undriven (m3-max-100114 and m3-max-100143). It
+  uses no MSI-X vector, leaves BAR 0 unmapped, and has no USB input or
+  storage. The reason is not known.
+
+reims-ctl leaves every `qemu-xhci` at QEMU's 16 interrupters, on Linux and
+Windows hosts alike. Not measured: guests on a Windows host, and arm64
+guests (reims-ctl's `vmapple-arm64` profile, whose xHCI controller is the
+`vmapple` machine's own).
+
 ### x86-64 macOS guests: USB passthrough
 
 reims-ctl gives a q35 VM the host's USB devices with QEMU's `usb-host`, on
-the same controller, which has seven ports:
+`qemu-xhci` controllers of seven ports each. The first, at slot 5, holds the
+keyboard, the tablet and the first four devices. A VM given no device has
+that controller alone, and one given any has more from its start ("More
+controllers", below):
 
 ```sh
 -device qemu-xhci,id=xhci,addr=0x5,conditional-intr-mapping=on,p2=7,p3=7 \
+-device qemu-xhci,id=xhci1,addr=0x9,conditional-intr-mapping=on,p2=7,p3=7 \
 -device usb-kbd,bus=xhci.0 -device usb-tablet,bus=xhci.0 \
 -device usb-host,id=usb-1050-0407,bus=xhci.0,vendorid=0x1050,productid=0x0407
 ```
@@ -1834,15 +2176,19 @@ hw/usb/host-libusb.c):
 - The controller has `max(p2, p3)` ports for devices, each a USB 2 and a
   USB 3 port where both counts reach it, and shows the guest `p2 + p3`
   ports, USB 3 ones first. macOS numbers at most 15 ports on a controller,
-  so 7 and 7 is the most with every port taking either speed.
+  and each controller has 15 numbers of its own (**cited**: Dortania's
+  OpenCore post-install guide, "USB mapping", for macOS 10.11 and later;
+  OpenCore's `XhciPortLimit`, which lifted it, is to be off on macOS 11.3
+  and later). So 7 and 7 is the most with every port taking either speed.
 - A USB device takes the first free port, and a port freed goes to the back
   of the free ones, so with fewer USB 2 ports than USB 3 ones a device
   attached and detached again can come to a port of one speed alone.
 - A device that takes the last free port gets a full-speed `usb-hub`
   chained there first, which a high-speed device does not attach to
   ("speed mismatch"). With the keyboard and the tablet, four devices leave
-  one port free, so reims-ctl gives a VM four at most. QEMU's default of
-  four ports would leave room for one.
+  one port free, so reims-ctl puts four on the first controller, and six,
+  which also leave one free, on each other. QEMU's default of four ports
+  would leave room for one.
 - `usb-host` takes a port as it is created, whether its device is plugged
   in or not. Every 2 s QEMU opens the match of each `usb-host` device
   without one, by `vendorid` and `productid`, and by `hostbus` and
@@ -1856,11 +2202,109 @@ hw/usb/host-libusb.c):
   a USB stick or disk loses its disk mid-use, with what the host had not
   written to it yet. reims-ctl refuses to give a guest a USB device that holds
   a disk the host uses (mounted, swap, part of another device), as the device
-  is chosen and at each start (usb.rs, `refuse_in_use`). It does not see a
+  is chosen and at each start (usb.rs, `refuse_in_use`; on a Windows host,
+  "USB passthrough on Windows hosts", below). It does not see a
   chosen device plugged in while its VM runs, which QEMU takes within 2 s,
   whether or not the host's desktop has mounted it by then: write nothing to
   such a device on the host in those seconds, and take it back from the VM
   (`reims-ctl usb VM --remove DEVICE`) before using it on the host.
+
+More controllers, read from reims-ctl's code (usb.rs, `controllers`,
+`start_buses`, `devices_max` and `apply`; qemu.rs, the q35 command):
+- A VM given n devices, n at least 1, starts with 1 + ceil(n / 6)
+  controllers, the fewest that hold its devices with four ports to spare.
+  The further ones are `xhci1` to `xhci16`, at slots 9 and 12 to 26
+  (0x9, 0xc to 0x1a), each with seven ports like the first. The first four
+  devices stay on the first controller, at the ports they had there, and
+  each next six go on the next controller, in the VM's settings' order.
+- A device given while the VM runs (`reims-ctl usb VM --add DEVICE`) goes on
+  the first controller with a port free, which QMP's `qom-list` of
+  `/machine/peripheral` and each `usb-host` device's `parent_bus` tell.
+  With none free, reims-ctl keeps it in the VM's settings and says it joins
+  the guest at the next start, which starts with controllers enough for it
+  and four ports free again.
+- An x86-64 VM takes 96 devices at most: 17 controllers hold 4 + 16 x 6 =
+  100, less the four a start leaves free. An arm64 VM takes four ("arm64
+  guests: USB passthrough"). `reims-ctl usb --help`, its refusal and the
+  interface's USB view say each machine's most.
+- The slots come from q35's address list in qemu.rs, where a device the
+  command has is at the same slot under every setting: 0 the host bridge, 1
+  the root port, 2 AHCI, 3 the network card, 4 the GPU (`reims-graphics-pci`
+  or `vmware-svga`), 5 the first controller, 6 virtio-blk, 7 and 8 the
+  sound devices, 10 the disk's NVMe controller, 11 OpenCore's NVMe
+  controller (a VM with no installer or host disk, whose disk is on NVMe,
+  has no AHCI, and its OpenCore image is there), 27 HDA. Slots 28 to 31 are
+  ICH9's (its root ports, the USB controllers `-usb` would add at 29, its
+  bridge, and LPC at 31). A host disk takes an AHCI port, not a slot.
+  qemu.rs's test `more_usb_controllers_take_free_slots_and_six_devices_each`
+  reads the slot of every PCI device the command gives the machine, with
+  and without AHCI, and fails on a slot two devices take.
+
+**Measured** on a Linux host (kernel 7.3.3) with an RTX 2080, booting
+macOS 11.7.11 (20G1443) and 26.7.2 (25G332) guests on
+`reims-graphics-pci`, each given a second controller by hand (`xhci1` at
+slot 9, as above) and a high-speed Bluetooth adapter on it (0e8d:7902):
+- `ioreg` lists two AppleUSBXHCIPCI controllers, at 0:5:0 and 0:9:0, each
+  with 7 USB 3 and 7 USB 2 ports. The first byte of a device's locationID is
+  its controller's slot: the keyboard and the tablet at 0x05800000 and
+  0x05900000, the adapter at 0x09800000.
+- The adapter ran at 480 Mb/s. On 11.7.11, AppleUserHIDEventDriver drove
+  the keyboard and the tablet on the first controller as before.
+- Taken back over QMP (`device_del`), the adapter left the guest's USB tree
+  within 2 s and the host's driver took it again; given again
+  (`device_add` on `xhci1.0`), it came back within 2 s at 0x09900000,
+  QEMU's port 2 there. QEMU exited with status 0, and the host's driver had
+  the adapter again.
+
+**Measured** on a Linux host, realizing paused (`-S`) the command
+reims-ctl built for x86-64 VMs before a VM with no AHCI had OpenCore's NVMe
+controller at slot 11, when the further controllers took slots 9 and 11 to
+26 and a VM took 102 devices, on `vmware-svga` with audio and a network
+card, given 0, 1, 4, 5, 10, 11 and 102 devices on NVMe, 102 on virtio-blk
+and 5 on SATA (IDs no host device has, so no device opened), and reading
+`query-pci` and `info usb` over QMP:
+- The controllers were 1, 2, 2, 2, 3, 3 and 18, at slot 5 and then 9, 11,
+  12 and on to 26 (0x1a). No other device took slots 9 or 11 to 26: the
+  rest sat at 0 to 4, 6 (virtio-blk), 7 and 8 (sound), 10 (NVMe), 27 (HDA)
+  and 31 (ICH9's LPC, SATA and SMBus functions).
+- Each device was on its controller as above, no `usb-hub` anywhere, and
+  each start had at least four ports free (102 devices: four on the last
+  controller, `xhci17`).
+- Each controller has one BAR, BAR0, of 16 KiB, which `hw/usb/hcd-xhci-pci.c`
+  registers as 64-bit memory and which holds its MSI-X table and PBA; none
+  has an I/O BAR. 18 controllers take 288 KiB of the guest's MMIO space.
+
+**Measured** on a Linux host, realizing paused (`-S`) the command this
+reims-ctl builds for x86-64 VMs on `vmware-svga` with audio and a network
+card, given 0, 1, 4, 5, 7, 10, 11 and 96 devices on NVMe with no installer
+or host disk (so no AHCI, and OpenCore's image on NVMe), and 96 on
+virtio-blk and 96 on SATA, and reading `query-pci` and `info usb` over QMP:
+- The controllers were 1, 2, 2, 2, 3, 3, 3 and 17, at slot 5 and then 9,
+  12 and on to 26 (0x1a). On NVMe the two NVMe controllers sat at 10 and
+  11, with no AHCI; on virtio-blk and SATA, AHCI sat at 2, and virtio-blk
+  at 6. The rest sat at 0, 1, 3, 4, 7 and 8 (sound), 27 (HDA) and 31
+  (ICH9's LPC and SMBus functions), and no slot held two devices.
+- Each device was on its controller as above, no `usb-hub` anywhere, and
+  each start had at least four ports free (96 devices: two on the last
+  controller, `xhci16`, which had four free).
+- Each controller's one BAR was 16 KiB, as above: 17 controllers take
+  272 KiB of the guest's MMIO space.
+
+**Measured** on a Linux host (kernel 7.3.3) with a Radeon 780M, booting
+macOS 11.7.11 (20G1443) and 26.7.2 (25G332) guests on
+`reims-graphics-pci`, each given the same Bluetooth adapter with
+`reims-ctl usb VM --add 0e8d:7902` and started with `reims-ctl start`,
+so that the command had `xhci1` at slot 9 with nothing on it:
+- `ioreg` lists two AppleUSBXHCIPCI controllers, at 0:5:0 and 0:9:0, each
+  with 7 USB 3 and 7 USB 2 ports, and nothing under the second. The
+  keyboard and the tablet stay at 0x05800000 and 0x05900000, and the
+  adapter is at 0x05a00000, the first controller's third port, at 480 Mb/s.
+- `reims-ctl usb VM --remove` took the adapter from the guest within 2 s,
+  and the host's driver (`btusb`) took it again; `--add` while the VM ran
+  gave it back within 2 s on the first controller, at 0x05b00000.
+- `reims-ctl stop` shut each guest down at the keys (QEMU's
+  `qemu_system_shutdown_request reason=6`), and `btusb` had the adapter
+  again.
 
 **Measured** on a CachyOS host (kernel 7.3.1) with a macOS 26.7.2 (25G332)
 guest on reims-graphics-pci, given a USB stick the host's kernel makes
@@ -1954,7 +2398,7 @@ drawn in its first rows):
   stopped within about 100 ms: AVCaptureSession gave no frame in any
   format, on an Iris Xe host (kernel 7.3.1) and with a real high speed
   camera (5986:1193, MJPEG and YUY2) on the RTX 5080 Laptop host.
-- After, at `1890afed` on homelab-gem10 (kernel 7.3.3, Ryzen 7 7840HS;
+- After, at `1890afed` on a Ryzen 7 7840HS host (kernel 7.3.3;
   m3-max-31888), four captures of 4 s each gave 117 to 122 frames, 30 a
   second, none dropped, on `vmware-svga` and on `reims-graphics-pci` (its
   Radeon 780M). Of the frames in the device's own format ('yuvs'), 117 of
@@ -1962,13 +2406,172 @@ drawn in its first rows):
   frames macOS converted to '2vuy' and '420v', every one but the first,
   which was black on both. The guest logged no `mismatched event TRB`.
 - Photo Booth, with the camera at 640x480, showed its frames on
-  `reims-graphics-pci` (homelab-um790-xtx-1's Radeon 780M, at `1890afed`;
+  `reims-graphics-pci` (a Radeon 780M, at `1890afed`;
   m3-max-31967). On `vmware-svga`, for which system_profiler lists no
   Metal support, its viewfinder stayed black while the camera sent 589
   frames (m3-max-31926).
 
-**Unknown**: a guest's view of a device on a USB 3 port; whether macOS
-guests before 26 drive the controller with 14 ports as with 8.
+What you see with an iPhone or iPad given to a VM on a Linux host:
+- While the VM runs, the phone is the guest's. This host's own tools for
+  it, usbmuxd and the programs that use it, don't see it, until you unplug
+  it and plug it in again after the VM stops.
+- If the phone was plugged in before the VM started, the host has taken it
+  already: unplug it and plug it in again while the VM runs, and the guest
+  gets it.
+- `scripts/install-ctl.sh --remove-usb-rule` removes the udev rule that
+  does this. It removes the whole file, so a VM can then be given only the
+  USB devices you may open yourself.
+- This hasn't been tried with a real iPhone or iPad yet. reims-ctl's side
+  of it, the rule file and the markers below, ran on a Linux host with no
+  iPhone plugged in.
+
+Apple's iOS devices on a Linux host, read from reims-ctl's code (usb.rs)
+and usbmuxd's udev rule; no x86-64 guest has been given one:
+- usbmuxd's rule, `39-usbmuxd.rules`, unconfigures each one as it arrives
+  and starts usbmuxd, which claims its interface through usbfs, so the
+  guest lists it and can't use it (measured on an arm64 guest, "arm64
+  guests: USB passthrough"). reims-ctl says so in one line at `usb --add`
+  and at a start (`usb::kept_from_guest`).
+- The install's rule file, `70-reims-ctl-usb.rules`, has a second line
+  (`usb::UDEV_HOLD_RULE`) that takes back what usbmuxd's rule set,
+  `SYSTEMD_WANTS` and `USBMUX_SUPPORTED`, for a device whose serial number
+  names a marker in a user's runtime directory,
+  `/run/user/<uid>/reims-ctl/usb-hold/<serial>`. reims-ctl writes the
+  markers of a VM's iOS devices as it starts the VM or gives it one, and
+  removes them as it stops the VM or takes one back; every other run of
+  reims-ctl removes those of VMs that no longer run, once a minute old
+  (`usb::hold_ios`). A device's `[[usb]]` table keeps its serial number
+  for this. A usbmuxd that runs for another Apple device still takes it;
+  one that holds it alone gives it up as it is unplugged (`usbmuxd -x`),
+  and the line keeps usbmuxd off it as it comes back.
+  `scripts/install-ctl.sh --remove-usb-rule` removes the file, applies
+  udev's rules again to the USB devices plugged in (`udevadm trigger
+  --subsystem-match=usb --action=change`), and removes the user's markers.
+- None of this has run on a device. The line takes back the two keys that
+  a rule for an iPhone's serial number took back on the arm64 guest's
+  host, where usbmuxd then never started.
+
+**Unknown**: a guest's view of a device on a USB 3 port, on any
+controller; whether macOS 12 to 15 guests drive a controller with 14 ports
+as 11.7.11 and 26.7.2 do (above); a guest's boot with more than two
+controllers or more than one device passed through, of which the paused
+realize above checks QEMU's side alone.
+
+### x86-64 macOS guests: USB passthrough on Windows hosts
+
+On a Windows host, reims-ctl gives an x86-64 VM the host's USB devices with
+the same `usb-host` devices and `qemu-xhci` controllers as on Linux (above).
+What differs, read from reims-ctl's code (usb/windows.rs) and QEMU's
+(hw/usb/host-libusb.c, `usb_host_init`):
+- QEMU asks libusb for UsbDk at every start. Where UsbDk is not installed,
+  libusb's WinUSB backend opens only a device whose Windows driver is
+  WinUSB, libusbK or libusb0 (Zadig gives a device one).
+- reims-ctl lists the devices through QEMU's own `libusb-1.0.dll`, beside
+  QEMU's binary, where scripts/install-ctl.sh copies it: one libusb context
+  a listing, on UsbDk where libusb takes it, as QEMU asks. With no QEMU
+  installed, or no libusb beside it, it lists none, and `reims-ctl usb`,
+  doctor and the interface's USB view say why in reims-ctl's words for a
+  missing QEMU (`QEMU is not installed (...)`) or for a file missing beside
+  it (`...\libusb-1.0.dll is missing: reinstall with scripts\install.ps1`),
+  not that no device is plugged in. It counts a device as one QEMU can open
+  under UsbDk, and else where an instance of its IDs has one of those
+  drivers.
+- Names come from Windows' records of its devices: the product string a
+  device reported on its bus, else its `FriendlyName` or `DeviceDesc`.
+  Names and drivers are looked up by vendor and product ID, so two devices
+  with the same IDs get one name and one answer of whether QEMU can open
+  them.
+- The guard that refuses a device holding a disk the host uses (above)
+  holds on Windows too, read from Windows' device tree and volumes where
+  Linux's reads sysfs (usb/pnp.rs, `held`, on Windows' answers from
+  usb/windows/pnp.rs). A disk the host uses is one with a volume mounted at
+  a drive letter or a folder, or with the volume Windows runs from. A
+  volume's disks are those its extents lie on
+  (`IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`, asked again with room for as many
+  as it has), else, where those can't be read, the disk its own device is a
+  partition of (none for an optical disc's). A mounted volume whose disks
+  Windows does not say is on every disk: each USB device holding a disk is
+  then refused, with "maybe mounted at `E:\` (Windows doesn't say which
+  disks the volume is on)". Its USB device is the first USB device among the
+  disk's ancestors in the device tree (`CM_Get_Parent`), not an interface of
+  one, and is found in libusb's listing by its IDs and the ports it and its
+  hubs are plugged into (under UsbDk, its port on its own hub, as libusb
+  1.0.27's UsbDk backend gives it). A second device with the same IDs keeps
+  its own answer, except where those ports can't tell the two apart (the
+  same ports on another bus; under UsbDk, the same port on another hub) or
+  Windows gives no port, where both are refused; and where no device is
+  listed at the ports Windows gives, as where libusb numbers them otherwise,
+  every device listed with those IDs is refused. `reims-ctl usb` says such a
+  device holds the disk, and a choice or a start that gives it is refused
+  with the Linux guard's sentence.
+- A card reader whose empty slot keeps a drive letter may be refused as
+  holding a disk mounted there: **inferred**, where Windows does not give
+  that volume's extents but does give its device's number. No card reader
+  has been tried on our Windows host.
+- Under WinUSB, Windows' storage driver also keeps QEMU from opening such a
+  device. Under UsbDk QEMU can open every device, so without the guard a VM
+  given the USB disk Windows runs from would take it from Windows as QEMU
+  starts: **inferred** from UsbDk's design, not shown, as UsbDk has not been
+  installed on our Windows host.
+
+**Measured** on the Windows host (Mac mini 2018, i7-8700B, Windows 11,
+UsbDk not installed), 2026-12-07, with reims-ctl's debug build at
+`0a480f0be9` and the libusb of a QEMU build of reims-vgpu's:
+- `reims-ctl usb` listed two devices, one of Apple's that Windows names
+  Headset (`05ac:8103`), and the Realtek RTL9210 enclosure of the NVMe disk
+  Windows runs from (`0bda:9210`, storage), each "you can't open it":
+  through WinUSB, as neither has a WinUSB, libusbK or libusb0 driver.
+- A listing with each device's answer took 17.5 ms (median of 30) at
+  `57b71e3884`, where each answer set up libusb again (1.6 ms each), and
+  14.1 ms at `0a480f0be9`, where a listing sets it up once and an answer
+  costs nothing; the TUI's USB view lists every second and asks every row
+  on each draw. A run of `reims-ctl usb` took 77 to 82 ms at the first,
+  and 72 to 78 ms at the second.
+
+**Measured** on the same host, 2026-12-07, with reims-ctl's debug build at
+`89fbd92faf`, settings in scratch directories, and `REIMS_CTL_QEMU` naming a
+`qemu-system-x86_64.exe` that was not there, beside a copy of that QEMU
+build's libusb, so that no command could start a QEMU (none ran):
+- `reims-ctl usb` listed the Headset as "you can't open it", and the
+  enclosure as "storage, holds KINGSTON SNV2S2000G SCSI Disk Device, 2 TB
+  (`\\.\PhysicalDrive1`), which is this host's: mounted at `C:\`" (the
+  disk's name, as Windows gives it, has two spaces after KINGSTON).
+- On a scratch VM, `reims-ctl usb VM --add 0bda:9210` was refused, and so was
+  `reims-ctl start VM` with the enclosure in the VM's settings, before
+  QEMU, each with "USB device Ugreen Storage Device (0bda:9210) holds" the
+  disk as above, then "Unmount or eject it on the host first: a guest given
+  a disk the host uses would destroy it".
+- With no libusb beside the QEMU named, `reims-ctl usb` said
+  "`...\libusb-1.0.dll` is missing: reinstall with `scripts\install.ps1`";
+  with no QEMU at all it said "QEMU is not installed
+  (`...\qemu-system-x86_64.exe` is missing): run `scripts\install.ps1` in
+  your reims-vgpu checkout, or set REIMS_CTL_QEMU to a qemu-system binary",
+  and so did doctor's usb line.
+
+**Measured** on the same host, 2026-12-07, with reims-ctl's debug builds of
+`b9fba485cc`, before the guard, and `73b88c3c4c`, with it failing closed,
+built and run alternately in one run with the host to itself:
+- A listing with each device's answer took 13.6 to 14.4 ms before the guard
+  and 18.1 to 18.8 ms with it (median of 30, three runs each). The guard
+  alone (`held`) took 4.1 ms, 3.5 ms of it reading the disks and their
+  device instances and 0.3 ms reading the volumes. Nothing is cached: the
+  TUI's USB view lists every second.
+- A run of `reims-ctl usb` took 71 to 79 ms before the guard and 75 to 80 ms
+  with it (10 runs each).
+- The enclosure's disk was mounted at `C:\`, read from the volume's extents;
+  no mounted volume was one whose disks Windows does not say.
+
+Apple's iOS devices, read from libusb's source: macOS sets one to a
+configuration other than its first (5 on the arm64 guest's iPhone), and
+QEMU's libusb sets none on Windows. Under UsbDk its `set_configuration`
+does nothing and reports the first configuration as active; under WinUSB
+and libusbK it refuses any but the active one. reims-ctl says at
+`usb --add` and at a start that such a device won't work in the guest
+(`usb::windows_ios_line`).
+
+**Unknown**: a device in a guest through `usb-host` on a Windows host of
+ours, through WinUSB or UsbDk: none has been given one here, and UsbDk has
+not been installed on our Windows host.
 
 ### x86-64 macOS guests: sleep
 
@@ -2025,7 +2628,7 @@ Radeon 780M host:
 On one device of both streams, the guest starts its input stream with each
 output stream, and reads it only at first. **Measured** with the 26.7.2
 guest on that device, on a host whose PipeWire default source is an analog input and
-whose sink is the dummy `auto_null` (homelab-um790's Radeon 780M,
+whose sink is the dummy `auto_null` (a Radeon 780M,
 2026-11-12, QEMU's `virtio_snd_*` traces):
 - Each `afplay` sets up and starts stream 1, the input, with stream 0,
   and stops both at its end. The guest posts receive buffers for the
@@ -2064,7 +2667,7 @@ whose sink is the dummy `auto_null` (homelab-um790's Radeon 780M,
 - The first recording over ssh raises the guest's microphone prompt for
   `sshd-keygen-wrapper`; a boot answers it over QMP (`input-send-event`
   on the usb-tablet at its Allow button).
-- A host with no source (um870, ms01) runs no capture cycles.
+- A host with no source runs no capture cycles.
 
 Why: AppleVirtIOSound's HAL plug-in (`AppleVirtIOSound.driver`, macOS
 27.0.1) makes one Core Audio device of each
@@ -2078,7 +2681,7 @@ the device stops.
 So reims-ctl gives the input a device of its own. **Measured** with the
 26.7.2 guest on the two devices above and, as the control, on the one
 device of both streams, one cold boot each on the same host with the same
-phases (homelab-um790's Radeon 780M, 2026-11-13, vendor/qemu 1422502b,
+phases (a Radeon 780M, 2026-11-13, vendor/qemu 1422502b,
 QEMU's `virtio_snd_*` traces; the harness named the sink as the capture's
 target, and the default source, an analog input, ran in its place):
 - Core Audio lists two devices named "Apple Virtual Sound Device": one with
@@ -2101,7 +2704,7 @@ target, and the default source, an analog input, ran in its place):
 
 On one device of both streams, macOS 11's Core Audio daemon can die at any
 sound. **Measured** with the 11.7.11 (20G1443) guest booted with
-`vmware-svga` in place of the graphics device, on homelab-um870 (a host
+`vmware-svga` in place of the graphics device, on a Linux host (one
 with no PipeWire source: the capture stream ends in `no target node
 available`), vendor/qemu 1422502b with the stream traces of 87729d88,
 2026-11-13, playing alert beeps (`osascript -e beep`) and system sounds
@@ -2148,13 +2751,37 @@ guest's `wav` capture starts with 2.5 s of it. `AppleUSBAudio`, which
 macOS does ship, drives a USB audio device on the xHCI controller above
 (`-device usb-audio,audiodev=snd0,bus=xhci.0`), output only.
 
-reims-ctl's default backend is `pa` where QEMU was built without PipeWire:
-QEMU's meson takes libpipewire-0.3 0.3.60 or later, and the installer
-leaves the feature to configure, so Ubuntu 22.04 (0.3.48) and Debian 11
-(0.3.19) get `pa`. Its capture voice keeps a record stream only while the
+A VM that names no backend gets one chosen at each start, from what answers
+on the host then, among the backends its QEMU was built with
+(`crates/reims-ctl/src/install.rs`, `default_audio_backend`): `pipewire`
+where a connect to `$XDG_RUNTIME_DIR/pipewire-0` succeeds, then `pa` where
+one to `$XDG_RUNTIME_DIR/pulse/native` succeeds and `pulse/pid` is beside
+it, then `alsa` where `/dev/snd` lists a playback device the user may open
+(a `pcmC<card>D<device>p` node that `access(2)` says the user may read and
+write, by its mode, group and ACL; never opened), else `none`, on which the
+guest's two devices play and record silence, and the start says so in one
+line. So a VM made on a desktop starts over ssh, and one made on a host
+with no sound gets it once a server runs there. QEMU's `pipewire` and `pa`
+exit at the audiodev's realize where their server does not answer, `pa`
+first where `pulse/pid` is missing ("could not stat pidfile", job
+`m3-max-98557`, a headless Linux host running no sound server); `alsa`
+opens its device as each voice opens, the HDA codec's at QEMU's start, and
+a voice whose open fails is lost alone, QEMU running on; virtio-snd then
+gives the guest's output buffers back only when the guest stops the stream
+(read from vendor/qemu's `audio/*.c` and `hw/audio/virtio-snd.c`; what the
+guest's audio does meanwhile is not measured). That is why `alsa` needs a
+node the user may open: a user with no `audio` group, in an ssh or service
+session that the seat's ACL leaves out, gets `none` and its line where the
+host runs no sound server. A backend the VM names (`reims-ctl set NAME
+--audio-backend pa`, or `auto` for the default) is used as named, and
+QEMU's own error ends a start where its server does not answer. QEMU's
+meson takes libpipewire-0.3 0.3.60 or later, and the installer leaves the
+feature to configure, so on Ubuntu 22.04 (0.3.48) and Debian 11 (0.3.19)
+QEMU has no `pipewire` backend, and the default there is `pa` or `alsa` by
+the same answers. `pa`'s capture voice keeps a record stream only while the
 voice is on (vendor/qemu 1f6f4ea4), so the host's sound server lists QEMU
 as a recording client only while the guest records. **Measured** with the
-26.7.2 guest on reims-ctl's two devices and `-audiodev pa`, on homelab-ms01's
+26.7.2 guest on reims-ctl's two devices and `-audiodev pa`, on an
 Iris Xe against pipewire-pulse 1.6.10, the capture named
 `auto_null.monitor` (that host has no default source), 2026-11-14
 (m3-max-30994):
@@ -2306,12 +2933,12 @@ components on, with no AVX-512 for apps:
 
 `reims-ctl` adds `x-avx512-xstate=on` to `-cpu`, after `vmx=on` and before
 the VM's `cpu_flags`, only where all of these hold (`qemu::avx512_xstate`):
-- the accelerator is KVM;
-- the host's XCR0 has bits 5 to 7 (`host::avx512_xstate_offsets`, which
-  also reads where the host's own leaf 0xD puts components 5 to 7: a Zen 4
-  core's are 832, 896 and 1408, Intel's 1088, 1152 and 1664). Either
-  layout qualifies. On Intel's, XNU's own copy is right, and the gain is
-  unmeasured: no host measured below has that layout;
+- the accelerator is KVM or WHPX;
+- the host's XCR0 has bits 5 to 7 (`host::avx512_xstate_offsets`, on x86-64
+  Linux and Windows, which also reads where the host's own leaf 0xD puts
+  components 5 to 7: a Zen 4 core's are 832, 896 and 1408, Intel's 1088, 1152
+  and 1664). Either layout qualifies. On Intel's, XNU's own copy is right, and
+  the gain is unmeasured: no host measured below has that layout;
 - the VM is on reims-vgpu graphics and its OpenCore image holds this
   `reims-ctl`'s kexts, since without the route XNU's own promotion copies
   the state at Intel's offsets;
@@ -2320,7 +2947,7 @@ the VM's `cpu_flags`, only where all of these hold (`qemu::avx512_xstate`):
   refuse it.
 
 There is no vendor or model check. Everywhere else (hosts without AVX-512
-state, WHPX and the Mac) the command is the same byte for byte.
+state, macOS and TCG) the command is the same byte for byte.
 `x-avx512-xstate=off` at the end of a VM's `cpu_flags` turns it off for
 that VM, since QEMU applies `name=value` flags in order. A guest on a
 DEVELOPMENT or DEBUG kernel (a KDK's) on an AMD host needs that: such a
@@ -2357,9 +2984,72 @@ as Intel's, which holds AMD's).
     run each: 78.77 s without and 77.98 s with, cold; 78.03 s and 77.68 s
     warm.
 
+**Cited** from the change that gave WHPX the property (pull request 245,
+2026-12-07): measured under WHPX on a Ryzen 7 8845H (Zen 4) with Windows 11,
+a macOS 26.7.3 (25G342) guest with 8 vCPUs and the route. Graft's log had
+the route installed at Zen 4's offsets (832, 896 and 1408),
+`hw.optional.avx512f` read 0, and `guest/rgfxgate/tests/xstate_sigproof`
+passed a 60 s load on 16 threads, every one at XCR0 0xe7: zmm0's upper
+half, zmm16 and k3 held across signal handlers and through
+`thread_get_state` of itself, another thread's AVX-512 state was refused,
+and the system log had no `xstate` or RgfxGate errors. That run's command
+was not reims-ctl's own: it added `ssd=off` and `nested-virt=off` to
+`-accel whpx`, and preallocated the guest's RAM on 8 threads
+(`prealloc=on,prealloc-threads=8`).
+
 **Unknown**: the gain on Zen 5 and on Intel hosts with AVX-512, where the
-property applies the same way (their layout decides, not their op cache);
-WHPX on a Zen 4 host, which builds leaf 0xD itself, and is left out.
+property applies the same way (their layout decides, not their op cache).
+Under WHPX, any gain: nothing was timed there, with the property or
+without; and macOS 11 to 15, which were not run there. No host of ours runs
+Windows on a CPU with AVX-512 state (the Windows host is an i7-8700B), so
+the property under WHPX is unproven on our hardware, and on reims-ctl's own
+command.
+
+**Host cryptographic extensions.** On a VM that stays on
+`Skylake-Client-noTSX-IBRS`, `reims-ctl` adds `sha-ni=on`, `vaes=on` and
+`vpclmulqdq=on` to `-cpu` where the host's CPUID has them
+(`host::host_crypto_features`). It adds `vaes` only where the host also has
+AES and AVX, and `vpclmulqdq` only where it also has PCLMULQDQ and AVX:
+each is the wide form of that instruction, and `check` takes AES,
+PCLMULQDQ or AVX from the guest where the host lacks it. They come after
+`vmx=on` and `x-avx512-xstate=on` where those are added, and before
+`model-id=` and the VM's `cpu_flags`, as `name=value` flags, so a VM's
+`<feature>=off` or `-<feature>` in `cpu_flags` turns one off. A host
+without them gets none of them, and so does a VM on another model. None
+adds XSAVE state: SHA-NI works on the XMM registers, and the VEX forms of
+VAES and VPCLMULQDQ on YMM, which AVX's state already holds.
+
+**Measured** 2026-12-06 under KVM, on a Ryzen 7 7840HS and a Core
+i9-13900H, both of whose `/proc/cpuinfo` flags list `sha_ni`, `vaes` and
+`vpclmulqdq`, each VM on `reims-ctl`'s own line for its host:
+- QEMU warned of none of the three under `check`: on the Ryzen only of
+  `pcid`, once per vCPU, as above, and on the Core i9 of nothing. QMP's
+  `qom-get` read all three on in vCPU 0.
+- The guests' `machdep.cpu.leaf7_features` listed `SHA VAES VPCLMULQDQ` at
+  the desktop: macOS 26.7.2 on both hosts, and macOS 11.7.11 on the Ryzen.
+- A paused VM's state saved to a file (QMP `migrate`, with `tsc-frequency`
+  set, since `invtsc` blocks a save without it) is as long with the three
+  on as with them off in `cpu_flags`, by
+  `sha-ni=off,vaes=off,vpclmulqdq=off` on the Ryzen and by
+  `sha-ni=off,-vaes,-vpclmulqdq` on the Core i9, where `qom-get` read the
+  three off. From the first vCPU section to the end it took 381,034 bytes
+  either way on the Ryzen with the reims-graphics device, and 370,842
+  without it. Whole files differ only in their RAM part, by an 18-byte
+  section header for each pass of RAM's iteration, whose count follows the
+  save's timing. A save with the three on loads into a new QEMU with them
+  on.
+
+**Measured** by the change's author under WHPX on a Ryzen 7 8845H (Windows
+11), with an x86-64 macOS 26.7.3 guest and OpenSSL 3.6.5's `speed` on
+16 KiB blocks: the guest's `machdep.cpu.leaf7_features` lists `SHA VAES
+VPCLMULQDQ`; `sha256` runs at 2.298 GB/s on one thread with the three and
+0.715 GB/s without them (the host's own, 2.421 GB/s), and at 16.929 and
+4.282 GB/s on eight threads (the host's eight processes, 18.533 GB/s).
+`aes-256-gcm` runs on 128-bit AES-NI either way: OpenSSL's VAES code for
+it is EVEX, which needs AVX-512F and AVX-512VL, and the model has no
+AVX-512.
+
+**Unknown**: macOS 12 to 15 with the three, and an Intel host under WHPX.
 
 ### x86-64 macOS guests: VMX
 
@@ -2386,6 +3076,68 @@ vCPU `vmx` with `vmx=on` and with `vmx=on,+ssse3`, and none with
 `vmx=on,vmx=off` or `vmx=on,-vmx`, with no warning.
 
 **Unknown**: a VM run inside the guest.
+
+### x86-64 macOS guests: the default vCPU count
+
+A VM that `reims-ctl create` (or the create form) gets no count for has
+`default_cpus` vCPUs (`crates/reims-ctl/src/create.rs`), written into its
+`vm.toml` at create; an explicit count (`--cpus`, `reims-ctl set`) is kept
+as given.
+
+- **A Linux host whose kernel lists efficiency cores**, a hybrid Intel CPU
+  (`/sys/devices/cpu_atom/cpus`): its performance cores plus half its
+  efficiency cores, at least 2 and at most 16. Cores are read from each
+  online CPU's `topology/physical_package_id` and `core_id`, one per pair,
+  so a performance core's two threads count once; a core is an efficiency
+  core where its CPUs are in the `cpu_atom` list.
+- **Every other host**, and a Linux host whose topology does not read:
+  half its logical CPUs, at least 2 and at most 8. Windows and Mac hosts
+  take this rule.
+
+Whatever its count, a VM gets at most as many vCPUs as there are CPUs
+reims-ctl may run on (`vm_cpus` and `host_cpus`, `create.rs`): on Linux
+those of its affinity mask, fewer where its cgroup's CPU quota allows
+fewer; on Windows those of its process's affinity mask; on a Mac the online
+CPUs. A VM asking for more gets that count in its `-smp`, made into its
+topology (16 asked on a host of 7 gives `-smp 7,sockets=1,cores=7,threads=1`,
+and an arm64 VM `-smp 7`), and an x86-64 VM's About This Mac names the
+processor for it. The start prints one line, `mac: the VM asks for 16
+vCPUs; this host has 7, so it gets 7`; `show` gives `16 (this host has 7:
+the VM gets 7)`, and `reims-ctl command` and a bug report's `launch.sh` say
+the same in their comment. Its `vm.toml` keeps the count it asks for, and
+the VM starts.
+
+On the Core Ultra 9 275HX below, a VM `reims-ctl create` made with no
+count has `cpus = 16` in its `vm.toml`, and QEMU runs it with `-smp
+16,sockets=1,cores=16,threads=1` (measured 2026-12-14, m3-max-100966). Its
+About This Mac names the processor "16-Core Intel Xeon W" ("x86-64 macOS
+guests: About This Mac").
+
+Measured 2026-12-14 on a Core Ultra 9 275HX (8 performance and 16
+efficiency cores, no SMT) under an RTX 5080 Laptop GPU, macOS 26.7.2, cold
+boots at 8, 12 and 16 vCPUs, two at each, in the order 8, 12, 16, 16, 12,
+8 after a discarded warm-up:
+- Geekbench 7.1.0's eight multi-core workloads ran 1.14 times as fast in
+  wall time at 16 vCPUs as at 8 (geometric mean, 1.139 and 1.144), and
+  1.10 times at 12, against 0.998 to 1.002 between the two 8s; its 16
+  single-core workloads stayed within 0.988 to 1.015. Ray Tracer gained
+  most (1.58 at 16), Clang 1.38 to 1.39.
+- Eight guest workers piping 3000 MiB each through `md5` ran 8,073 to
+  8,083 MiB/s at 16, 6,211 to 6,473 at 12 and 4,707 to 4,765 at 8.
+- Unigine Heaven's host present intervals over 120 s were p50 17 ms at
+  every count, p99 24 to 25 ms at 16 and 25 ms at 8.
+- The vCPUs ran 37% of their time on efficiency cores at 16 vCPUs, 25% at
+  12 and 3% at 8.
+
+What it costs, and what is extrapolated:
+- Two multi-core workloads ran slower at 16: Text Processing at 0.985 of
+  the 8s' speed, and Photo Editor at 0.963 to 0.980.
+- 12 vCPUs missed only on Heaven's p99 interval, 26 ms against 25, which
+  is the log stamps' 1 ms resolution.
+- The half weight of an efficiency core comes from that one host's shape.
+  Another hybrid shape's count is extrapolated: 6 performance and 8
+  efficiency cores give 10, and 2 and 8 give 6.
+- A host of one core kind above 8 cores keeps 8 vCPUs, unmeasured.
 
 ### x86-64 macOS guests: About This Mac
 
@@ -2420,7 +3172,12 @@ guest's processor family and memory from the SMBIOS tables OpenCore makes
   family its brand string states, Intel's i3 to i9 and Core (Ultra) 3 to 9,
   Xeon, and AMD's Ryzen 3 to 9, Threadripper and EPYC by the same steps, as
   0x0909, 0x0609, 0x0709, 0x1009, and 0x0501 (up to 4 vCPUs) or 0x0F01 (from
-  5) for a Xeon; 0 for a CPU that states none. The write goes into a copy
+  5) for a Xeon; 0 for a CPU that states none. A VM of 9 to 16 vCPUs, 16
+  cores to macOS, gets 0x0F01 on every host (`XEON_W_CPUS`): Xeon W is the
+  one family the table names at 16 cores, so its guest's name is "16-Core
+  Intel Xeon W" whatever the host's family, where its own would be
+  "Unknown"; above 16 the family is the host's again, and the name
+  "Unknown". The write goes into a copy
   renamed over the image, the file's length kept. `reims-ctl` also gives the
   guest's CPU the host's brand string, `-cpu ...,model-id=`, which
   `machdep.cpu.brand_string` reads and nothing in these panes; the CPU's
@@ -2517,6 +3274,19 @@ its `model-id=`. Settings' About showed "3 GHz 8-Core Intel Core i9" and
 "3.8 GHz 8-Core Intel Core i7", the speed each host's guest showed before.
 No boot logged a `reims-vgpu: fatal` line.
 
+**Measured** 2026-12-14 on a Core Ultra 9 275HX host under its RTX 5080
+Laptop GPU, with a macOS 26.7.2 guest (iMac20,1) and `reims-ctl` at
+1764fbdbf2, from `system_profiler SPHardwareDataType` and `sysctl`
+(m3-max-100966): a VM `reims-ctl create` made with no `--cpus`, then the
+same VM set to 10. At 16 vCPUs the start said "its OpenCore image now
+names the processor Intel Xeon W in About This Mac, the one family Apple
+names at 16 vCPUs", and the guest showed "16-Core Intel Xeon W", Total
+Number of Cores 16, `machdep.cpu.core_count` 16 and `hw.ncpu` 16. At 10 it
+showed "16-Core Intel Xeon W", Total Number of Cores 10,
+`machdep.cpu.core_count` and `machdep.cpu.thread_count` 16, and `hw.ncpu`,
+`hw.physicalcpu` and `hw.logicalcpu` 10. `machdep.cpu.brand_string` read
+the host's own name, and no boot logged a `reims-vgpu: fatal` line.
+
 ### x86-64 macOS guests: the SMC
 
 An x86-64 guest's SMC is QEMU's `isa-applesmc`: `reims-ctl` gives every
@@ -2562,12 +3332,45 @@ status port about 33,000 times a second until its timeout.
 
 ### x86-64 macOS guests: the disk on NVMe
 
-A VM whose settings choose NVMe has its system disk on QEMU's `nvme`
-device of its own at slot 10, with `discard=unmap` on its drive; a VM on
-SATA has it on ICH9's AHCI controller (`crates/reims-ctl/src/qemu.rs`):
+A VM reims-ctl makes has its system disk on QEMU's `nvme` device of its
+own at slot 10, on SATA's drive options but for the guest's TRIMs
+(`crates/reims-ctl/src/create.rs`, `crates/reims-ctl/src/qemu.rs`). A VM
+whose settings choose SATA (`disk_controller = "ahci"`) has it on ICH9's AHCI
+controller. So does a VM
+whose settings name no controller, as those of a VM made before NVMe was the
+default do, while an installer is attached; its first start without one
+moves the disk to NVMe and saves `disk_controller = "nvme"` in its settings
+before QEMU starts, once, telling so in one line of the start's output
+(`crates/reims-ctl/src/runtime.rs`, `prepare`). An installer keeps it on
+SATA because an install in progress, and OpenCore's saved boot entry, find
+the disk by its SATA path. `reims-ctl command` shows the command such a start
+runs, with the disk on NVMe. An older reims-ctl that saves the settings drops
+`disk_controller = "ahci"`, which it took for the default, so after such a
+save a VM set to SATA moves at its next start. The move frees AHCI port 3: of
+three host disks the VM is given (`crates/reims-ctl/src/disks.rs`), the
+third goes from port 5 to port 3. On NVMe, on a Linux host, the drive and
+device of a qcow2 image of version 3, as every disk reims-ctl makes is, are:
 
 ```sh
--drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap \
+-drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap,discard-no-unref=on \
+-device nvme,drive=disk,serial=reims-ctl,addr=0xa
+```
+
+The guest's TRIMs (NVMe's Dataset Management deallocations) reach the image,
+which keeps each whole cluster they cover in its place, its L2 entry marked
+to read as zeros and its refcount as it was, and QEMU punches the cluster's
+range out of the image's file (`fallocate`'s `PUNCH_HOLE`, which keeps the
+file's length): the host gets the space back, and the guest's next write
+there lands in the same cluster. A whole cluster the guest TRIMs then reads
+as zeros, as the namespace tells the guest a deallocated block does (its
+DLFEAT, `hw/nvme/ns.c`), where without the option it read what it held. A
+TRIM of part of a cluster changes nothing and reads as before
+(`qcow2_co_pdiscard`). On a Windows host, and for an image of version 2,
+which QEMU refuses with `discard-no-unref` (`block/qcow2.c`), the drive has
+neither option and drops the guest's TRIMs:
+
+```sh
+-drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M \
 -device nvme,drive=disk,serial=reims-ctl,addr=0xa
 ```
 
@@ -2575,24 +3378,53 @@ macOS's IONVMeFamily drives it in Recovery and once installed. Disk Utility
 names the disk `QEMU NVMe Ctrl Media` there, and `QEMU HARDDISK Media` on
 AHCI.
 
+**Measured** on 2026-12-05, with reims-ctl, the guest set and the option ROM
+of the move's change, each boot from a qcow2 overlay of a kept disk:
+- On a Linux host, the library on a Radeon 780M (RADV): six VMs whose
+  settings a reims-ctl of 2026-11-07 wrote, with no `disk_controller`,
+  running macOS 11.7.11, 12.7.6, 13.7.8, 14.8.9, 15.8.2 and 26.7.2.
+  `reims-ctl command` showed each with its disk on NVMe. At each one's first
+  start the start printed the move's line and the settings then named
+  `nvme`; the guest's boot volume was on `QEMU NVMe Ctrl` (PCI-Express), and
+  the guest answered SSH 11 to 16 s, and ran its Dock 14 to 18 s, after
+  `reims-ctl start` returned. The second start printed no line and booted
+  from NVMe again. The 26.7.2 VM with its offline installer attached kept
+  its disk on SATA (`QEMU HARDDISK`) and started its installed macOS; the
+  15.8.2 VM set to `ahci` stayed on SATA. None of the 14 boots logged a
+  `reims-vgpu: fatal` line.
+- On a Windows host, under WHPX with the library on a UHD 630: VMs on an
+  overlay of an installed macOS 26.7.2 disk, made by `reims-ctl create
+  --disk` with the `disk_controller` line then taken out of their settings.
+  The first start moved the disk to NVMe, printing the line, and the guest
+  answered SSH 32 s and ran its Dock 38 s after the start returned, its boot
+  volume on `QEMU NVMe Ctrl`; the second start printed nothing and booted
+  from NVMe again. With Recovery 26's image attached and the firmware
+  variables of the VM the disk was installed in, the disk stayed on SATA and
+  the guest started its installed macOS; set to `ahci`, it stayed on SATA.
+  No boot logged a `reims-vgpu: fatal` line.
+- `reims-ctl command` of the commit before the move and of the move's commit
+  give the same QEMU command for settings that name no controller with an
+  installer attached, and for settings that name `ahci`.
+
 **Measured** on 2026-11-12, with the guest set and option ROM of
 `a379a5a45`, each guest given 6 GiB:
 - Recovery 26.6.2 (25G83), the image `reims-ctl create --macos tahoe`
   downloads, reached its menu 20 to 32 s after QEMU started with a new disk
-  on NVMe, and in 30 s on AHCI (jobs m3-max-19896 on `homelab-um870-1`,
-  20026 and 20013 on `homelab-gem10-1`, each on a Radeon 780M). On NVMe,
+  on NVMe, and in 30 s on AHCI (jobs m3-max-19896 on one
+  host, 20026 and 20013 on another, each on a Radeon 780M). On NVMe,
   Disk Utility erased the disk as APFS, and macOS 26.7.3 installed onto it
   and reached its desktop through Setup Assistant (jobs 20026 and 20047).
 - Recovery 11.6 (20G165), 12.5.1 (21G83), 13.4.1 (22F82), 14.6.1 (23G93)
   and 15.4.1 (24E263), the images `--macos 11` to `15` download, each
   reached its menu with a new disk on NVMe, and Disk Utility listed the disk
   (137.44 GB, PCI-Express, `disk0`) and erased it as APFS (jobs m3-max-20246
-  and 20278, the Radeon 780M on `homelab-um870-1`).
+  and 20278, a Radeon 780M).
 - Installed 11.7.11, 12.7.6, 13.7.8, 14.8.9, 15.8.2 and 26.7.2, each booted
   from overlays of its disks with the disk on NVMe, answered SSH 12 to 23 s
   after QEMU started and presented their desktops, with `disk0` on
-  `QEMU NVMe Ctrl` (job m3-max-20061, the RTX 3090 on `homelab-um870-1`;
+  `QEMU NVMe Ctrl` (job m3-max-20061, an RTX 3090;
   not timing runs).
+- Each of those NVMe boots had `discard=unmap` on the drive.
 
 On 2026-10-27 a new macOS 26 VM on NVMe booted Recovery slowly and listed
 no disk, and NVMe was not the cause. Two video drivers of that day's guest
@@ -2600,16 +3432,19 @@ set (reims-util `cbde8611`, for the paravirtualized GPU since deleted)
 waited in their start, with no timeout, for an IOSurface mapper that
 macOS 26's Recovery leaves unbound. With that set, Recovery 26.6.2 stopped
 at the Apple logo's progress bar on NVMe (44% at 8 min, job m3-max-20142)
-and on AHCI (46% at 13 min, job 20158), on `homelab-ms01-1`'s Iris Xe; the
+and on AHCI (46% at 13 min, job 20158), on an Iris Xe; the
 set of its next commit, `8a8a852`, which bounds only those two waits,
 reached the menu in 40 s and listed the NVMe disk in Disk Utility (job
 20143). No boot with that set was watched past 13 minutes, so whether its
 Recovery came up at last, and without the disk, as reported, was not seen.
+reims-ctl made new VMs on SATA from that report until NVMe became the
+default again, with its drive without `discard=unmap` (below), which it kept
+until it took `discard-no-unref=on` beside it on Linux hosts (above).
 
 **Measured** on 2026-11-12, six cold boots of macOS 26.7.2 (25G332) on
-`homelab-um790-xtx-1`, three with the disk on NVMe and three on AHCI, in
+the Lexar NM620's host (above), three with the disk on NVMe and three on AHCI, in
 turn, each from a reflink clone of the same disk, with reims-ctl's two disk
-lines above, on the Radeon 780M and 8 GiB of guest RAM (jobs m3-max-21073,
+lines of then (NVMe's with `discard=unmap`), on the Radeon 780M and 8 GiB of guest RAM (jobs m3-max-21073,
 21194, 21195 and 21196; the host's disk as in "Linux hosts: the guest's
 disk"):
 - The guest booted sooner on NVMe. It answered SSH 9.9 s after QEMU
@@ -2629,24 +3464,98 @@ disk"):
   and 0.83 to 0.87 s on AHCI. The first GiB of a `tar` of
   `/System/Library/Frameworks` took 7.4 to 8.5 s on either.
 
-**Unknown**: whether NVMe without `discard=unmap` waits as it does with it
-there, and how NVMe and AHCI compare on a host whose SSD shows no waits
-(`homelab-um870-1`'s, above).
+**Measured** on 2026-12-05, on the same host, SSD and guest, with
+reims-ctl and QEMU of `8bd7dbf2d`, six cold boots in two rounds of three
+arms in turn, each from a reflink clone of one disk, kept until the last
+boot ended (job m3-max-89317): AHCI; NVMe with `discard=unmap`; and NVMe
+without it, as reims-ctl gives it now. Waits as above, of 300 ms or more;
+each figure is per boot, the two rounds in order:
+- In the first 150 s, NVMe with `discard=unmap` had 3 waits (7.21 s in
+  all, the longest 3.79 s) and 5 (6.09 s, the longest 1.77 s). AHCI had
+  none. NVMe without discard had none and one of 0.63 s, while the host's
+  SSD carried out 2.5 GiB of discards: that drive sends none, and the
+  previous boot's guest had just deleted 4 GiB with `discard=unmap`.
+- A 4 GiB file written and synced, deleted and synced, and 60 s idle,
+  while a 4 KiB write with an `fsync` every 100 ms timed the guest's disk:
+  the longest of those writes took 481 and 359 ms on AHCI, 965 and 927 ms
+  on NVMe with `discard=unmap`, and 207 and 64 ms on NVMe without it. QEMU's
+  main loop, timed by a QMP query every 100 ms, answered within 28 ms
+  throughout on AHCI and within 202 ms on NVMe without discard; with
+  `discard=unmap` it once took 857 ms.
+- In the guest, on a 10 GiB file with caching off (seq: 1 MiB at queue
+  depth 8; random: 4 KiB for 10 s at depth 1 and 32), the two rounds'
+  means were, on AHCI and on NVMe without discard: sequential writes
+  2,211 and 2,385 MB/s, reads 2,656 and 2,902 MB/s; random reads 3,890 and
+  6,460 IOPS at depth 1, 16,834 and 49,376 at 32; random writes 7,456 and
+  27,504 IOPS at depth 1, 9,424 and 27,465 at 32. Font Book's first
+  launch took 3.13 and 2.59 s, and its next two 2.85 and 2.40 s. With
+  `discard=unmap`, sequential writes took 1,355 MB/s.
+
+Without `discard=unmap`, as on a Windows host and for a version 2 image
+now, the image keeps the space the guest frees, as on AHCI. **Measured** on
+2026-11-12 on a host whose home is btrfs as this one's, from reflink clones
+of a macOS 26.7.2 disk on NVMe (jobs m3-max-21375 and 21412): a 4 GiB file
+written, synced and deleted came
+back to the host within 60 s with `discard=unmap`, and not at all without
+it. Without it the guest's next writes reuse that space: a second 4 GiB
+file took 0.1 GiB more on the host, written over blocks the guest had
+freed and the image still held.
+
+**Measured** on 2026-12-13, on the Lexar NM620 under btrfs as above, with
+the library on an RTX 5080, six cold boots of macOS 26.7.2 in turn, each
+from a reflink clone of one disk (job m3-max-98943), with the drive on NVMe
+three ways: without discard, with `discard=unmap`, and with
+`discard=unmap,discard-no-unref=on`, two boots each. Each boot wrote and
+synced a 4 GiB file, deleted and synced it, and stayed 60 s idle, while a
+4 KiB write with an `fsync` every 100 ms timed the guest's disk. Waits as
+above, of 300 ms or more, each figure per boot:
+- Without discard: no wait in the boots or after the deletes, the longest
+  timed write 566 and 72 ms, and none of the 4 GiB came back to the host.
+- With `discard=unmap`: one boot had a wait of 1.75 s in the boot and 8
+  after the delete, the longest 3.34 s, with a timed write of 7.6 s; the
+  other had none, the longest timed write 119 ms. Each gave the host back
+  3.99 GiB. A discard waited for the image file's `fdatasync`, under the
+  image's lock, 6 times after each delete.
+- With `discard-no-unref=on`: no wait in the boots, 1 (0.61 s) and 2 (0.65
+  and 0.31 s) after the deletes, the longest timed write 520 and 599 ms.
+  They gave the host back 4.0 and 3.99 GiB, and no discard waited for an
+  `fdatasync`. Two of the three waits began with a guest flush whose
+  `fdatasync` ran while a hole was being punched, and one with a host write
+  that took 0.65 s.
+
+**Unknown**: how NVMe and AHCI compare on a host whose SSD shows no waits
+(the Samsung 970 EVO Plus, above); how the three NVMe drives' waits compare
+on an image that shares no extents with another file, as a user's does,
+where these boots ran on reflink clones; and anything of
+`discard-no-unref` on a Windows host, where no run has used it.
 
 ### x86-64 macOS guests: the disk on virtio
 
 A VM whose settings choose virtio has its system disk on QEMU's
 `virtio-blk-pci` device of its own at slot 6, the first slot no other device
-of the machine takes, with NVMe's `discard=unmap`, which the NVMe waits
-above follow, and an iothread of its own (`io0`), which runs the disk's
+of the machine takes, with `discard=unmap`, which passes the guest's TRIMs to
+the image, and an iothread of its own (`io0`), which runs the disk's
 requests and their completions outside QEMU's main loop. OpenCore's image
-and the installer stay on AHCI (`crates/reims-ctl/src/qemu.rs`):
+and the installer stay on AHCI (`crates/reims-ctl/src/qemu.rs`). On a Linux
+host, a qcow2 image of version 3, as every disk reims-ctl makes is, also
+takes `discard-no-unref=on`:
 
 ```sh
 -object iothread,id=io0 \
--drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap \
+-drive id=disk,if=none,format=qcow2,file=disk.qcow2,l2-cache-size=32M,discard=unmap,discard-no-unref=on \
 -device virtio-blk-pci,drive=disk,iothread=io0,addr=0x6
 ```
+
+With it, a cluster the guest TRIMs keeps its place in the image, its L2
+entry marked to read as zeros and its refcount as it was, and QEMU punches
+its range out of the image's file (`fallocate`'s `PUNCH_HOLE`, which keeps
+the file's length): the host gets the space back, and the guest's next write
+there lands in the same cluster. Without it, as on a Windows host and for a
+version 2 image, which QEMU refuses with the option (`block/qcow2.c`), a TRIM
+frees the cluster in the image, changing its refcount. Either way a whole
+TRIMmed cluster reads as zeros, and a TRIM of part of a cluster changes
+nothing (`qcow2_co_pdiscard`). On Windows QEMU punches no hole: its
+`block/file-win32.c` has no discard, so the image's file keeps the space.
 
 macOS's AppleVirtIO (`com.apple.driver.AppleVirtIO`) drives it as an
 `AppleVirtIOBlockStorageDevice`, a solid-state disk. Disk Utility names the
@@ -2655,7 +3564,7 @@ disk `Apple Inc. VirtIO Block Media`, the name of its IOMedia and
 to come from.
 
 **Measured** on 2026-11-23, with the guest set, option ROM, library and QEMU
-of `aed8655a6`, on the RTX 3090 of `homelab-um870-1` and 8 GiB of guest RAM:
+of `aed8655a6`, on an RTX 3090 and 8 GiB of guest RAM:
 installed macOS 26.7.2 (25G332), booted from a `snapshot=on` overlay of its
 disk with the disk moved from SATA to virtio, on the drive options of then
 (SATA's: no `discard=unmap`, no iothread and QEMU's own L2 cache), answered
@@ -2668,11 +3577,112 @@ still named the disk's SATA path as its boot device (`efi-boot-device-data`:
 `PciRoot(0x0)/Pci(0x2,0x0)/Sata(0x3,0x0,0x0)/HD(2,GPT,…)`), and with no
 installer attached OpenCore started macOS from the virtio disk.
 
+**Measured** on 2026-12-13, one cold boot of macOS 26.7.2 with the disk on
+virtio and `discard-no-unref=on`, from a reflink clone on a Lexar NM620
+under btrfs (`compress=zstd:1,ssd,discard=async`), on an RTX 5080 (job
+m3-max-98943): a 4 GiB file written and synced, deleted and synced, then
+60 s idle while a 4 KiB write with an `fsync` every 100 ms timed the disk,
+gave 3.98 GiB back to the host, with one wait of 0.49 s (a span of 300 ms or
+more in which none of the guest's outstanding disk commands completed) in
+that window and none in the boot.
+
 **Unknown**: whether macOS 11 to 15 start from a disk on virtio, whether
-macOS's Recovery and installers find a new disk there, and how virtio's disk
-waits on btrfs compare with AHCI's and NVMe's, now that the guest's TRIMs
-reach the image there too (`discard=unmap`, which the NVMe waits above
-follow) and its requests run on an iothread.
+macOS's Recovery and installers find a new disk there, how virtio's disk
+waits on btrfs compare with AHCI's and NVMe's now that its requests run on an
+iothread, how virtio's waits with and without `discard-no-unref` compare on
+an image that shares no extents with another file, and anything on a Windows
+host, where no run has used the option.
+
+### x86-64 macOS guests: compacting the disk
+
+At each start, before QEMU opens it, reims-ctl looks at the VM's qcow2
+system disk and compacts it where that gives back at least what it writes
+(`crates/reims-ctl/src/compact.rs`, run from `runtime::start`):
+`qemu-img convert` writes the disk to a copy beside it,
+`disk.qcow2.compacting`, with the image's own format options as
+`qemu-img info` gives them (its version among them, so a version 2 image
+stays version 2), the copy is synced, and it is renamed over the disk.
+
+The rule reads three numbers at each start, with no setting and no
+threshold of its own:
+- what the image needs: `qemu-img measure`'s `required`, the metadata of
+  the whole disk and each cluster that does not read as zeros
+  (`qcow2_measure` skips zero ranges);
+- what its file holds on the host: its bytes no other file shares, where
+  the file system tells them (FIEMAP's unshared extents on Linux, APFS's
+  private size on macOS), at most its allocated bytes; else its allocated
+  bytes;
+- the space free in the VM's directory.
+
+The look runs cheapest first: `qemu-img info`, `qemu-img measure`, then
+one stat of the file's allocated bytes. The file's unshared bytes, which on
+Linux take a walk of all its extents, are read only where its allocated
+bytes alone pass the rule, as what the file holds is at most those. A file
+is never taken to hold more than its allocated bytes: on a two-device
+bcachefs mounted degraded, FIEMAP's unshared extents of the golden below
+summed 113,792,774,144 B, twice its 56,896,417,792 allocated bytes
+(measured; why is inferred: an extent counted once for each device it has
+a copy on).
+
+The disk is compacted where what it holds beyond what it needs is at least
+what it needs, and where its directory has room for the copy twice over:
+the copy takes at most what the image needs, so at least as much stays free
+while it is written, and a start never fills the drive. A disk the rule
+doesn't pick is left as it is and nothing is said. One it picks is left as
+it is where the copy would not be the same disk or the disk is not the VM's
+own, and the start says why: snapshots, which the copy would drop
+(reims-ctl's snapshots of a qcow2 disk are internal ones), a backing file,
+encryption, an external data file, persistent bitmaps, a mark of
+corruption, a disk used in place outside the VM's directory or a link, a
+file on ReFS, where reims-ctl can't tell what the file shares with a block
+clone, or less room than twice the copy, naming what it needs.
+
+What an image holds beyond what it needs is clusters it freed that its file
+keeps: a TRIM's on a Windows host, whose QEMU punches no hole (the virtio
+section above), and those a deleted internal snapshot held there. On a
+Linux host QEMU punches a TRIMmed or freed cluster's range out of the file,
+so the rule finds little to give back. A TRIM the drive drops leaves the
+image as it was: the disk on NVMe takes no `discard=unmap` on a Windows
+host or for a version 2 image (the NVMe section above), so the clusters
+macOS frees there keep their data, which `required` counts.
+
+A copy that fails is removed, and the start goes on with the disk as it
+was; the start says why. One stopped by Ctrl-C or SIGTERM (Ctrl+C or
+Ctrl+Break on Windows), or by the interface quitting, is removed, and the
+start ends. A copy a crash left behind is removed at the next start, which
+says so. qemu-img writes a convert's target without flushing it
+(`cache=unsafe` for the target, `qemu-img.c`), so reims-ctl syncs the copy
+before the rename, and the directory after it on Linux and macOS. On Linux
+qemu-img ends with reims-ctl, however reims-ctl ends (its parent-death
+signal, `PR_SET_PDEATHSIG`), so none left running goes on writing a copy no
+start takes; on macOS and Windows one left after reims-ctl was killed runs
+until its copy is written. Where a start finds such a copy and its QEMU then
+cannot lock the disk (`Failed to get "write" lock`), the start says that a
+compaction an earlier start left running may hold the lock, and that its
+qemu-img lets go of the disk once it ends.
+
+**Measured** on 2026-12-13, the look at a 57.9 GB golden of macOS 26.7.2
+(137,438,953,472 B virtual, a 57,893,978,112 B file) on a lab node, root on
+iSCSI, 1 GbE shared (job m3-max-99260), three times back to back, the first
+with none of the image in the page cache (fincore), before the look took
+its order above:
+
+| step | first, page cache cold | then, warm |
+|---|---|---|
+| `qemu-img info` | 14 ms | 7-9 ms |
+| `qemu-img measure` | 654 ms | 30-32 ms |
+| FIEMAP walk, 586,649 extents | 889 ms | 826-861 ms |
+
+The first `measure` brought 23.2 MiB of the image into the page cache, its
+L2 tables and their readahead. QEMU reads L2 tables as the guest boots, so
+most of that cost moves into the look rather than adds to the start
+(inferred: which of them a boot reads was not measured). In the look's
+order, that golden's start costs `info` and `measure` alone: its 56.9 GB
+of allocated bytes fail the rule against its required 57.9 GB, so its
+extents are not walked.
+
+**Unknown**: how long a compaction of a large disk takes, and what the look
+costs cold on a local disk. No Windows host has run a compaction.
 
 ### x86-64 macOS guests: VMware SVGA
 
@@ -2752,7 +3762,7 @@ kexts beside an older build's Metal bundle, draws its desktop without Metal.
 The library says so in QEMU's log ([api.md](api.md), "The guest drivers'
 lines"), and reims-ctl shows it with what to do.
 
-**Measured** on 2026-12-02 on `homelab-um870-1` (Radeon 780M) with
+**Measured** on 2026-12-02 on a Radeon 780M with
 `macos-26.7.2-shared`, every VM started by reims-ctl on a qcow2 overlay of
 the disk (jobs m3-max-79030 and m3-max-79099):
 - The kexts of 2026-11-18 (wire version 2) on a version-3 host, the start
@@ -2820,7 +3830,7 @@ that what it shows is the change's:
   `snapshot=on`). The guest's first write to each 64 KiB cluster of an
   overlay reads the rest of the cluster from the base image, and on a Linux
   host's btrfs `/home` (CachyOS's `compress=zstd:1`) that read is of cold,
-  compressed and checksummed data. Measured on `homelab-um790-xtx-1`, two
+  compressed and checksummed data. Measured on the Lexar NM620's host, two
   cold boots of macOS 26.7.2 on each layout of the same disk (2026-11-11,
   jobs m3-max-19441 and m3-max-19474): the overlay's guest writes took up to
   1.90 and 1.96 s, and the guest's commands waited with none completing for
@@ -2970,6 +3980,41 @@ refuses such an import refuses the device at its start with one line. This
 form's known gap: it is built and unit-tested here, and run only by its
 contributor, on the M1 Pro above; no lab host is an arm64 Linux host, and its
 speed is not measured by us.
+
+### arm64 guests: the network card
+
+An arm64 VM's network card is one `virtio-net-pci` without an option ROM
+(`romfile=`), on the user networking an x86-64 VM's card has ("x86-64 macOS
+guests: user networking and the ports forwarded into it", above). With
+networking off the VM keeps the card, on no backend at all (`nic` in
+`qemu.rs`): there is no `-netdev`, so QEMU drops what the guest sends on it
+and gives it nothing (`net/net.c`, a NIC without a peer), and warns `nic
+net0 has no peer` in the VM's log as it starts; `-nic none` keeps QEMU's
+default NIC on user networking off the machine. An x86-64 VM with
+networking off still has no card: whether an x86-64 macOS guest needs one to
+start its display, as arm64 macOS 27.3 does (below), is **unmeasured**, and
+the card is not given there.
+
+macOS needs the card to start its display. **Measured** 2026-12-16 on the M3
+Max under HVF, on a VM of macOS 27.3 (26C62) that reims-ctl restored and
+finished with networking off, while such a VM got no card at all:
+- the kernel's `IOTimeSyncClockManager` (`com.apple.iokit.IOTimeSyncFamily`),
+  which takes the clock identity it serves from an Ethernet interface, found
+  none and never registered, so `clocksyncd` waited for it and never
+  answered on `com.apple.timesync.expositor`;
+- WindowServer's start blocked in a synchronous call to that service
+  (`CAWindowServer`'s display sync manager, through `TSSyncEntityManager`, in
+  a spindump the guest took), and UserEventAgent, loginwindow and powerd
+  blocked behind WindowServer: the screen kept the boot logo, and Setup
+  Assistant never ran;
+- a VM of the same release booted with a card on user networking registered
+  the clock manager on `en0`, its window server checked in with powerd 2 s
+  later, and Setup Assistant logged 20 s after that;
+- the first VM's disk, booted again with its card on no backend, registered
+  the clock manager on the card, its window server checked in with powerd
+  1.3 s later and launchd started Setup Assistant's agents, and the screen
+  showed Setup Assistant's welcome by 65 s after QEMU's start and its
+  Language pane by 187 s.
 
 ### arm64 guests: the device on Ambrosia
 
@@ -3156,6 +4201,12 @@ makes with its keyboard and tablet (hw/vmapple/vmapple.c,
 -device usb-host,id=usb-1050-0407,bus=usb-bus.0,vendorid=0x1050,productid=0x0407
 ```
 
+An arm64 VM takes four devices at most, all on that controller, where an
+x86-64 VM takes 96 on controllers reims-ctl adds: reims-ctl adds none to
+`vmapple`, as no arm64 Linux host with KVM is at hand to boot a guest with
+a second controller on. The limit is known, and lifts once a guest boots
+with one there.
+
 **Measured** 2026-11-24 on an M1 Pro under Fedora Asahi Remix 45 (Linux
 7.3.4, 16 KiB pages), with QEMU built from `development` at `5347f649f` with
 the KVM and audio branches merged (#166, #168), realizing `vmapple` paused
@@ -3315,7 +4366,7 @@ lacks the patch.
   them.
 - **Measured at two displays and one.** On Ambrosia 0.1.3's image
   (`ambrosia.bin` 617ac54c) with our bundle, arm64 14.6.1, 15.6.1 and 26.6.2
-  under TCG on homelab-um870-1's Radeon 780M, and 27.0.1 under HVF on the M3
+  under TCG on a Radeon 780M, and 27.0.1 under HVF on the M3
   with no window, each booted at `displays=2` to the desktop on both heads:
   Ambrosia logged a node for display 0 and display 1, WindowServer logged
   `FB Count = 2`, CoreGraphics listed two displays with display 0 the main
@@ -3384,9 +4435,9 @@ lacks the patch.
   carries the restricted flag and the `KernelExtensionManagement` rootless
   class. `amfi-map`: WindowServer maps the bundle's executable (`sudo lsof`
   on its pid), by the bundle's path or by the path RgfxGate placed it at,
-  `/System/Library/Caches/ai.aneesiqbal.reims-graphics`, which Metal maps
-  through the link, and the boot's log has no AMFI or library-validation
-  denial naming it. `page-count`: the kext's count of a surface's pages
+  `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ai.aneesiqbal.reims-graphics`,
+  which Metal maps through the link, and the boot's log has no AMFI or
+  library-validation denial naming it. `page-count`: the kext's count of a surface's pages
   (`mach_vm_region` over `kernel_map`, inside IOKit's pageable maps by
   `IOIteratePageableMaps`) did not take the guest down: after the Metal work,
   its `kern.bootsessionuuid` is the login's (each boot sets a new one;
@@ -3394,19 +4445,31 @@ lacks the patch.
   settles) and no panic report was written in the run; its line gives the
   host's last count of IOSurface device caches (made, deferred, carrying
   pages, refused) and the kext's count lines (counted, not counted). Zero
-  deferred while caches were made, no count line, or no count that counted
-  is printed under the verdict as a `check-boot: finding:` line, not a
-  failure. `ax-matrix`: the boot's log has no `not able to set accessibility
+  deferred while caches were made, no count line while caches were made, or
+  no count that counted is printed under the verdict as a `check-boot:
+  finding:` line, not a failure. Where the host's log has no count of its
+  caches, which it logs only once one is made, no count line is not
+  applicable, and the line says so. `ax-matrix`: the boot's log has no `not able to set accessibility
   matrix` line from WindowServer. `icc`: the boot's log has no `Failed to
   set ICC curve` line and at most one `Failed to set ICC matrix`, a layer's
   `XYZ2Blend` that came a swap before its `Src2XYZ` (14.6.1's login, not at
   every boot; ReimsGraphics' `set_block`, RgfxMobileICC.hpp). The cursor's
   layer 1 logs none where the host converts the cursor (`CURSOR_COLOR`); the
-  read counts only where the log printed its header. `amfi-refuse`: last of the guest's checks,
-  a copy of `/usr/bin/true` signed ad hoc with `com.apple.rootless.install`
+  read counts only where the log printed its header. `amfi-refuse`: last of
+  the guest's checks before the power-off, a copy of `/usr/bin/true` signed
+  ad hoc with `com.apple.rootless.install`
   is killed by AMFI (exit 137), its refusal passing through RgfxGate's
   signature hook, and 5 s later `kern.bootsessionuuid` is still the
-  login's. `screen`: QMP's screendump at the end (`screen.png`, else
+  login's. `poweroff`: last, after the screendump, the guest's own `sudo
+  shutdown -h now` over SSH, then QMP's `SHUTDOWN` event with the reason
+  `guest-shutdown` within 60 s under HVF and KVM, 300 s under TCG, after which
+  QEMU exits; QEMU is stopped only after the wait. A run ended by QMP's quit
+  alone would pass a guest that never powers off ([lessons.md](lessons.md)).
+  The 60 s are over 5 times the slowest power-off measured of our own guests,
+  x86-64 macOS's `shutdown -h now` in 6 to 11 s; an arm64 guest's on Ambrosia
+  has not been measured. A failure names the wait and QMP's status at its end,
+  and `firmware/ambrosia/check-boot-test.py` tests the wait against a QMP
+  server of its own. `screen`: QMP's screendump at the end (`screen.png`, else
   `screen.ppm`) is not one colour or nearly so: its commonest colour covers
   at most 90% of it, and it has 1024 distinct colours or more. A desktop
   that WindowServer composites empty is one colour while it still presents,
@@ -3483,13 +4546,13 @@ threads stay at the default QoS. A gate's 27.0.1 probe ran at 39.1 frames a
 second (CVDisplayLink 45.4 Hz) beside a full-core `cargo xtask dist` on the
 same Mac for this reason.
 
-**Beside a build on Linux** (measured 2026-11-11 on `homelab-um870-1`, a
+**Beside a build on Linux** (measured 2026-11-11 on a
 Ryzen 7 8745H with 16 threads on CachyOS, x86-64 macOS 26.7.2 (25G332) on
 KVM with 8 vCPUs and the Radeon 780M, `present_probe` full screen for 10 s
 beside N `yes` processes at nice 0, jobs `m3-max-14318`, `14617` and
 `14702`): ananicy-cpp runs `qemu-system-x86_64` at nice 9 (its `Heavy_CPU`
 type), and within one cgroup nice alone divides the CPU, so each of QEMU's
-threads weighs 110 against a spinning process's 1024. With QEMU and the
+threads weighs 137 against a spinning process's 1024. With QEMU and the
 processes in one cgroup, as a VM reims-ctl left in the cgroup of the
 terminal that started it shares that terminal's build, the guest ran the
 probe at 60.0 frames a second alone, and beside 16 processes it did not
@@ -3506,7 +4569,7 @@ its vCPUs' share. A host thread sleeping to a 60 Hz grid, as the device's
 refresh thread does, kept every tick in every run, at most 5.9 ms late.
 
 **Beside a terminal's build on Linux** (measured 2026-11-13 on
-`homelab-um870-1`, x86-64 macOS 26.7.2 on KVM with the Radeon 780M, the boot
+the same Ryzen 7 8745H, x86-64 macOS 26.7.2 on KVM with the Radeon 780M, the boot
 harness's walk of the desktop and Safari's pages, jobs `m3-max-27804` and
 `m3-max-27882`): with a cold build of this repository running beside the VM,
 QEMU in its job's cgroup and the build in a systemd user scope of its own,
@@ -3531,15 +4594,68 @@ the workspace at nice 0 stopped the pages for at most 167 ms. With 4 vCPUs
 beside the nice -4 build, the scroll's largest gap fell to 365 ms at 44.8
 frames a second, still 5.3 times its bound, and on the idle host 8 guest
 workers each piping 3000 MiB through `md5` took 9.67 s a round, against 5.34
-s with 8 vCPUs: reims-ctl's default stays at half the host's threads, at
-most 8. Nothing of ours moves the stall: the device's threads wait on
+s with 8 vCPUs: reims-ctl's default on a host of one core kind stays at
+half the host's threads, at most 8 ("x86-64 macOS guests: the default vCPU
+count"). Nothing of ours moves the stall: the device's threads wait on
 nothing in it; KVM's pause filter is a module parameter, which QEMU does not
 set; KVM polls a halted vCPU only while no other task wants its CPU, as the
 build's tasks do, and QEMU leaves a VM's polling to the host ("Linux hosts:
 KVM halt polling"); QEMU's `-overcommit cpu-pm=on` keeps idle vCPUs on the
 host's CPUs; KVM's paravirtual spinlocks and TLB flushes need a guest
-kernel that uses them, and macOS's does not; and a higher CPU weight or nice
-for QEMU's scope would raise it over the user's own work.
+kernel that uses them, and macOS's does not. A CPU weight asked for QEMU's
+scope weighs the VM as one peer of the user's other units instead of thread
+by thread by nice, which reims-ctl's scope now asks (below).
+
+**The scope's CPU weight beside a build** (measured 2026-12-14 on the same
+Ryzen 7 8745H, with root on iSCSI over a shared 1 GbE link, x86-64 macOS
+26.7.2 on KVM with 8 vCPUs and the Radeon 780M, the boot harness's walk of
+the desktop and Safari's pages, jobs `m3-max-101106` and `m3-max-101175`):
+QEMU ran at nice 13 and a cold `cargo xtask dist` at nice 0, each in a
+systemd user scope of its own in one slice: the kernel weighs nice 0 against
+13 as it weighs the nice -4 that ananicy-cpp gives bash's compilers against
+the nice 9 it gives QEMU (1024:56 and 2501:137). With no weight asked, the
+slice had no CPU controller on (`memory pids` in its
+`cgroup.subtree_control`), so nice alone divided the CPU, and Safari
+scrolled at 7.2 and 3.4 frames a second with frame gaps of 15.6 to 20.8 s,
+against 60.1 and at most 24 ms with no build. Once QEMU's scope asked a
+weight, systemd turned the controller on in the slice (`cpu memory pids`)
+and the scope's `cpu.weight` read that weight: at 100, the build's own, the
+scroll ran at 49.9 and 47.5 with gaps of 633 and 697 ms; at 300 at 57.4
+twice with 184 and 419 ms, while QEMU waited on the disk at most 3% of the
+time; at 1000 at 60.0 and 59.2 with 64 and 70 ms, and once at 46.0 with 2.4
+s while QEMU waited on the disk 31% of the time. Safari's autoscroll stopped
+for at most 192 ms at 100, 103 ms at 300 and 377 ms at 1000. Where QEMU
+waited on the disk 34 to 59% of the time, as in a WebGL scene's load at 300
+and at 1000, the host's presents stopped for up to 17.6 s. The build took
+136.8 to 138.0 s alone, 163.9 and 165.9 s beside the VM with no weight
+asked, 166.1 and 166.7 s at 100, 163.8 and 176.8 s at 300, and 170.6 to
+208.1 s at 1000. reims-ctl's scope asks 100 (`runtime::SCOPE_CPU_WEIGHT`),
+the weight of the user's other units, as the higher weights cost the user's
+build; the start logs the cgroup's `cpu.weight` in the VM's `logs/qemu.log`,
+or a warning where it has none, as where the user's systemd manager has no
+CPU controller to give it.
+
+**The wake slice** (Linux hosts): the threads on the guest's wake path ask
+the kernel for the shortest CPU slice it grants a fair task, 100 us, so a
+wake preempts a running task of a longer slice at once, the build's
+compilers among them, while each thread's share of the CPU stays what its
+weight gives it. In QEMU these are the KVM vCPU threads
+(`kvm_vcpu_thread_fn`) and the main loop (`qemu_main_loop`, which asks once
+the machine is made), and TCG's vCPU threads keep the kernel's. In the
+library they are the device's control, ring 0, queue and refresh threads
+and the threads that run a command buffer's scheduled and completed
+handlers; its other threads, the UI thread among them, keep the kernel's
+slice. Each ask sets `SCHED_FLAG_RESET_ON_FORK`, so every thread an asking
+thread starts begins at the kernel's slice: QEMU's own and a library's or
+a driver's alike, which no code of ours sees start; a thread that wants the
+wake slice asks for it itself
+(`crates/reims-vgpu-vulkan/src/os/linux/hints.rs`, "The wake slice", with
+the kernel's rules and their measurements). `logs/qemu.log` says, once for
+each class of the library's threads, the slice it asked and the slice it
+runs with, or that the kernel refused the request. QEMU's threads log only
+a refusal there, once for each class, and trace each thread's ask (the
+trace event `qemu_thread_wake_slice`: the slice asked, the slice read back
+and the error). After a refusal the thread runs as it would have.
 
 **A TCG run** (`-t`) runs on a Linux member. What it needs:
 - **A node** with the arm64 guests: `homelab-um870-1` holds reflink copies of
@@ -3553,8 +4669,8 @@ for QEMU's scope would raise it over the user's own work.
   on the GPU `MESA_VK_DEVICE_SELECT` names, else on the one GPU the job
   holds (`POTLUCK_GPUS`), which it then names there; it stops where neither
   names one GPU, since on a host with several GPUs the library takes its
-  own pick ([lessons.md](lessons.md)). `homelab-um870-1` also has an RTX
-  3090: a run with no lease (job `m3-max-17037`) put the device on it, and
+  own pick ([lessons.md](lessons.md)). On a node that also had an RTX
+  3090, a run with no lease (job `m3-max-17037`) put the device on it, and
   so did three `--exclusive` runs that took the first GPU of their lease,
   which lists every GPU of the node, the 3090 first (`m3-max-17679`, `17862`,
   `17863`). An `--exclusive` run names its card: `--env
@@ -3576,7 +4692,7 @@ for QEMU's scope would raise it over the user's own work.
   --disable-linux-user --disable-tools`, then `make qemu-system-aarch64`.
   The dispatch leaves out `vendor/qemu/roms/*` and
   `vendor/qemu/tests/lcitool/libvirt-ci` (`--without-submodule`). On
-  `homelab-um870-1` the job took 9 min and peaked at 12.0 GiB (`--ram 16`).
+  a Ryzen 7 8745H the job took 9 min and peaked at 12.0 GiB (`--ram 16`).
 - **Copies from the Mac**: Ambrosia's `target/ambrosia.bin` and
   `build/guest-tools`. The node has clang, lld, cpio and python3, so it can
   build the bundle itself.
@@ -3587,12 +4703,12 @@ for QEMU's scope would raise it over the user's own work.
   QEMU's own high-water mark 9.5 GiB.
 - **Time**: the script's limits are 450 s to SSH and 300 s more for the
   desktop; a boot with the module's bundle alone took 5 min 20 s. The SSH
-  login of macOS 26 on `homelab-um870-1`'s 780M comes at one of two times:
+  login of macOS 26 on a Radeon 780M comes at one of two times:
   122-132 s (m3-max-32336, 32792) or 301-315 s (32613, 33045, and 33301,
   which failed at the old 300 s limit with the desktop presenting), so the
   limit sits well past the slow one.
 
-**Measured** on `homelab-um870-1` under TCG on 2026-11-08, with our QEMU at
+**Measured** on a Ryzen 7 8745H under TCG on 2026-11-08, with our QEMU at
 `bc378624` built there as above on the library of the same tree, Ambrosia
 0.1.0's released image (`ea2987b`), the module's bundle alone (`make
 bundle`), and reflink clones of the guests in `~/.cache/rvg-vms`. Each boot

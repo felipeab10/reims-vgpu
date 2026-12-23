@@ -43,8 +43,9 @@ impl ApiPlatform for RtPlatform {
     /// ([`ApiPlatform::placed_shape_image`]).
     const PLACED_SHAPE_IMAGES: bool = true;
 
-    /// rt places a pinned buffer or heap at its pin only inside a block it knows, and counts
-    /// each other one (`rt-gpu-address-unpinned`), which the decoder counts again by kind.
+    /// rt places a pinned buffer or heap at its pin only inside a block it knows that the make
+    /// names (`reims_vgpu_vulkan::rt_platform::buffer`, "A pinned address"), and counts each other
+    /// one (`rt-gpu-address-unpinned`), which the decoder counts again by kind.
     const PINS_IN_BLOCKS: bool = true;
 
     /// Each of rt's imports of the host's memory is a Vulkan allocation of its own while it lives
@@ -59,6 +60,12 @@ impl ApiPlatform for RtPlatform {
 
     fn process() -> Arc<RtPlatform> {
         crate::singleton::platform()
+    }
+
+    /// The process's platform is the one [`crate::singleton::platform`] made: a platform of a
+    /// test's own (`rt_test_end::platform`) is another instance. Asking makes none.
+    fn is_process(platform: &Arc<RtPlatform>) -> bool {
+        crate::singleton::made().is_some_and(|made| Arc::ptr_eq(made, platform))
     }
 
     /// The files behind the map's ranges, registered while the device lives
@@ -108,6 +115,14 @@ impl ApiPlatform for RtPlatform {
         }
     }
 
+    /// The limit rt's device is opened with from now on (`RtPlatform::set_host_memory_limit`):
+    /// rt refuses a Shared allocation of its pool, or a Private one spilling out of the GPU's
+    /// Private memory type, that would take the host memory it holds past it (rt's
+    /// `DeviceOptions::host_memory_limit` and `Limit::HostMemory`).
+    fn limit_host_memory(&self, bytes: Option<u64>) {
+        self.set_host_memory_limit(bytes);
+    }
+
     /// The platform's let-go of the process's rt device (`RtPlatform::let_go_of_device`): where
     /// nothing beyond the platform held it, rt tears it down on the calling thread before this
     /// returns, so that no device of rt's is live as the process exits.
@@ -121,14 +136,22 @@ impl ApiPlatform for RtPlatform {
     /// the device's submissions amdgpu's walk of every page of a userptr import; a device that
     /// takes the pointer imports it by pointer. None on macOS and Windows, whose region is its own
     /// private memory.
+    /// The scanouts' tail lies in the same memfd, past BAR 2's bytes: its pages, like those,
+    /// take memory only as they are first touched.
     #[cfg(target_os = "linux")]
-    fn graphics_region(&self, len: usize) -> Option<reims_vgpu_graphics::region::Region> {
-        let memory = reims_vgpu_vulkan::os::RegionMemory::new(len.to_u64())?;
+    fn graphics_region(
+        &self,
+        len: usize,
+        tail: usize,
+    ) -> Option<reims_vgpu_graphics::region::Region> {
+        let memory = reims_vgpu_vulkan::os::RegionMemory::new(len.checked_add(tail)?.to_u64())?;
         let base = memory.base();
-        // SAFETY: the memory's `len` bytes from its page-aligned first byte are fresh zeros of a
-        // mapping of its own, read and write, which nothing else reaches and which it unmaps only
-        // as it drops, after the region's last use.
-        unsafe { reims_vgpu_graphics::region::Region::over(base, len, Box::new(memory)) }
+        // SAFETY: the memory's `len + tail` bytes from its page-aligned first byte are fresh zeros
+        // of a mapping of its own, read and write, which nothing else reaches and which it unmaps
+        // only as it drops, after the region's last use.
+        unsafe {
+            reims_vgpu_graphics::region::Region::over_with_tail(base, len, tail, Box::new(memory))
+        }
     }
 
     /// The whole texture, through rt's `getBytes:` (`RtTexture::read_pixels`); `dst` is left as
@@ -216,22 +239,51 @@ impl ApiPlatform for RtPlatform {
 /// rt's import of the `length` bytes of a pages block's view at `first`, as a no-copy buffer's is
 /// made and counted, known to `device` from now (`rt_platform::import_known`), a copy of the pages
 /// whose GPU writes are dropped where the block's process maps them read-only (`access`), which
-/// reads them once where they never change (`PagesAccess::Unchanging`): its GPU address, and what
-/// forgets it. A buffer over the view pinned at the address plus its offset is that range of it,
-/// at the guest's address. rt runs `then` once it freed the import.
+/// reads them once where they never change (`PagesAccess::Unchanging`): its GPU address, what
+/// forgets it, and what switches it between known and not ([`KnownSwitch`]). A buffer over the
+/// view pinned at the address plus its offset is that range of it, at the guest's address. rt
+/// runs `then` once it freed the import.
+///
+/// The switch forgets the block for now by taking its handle out of the device's known blocks
+/// (`KnownBlocks::forget`) and keeping it, so a pin at an address in the import finds no block
+/// and is made apart, and knows it again by putting that handle back (`KnownBlocks::know`), at the
+/// same address: the import holds its range while it lives, which the view's import buffer, held
+/// by whoever switches it, keeps it. The forget lets go of the kept handle too.
 fn import_view(
     device: &<RtPlatform as Platform>::Device,
     first: HostPtr,
     length: u64,
     access: PagesAccess,
     then: Box<dyn FnOnce() + Send>,
-) -> Option<(u64, Box<dyn FnOnce() + Send>)> {
+) -> Option<ViewImport> {
     let sel = "newBufferWithBytesNoCopy:length:options:deallocator:";
     let imported = rt_platform::import_known(device, sel, first, length, access, then);
     let (block, _, at) = imported?;
     let (known, id) = (device.known_blocks().clone(), block.id);
-    let forget: Box<dyn FnOnce() + Send> = Box::new(move || drop(known.forget(id)));
-    Some((at, forget))
+    drop(block);
+    // The block's handle while it is forgotten for now, to know it again by.
+    let parked = Arc::new(Mutex::new(None));
+    let (blocks, held) = (known.clone(), Arc::clone(&parked));
+    let forget: Box<dyn FnOnce() + Send> = Box::new(move || {
+        drop(blocks.forget(id));
+        drop(held.lock().take());
+    });
+    let switch: KnownSwitch = Arc::new(move |know| {
+        let mut parked = parked.lock();
+        match know {
+            false => {
+                if let Some(block) = known.forget(id) {
+                    *parked = Some(block);
+                }
+                false
+            }
+            true => match parked.take() {
+                Some(block) => known.know(block).is_some(),
+                None => known.at(at, 1).is_some_and(|(block, _)| block.id == id),
+            },
+        }
+    });
+    Some((at, forget, switch))
 }
 
 /// The files behind `map`'s ranges, registered while what this returns lives

@@ -129,11 +129,11 @@ fn lifecycle(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> 
     let seqno = message.header.seqno;
     match message.header.r#type {
         RGFX_CMD_QUEUE_CREATE => {
-            let flags = read_at::<RgfxQueueCreateFlags>(message, RGFX_QUEUE_CREATE_FLAGS_OFFSET)
-                .map_or(0, |tail| tail.flags);
+            let tail = read_at::<RgfxQueueCreateFlags>(message, RGFX_QUEUE_CREATE_FLAGS_OFFSET)
+                .unwrap_or_default();
             let status = read::<RgfxQueueCreate>(message)
                 .map_or(RGFX_STATUS_INVALID_ARGUMENT, |command| {
-                    shared.create_queue(&command, flags, epoch)
+                    shared.create_queue(&command, tail, epoch)
                 });
             Some(complete(seqno, status))
         }
@@ -395,7 +395,9 @@ pub(crate) fn complete(seqno: u64, status: u32) -> Vec<u8> {
 }
 
 /// `GET_DISPLAYS`' answer: each display the guest sees (`Shared::displays_seen`: display 0
-/// alone where it did not take [`RGFX_FEATURE_MULTI_DISPLAY`]), in order of id, connected, with
+/// alone where it did not take [`RGFX_FEATURE_MULTI_DISPLAY`], or on a device whose displays
+/// have a connected state [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), in order of id, connected or
+/// not (`Shared::is_connected`; a display unplugged keeps the modes it offers), with
 /// the modes it offers (`Shared::offered_modes`): first its screen's mode, which it prefers, then
 /// its smaller modes, then each again at the screen's other rates; and, where the guest took
 /// [`RGFX_FEATURE_DISPLAY_SCALE`], its screen's scale between the display's record and its modes.
@@ -428,7 +430,7 @@ fn displays(shared: &Shared, seqno: u64) -> Vec<u8> {
         }
         let entry = RgfxDisplayEntry {
             id,
-            connected: 1,
+            connected: u32::from(shared.is_connected(id)),
             preferred_mode: 0,
             mode_count,
         };
@@ -479,6 +481,8 @@ fn set_scanout(shared: &Shared, command: &RgfxSetScanout) -> u32 {
     }
     display.state.lock().scanout = Some(scanout);
     display.screen.scanout(Some(scanout));
+    // Its refreshes show it now: its refresh thread may wait with no timer.
+    display.wake_idle();
     RGFX_STATUS_OK
 }
 
@@ -636,7 +640,7 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
                     command.transaction_id,
                     command.display
                 );
-                let answer = shared.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE);
+                let answer = shared.present_answer(command.display, seqno, epoch);
                 shared.host.present_keep(command.display, answer);
                 return None;
             }
@@ -717,7 +721,7 @@ fn present_surface(
         command.display,
         command.iosurface_id,
         generation,
-        shared.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE),
+        shared.present_answer(command.display, seqno, epoch),
     );
 }
 
@@ -727,6 +731,8 @@ fn set_vblank(shared: &Shared, command: &RgfxSetVblank) -> u32 {
         return RGFX_STATUS_NO_DISPLAY;
     };
     display.state.lock().vblank = command.enabled != 0;
+    // Its refreshes send them now: its refresh thread may wait with no timer.
+    display.wake_idle();
     RGFX_STATUS_OK
 }
 
@@ -737,6 +743,7 @@ fn set_display_rate(shared: &Shared, command: &RgfxSetDisplayRate) -> u32 {
         return RGFX_STATUS_NO_DISPLAY;
     };
     display.state.lock().rate_mhz = Some(command.refresh_mhz);
+    display.wake_idle();
     RGFX_STATUS_OK
 }
 
@@ -769,6 +776,9 @@ fn set_display_power(shared: &Shared, command: &RgfxSetDisplayPower) -> u32 {
             );
         }
         display.screen.power(!asleep);
+        // Whether its screen shows its scanout may change: its refresh thread may wait with no
+        // timer.
+        display.wake_idle();
     }
     RGFX_STATUS_OK
 }

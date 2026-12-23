@@ -67,12 +67,15 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 	completionSpin = IOSimpleLockAlloc();
 	completionCount = 0;
 	completionsClosed = false;
+	gpuChargedNs = 0;
+	gpuChargedUntilNs = 0;
+	gpuLastPublishNs = 0;
 	windowLock = IOLockAlloc();
 	windowMemory = nullptr;
 	windowMap = nullptr;
 	windowBase = 0;
 	windowSize = 0;
-	grants = grantNs = revokes = revokeNs = 0;
+	grants = grantNs = grantMaxNs = revokes = revokeNs = revokeMaxNs = 0;
 	return queueLock != nullptr && listLock != nullptr && completionSpin != nullptr &&
 	       windowLock != nullptr;
 }

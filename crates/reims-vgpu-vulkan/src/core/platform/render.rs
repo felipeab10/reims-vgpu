@@ -28,6 +28,13 @@ use crate::core::raise::{OnFault, RaiseResult};
 #[derive(Debug)]
 #[allow(missing_docs)] // the fields are the selector's arguments
 pub enum RenderCmd<'a, P: Platform> {
+    /// `barrierAfterQueueStages:beforeStages:` (`MTLCommandEncoder`): the encoder's later
+    /// commands, in `before_stages`, run after the queue's work encoded before it, in
+    /// `after_queue_stages`. Raw `MTLStages`.
+    BarrierAfterQueueStages {
+        after_queue_stages: u64,
+        before_stages: u64,
+    },
     /// `dispatchThreadsPerTile:`
     DispatchThreadsPerTile { threads_per_tile: MtlSize },
     /// `dispatchThreadsPerTile:inRegion:` (SPI)
@@ -560,10 +567,20 @@ pub enum RenderCmd<'a, P: Platform> {
     WaitForFence { fence: &'a P::Fence, stages: u64 },
 }
 
+// Written out: a derive would require `P: Clone`/`P: Copy`. A command borrows what it names, so a
+// platform reads what a refusal of it asks after sending it.
+impl<P: Platform> Clone for RenderCmd<'_, P> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<P: Platform> Copy for RenderCmd<'_, P> {}
+
 impl<P: Platform> RenderCmd<'_, P> {
     /// The selector this sends.
     pub fn selector(&self) -> &'static str {
         match self {
+            Self::BarrierAfterQueueStages { .. } => "barrierAfterQueueStages:beforeStages:",
             Self::DispatchThreadsPerTile { .. } => "dispatchThreadsPerTile:",
             Self::DispatchThreadsPerTileInRegion { .. } => "dispatchThreadsPerTile:inRegion:",
             Self::DispatchThreadsPerTileInRegionIndex { .. } => {

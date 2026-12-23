@@ -27,6 +27,7 @@ fn callbacks() -> RvgGraphicsCallbacks {
         cursor_move_at: None,
         pool_add: None,
         pool_remove: None,
+        scanout_written: None,
     }
 }
 
@@ -47,6 +48,7 @@ fn config(callbacks: &RvgGraphicsCallbacks) -> RvgGraphicsDeviceConfig {
         headless_mode_width: 0,
         headless_mode_height: 0,
         headless_modes: std::ptr::null(),
+        connected_displays: 0,
     }
 }
 
@@ -151,6 +153,10 @@ fn a_null_device_is_an_invalid_argument_where_a_status_answers() {
             rvg_graphics_device_set_doorbell(d, open),
             RVG_ERR_INVALID_ARGUMENT
         );
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(d, 1, 1),
+            RVG_ERR_INVALID_ARGUMENT
+        );
         let (mut w, mut h) = (7, 7);
         let read = rvg_graphics_device_read_display(d, dst.as_mut_ptr(), dst.len(), &mut w, &mut h);
         assert_eq!((read, w, h), (RVG_ERR_INVALID_ARGUMENT, 0, 0));
@@ -160,6 +166,60 @@ fn a_null_device_is_an_invalid_argument_where_a_status_answers() {
         assert_eq!((read, w, h), (RVG_ERR_INVALID_ARGUMENT, 0, 0));
     }
     assert_eq!(dst, [0; 16]);
+}
+
+/// A NULL device is RVG_ERR_INVALID_ARGUMENT from `rvg_graphics_device_snapshot_check`, as the
+/// header's preamble says for every function that answers a status
+#[test]
+fn a_null_device_is_an_invalid_argument_to_the_snapshot_check() {
+    // SAFETY: a NULL device, which it takes.
+    let answer = unsafe { rvg_graphics_device_snapshot_check(std::ptr::null()) };
+    assert_eq!(answer, RVG_ERR_INVALID_ARGUMENT);
+}
+
+/// A NULL device is RVG_ERR_INVALID_ARGUMENT from `rvg_graphics_device_quiesce`, as the header's
+/// preamble says for every function that answers a status
+#[test]
+fn a_null_device_is_an_invalid_argument_to_the_quiesce() {
+    // SAFETY: a NULL device, which it takes.
+    let answer = unsafe { rvg_graphics_device_quiesce(std::ptr::null_mut()) };
+    assert_eq!(answer, RVG_ERR_INVALID_ARGUMENT);
+}
+
+/// A NULL device is RVG_ERR_INVALID_ARGUMENT from `rvg_graphics_device_unquiesce`, as the header's
+/// preamble says for every function that answers a status
+#[test]
+fn a_null_device_is_an_invalid_argument_to_the_unquiesce() {
+    // SAFETY: a NULL device, which it takes.
+    let answer = unsafe { rvg_graphics_device_unquiesce(std::ptr::null_mut()) };
+    assert_eq!(answer, RVG_ERR_INVALID_ARGUMENT);
+}
+
+/// A NULL device is RVG_ERR_INVALID_ARGUMENT from `rvg_graphics_device_snapshot_save`, which then
+/// writes neither out-parameter
+#[test]
+fn a_null_device_is_an_invalid_argument_to_the_snapshot_save() {
+    let mut data = std::ptr::null_mut();
+    let mut len = 7;
+    // SAFETY: a NULL device, which it takes, and live out-parameters.
+    let answer =
+        unsafe { rvg_graphics_device_snapshot_save(std::ptr::null_mut(), &mut data, &mut len) };
+    assert_eq!(
+        (answer, data.is_null(), len),
+        (RVG_ERR_INVALID_ARGUMENT, true, 7)
+    );
+}
+
+/// A NULL device is RVG_ERR_INVALID_ARGUMENT from `rvg_graphics_device_snapshot_load`, as the
+/// header's preamble says for every function that answers a status
+#[test]
+fn a_null_device_is_an_invalid_argument_to_the_snapshot_load() {
+    let bytes = [0u8; 8];
+    // SAFETY: a NULL device, which it takes, and 8 readable bytes.
+    let answer = unsafe {
+        rvg_graphics_device_snapshot_load(std::ptr::null_mut(), bytes.as_ptr(), bytes.len())
+    };
+    assert_eq!(answer, RVG_ERR_INVALID_ARGUMENT);
 }
 
 #[test]
@@ -296,6 +356,72 @@ fn a_callback_table_without_route_doorbell_is_taken() {
         assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
         rvg_graphics_device_release(device);
     }
+}
+
+/// A host's scanout_written, which no device of these tests calls.
+unsafe extern "C-unwind" fn scanout_written_cb(
+    _ctx: *mut c_void,
+    _display: u32,
+    _bar: u32,
+    _offset: u64,
+    _length: u64,
+) -> bool {
+    true
+}
+
+/// A callback table whose `struct_size` ends before `scanout_written`, as a host built before the
+/// field writes it, is taken, and the function past its size is not read: the host keeps no dirty
+/// log, and each refresh draws the scanout again while the window shows it, at most 60 times a
+/// second, as `reims-vgpu`'s
+/// `a_refresh_draws_the_scanout_again_while_no_surface_shows` holds for a device without one
+#[test]
+fn a_callback_table_without_scanout_written_is_taken_and_keeps_no_log() {
+    let cb = RvgGraphicsCallbacks {
+        struct_size: std::mem::offset_of!(RvgGraphicsCallbacks, scanout_written) as u32,
+        destroy: None,
+        scanout_written: Some(scanout_written_cb),
+        ..callbacks()
+    };
+    // SAFETY: a live table, its size the field's offset.
+    let read = unsafe { sized::read(&cb) }.unwrap().unwrap();
+    assert!(
+        read.scanout_written.is_none(),
+        "the field past the size was read"
+    );
+    let whole = RvgGraphicsCallbacks {
+        struct_size: size_of::<RvgGraphicsCallbacks>() as u32,
+        ..cb
+    };
+    // SAFETY: a live table of the library's size.
+    let read = unsafe { sized::read(&whole) }.unwrap().unwrap();
+    assert!(read.scanout_written.is_some());
+    let c = config(&cb);
+    let mut device = std::ptr::null_mut();
+    // SAFETY: a live config and out-pointer; then a live device, released.
+    unsafe {
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        rvg_graphics_device_release(device);
+    }
+}
+
+/// scanout_written names a span in BAR 2 by its region offset, one from `RGFX_SCANOUTS_OFFSET`
+/// (display 1 and up on a device whose displays have a connected state) by its offset in BAR 5,
+/// and a watch's end as BAR 0, offset 0 and length 0
+#[test]
+fn scanout_written_names_each_span_by_its_bar() {
+    let (alloc, scanouts) = (
+        RVG_GRAPHICS_ALLOCATIONS_OFFSET,
+        reims_vgpu_graphics::wire::RGFX_SCANOUTS_OFFSET,
+    );
+    assert_eq!(
+        scanout_bar(Some((alloc, 4096))),
+        (RVG_GRAPHICS_PCI_BAR_REGION, alloc, 4096)
+    );
+    assert_eq!(
+        scanout_bar(Some((scanouts + 0x1000, 64))),
+        (RVG_GRAPHICS_PCI_BAR_SCANOUTS, 0x1000, 64)
+    );
+    assert_eq!(scanout_bar(None), (0, 0, 0));
 }
 
 /// The doorbell pages the host maps decide the wire's `DOORBELL_PAGES` (`FEATURES_HI` bit 14): a
@@ -471,8 +597,9 @@ fn each_headless_display_offers_its_own_of_the_configs_modes() {
     assert_eq!(displays_of(&c).1, one);
 }
 
-/// A display count past `RVG_GRAPHICS_DISPLAYS_MAX`, and display windows not given exactly where
-/// display 0's window is, are refused once the tables are the library's, running their destroys
+/// A display count past `RVG_GRAPHICS_DISPLAYS_MAX`, display windows not given exactly where
+/// display 0's window is, and a window whose ratio steps by more than 256 pixels, are refused once
+/// the tables are the library's, running their destroys
 #[test]
 fn refused_display_configs() {
     let cb = callbacks();
@@ -481,6 +608,8 @@ fn refused_display_configs() {
         callbacks: std::ptr::null(),
         mode_width: 0,
         mode_height: 0,
+        ratio_width: 0,
+        ratio_height: 0,
     };
     let one: [*const RvgWindowConfig; 1] = [&window];
     let none: [*const RvgWindowConfig; 1] = [std::ptr::null()];
@@ -509,6 +638,138 @@ fn refused_display_configs() {
     c.display_count = 1;
     c.display_windows = one.as_ptr();
     assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    // A window whose ratio, 43:18, steps by 688 x 288 pixels: display 0's, and display 1's.
+    let wide = RvgWindowConfig {
+        ratio_width: 43,
+        ratio_height: 18,
+        ..window
+    };
+    c.display_windows = std::ptr::null();
+    c.window = &wide;
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+    let wide_second: [*const RvgWindowConfig; 1] = [&wide];
+    c.display_count = 2;
+    c.window = &window;
+    c.display_windows = wide_second.as_ptr();
+    assert_eq!(refused(&c), (RVG_ERR_INVALID_ARGUMENT, 1));
+}
+
+/// A config's `connected_displays` gives an x86-64 guest's device of several displays a
+/// connected state: it offers DISPLAY_CONNECT, has scanouts of 256 MiB right past its region,
+/// which open as the guest's write that takes the bit returns and close as a reset returns, and
+/// takes plugs and unplugs; 0, and a config whose `struct_size` ends before the field, make a
+/// device without one, which has no scanouts and refuses a plug. Refused: a mask without
+/// display 0, with a bit past the count, on a device of one display or an arm64 guest's, and a
+/// `connected` other than 0 or 1
+#[test]
+fn the_connected_displays_make_a_connected_state() {
+    use reims_vgpu_graphics::wire;
+    const DRIVER_FEATURES_EXT: u64 = wire::RGFX_REG_DRIVER_FEATURES_EXT as u64;
+    const FEATURES_EXT: u64 = wire::RGFX_REG_FEATURES_EXT as u64;
+    const STATUS: u64 = wire::RGFX_REG_STATUS as u64;
+    let bit = wire::RGFX_FEATURE_EXT_DISPLAY_CONNECT;
+    let cb = RvgGraphicsCallbacks {
+        destroy: None,
+        ..callbacks()
+    };
+    let made = |c: &RvgGraphicsDeviceConfig| {
+        let mut device = std::ptr::null_mut();
+        // SAFETY: a live config and out-pointer.
+        let status = unsafe { rvg_graphics_device_create(c, &mut device) };
+        (status, device)
+    };
+    let mut c = config(&cb);
+    c.display_count = 4;
+    c.connected_displays = 0b0011;
+    let (status, device) = made(&c);
+    assert_eq!(status, RVG_OK);
+    // SAFETY: a live device, its sizes writable, released last.
+    unsafe {
+        assert_eq!(
+            rvg_graphics_device_mmio_read(device, FEATURES_EXT) & bit,
+            bit
+        );
+        let mut region = 0;
+        let base = rvg_graphics_device_region(device, &mut region);
+        let mut size = 7;
+        let scanouts = rvg_graphics_device_scanouts(device, &mut size);
+        assert_eq!(size, 256 << 20);
+        assert_eq!(scanouts as usize - base as usize, region as usize);
+        assert_eq!(rvg_graphics_device_scanouts_open(device), 0);
+        rvg_graphics_device_mmio_write_taking(device, DRIVER_FEATURES_EXT, bit);
+        assert_eq!(rvg_graphics_device_scanouts_open(device), 1);
+        rvg_graphics_device_mmio_write_taking(device, STATUS, 0);
+        assert_eq!(rvg_graphics_device_scanouts_open(device), 0);
+        rvg_graphics_device_mmio_write_taking(device, DRIVER_FEATURES_EXT, bit);
+        assert_eq!(rvg_graphics_device_scanouts_open(device), 1);
+        rvg_graphics_device_reset(device);
+        assert_eq!(rvg_graphics_device_scanouts_open(device), 0);
+        // A plug while the guest has not taken the bit, here since the reset, is refused.
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 2, 1),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        rvg_graphics_device_mmio_write_taking(device, DRIVER_FEATURES_EXT, bit);
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 2, 1),
+            RVG_OK
+        );
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 2, 1),
+            RVG_OK
+        );
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 1, 0),
+            RVG_OK
+        );
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 0, 0),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 4, 1),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            rvg_graphics_device_set_display_connected(device, 1, 2),
+            RVG_ERR_INVALID_ARGUMENT
+        );
+        rvg_graphics_device_release(device);
+    }
+    let without = |c: &RvgGraphicsDeviceConfig| {
+        let (status, device) = made(c);
+        assert_eq!(status, RVG_OK);
+        // SAFETY: a live device, its size writable, released last.
+        unsafe {
+            let offered = rvg_graphics_device_mmio_read(device, FEATURES_EXT) & bit;
+            let mut size = 7;
+            let scanouts = rvg_graphics_device_scanouts(device, &mut size);
+            rvg_graphics_device_mmio_write_taking(device, DRIVER_FEATURES_EXT, bit);
+            let open = rvg_graphics_device_scanouts_open(device);
+            let plug = rvg_graphics_device_set_display_connected(device, 1, 1);
+            rvg_graphics_device_release(device);
+            (offered, scanouts.is_null(), size, open, plug)
+        }
+    };
+    let plain = (0, true, 0, 0, RVG_ERR_INVALID_ARGUMENT);
+    c.connected_displays = 0;
+    assert_eq!(without(&c), plain);
+    // A host built before the field makes none, whatever lies past its size.
+    c.connected_displays = 0b1;
+    c.struct_size = std::mem::offset_of!(RvgGraphicsDeviceConfig, connected_displays) as u32;
+    assert_eq!(without(&c), plain);
+    c.struct_size = size_of::<RvgGraphicsDeviceConfig>() as u32;
+    for (count, mask, arch) in [
+        (4, 0b0010, RVG_GUEST_ARCH_X86_64),
+        (2, 0b0101, RVG_GUEST_ARCH_X86_64),
+        (1, 0b0001, RVG_GUEST_ARCH_X86_64),
+        (4, 0b0001, RVG_GUEST_ARCH_ARM64),
+    ] {
+        c.display_count = count;
+        c.connected_displays = mask;
+        c.guest_arch = arch;
+        assert_eq!(made(&c), (RVG_ERR_INVALID_ARGUMENT, std::ptr::null_mut()));
+    }
 }
 
 static MOVES: AtomicUsize = AtomicUsize::new(0);
@@ -841,9 +1102,11 @@ fn a_quiesce_ahead_of_the_exit_with_nothing_to_stop_answers_true() {
 /// The write of the counts takes no handle and writes the process's degradation counts on stderr
 /// before it returns, again only where they changed since, and the library's build line at each
 /// write; and the pacing line at a write from 2 to 60 s after the one before it, over the span
-/// between the two, none sooner: in a child, since the counts are the process's
+/// between the two, none sooner; each line after its time: in a child, since the counts are the
+/// process's
 #[test]
 fn a_write_of_the_counts_writes_their_line_before_it_returns() {
+    use reims_vgpu_vulkan::core::logging::untimed;
     const CODE: &str = "test-c-api-write-counts";
     const CHILD: &str = "RVG_WRITE_COUNTS_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -868,7 +1131,14 @@ fn a_write_of_the_counts_writes_their_line_before_it_returns() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let seen: Vec<&str> = (stderr.lines())
+    let ours: Vec<&str> = (stderr.lines())
+        .filter(|l| untimed(l).starts_with("reims-vgpu: "))
+        .collect();
+    assert!(
+        ours.len() >= 7 && ours.iter().all(|l| untimed(l) != *l),
+        "each line after its time: {stderr}"
+    );
+    let seen: Vec<&str> = (stderr.lines().map(untimed))
         .filter(|l| l.starts_with("reims-vgpu: degradation counts:") || l.ends_with("returned"))
         .collect();
     let counted = |l: &str, n: u64| l.contains(&format!("{CODE} {n}"));
@@ -881,11 +1151,11 @@ fn a_write_of_the_counts_writes_their_line_before_it_returns() {
         ),
         "{stderr}"
     );
-    let builds = (stderr.lines())
+    let builds = (stderr.lines().map(untimed))
         .filter(|l| l.starts_with("reims-vgpu: build "))
         .count();
     assert_eq!(builds, 4, "{stderr}");
-    let pacing: Vec<&str> = (stderr.lines())
+    let pacing: Vec<&str> = (stderr.lines().map(untimed))
         .filter(|l| l.starts_with("reims-vgpu: pacing") || l.ends_with("returned"))
         .collect();
     assert!(
@@ -898,4 +1168,48 @@ fn a_write_of_the_counts_writes_their_line_before_it_returns() {
         ),
         "{stderr}"
     );
+}
+
+/// Every host offers the wire's `STOP_REQUEST` (`FEATURES_EXT` bit 5), and a request reaches only
+/// a guest whose driver took it since the last reset: 0 before any driver, 1 once one took it, 0
+/// again after a reset
+#[test]
+fn a_stop_request_is_asked_only_of_a_guest_that_took_it() {
+    use reims_vgpu_graphics::wire::{
+        RGFX_FEATURE_EXT_STOP_REQUEST, RGFX_REG_DRIVER_FEATURES_EXT, RGFX_REG_FEATURES_EXT,
+        RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY,
+    };
+    let cb = callbacks();
+    let c = config(&cb);
+    let mut device = std::ptr::null_mut();
+    // SAFETY: a live config and out-pointer; then a live device, released.
+    unsafe {
+        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
+        assert_ne!(
+            rvg_graphics_device_mmio_read(device, RGFX_REG_FEATURES_EXT.into())
+                & RGFX_FEATURE_EXT_STOP_REQUEST,
+            0,
+            "offered"
+        );
+        assert_eq!(rvg_graphics_device_request_stop(device), 0, "no driver");
+        rvg_graphics_device_mmio_write_taking(
+            device,
+            RGFX_REG_DRIVER_FEATURES_EXT.into(),
+            RGFX_FEATURE_EXT_STOP_REQUEST,
+        );
+        rvg_graphics_device_mmio_write_taking(
+            device,
+            RGFX_REG_STATUS.into(),
+            RGFX_STATUS_DRIVER_READY,
+        );
+        assert_eq!(
+            rvg_graphics_device_mmio_read(device, RGFX_REG_DRIVER_FEATURES_EXT.into()),
+            RGFX_FEATURE_EXT_STOP_REQUEST,
+            "taken"
+        );
+        assert_eq!(rvg_graphics_device_request_stop(device), 1, "taken");
+        rvg_graphics_device_reset(device);
+        assert_eq!(rvg_graphics_device_request_stop(device), 0, "reset");
+        rvg_graphics_device_release(device);
+    }
 }

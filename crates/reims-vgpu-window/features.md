@@ -26,14 +26,19 @@ them; its `manual` checks are on a Linux host's guest boot.
 | `REIMS_VGPU_WINDOW_REFRESH_RATE=60` | every display offers the guest each size at that one rate, in Hz, at most its screen's ("Matching the host's screen") |
 | `REIMS_VGPU_WINDOW_SCREENS=1,0` | display i opens on the host screen the list's i-th entry names |
 | `resolution=2560x1600` | the mode the window opens for, and the guest is offered until the window's pixels are known (QEMU's reims-graphics-pci property; 1920x1080 by default); with several displays, every window's |
+| `resolution=16:9` | the shape the window keeps ("A shape kept" below; reims-ctl's `--resolution 16:9`, the C API's `ratio_width` and `ratio_height`); with several displays one for each, sizes and shapes mixed (`resolution=16:9,,2560x1440` keeps display 0's window at 16:9 and leaves display 1's free) |
 | `displays=2` | the reims-graphics device's displays, 1 to 4, a window each (QEMU's reims-graphics-pci property; 1 by default) |
+| `connected=1` | the displays plugged in, display i at bit i, on a device whose displays have a connected state (x86-64 guests; QEMU's reims-graphics-pci property, also set while the VM runs; 0, no connected state, by default): a window each only while plugged in ("Opening") |
 | `REIMS_VGPU_WINDOW_IMPL=sdl` | macOS, built with the `macos-sdl` feature (on by default): SDL3's window in place of AppKit's ("On macOS through SDL3" below) |
+| `REIMS_VGPU_WINDOW_HOST_DROP_URL=http://127.0.0.1:7311/host-drop` | files dropped on a window are posted there, the launcher's bridge ("On Linux" below); the literal loopback URL and nothing else, off when unset |
+| `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN=…` | the bearer token such a post carries; none when unset or empty |
 
 Unset or unparsable values give the defaults below.
 `test: env::unset_or_unparsable_values_are_the_defaults`,
 `test: env::the_window_is_appkits_unless_sdl_is_named`,
 `test: env::borderless_takes_the_usual_words`,
-`test: env::the_screen_list_is_all_or_nothing`
+`test: env::the_screen_list_is_all_or_nothing`,
+`test: env::every_variable_is_named_for_the_window`
 
 ## Opening
 
@@ -42,6 +47,14 @@ Unset or unparsable values give the defaults below.
 - The VM is an app: Dock icon, ⌘Tab entry, a menu bar with Quit, Hide and
   Hide Others, and a Window menu with Minimize, Zoom and Full Screen.
   `manual`
+- The Dock and ⌘Tab show reims-vgpu's icon, the icon on its navy plate:
+  512 pixels with the plate 412 across, where Apple's icon grid puts an
+  app's, so it is the size of the Dock's other icons. The application takes
+  it as it launches, before it shows in the Dock; a process with no bundle
+  would show the generic icon. In an application the host made itself, the
+  host's icon stays.
+  `test: icon::the_icon_decodes_at_its_size`, `manual` (the Dock and ⌘Tab
+  on a VM boot)
 - The title is "Reims vGPU", with " (port N)" for a display on port N above
   0. `test: handle::a_window_s_title_is_reims_vgpu_and_its_port`
 - Each window tells QEMU's stderr once whether it shows:
@@ -55,8 +68,14 @@ Unset or unparsable values give the defaults below.
   shows no X window while every screen is off, so the UI thread waits until
   a screen comes on, the window's later work and every other display's with
   it, and at QEMU's exit the quiesce waits its 5 s for it, then the exit goes
-  on (four X11 opens on um870's KWin session, its one screen off,
-  m3-max-87109 to m3-max-87130). Where the GPU the desktop is drawn on is
+  on (four X11 opens on a KWin session, its one screen off,
+  m3-max-87109 to m3-max-87130). Where SDL refuses to make a window, its line
+  says so as the opening returns ("could not open: SDL could not make it",
+  with SDL's error), and where SDL's video does not start, the process says
+  so once ("SDL's video did not start, so no window opens", with SDL's
+  error); neither is followed by the not-opened line, and where the process
+  told that no window opens at all, no window warns later that it has not
+  opened. Where the GPU the desktop is drawn on is
   known (the Wayland compositor's, from its dma-buf feedback, where the GPU
   does not present to its window), a no-window line ends naming its DRM
   node, and reims-ctl's start names that GPU's number in `reims-ctl gpus`
@@ -67,6 +86,9 @@ Unset or unparsable values give the defaults below.
   `test: present::the_host_is_told_once_whether_the_window_shows`,
   `test: told::the_window_s_lines_start_as_the_host_reads_them`,
   `test: told::a_no_window_line_names_the_desktop_s_gpu_where_it_is_known`,
+  `test: told::a_window_is_not_told_late_where_no_window_opens_at_all`,
+  `test: native::sdl_thread::ui::where_sdl_s_video_does_not_start_the_host_is_told_no_window_opens`,
+  `test: native::sdl_thread::ui::a_window_sdl_cannot_make_is_told_so_as_its_opening_returns`,
   `test: reims-ctl::runtime::a_no_window_reason_names_the_gpu_the_desktop_is_drawn_on`,
   `manual` (the not-opened line, on a session whose screens are off)
 - A new window shows its mode a guest pixel per host point, shrunk to fit
@@ -105,23 +127,55 @@ Unset or unparsable values give the defaults below.
   `graphics::tests::displays::each_display_reads_back_and_one_past_the_count_is_refused`
   holds the black read-back. `manual` (a VM with two displays and a kext
   that drives one)
+- On a device whose displays have a connected state (an x86-64 guest's;
+  QEMU's reims-graphics-pci `connected` property), a window opens only for
+  a display plugged in. Plugging a display in while the VM runs opens its
+  window as the VM's start would, showing what the guest last set for that
+  display (its scanout's mode, its cursor and where it put it), and the guest
+  is told the display is connected; unplugging it tells the guest, then
+  closes the window without asking anything, as the VM's end does, and the
+  display keeps its mode while it is out. Display 0 is never unplugged.
+  `test: reims-vgpu::graphics::tests::displays::a_plug_opens_the_display_s_window_and_an_unplug_closes_it`,
+  `test: reims-vgpu-graphics::device::tests::connect::a_plug_and_an_unplug_are_told_with_display_changed`,
+  `manual` (a VM with four displays, display 1 plugged in and out)
+- On such a device, a display after display 0 shows a window only once the
+  guest's driver has taken display changes, where a guest that does not
+  would never see it and its window would stay black. One plugged in at the
+  VM's start opens its window at the driver's take, not at the start, and
+  keeps it across the guest's restarts; display 0's opens at the start. A plug
+  while the VM runs, before macOS's driver starts or with drivers from before
+  display changes, is refused and opens no window; `reims-ctl displays` says
+  why in one line and exits non-zero.
+  `test: reims-vgpu::graphics::tests::displays::a_display_plugged_in_at_the_start_opens_its_window_at_the_guest_s_take`,
+  `test: reims-vgpu::graphics::tests::displays::a_plug_before_the_guest_s_take_opens_no_window`,
+  `test: reims-vgpu-graphics::device::tests::connect::a_plug_waits_for_the_guests_take_of_display_connect`,
+  `manual` (a VM of two displays whose kexts predate display changes: display
+  0's window alone, and a plug of display 1 refused)
 
 ## The picture
 
 - One GPU pass from the guest's frame into the window's drawable, with the
-  display's gamma and colour matrix, and no CPU copy. With the colour at
-  identity the pass is a GPU copy into the drawable, of the guest's scanout
-  or of a presented surface in the drawable's format (BGRA8, with or without
-  sRGB), where the frame is the size of the image's place; otherwise it is a
-  draw of the display's present or colour shaders, which scale a frame of
-  another size to its place.
+  display's gamma and colour matrix, and no CPU copy: a draw of the display's
+  present or colour shaders, whatever the frame's size. With the colour at
+  identity, a frame the size of the image's place puts each of its pixels
+  into one drawable pixel, its bytes unchanged (an 8-bit sRGB surface's
+  undecoded); a frame of another size is scaled to its place. Nothing is
+  copied into the drawable: only render passes write it.
   The window makes no other copy of the frame: the pass writes the image of a
   swapchain over the window's layer, which is the drawable, as on Linux.
+  `test: reims-vgpu::graphics::sink::at_its_own_size_a_frame_is_drawn_by_a_pass_and_the_drawable_takes_no_copy`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_frame_at_its_own_size_is_drawn_byte_for_byte`,
   `manual`
 - Each guest frame is drawn as it arrives, up to the screen's refresh rate
   (120 Hz on ProMotion). `manual`
+- Until the guest's desktop first shows through its GPU driver, and after it
+  goes (the firmware's and the boot's screens), the guest's screen is drawn
+  again only once the guest has changed it, and at most 60 times a second
+  whatever the screen's refresh rate.
+  `test: reims-vgpu-graphics::device::tests::redraws::a_host_that_cannot_tell_has_the_scanout_redrawn_60_times_a_second`,
+  `test: reims-vgpu-graphics::device::tests::redraws::a_dirty_log_that_saw_no_write_has_no_redraw`
 - Colours are sRGB, not stretched over a P3 screen's gamut. `manual`
-- The window resizes, its content by
+- A window that keeps no shape resizes, its content by
   16 pixels wide and 2 high at a time (AppKit's content resize increments,
   in points at the scale of the screen it opened on): the steps of the
   guest's modes, so a window the person resizes shows the guest's whole
@@ -154,7 +208,7 @@ Unset or unparsable values give the defaults below.
   row of black. 16 BGRA8 pixels are a 64-byte line of the GPU's memory: on
   Intel's Vulkan driver a guest surface over the guest's RAM is drawn in
   place only where each row starts and ends on a line, and the guest's
-  desktop surfaces are the mode's width (on homelab-ms01's Iris Xe the
+  desktop surfaces are the mode's width (on an Iris Xe the
   3662-pixel desktop stayed a copy, 2.54 ms of GPU time a plain frame and
   3.94 ms a frame that reads its own pixels; the owner's ruling of
   2026-11-07 removes the cause). The guest's kext offers a mode HiDPI only
@@ -177,16 +231,38 @@ Unset or unparsable values give the defaults below.
   those two rows, where a fit would leave a row or more of black; the
   pointer lands on the guest pixel drawn under it, and the guest's cursor is
   drawn at the image's scale. The guest is told the same scale at every
-  mode, and at the window's own mode the frame is drawn as before.
+  mode, and at the window's own mode the frame is drawn a guest pixel to a
+  pixel of the window.
   `test: reims-vgpu-graphics::display::a_display_offers_its_screen_s_ratio_at_a_mac_s_steps`,
   `test: reims-vgpu-graphics::display::no_smaller_mode_is_below_the_floor`,
   `test: geometry::a_smaller_mode_of_the_window_s_ratio_fills_it`,
   `test: reims-vgpu::graphics::sink::a_frame_of_another_size_than_its_place_is_sampled_over_it`,
   `test: reims-vgpu::graphics::sink::on_vulkan_a_smaller_frame_fills_its_place`,
-  `test: reims-vgpu::graphics::sink::at_the_display_s_first_mode_every_draw_is_as_before`,
+  `test: reims-vgpu::graphics::sink::at_its_own_size_a_frame_is_drawn_by_a_pass_and_the_drawable_takes_no_copy`,
   `manual` (choose a smaller mode in the guest's Displays settings: the
   window keeps its size, the image fills it, and a click lands under the
   pointer)
+- On a screen above 1x that guest is offered one larger mode after every
+  other, at each of their rates: 4/3 of the window's width, rounded down to
+  a multiple of 16 pixels, its height the window's ratio of that rounded
+  down to even, where its scanout fits the display's share of the 128 MiB
+  of scanout and it fits the 24 modes beside every other. The guest's kexts
+  offer it HiDPI, at half its pixels each way, so a 3840 × 2160 window
+  offers "looks like 2560 × 1440" at 5120 × 2880, as a Mac offers for an
+  external 4K screen (from the owner's issue list, item 196, not read on a
+  Mac of ours). macOS lists no 1x copy of it: "Show all resolutions" in
+  Displays adds no 5120 × 2880. Every other mode
+  keeps its place, so the guest keeps the mode it had. At the larger mode
+  the window keeps its size, and the guest's frame is drawn scaled down to
+  fill it, filtered linearly; the pointer lands on the guest pixel drawn
+  under it, and the guest's cursor is drawn at the image's scale.
+  `test: reims-vgpu-graphics::display::a_dense_screen_s_display_offers_a_larger_mode_after_every_other`,
+  `test: geometry::a_larger_mode_of_the_window_s_ratio_fills_it`,
+  `test: reims-vgpu::graphics::sink::a_frame_larger_than_its_place_is_sampled_over_it`,
+  `test: reims-vgpu::graphics::sink::on_vulkan_a_larger_frame_fills_its_place`,
+  `manual` (on a 3840 × 2160 window above 1x, choose 2560 × 1440 in the
+  guest's Displays settings: the window keeps its size, the image fills it,
+  and a click lands under the pointer)
 - That guest is told the scale of the screen the window was last drawn on,
   and its display is as dense as that screen, 110 pixels per inch a point
   of it. An arm64 guest runs at 1x on a screen at 1x and HiDPI on one above
@@ -206,22 +282,111 @@ Unset or unparsable values give the defaults below.
 - Nothing is drawn while the window is fully hidden; it redraws when it
   shows again. `test: native::macos::render::a_hidden_window_is_drawn_when_it_shows`,
   `manual` (occlusion)
+- A window resized, moved to a screen of another scale, or uncovered after
+  being fully covered is drawn again at once, at its new size and scale,
+  also while the guest draws nothing (a boot screen it leaves still, an
+  installer waiting for input): the window draws on its own, with no new
+  frame from the guest. A window partly covered and uncovered needs no draw:
+  the window server keeps what it showed.
+  `test: native::macos::render::a_resized_layout_asks_a_draw_with_no_new_frame`,
+  `test: native::macos::render::a_layout_at_another_scale_asks_a_draw_with_no_new_frame`,
+  `test: native::macos::render::an_uncovered_window_asks_a_draw_with_no_new_frame`
 - While an x86-64 guest's display sleeps (`pmset displaysleepnow`, Energy
   Saver's timer), the image is black and the guest's cursor does not show,
   as on a monitor whose panel is off; at the guest's wake, the image shows
   the guest's desktop again, with its cursor. `manual`
 
+## A shape kept
+
+- A window given a shape (`16:9`, the resolution's value for its display)
+  takes sizes in whole steps of it alone. The step is the least size of the
+  shape's ratio exactly that is a multiple of 16 pixels wide and an even
+  number high, the steps of the guest's modes: 32 × 18 for 16:9, 16 × 10 for
+  16:10, 16 × 12 for 4:3, 128 × 54 for 64:27 and 112 × 48 for 21:9 (7:3).
+  So each size the window takes is a mode the guest is offered whole, and
+  the image fills the window a guest pixel to a pixel, with no black beside
+  it and no pixel off the shape. A shape whose step is more than 256 pixels
+  either way is refused: by reims-ctl, which names the nearest shape that
+  works (43:18, 3440 × 1440's, steps by 688 × 288; 12:5 is nearest), by
+  QEMU's property at realize, and by the C API (`RVG_WINDOW_RATIO_STEP_MAX`,
+  `RVG_ERR_INVALID_ARGUMENT`).
+  `test: geometry::a_shape_steps_by_the_least_size_offered_whole`,
+  `test: geometry::a_shape_past_the_step_bound_is_refused`,
+  `test: reims-vgpu-c::window::tests::the_window_config_s_ratio`,
+  `test: reims-vgpu-c::graphics::tests::refused_display_configs`,
+  `test: reims-ctl::vm::a_shape_keeps_its_display_s_window_at_it`,
+  `test: reims-ctl::vm::a_shape_past_the_step_bound_is_refused_naming_the_nearest`
+- The person's drag takes whole steps at every size it passes through. The
+  window's content aspect ratio is the shape's, which leads the drag, and
+  its delegate (`windowWillResize:toSize:`) answers each size the drag asks
+  with the most whole steps inside it, led by the side the drag moves (a
+  side edge by the width, the top or bottom edge by the height, a corner by
+  the fewer steps of the two), never fewer than the fewest that reach the
+  smallest content, 320 × 200 points, on one side, which is the window's
+  smallest. AppKit lays the window out at each size its delegate answers.
+  No resize increments: the steps are the delegate's.
+  `test: native::macos::shell::a_shaped_window_takes_whole_steps_at_1x_and_2x`,
+  `test: native::macos::shape_checks::appkit_drag_takes_whole_steps` (the
+  `shape_checks` test drives the delegate of a display's window, never
+  ordered on screen, with 400 moves a shape, and checks each layout is the
+  delegate's answer, whole steps the image fills),
+  `test: geometry::a_drag_takes_whole_steps_alone`,
+  `manual` (an on-screen drag of each edge and corner, at 1x and 2x, owed
+  to the owner's walk: the window's size in pixels is whole steps at each
+  stop, and the guest's mode is the window's pixels)
+- Where the system sizes the window without its delegate's say (full
+  screen, where the delegate keeps the screen's size, and a zoom or tiling
+  that AppKit makes without asking the delegate), the window keeps that
+  size, and the guest is offered the largest size of whole steps inside it,
+  drawn a guest pixel to a pixel and centred on whole pixels between black
+  bars: not drift, as the size is the system's and the image keeps the
+  steps. A zoom or tiling that asks the delegate gets whole steps, as a
+  drag does. A borderless window, which fills its screen, shows the same.
+  A window moved to a screen of another scale takes the most whole steps
+  inside its content again, its top left corner kept.
+  `test: geometry::a_size_the_system_picks_shows_the_largest_steps_centred`,
+  `test: native::macos::shape_checks::appkit_system_size_shows_the_largest_steps_centred`,
+  `manual`
+- The guest's Displays settings list sizes of the shape alone: the window's
+  own pixels first, then the smaller modes at a Mac's fractions of its width
+  and the larger mode on a screen above 1x, each the most whole steps inside
+  its size, so every mode the guest can choose is of the shape exactly. A
+  1920 × 1080 window of 16:9 is offered 1664 × 936, 1504 × 846,
+  1440 × 810, 1280 × 720 and 2560 × 1440 after its own.
+  `test: reims-vgpu-graphics::display::a_shaped_display_offers_whole_steps_alone`
+- A window of a bare shape opens at the largest size of whole steps at most
+  1080 pixels high, a guest pixel per host point (16:9 at 1920 × 1080,
+  16:10 at 1728 × 1080, 4:3 at 1440 × 1080, 21:9 at 2464 × 1056), shrunk by
+  whole steps to fit the screen's visible area less its title bar; given a
+  size too (the C API's `mode_width`), at the most whole steps inside it.
+  `test: geometry::a_shape_opens_at_its_steps_up_to_1080_rows`,
+  `test: native::macos::shell::a_shaped_window_takes_whole_steps_at_1x_and_2x`
+
 ## Matching the host's screen
 
-- The guest's mode runs at the refresh rate of the screen the window opens
-  on, the one the screen is set to (its current mode's): a ProMotion screen
+- The guest's mode runs at the refresh rate of the screen the window is on,
+  the one the screen is set to (its current mode's): a ProMotion screen
   set to 60 Hz gives the guest 60, not the 120 it offers; where the current
   mode gives no rate, the highest of the screen's modes of its size, else
   60 Hz. With no host screen (as for a VM started from an ssh shell, with no
   window system to reach), 60 Hz. A titled window offers that rate alone.
+  The screen is the one the window system says the window is on: the one it
+  opens on, then another each time the window system says the window moved
+  to another screen, or the screens change, and at no other time. So moving
+  a titled window to a screen of another rate reconfigures the guest's
+  display once, as moving a borderless one does: the guest is told its modes
+  changed, and runs at the new screen's rate from then on. A move to a screen
+  of the same rate changes nothing for the guest. A titled window the window
+  system shows on another screen than the one it opens for, and that is
+  never moved, can keep the rate of the screen it opens for: the rate follows
+  only what the window system says, and it may say nothing of a screen it
+  chose itself (on Wayland, where the compositor places windows).
   `test: screens::a_screen_runs_at_its_current_mode_s_rate`,
+  `test: handle::a_window_is_on_the_screen_its_os_last_told`,
   `test: reims-vgpu::graphics::tests::displays::a_borderless_window_s_display_offers_the_rates_of_the_screen_it_fills`,
-  `manual` (a VM boot from an ssh shell)
+  `test: reims-vgpu::graphics::tests::displays::a_titled_window_s_display_offers_the_rate_of_the_screen_it_is_on`,
+  `manual` (a VM boot from an ssh shell; a titled window dragged between two
+  screens of different rates)
 - Where a refresh rate is set (`REIMS_VGPU_WINDOW_REFRESH_RATE`, a VM's
   `reims-ctl set --refresh-rate`), every display offers the guest each of its
   sizes at that one rate and no other, titled or borderless, and its
@@ -274,9 +439,34 @@ Unset or unparsable values give the defaults below.
 ## Pointer
 
 - Absolute: the guest's pointer is where the host's is over the image, and
-  it holds at the nearest edge outside the image.
+  it holds at the nearest edge outside the image. On Windows, where SDL
+  reports the pointer as a whole pixel and a warp as the point it was
+  given, the pointer is the centre of the pixel its point is in, but the
+  image's first and last row and column are the guest's first and last at
+  any scale: on an image smaller than the guest's mode a pixel shows more
+  than one guest pixel, and the image's edges still reach the guest's, and
+  a drop's point comes back to the guest pixel it was put over. Windows puts
+  a warped pointer on the pixel at its point rounded, so a warp there (a
+  drop's end, the pointer let go over the guest's cursor) goes to the
+  top-left corner of the pixel its point is in, and the pointer Windows
+  reports at the next move is still on the guest pixel it was put over. On
+  an X server, XWayland's included, which keeps the pointer on whole pixels,
+  a whole position is the centre of its pixel in the same way, the image's
+  edges reaching the guest's, and a position with a fraction is the point
+  itself; the X server puts a warped pointer on the pixel its point is in,
+  so the next move names the guest pixel it was put over. On Wayland the
+  pointer is SDL's point as it is.
   `test: geometry::the_pointer_maps_to_the_guest_pixel_under_it`,
-  `test: geometry::the_pointer_holds_at_the_nearest_edge`
+  `test: geometry::the_pointer_holds_at_the_nearest_edge`,
+  `test: native::sdl_thread::sdl::a_windows_pointer_is_at_the_centre_of_its_pixel`,
+  `test: native::sdl_thread::sdl::a_whole_pixel_pointer_reaches_the_guest_s_edges_at_every_downscale`,
+  `test: native::sdl_thread::sdl::a_whole_pixel_pointer_at_the_edges_of_an_image_between_bars_stays_on_it`,
+  `test: native::sdl_thread::sdl::a_drop_s_point_as_windows_reports_it_maps_back_to_its_guest_pixel`,
+  `test: native::sdl_thread::sdl::the_pixel_a_windows_warp_lands_on_maps_back_to_its_guest_pixel`,
+  `test: native::sdl_thread::sdl::a_whole_x11_pointer_reaches_the_guest_s_edges_at_every_downscale`,
+  `test: native::sdl_thread::sdl::the_pixel_an_x_server_s_warp_lands_on_maps_back_to_its_guest_pixel`,
+  `test: native::sdl_thread::sdl::an_x11_position_with_a_fraction_is_the_point_itself`,
+  `test: native::sdl_thread::sdl::the_pointer_is_read_by_sdl_s_running_driver`
 - Left, right, middle and both side buttons click and drag; a drag ends in
   the guest wherever its button comes up, held at the image's edge outside
   it. `test: geometry::buttons_map_to_the_five_bits`,
@@ -296,7 +486,12 @@ Unset or unparsable values give the defaults below.
   docs/graphics-kext/design.md, "Multiple displays"), and holds the
   pointer's positions over the new display until the guest's cursor is
   there, for at most a second, so none lands on the display the cursor left; a
-  button going down or up is sent at once. The cursor is on the display that
+  button going down or up is sent at once. While an x86-64 guest records or
+  shares its screen, macOS hides its cursor on every display and shows it on
+  none, so once the guest is told of a crossing, the cursor is taken to be
+  on that display: the pointer reaches every display, the one the cursor
+  last showed on too, and its positions go on after the crossing's first.
+  The cursor is on the display that
   shows its hot spot: the part of its image another display shows over a
   shared edge (an arm64 guest's WindowServer gives each display its part)
   does not count. A drag goes on past an edge where the guest placed another
@@ -305,6 +500,8 @@ Unset or unparsable values give the defaults below.
   `test: reims-vgpu-graphics::device::tests::displays::the_pointer_over_another_display_tells_the_guest_once`,
   `test: reims-vgpu-graphics::device::tests::displays::a_crossing_holds_the_pointer_until_the_guest_s_cursor_is_there`,
   `test: reims-vgpu-graphics::device::tests::displays::the_image_over_the_edge_leaves_the_cursor_on_the_display_of_its_hot_spot`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_recording_s_hidden_cursor_crosses_to_every_display`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_recording_s_owed_crossing_is_carried_out_once_posted`,
   `manual` (a VM with two displays)
 - With several reims-graphics displays, a drag (a button held) moving toward
   an edge of the image where the guest placed another display (System
@@ -554,9 +751,14 @@ and QEMU's `usb-tablet`, which has no sideways wheel, gets none of it:
   puts it, at the image's scale and clipped to it, and the host's cursor is
   invisible over the image. A show, a hide or a glyph change that leaves the
   cursor where it was moves nothing. The window's next pointer move gives the
-  cursor back to the host's pointer.
+  cursor back to the host's pointer. The cursor's changes alone are drawn at
+  most once a refresh of the window's screen: several inside one refresh are
+  drawn once, where the guest last put the cursor, at most a refresh after
+  the window's last draw, and a frame drawn meanwhile shows it there at once.
   `test: handle::the_guest_leads_its_cursor_when_nothing_of_the_window_s_moved_it`,
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
+  `test: pace::the_cursor_is_drawn_at_most_once_a_refresh`,
+  `test: native::macos::render::guest_cursor_moves_inside_one_refresh_are_drawn_once`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::the_guest_s_cursor_is_drawn_over_the_frame_in_a_pass_of_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
@@ -598,7 +800,10 @@ runtime's own device. The switches above apply, and `resolution=` too.
   run on that thread, one at a time. SDL installs no signal handlers, so
   Ctrl+C in QEMU's terminal ends QEMU as before. Without a Wayland
   compositor or an X server, no window opens, the guest runs headless, and
-  the reason is logged once. `manual`
+  the reason is logged once.
+  `test: winsys::a_session_with_no_window_system_opens_no_window`,
+  `test: native::sdl_thread::ui::sdl_s_video_does_not_start_where_the_session_has_no_window_system`,
+  `manual`
 - The window system: once, before the first window opens, its GPU is asked
   whether it presents to a window of the session's Wayland compositor, and
   where it does not, to one of its X server: a window made for the question
@@ -649,6 +854,17 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: sdl::units::a_window_opens_a_guest_point_per_host_point_in_sdl_s_sizes`,
   `test: screens::display_i_opens_on_screen_i`, `manual` (X11 at a content
   scale above 1 among them)
+- The task bar shows reims-vgpu's icon, the icon on its navy plate, 256
+  pixels, the plate filling it, which SDL's window takes before it shows.
+  On X11 it is the window's `_NET_WM_ICON`. On Wayland SDL gives it to the
+  compositor through xdg-toplevel-icon-v1 where the compositor has it;
+  where it does not, the compositor has only the window's app ID,
+  `reims-vgpu`, whose desktop entry reims-ctl's install writes with no
+  icon. On a Windows host it is the window's icon (`WM_SETICON`), which the
+  taskbar and the title bar show. Where SDL refuses it, a debug line says
+  why and the window opens without it.
+  `test: icon::the_icon_decodes_at_its_size`, `manual` (the task bar on a
+  boot: KWin on Wayland and through XWayland, and a Windows host)
 - Wayland lets no client place a windowed window: the compositor does.
   Borderless windows fill the screen named, over its panels. At a
   fractional scale a borderless window is the compositor's points for the
@@ -688,6 +904,14 @@ runtime's own device. The switches above apply, and `resolution=` too.
   each image presented crosses to the compositor's GPU through the window
   system, once a present (an RTX 3090 on PCIe 3.0 x4 spends 16.4 ms of its
   link on a 3648 × 2039 present; reims-vgpu-vulkan's `swapchain`). `manual`
+- Until the guest's desktop first shows through its GPU driver, and after it
+  goes (the firmware's and the boot's screens, and an x86-64 guest's
+  installer and Recovery, which macOS draws there without the GPU), the
+  guest's screen is drawn again only once the guest has changed it, and at
+  most 60 times a second whatever the screen's refresh rate, as on macOS
+  (The picture). On a Windows host, where QEMU cannot tell what the guest
+  changed, it is drawn that often whether or not the guest changed it.
+  `test: reims-vgpu-graphics::device::tests::redraws::a_host_that_cannot_tell_has_the_scanout_redrawn_60_times_a_second`
 - It never tears and never makes the guest wait: MAILBOX with at least four
   images where the compositor offers it, else FIFO; the render thread alone
   waits for an image, and a window the compositor stops showing slows only
@@ -720,8 +944,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
 - A window that keeps its size (the reims-graphics display's) never follows
   the guest's mode, as on macOS: at a smaller mode it keeps its size and
   the image fills it, as above. `manual`
-- A resize's end, on a Windows host: once the person lets go of the edge,
-  the window takes the next smaller size that is a multiple of 16 pixels
+- A resize's end, on a Windows host, for a window that keeps no shape: once
+  the person lets go of the edge, the window takes the next smaller size that is a multiple of 16 pixels
   wide and even high, the size whose pixels the guest is offered whole, so
   the image fills it with no black beside it, as a window on macOS resizes
   by those steps. The edge the person dragged gives up the difference: a
@@ -739,6 +963,70 @@ runtime's own device. The switches above apply, and `resolution=` too.
   a window: each time the window's client area and the guest's mode are the
   same pixels afterwards, and the edge not dragged stays put; snap the
   window to half the screen: it keeps the half)
+- A shape kept ("A shape kept" above), on a Windows host: the person's drag
+  takes whole steps of the shape at every size it passes through. Windows'
+  sizing loop sends the window `WM_SIZING` with the frame's rectangle as the
+  pointer moves, before it sizes the window; SDL's message hook sees it
+  first, and the window makes the rectangle the frame of the most whole
+  steps inside it, led by the edge dragged (a side edge by the width, the
+  top or bottom edge by the height, a corner by the fewer steps), never
+  fewer than the window's smallest. The edges dragged give up the
+  difference, and the others stay where they were. SDL is given no aspect
+  ratio. A maximized, full-screen, borderless or arranged window keeps the
+  size Windows gave it, its image the largest whole steps inside, centred;
+  a size Windows sets otherwise (a move to a screen of another scale) is
+  made whole steps once it is set.
+  `test: native::windows::the_hook_keeps_a_shaped_window_s_drag_on_whole_steps`
+  (the hook driven with `WM_SIZING` rectangles for each edge and corner, at
+  100% and 150%, on a window of the test's own never shown),
+  `test: sdl::units::a_windows_drag_keeps_the_shape_and_the_edges_not_dragged`,
+  `manual` (an on-screen drag of each edge and corner on a Windows host's
+  desktop, by SendInput at 150%, of the window
+  `test: reims-vgpu::graphics::rt_window::on_vulkan_a_shaped_window_stays_up_for_a_drag`
+  holds open: the client area whole steps after each move, the release and
+  2 s later, the edges not dragged in place)
+- A shape kept, on X11: SDL's aspect ratio, the shape's as both bounds
+  (`PAspect`), and the shape's step as the window manager's resize
+  increments over a base size of none (`PResizeInc`, `PBaseSize`, set
+  through Xlib, which SDL has no call for), so a window manager that honours
+  ICCCM's size hints sizes the person's drag in whole steps. Under one that
+  does not, a size off the steps shows the largest whole steps inside it,
+  centred, never scaled off the shape, and once the person lets go (no
+  mouse button held, as X11 tells, read every 50 ms while the window waits)
+  the window takes the most whole steps inside the size the drag left. A
+  maximized or full-screen window keeps the size it is given, its image the
+  largest whole steps inside, centred.
+  `test: native::linux::x11_steps::a_shape_s_step_is_the_increments_over_no_base`,
+  `test: native::linux::x11_steps::size_hints_is_xlib_s_layout`,
+  `test: sdl::units::a_shaped_size_is_whole_steps_in_pixels_at_any_scale`,
+  `manual` (drags in a VM on lavapipe, Mesa 26.3.1, of the window
+  `test: reims-vgpu::graphics::rt_window::on_vulkan_a_shaped_window_stays_up_for_a_drag`
+  holds open: under openbox 3.6.1 on Xvfb 21.1.26, which honours the
+  hints, each lower corner grip and the bottom edge, whole steps after each
+  move, the release and 2 s later; with no window manager, sizes set with
+  a button held, kept until the release and then the most whole steps
+  inside)
+- A shape kept, on Wayland: the compositor's size during a drag is the
+  largest the window may take (xdg-shell's resizing state), and the window
+  takes the most whole steps not above it at once, in points whose pixels
+  are those steps at the window's scale. So a drag of an edge can make the
+  window smaller but not larger (the other side would have to pass the
+  compositor's size); a corner's drag makes it larger. SDL tells no tiled
+  state on Wayland, so a window the compositor tiles takes whole steps
+  inside the tile, which may leave the tile's edge, rather than the tile's
+  size with the image centred. A maximized or full-screen window keeps the
+  compositor's size, its image the largest whole steps inside, centred.
+  Where the window's size does not change, a compositor may still draw its
+  border at the size it asked for (sway does, as on an edge's drag
+  outward): room of the compositor's beside the window, whose image keeps
+  its whole steps.
+  `test: sdl::units::a_shaped_size_is_whole_steps_in_pixels_at_any_scale`,
+  `test: sdl::units::a_shaped_window_opens_at_whole_steps_at_any_scale`,
+  `manual` (drags in a VM on lavapipe, Mesa 26.3.1, of the same window,
+  under sway 1.12 on its X11 backend, nested in Xvfb 21.1.26: each corner
+  and edge of its border, the size the window gives its surface whole
+  steps after each move, the release and 2 s later, and a size sway sets
+  (`resize set`) the most whole steps inside it)
 - With several reims-graphics displays, each window is its own display's,
   offered its own mode, rate and scale and capped by its share of the
   scanout, and a window whose display the guest does not drive shows black,
@@ -748,6 +1036,48 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: native::sdl_thread::render::a_hidden_window_is_drawn_when_it_shows`,
   `test: native::sdl_thread::render::nothing_is_drawn_before_the_window_and_layout`,
   `test: native::sdl_thread::render::what_asks_for_a_draw`
+- A window resized or moved to a screen of another scale is drawn again at
+  once, at its new size and scale, also while the guest draws nothing, as
+  on macOS. On X11 with no compositing manager, a window partly covered and
+  uncovered repaints the uncovered part at SDL's exposure, also while the
+  guest draws nothing, as does one hidden or minimized and shown again
+  within one batch of SDL's events: each time a batch's last show or hide
+  shows the window, it is drawn.
+  `test: native::sdl_thread::render::a_resized_layout_asks_a_draw_with_no_new_frame`,
+  `test: native::sdl_thread::render::a_layout_at_another_scale_asks_a_draw_with_no_new_frame`,
+  `test: native::sdl_thread::render::an_expose_of_a_shown_window_asks_a_draw`,
+  `manual` (X11 with no compositing manager: cover part of the window with
+  another during a boot's still screen and uncover it)
+- Files dragged from the host's file manager onto a window are posted, as
+  JSON, to the launcher bridge the environment names: the loopback endpoint
+  `REIMS_VGPU_WINDOW_HOST_DROP_URL` (`http://127.0.0.1:<port>/<path>`), with
+  `REIMS_VGPU_WINDOW_HOST_DROP_TOKEN` as the post's bearer token. Each post
+  carries the display dropped on, the drop's place over that window's image
+  as fractions (clamped to it, with whether it fell on the image at all) and
+  the dropped paths. A failed post is logged with the endpoint's status or
+  the I/O fault alone: never the token, never a path, and no debug print of
+  the window's settings shows the token. One worker thread
+  posts the drops in turn, each within 5 s, reading no more of an answer
+  than its first 256 bytes for the status line; where 8 drops already wait,
+  a new drop is not posted, and the count of drops not posted is logged,
+  with no path. With no endpoint set,
+  SDL's drop events are left as SDL has them and the window ignores every
+  drop, as it did before host drops. Whatever listens on that port on the
+  host receives each post: the dropped files' full paths, the display
+  dropped on, the drop's place and the token. A loopback address cannot
+  prove who is listening: any program on the host, another user's among
+  them, that takes the port before the intended one gets the same posts.
+  `test: host_drop::with_no_endpoint_sdls_drop_events_are_left_alone`,
+  `test: host_drop::a_completed_drop_carries_its_files_at_the_complete_point`,
+  `test: host_drop::only_a_literal_loopback_http_url_is_an_endpoint`,
+  `test: host_drop::a_request_is_the_post_byte_for_byte`,
+  `test: host_drop::a_post_is_sent_and_only_its_status_answered`,
+  `test: host_drop::a_full_queue_drops_the_newest_and_counts_it`,
+  `test: host_drop::an_answer_with_no_line_end_is_refused`,
+  `test: host_drop::a_trickled_answer_ends_at_the_deadline`,
+  `test: env::the_host_drop_url_is_the_loopback_url_or_off`,
+  `test: env::the_host_drop_token_is_the_trimmed_value_or_none`,
+  `test: env::the_token_never_shows_in_debug`
 - Nothing is presented while the compositor suspends the window (Wayland's
   suspended state, as KWin and Mutter set it for a covered window or one on
   another desktop): from SDL's occluded event until it is exposed again, the
@@ -756,7 +1086,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   on macOS; a draw waiting for an image is not made again meanwhile. A
   suspended window's FIFO present waits for a frame callback that does not
   come, on the window's presenting queue, which the guest's frames go through
-  too where the device has no queue to spare. The guest's frames and present
+  too: on every device it is the one queue the runtime submits all its work
+  on. The guest's frames and present
   callbacks go on as before: the window draws the display's current frame
   when it shows, and holds none back.
   `test: sdl::shell::a_covered_window_stops_drawing_until_exposed`,
@@ -778,6 +1109,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: reims-vgpu::graphics::tests::displays::a_window_s_pointer_tells_the_guest_its_display_and_waits_for_its_cursor`,
   `test: reims-vgpu-graphics::device::tests::displays::a_crossing_holds_the_pointer_until_the_guest_s_cursor_is_there`,
   `test: reims-vgpu-graphics::device::tests::displays::the_image_over_the_edge_leaves_the_cursor_on_the_display_of_its_hot_spot`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_recording_s_hidden_cursor_crosses_to_every_display`,
+  `test: reims-vgpu-graphics::device::tests::motion::a_recording_s_owed_crossing_is_carried_out_once_posted`,
   `manual` (a VM with two displays)
 - With several reims-graphics displays, a drag (a button held) moving toward
   an edge of the image where the guest placed another display (System
@@ -795,14 +1128,18 @@ runtime's own device. The switches above apply, and `resolution=` too.
   host's pointer let go there, over the guest's cursor. The drag's last button
   up while away lets the host's pointer go, and the window of the display the
   guest's cursor is on puts it over the cursor, so the two agree (SDL's warp:
-  an X server's, and Windows'). In a Wayland session the host's pointer stays
-  where the window let it go, and the guest's cursor where the drag left it:
-  Wayland lets a client place the pointer only over the surface it is over,
-  and XWayland's warp moves XWayland's own pointer and not the compositor's
-  (measured on KWin 6.8.3 with Xwayland 24.1.15).
-  The release chord
-  (Ctrl+Alt+Super), losing the keyboard or closing lets the host's pointer
-  go where it was held. Where the compositor
+  an X server's, and Windows'). In a Wayland session no window can put it
+  there: Wayland lets a client place the pointer only over the surface it is
+  over, and XWayland's warp moves XWayland's own pointer and not the
+  compositor's (measured on KWin 6.8.3 with Xwayland 24.1.15). There the
+  drag's end lets nothing go: the host's pointer stays locked and away, its
+  moves, buttons and wheel going on to the guest's desktop wherever the
+  guest's cursor is, later drags with them, until it comes back over the
+  window's own display, out of reach of the edge, where it is let go over the
+  guest's cursor. The release chord
+  (Ctrl+Alt+Super), losing the keyboard (a click on another of the host's
+  windows) or closing lets the host's pointer go where it was held, kept away
+  after a drop too. Where the compositor
   refuses the lock, and with a guest that does not place its displays
   (`DISPLAY_BOUNDS`: a kext built before it, or an arm64 guest before its
   cursor first went to the display past the edge), the pointer stays held
@@ -819,11 +1156,20 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: native::sdl_thread::input::a_drag_at_a_shared_edge_goes_on_past_it_and_its_end_drops_there`,
   `test: native::sdl_thread::sdl::a_drop_places_the_pointer_only_outside_a_wayland_session`,
   `test: native::sdl_thread::input::letting_go_while_away_gives_the_pointer_back_where_it_was_held`,
+  `test: native::sdl_thread::input::a_drop_over_another_display_stays_there_where_no_warp_moves_the_pointer`,
+  `test: native::sdl_thread::input::a_second_drop_stays_away_and_a_drag_back_over_the_window_s_display_is_the_window_s`,
+  `test: native::sdl_thread::input::letting_go_after_a_drop_kept_away_gives_the_pointer_back_where_it_was_held`,
   `test: handle::a_pointer_from_beyond_reaches_the_host_and_the_window_draws_the_cursor`,
   `test: handle::a_drop_from_beyond_is_posted_to_the_open_window_alone`,
   `test: reims-vgpu::graphics::tests::displays::a_drag_s_end_past_the_shared_edge_puts_the_host_s_pointer_on_the_guest_s_cursor`,
   `manual` (a VM with two displays: a Finder window dragged across and back,
-  display 1 right of display 0 and left of it)
+  display 1 right of display 0 and left of it; on Wayland, a Finder window
+  dropped on display 1 stays there, and the pointer comes back with the
+  guest's cursor; walked hands-free on KWin 6.8.3 on an RX 7900 XTX, display
+  1 right of display 0: the guest's cursor stayed on display 1 through three
+  small moves after the drop, and the return over display 0 and the release
+  chord after a second drop each gave the pointer back, potluck job
+  m3-max-96605)
 - In a game, as on macOS (Pointer), while the window has the keyboard and the
   pointer is over the image: the window locks the host's pointer
   (SDL's relative mode, the compositor's pointer lock on Wayland) and hands
@@ -877,6 +1223,11 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: native::windows::the_hook_lets_sdl_handle_every_message`,
   `manual` (on a Windows host's guest boot: hold a key in the guest, then drag
   the title bar; the key's up reaches the guest as the drag starts)
+- On a Windows host, the host's input method is off in every window, the
+  second and later ones as the first: an input method that composes (a
+  Japanese, Chinese or Korean one) composes none of the keys typed in a
+  window, which reach the guest alone.
+  `test: native::windows::every_window_opens_with_the_host_input_method_off`
 - The keyboard grab: whenever the window has the keyboard, titled,
   borderless and full screen alike, with no click and no setting, the window
   holds the keyboard grab, so the compositor's own shortcuts reach the guest:
@@ -923,7 +1274,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   the bars and the title bar. Where the guest's
   cursor position changes with no pointer move of the window's in the second
   before, the window draws the cursor into the image where the guest puts it,
-  and hides the host's over the image, as on macOS.
+  and hides the host's over the image, as on macOS, its changes alone at most
+  once a refresh of the window's screen.
   `test: sdl::cursor::a_cursor_is_handed_sdl_at_the_guest_s_size_in_sdl_s_units`,
   `test: native::sdl_thread::ui::sdl_draws_a_cursor_at_the_size_it_is_given`,
   `test: sdl::cursor::a_glyph_is_resampled_by_nearest_pixel`,
@@ -931,6 +1283,8 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: handle::a_cursor_the_guest_moves_on_its_own_is_the_window_s_to_draw`,
   `test: reims-vgpu::graphics::tests::the_window_draws_the_cursor_the_guest_moves_on_its_own`,
   `test: reims-vgpu::graphics::sink::on_vulkan_the_cursor_s_pass_blends_the_glyph_over_the_frame`,
+  `test: pace::the_cursor_is_drawn_at_most_once_a_refresh`,
+  `test: native::sdl_thread::render::guest_cursor_moves_inside_one_refresh_are_drawn_once`,
   `manual` (a Windows host at 150%)
 - With several displays' windows open, the cursor is set only by the window
   the pointer is in: SDL's cursor is the process's, so another window's guest
@@ -1010,7 +1364,7 @@ runtime's own device. The switches above apply, and `resolution=` too.
   `test: present::a_lost_device_s_presenter_is_kept_and_asked_no_more`,
   `test: reims-vgpu-vulkan::rt_platform::swapchain::a_lost_device_s_swapchain_makes_no_vulkan_call_but_its_end_s_destroys_on_vulkan`,
   `test: reims-vgpu::graphics::rt_window::on_vulkan_a_lost_device_s_sink_asks_for_no_surface`,
-  `manual` (a boot whose rt device is lost: the Windows mini's UHD 630)
+  `manual` (a boot whose rt device is lost: a UHD 630 under Windows)
 
 Not on Linux: a menu bar, Dock icon or ⌘Tab entry (the compositor's task
 bar shows the window, as `reims-vgpu`), the camera-housing fit, and trackpad
@@ -1029,6 +1383,21 @@ takes, is borderless as AppKit's window is (the camera housing's room
 included), and gives AppKit's events to AppKit's window's input, so keys, a
 game's lock and scrolling's phases and momentum are the same. The cursor is
 SDL's, with an image at the screen's scale. `manual`
+
+A window that keeps a shape gets it through SDL's and AppKit's documented
+calls alone, nothing of SDL's patched: SDL's aspect ratio, which SDL gives
+the `NSWindow` as its content aspect ratio, the fewest steps as its smallest
+size, and at the end of each live resize (`NSWindowDidEndLiveResizeNotification`,
+observed on SDL's `NSWindow`, the observer removed as the window goes) the
+most whole steps inside the size the drag left. This path is not exact
+mid-drag: AppKit's aspect ratio keeps the ratio to its rounding but not the
+steps, so while the drag lasts the image is the largest whole steps inside
+the window, centred between bars of less than a step, and the window is
+whole steps once the drag ends. That does not reach users: this window
+opens only where `REIMS_VGPU_WINDOW_IMPL=sdl` is set, which nothing sets,
+and AppKit's window, the one users get, is exact at every size of the drag.
+`test: native::macos::shape_checks::sdl_live_resize_end_takes_the_next_smaller_steps`
+(the end posted on a window never ordered on screen), `manual`
 
 ## Not provided
 

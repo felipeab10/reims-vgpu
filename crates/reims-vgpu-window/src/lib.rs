@@ -30,6 +30,9 @@
 //!   (when the window asks, its words, and what an answer does), with each OS's question in its
 //!   `native` side: on Linux one the library draws in the window (`native/sdl_thread/question`);
 //! - the host's screens ([`screens`]), as the OS lists them;
+//! - on Linux, a plane the compositor shows a presented surface's own buffer on over the window,
+//!   with no draw of the window's own (`direct`), the sink deciding at each frame;
+//! - reims-vgpu's icon, which the Dock or the task bar shows for the windows (`icon`);
 //! - what the host is told on stderr of whether a window shows (`told`);
 //! - the window itself: [`handle`] (the [`Window`] the display holds), and its OS side
 //!   (`native`, one directory per OS behind one file). On macOS (`native/macos/`) that is the
@@ -51,14 +54,26 @@
 pub mod beyond;
 mod close;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod direct;
 pub mod env;
 pub mod game;
 pub mod geometry;
 pub mod grab;
 pub mod handle;
+// Its post is made by the SDL shell alone: on a build without SDL (macOS
+// without `macos-sdl`) only the endpoint parsing stays reachable, through
+// `env`, and the rest is dead by design rather than by mistake.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "windows", feature = "macos-sdl")),
+    allow(dead_code)
+)]
+pub(crate) mod host_drop;
+mod icon;
 pub mod keymap;
 pub mod keys;
 mod native;
+mod pace;
 mod present;
 pub mod screens;
 pub mod scroll;
@@ -70,13 +85,22 @@ pub mod winsys;
 #[cfg(any(target_os = "linux", target_os = "windows", feature = "macos-sdl"))]
 mod sdl;
 
+/// Checks of a window that keeps a shape that need the process's main thread, which AppKit runs
+/// on: the `shape_checks` test, a harness of its own, runs them (`tests/shape_checks.rs`). Not
+/// part of the API.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod shape_checks {
+    pub use crate::native::shape_checks::*;
+}
+
 pub use config::{
     BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn, Landed,
     MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ScrollEvent, ScrollFn, ScrollPhase,
     WheelFn, WindowCallbacks, WindowConfig,
 };
 pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, PixelRect, Window};
-pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
 pub use screens::HostScreen;
 
 #[cfg(test)]

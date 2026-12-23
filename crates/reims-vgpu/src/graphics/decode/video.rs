@@ -83,7 +83,6 @@ use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
 use reims_vgpu_vulkan::core::platform::event::EventRef;
 use reims_vgpu_vulkan::core::platform::event::SharedEvent as _;
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::SurfaceMemory;
 use reims_vgpu_vulkan::core::platform::types::PixelFormatInfo;
 use reims_vgpu_vulkan::core::platform::values::PagesPlane;
@@ -91,6 +90,7 @@ use reims_vgpu_vulkan::core::raise::RaiseResult;
 use reims_vgpu_vulkan::core::sync::Mutex;
 use zerocopy::FromBytes;
 
+use super::super::video_host::ENCODE_FILLS_FROM_PAGES_CODE;
 use super::surface_order::{DecodeLanding, Landing};
 use super::worker::Worker;
 use super::{Entry, GraphicsDecoder, ObjHandle, bad_reference, op_fault};
@@ -743,7 +743,6 @@ pub struct VideoPlane<'a, P: Platform> {
     /// Where the plane's cache keeps its planes in a surface of the platform's
     /// ([`super::surface_cache`]'s `exported`) and the op is a decode that shows them whole: the
     /// plane there, which the picture lands in rather than the buffer.
-    #[cfg(unix)]
     pub surface: Option<SurfaceTarget<P>>,
     /// Where the plane's cache keeps its planes over Direct3D 11 textures
     /// (`graphics::drawn`) and the op is a decode that shows them whole: the plane there, which
@@ -755,7 +754,6 @@ pub struct VideoPlane<'a, P: Platform> {
 /// One plane of a video cache's surface, as a decode's picture lands in it
 /// ([`VideoPlane::surface`]): the surface's memory, which the host's video imports, the plane's
 /// image, and where the plane lies in the memory.
-#[cfg(unix)]
 pub struct SurfaceTarget<P: Platform> {
     /// The memory the surface's planes lie in.
     pub memory: Arc<dyn SurfaceMemory>,
@@ -781,7 +779,6 @@ pub struct SurfaceTarget<P: Platform> {
     pub zeros: bool,
 }
 
-#[cfg(unix)]
 impl<P: Platform> SurfaceTarget<P> {
     /// Another target of the same plane.
     pub fn clone_ref(&self) -> Self {
@@ -864,7 +861,7 @@ pub struct VideoEncode<'a, P: Platform> {
 
 /// A block of the region as the host's video devices take memory ([`PlanePages`]): its bytes in
 /// the region's mapping, which stays mapped while the region lives, held by the host view, and
-/// the block's life, which its `BLOCK_RELEASE` ends ([`GraphicsDecoder::block_released`]).
+/// the block's life, which its `BLOCK_RELEASE` ends ([`GraphicsDecoder::block_released_keeping`]).
 struct RegionMemory {
     identity: MemoryIdentity,
     /// The block's first byte's host address.
@@ -1205,6 +1202,24 @@ fn encode_op<P: Platform>(
         m.source_chroma_texture_obj_id,
         false,
     )?;
+    // After the buffers of other queues its command buffer runs after: the writes of the
+    // source among them.
+    objs.wait_for_order_on_cpu();
+    // A plane whose cache's fill its begin left owed is read from the surface's pages (the
+    // `surface_cache` module doc, "Encodes from the pages").
+    let luma_pages = objs.plane_from_pages(tag, m.source_luma_texture_obj_id, cb)?;
+    let chroma_pages = objs.plane_from_pages(tag, m.source_chroma_texture_obj_id, cb)?;
+    if luma_pages.is_some() || chroma_pages.is_some() {
+        reims_vgpu_vulkan::answer::count_kind(ENCODE_FILLS_FROM_PAGES_CODE);
+    }
+    let luma = match &luma_pages {
+        Some(copied) => from_pages(copied, luma),
+        None => luma,
+    };
+    let chroma = match &chroma_pages {
+        Some(copied) => from_pages(copied, chroma),
+        None => chroma,
+    };
     let encode = VideoEncode {
         luma,
         chroma,
@@ -1218,14 +1233,32 @@ fn encode_op<P: Platform>(
         in_place: m.flags & RGFX_VIDEO_ENCODE_IN_PLACE != 0,
         settings,
     };
-    // After the buffers of other queues its command buffer runs after: the writes of the
-    // source among them.
-    objs.wait_for_order_on_cpu();
     let value = session.encode(&encode)?;
     // The session reads the source from here, whatever becomes of the buffer.
     objs.hand_off(hold, value);
     cb.encode_wait(Some(session.event()), value)?;
     Ok(())
+}
+
+/// `plane`, an encode's, read from `copied`: a Shared buffer of the host's holding its rows, at
+/// their pitch, from its first byte, copied out of its surface's pages
+/// ([`GraphicsDecoder::plane_from_pages`]), as a plane in the pages is read.
+fn from_pages<'b, P: Platform>(
+    copied: &'b (P::Buffer, u64),
+    plane: VideoPlane<'b, P>,
+) -> VideoPlane<'b, P> {
+    VideoPlane {
+        buffer: &copied.0,
+        offset: 0,
+        bytes_per_row: copied.1,
+        cached: false,
+        pages: None,
+        cache: None,
+        rows_room: None,
+        image: None,
+        surface: None,
+        ..plane
+    }
 }
 
 impl<P: Platform> GraphicsDecoder<P> {
@@ -1318,7 +1351,7 @@ impl<P: Platform> GraphicsDecoder<P> {
     pub(super) fn require_video_session(&self, id: u64) -> RaiseResult<SessionHold<P>> {
         match self.named(id) {
             Some(ObjHandle::VideoSession(session)) => Ok(session.another()),
-            Some(ObjHandle::Refused(r)) => Err(r.reference(id)),
+            Some(ObjHandle::Refused(r)) => Err(self.refused_named(r, id)),
             _ => Err(bad_reference()),
         }
     }
@@ -1395,18 +1428,18 @@ impl<P: Platform> GraphicsDecoder<P> {
             let laid = self.surface_caches.repitched(cache?)?;
             Some((laid.rows_from(place.in_surface.0, place.in_surface.1)).unwrap_or(place.height))
         };
-        #[cfg(unix)]
         let [luma_surface, chroma_surface] = match luma_cache.filter(|_| whole) {
             Some(block) => (self.surface_caches.surface_targets(block))
                 .map_or([None, None], |targets| targets.map(Some)),
             None => [None, None],
         };
         #[cfg(windows)]
-        let [luma_drawn, chroma_drawn] = match luma_cache.filter(|_| whole) {
-            Some(block) => (self.surface_caches.drawn_targets(block))
-                .map_or([None, None], |targets| targets.map(Some)),
-            None => [None, None],
-        };
+        let [luma_drawn, chroma_drawn] =
+            match luma_cache.filter(|_| whole && luma_surface.is_none()) {
+                Some(block) => (self.surface_caches.drawn_targets(block))
+                    .map_or([None, None], |targets| targets.map(Some)),
+                None => [None, None],
+            };
         // An encode of both planes whole, in one cache, reads its surface's planes where the
         // cache answers them, after the waits ([`super::surface_cache::Caches::encode_planes`]).
         let encoded_whole = !decode
@@ -1422,7 +1455,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         #[cfg(unix)]
         let landed_apart = luma_surface.is_some();
         #[cfg(windows)]
-        let landed_apart = luma_drawn.is_some();
+        let landed_apart = luma_surface.is_some() || luma_drawn.is_some();
         if landing_apart && !landed_apart {
             made(luma_plane)?;
             made(chroma_plane)?;
@@ -1448,7 +1481,6 @@ impl<P: Platform> GraphicsDecoder<P> {
             cache: cache.and_then(|block| self.surface_caches.identity(block)),
             rows_room: rows_room(&place, cache),
             image: None,
-            #[cfg(unix)]
             surface: None,
             #[cfg(windows)]
             drawn: None,
@@ -1469,11 +1501,13 @@ impl<P: Platform> GraphicsDecoder<P> {
         #[cfg(windows)]
         Ok((
             VideoPlane {
+                surface: luma_surface,
                 drawn: luma_drawn,
                 image: luma_image,
                 ..plane(luma_place, luma, luma_cache)
             },
             VideoPlane {
+                surface: chroma_surface,
                 drawn: chroma_drawn,
                 image: chroma_image,
                 ..plane(chroma_place, chroma, chroma_cache)
@@ -1735,12 +1769,49 @@ impl<P: Platform> GraphicsDecoder<P> {
     fn plane_of(&self, id: u64) -> RaiseResult<(PlanePlace, &Entry<P>, &P::Buffer)> {
         let place = match self.entry(id).map(|e| (&e.handle, e.place)) {
             Some((ObjHandle::Texture(_), place)) => place,
-            Some((ObjHandle::Refused(r), _)) => return Err(r.reference(id)),
+            Some((ObjHandle::Refused(r), _)) => return Err(self.refused_named(r, id)),
             _ => None,
         }
         .ok_or_else(bad_reference)?;
         let (entry, buffer) = self.buffer_entry(place.buffer_obj_id)?;
         Ok((place, entry, buffer))
+    }
+
+    /// The rows of the plane texture `id` lies over, for the encode op `tag` of `cb`, copied out
+    /// of its surface's pages where the command buffer's begin left its cache's fill owed, as the
+    /// CPU wrote the surface last (`walk_pages`; the `surface_cache` module doc, "Encodes from the
+    /// pages"): a Shared buffer of the host's holding them from its first byte, at their
+    /// pitch in the surface, and that pitch. `None` where the plane is read where it lies. A
+    /// fault where they are not copied: the cache owes its fill, so it holds no frame to read
+    /// instead.
+    pub(super) fn plane_from_pages(
+        &self,
+        tag: u16,
+        id: u64,
+        cb: &P::CommandBuffer,
+    ) -> RaiseResult<Option<(P::Buffer, u64)>> {
+        let (place, _, _) = self.plane_of(id)?;
+        let Some((block, _)) = self.span_of(place.buffer_obj_id) else {
+            return Ok(None);
+        };
+        if !self.walk_pages.borrow().contains(&block) {
+            return Ok(None);
+        }
+        let fault = |what: &dyn std::fmt::Display| {
+            op_fault(format_args!(
+                "video op {tag:#06x}: a source plane out of its pages: {what}"
+            ))
+        };
+        let (at, pitch) = place.in_surface;
+        let end = (pitch.checked_mul(place.height.saturating_sub(1)))
+            .and_then(|before| before.checked_add(place.row_bytes))
+            .and_then(|length| at.checked_add(length))
+            .ok_or_else(|| fault(&format_args!("{} rows of {pitch} bytes", place.height)))?;
+        let device = cb.device().ok_or_else(|| fault(&"no device"))?;
+        match (self.surface_caches).encode_pages(&device, block, at..end)? {
+            Ok(buffer) => Ok(Some((buffer, pitch))),
+            Err(why) => Err(fault(&why)),
+        }
     }
 }
 

@@ -157,6 +157,24 @@ fn stamp(fmt: &str, t: &super::LocalTime, offset: i64) -> String {
     out
 }
 
+/// The host's hybrid cores: Windows' are not read, so its VMs take the default of a CPU of one
+/// kind ([`crate::create::cpus_for`]).
+pub fn hybrid_cores() -> Option<crate::create::HybridCores> {
+    None
+}
+
+/// The logical CPUs this process may run on: the CPUs of its affinity mask
+/// (`GetProcessAffinityMask`), which std's `available_parallelism` does not read on Windows
+/// ([`crate::create::host_cpus`]); None where the call fails or names no CPU.
+pub fn affinity_cpus() -> Option<u32> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: both pointers are to locals, which the call writes; the current process's
+    // pseudo-handle needs no closing.
+    let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    (ok != 0 && process != 0).then(|| process.count_ones())
+}
+
 /// The host's RAM in MiB, where the host says.
 pub fn memory_mib() -> Option<u64> {
     memory_status().map(|m| m.ullTotalPhys / (1024 * 1024))
@@ -200,16 +218,19 @@ pub fn owned_by_me(_m: &std::fs::Metadata) -> bool {
 /// What tells the file at `path` from another put there since: its volume's serial number and
 /// its file index, which a new file has its own of, as std's metadata does not give. Not its
 /// creation time: NTFS gives a file made at a name moments after another left it that file's
-/// creation time (its "tunneling"), as an update's set-aside copy is made. None where the file
-/// cannot be opened to read its attributes.
+/// creation time (its "tunneling"), as an update's set-aside copy is made. A directory's too: it
+/// opens only with FILE_FLAG_BACKUP_SEMANTICS, which a file's open takes as well. None where the
+/// file cannot be opened to read its attributes.
 pub fn file_id(path: &Path, _m: &std::fs::Metadata) -> Option<(u64, u64)> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        GetFileInformationByHandle,
     };
     let f = std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
@@ -386,6 +407,22 @@ pub fn cmdline(pid: i32) -> Option<Vec<u8>> {
     Some(std::ffi::OsString::from_wide(line).into_encoded_bytes())
 }
 
+/// The file process `pid` holds open as its descriptor `fd`, which a report reads on Linux alone:
+/// None here.
+pub fn open_file(_pid: i32, _fd: u32) -> Option<super::OpenFile> {
+    None
+}
+
+/// The program process `pid` runs, which a report reads on Linux alone: None here.
+pub fn exe(_pid: i32) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// When process `pid` started, which a report reads on Linux alone: None here.
+pub fn started(_pid: i32) -> Option<std::time::SystemTime> {
+    None
+}
+
 /// Whether process `pid` may be a QEMU: its program's name starts `qemu-system`, as each of
 /// QEMU's system emulators' does (`qemu-system-x86_64.exe`). Windows gives a pid to a new process
 /// soon after its last owner ended, so a pid file a QEMU left can name another program.
@@ -425,7 +462,9 @@ pub fn may_be_qemu(pid: i32) -> bool {
 /// list, so the process is made here from `cmd`'s program, arguments, environment changes and
 /// directory ([`command_line`], [`environment`]); its standard I/O settings are not read, nor an
 /// `env_clear`, which reims-ctl does not use.
-pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<()> {
+///
+/// The [`Detached`] it returns holds the process open, which tells when it ends, until it drops.
+pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<Detached> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
     use windows_sys::Win32::System::Threading::{
@@ -456,16 +495,27 @@ pub fn spawn_detached(cmd: Command, log: std::fs::File) -> io::Result<()> {
             log.as_raw_handle(),
         )
     };
-    match create(flags | CREATE_BREAKAWAY_FROM_JOB) {
+    let process = match create(flags | CREATE_BREAKAWAY_FROM_JOB) {
         // A job that keeps its processes refuses the breakaway.
         Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => create(flags),
         r => r,
+    }?;
+    Ok(Detached(process))
+}
+
+/// A process [`spawn_detached`] ran, open until this drops.
+pub struct Detached(Process);
+
+impl Detached {
+    /// Whether it has ended.
+    pub fn ended(&self) -> bool {
+        self.0.ended()
     }
 }
 
 /// Makes the process `line` runs, with `flags`, the environment block `env` (this process's
 /// where None) and the directory `dir` (this process's where None), its standard input `stdin`
-/// and its output and errors `out`, which are the only handles it inherits.
+/// and its output and errors `out`, which are the only handles it inherits, and returns it open.
 fn create_process(
     mut line: Vec<u16>,
     env: Option<&[u16]>,
@@ -473,7 +523,7 @@ fn create_process(
     flags: u32,
     stdin: windows_sys::Win32::Foundation::HANDLE,
     out: windows_sys::Win32::Foundation::HANDLE,
-) -> io::Result<()> {
+) -> io::Result<Process> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::Threading::{
         CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
@@ -548,13 +598,11 @@ fn create_process(
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the new process's handles, this function's own, closed once.
-    unsafe {
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
+    // SAFETY: the new process's thread handle, this function's own, closed once.
+    unsafe { CloseHandle(pi.hThread) };
     drop(list);
-    Ok(())
+    // Its process handle, with every access, closed once where the Process drops.
+    Ok(Process(pi.hProcess))
 }
 
 /// `cmd`'s program and arguments as a command line, NUL-terminated, written as std's `Command`
@@ -654,26 +702,29 @@ fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
     s.encode_wide().chain([0]).collect()
 }
 
-/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): about
-/// twice [`QEMU_EXIT_MEASURED`] ([`super::follows_the_measured_exit`]).
+/// How long a stop waits for QEMU to end after QMP's `quit` before it ends it (`ENDS`): 60 s,
+/// which covers QEMU's bounded exit ([`super::qemu_exit_bound`]) with [`QEMU_EXIT_MEASURED`],
+/// 46.61 s, with room for the spread of the exits measured here, 2.4 to 28.1 s in three boots.
 pub const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The longest QEMU took to end on Windows, from the guest's shutdown to the process's end.
-/// **Measured** on an Intel UHD Graphics 630, Windows 11, 2026-11-20, three boots of a macOS
-/// 26.7.2 guest stopped after Safari ran a WebGL page: 2.4, 4.9 and 28.1 s. In the 28.1 s, QEMU
-/// called `ExitProcess` 1.4 s after the shutdown, and its process ended 26.7 s after that. A stop
-/// that gave QEMU 15 s after `quit` (10 s, then 5 s after `TerminateProcess`) ended in "did not
-/// exit", with QEMU gone 2 s later.
+/// The longest QEMU took to end on Windows, from the guest's shutdown to the process's end: the
+/// rest of QEMU's exit past its bounded waits ([`super::qemu_exit_bound`]). **Measured** on an
+/// Intel UHD Graphics 630, Windows 11, 2026-11-20, three boots of a macOS 26.7.2 guest stopped
+/// after Apple's browser ran a WebGL page: 2.4, 4.9 and 28.1 s. In the 28.1 s, QEMU called
+/// `ExitProcess` 1.4 s after the shutdown, and its process ended 26.7 s after that. A stop that
+/// gave QEMU 15 s after `quit` (10 s, then 5 s after `TerminateProcess`) ended in "did not exit",
+/// with QEMU gone 2 s later.
 pub const QEMU_EXIT_MEASURED: std::time::Duration = std::time::Duration::from_millis(28_100);
 
-const _: () = assert!(super::follows_the_measured_exit(
-    QUIT_WAIT,
-    QEMU_EXIT_MEASURED
-));
+const _: () = assert!(super::covers_qemu_exit(QUIT_WAIT, QEMU_EXIT_MEASURED));
 
 /// The ways a stop ends a QEMU that QMP's `quit` did not: TerminateProcess. Windows has no
 /// signal that asks a process with no console to end.
-pub const ENDS: &[super::End] = &[(terminate, "killed (TerminateProcess)")];
+pub const ENDS: &[super::End] = &[super::End {
+    send: terminate,
+    said: "killed (TerminateProcess)",
+    quits: false,
+}];
 
 fn terminate(pid: i32) {
     use windows_sys::Win32::System::Threading::{PROCESS_TERMINATE, TerminateProcess};
@@ -752,7 +803,7 @@ pub fn whpx_present() -> Option<bool> {
 }
 
 /// Whether Windows has a sound output device and a recording device, as waveOut and waveIn count
-/// them. QEMU's DirectSound opens the default of each as it starts.
+/// them. QEMU's DirectSound opens the default of each as its voices start.
 pub fn sound_devices() -> super::SoundDevices {
     use windows_sys::Win32::Media::Audio::{waveInGetNumDevs, waveOutGetNumDevs};
     // SAFETY: neither takes an argument.
@@ -1192,6 +1243,32 @@ pub fn allocated(m: &std::fs::Metadata) -> u64 {
     m.len()
 }
 
+/// The space the file at `p` takes on its volume, a sparse file's holes left out: what
+/// `GetCompressedFileSizeW` answers, a sparse file's allocated bytes (a compressed file's
+/// compressed size).
+pub fn bytes_on_disk(p: &Path) -> io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    let path: Vec<u16> = p.as_os_str().encode_wide().chain([0]).collect();
+    let mut high = 0u32;
+    // SAFETY: path is NUL-terminated; the call fills `high`.
+    let low = unsafe { GetCompressedFileSizeW(path.as_ptr(), &mut high) };
+    // INVALID_FILE_SIZE, which is also a size's low half: an error where the last error says so.
+    if low == u32::MAX {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(0) {
+            return Err(e);
+        }
+    }
+    Ok((u64::from(high) << 32) | u64::from(low))
+}
+
+/// Nothing: Windows syncs no directory as a file, and a rename (`MoveFileExW`) is a change of
+/// the volume's own metadata.
+pub fn sync_dir(_d: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// The bytes of the file at `p` that no other file shares: None, as Windows tells no file's
 /// share of the clusters a block clone shares.
 pub fn private_bytes(_p: &Path) -> Option<u64> {
@@ -1237,25 +1314,54 @@ pub fn held_against_delete(p: &Path) -> bool {
 static INTERRUPT_FLAG: std::sync::atomic::AtomicPtr<std::sync::atomic::AtomicBool> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
+/// The console's handler [`set_at_interrupt`] adds: Ctrl+C and Ctrl+Break set the flag it gave,
+/// and are taken as handled.
+unsafe extern "system" fn interrupted(ctrl: u32) -> windows_sys::core::BOOL {
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Console::{CTRL_BREAK_EVENT, CTRL_C_EVENT};
+    let ours = ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT;
+    let flag = INTERRUPT_FLAG.load(Ordering::SeqCst);
+    // SAFETY: a null pointer, or the &'static flag set_at_interrupt stored.
+    if let (true, Some(flag)) = (ours, unsafe { flag.as_ref() }) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    ours.into()
+}
+
 /// From now, Ctrl+C and Ctrl+Break set `flag`, and end the process no more: the console's
 /// handler takes them as handled, as Unix's set_at_interrupt takes SIGINT and SIGTERM.
 pub fn set_at_interrupt(flag: &'static std::sync::atomic::AtomicBool) {
-    use std::sync::atomic::Ordering;
-    use windows_sys::Win32::System::Console::{
-        CTRL_BREAK_EVENT, CTRL_C_EVENT, SetConsoleCtrlHandler,
-    };
-    unsafe extern "system" fn stop(ctrl: u32) -> windows_sys::core::BOOL {
-        let ours = ctrl == CTRL_C_EVENT || ctrl == CTRL_BREAK_EVENT;
-        let flag = INTERRUPT_FLAG.load(Ordering::SeqCst);
-        // SAFETY: a null pointer, or the &'static flag set_at_interrupt stored.
-        if let (true, Some(flag)) = (ours, unsafe { flag.as_ref() }) {
-            flag.store(true, Ordering::SeqCst);
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    INTERRUPT_FLAG.store(
+        std::ptr::from_ref(flag).cast_mut(),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    // SAFETY: interrupted is a function for the process's life.
+    unsafe { SetConsoleCtrlHandler(Some(interrupted), 1) };
+}
+
+/// Ctrl+C and Ctrl+Break set `flag` while the guard lives ([`set_at_interrupt`]), and then do
+/// what they did before: set the flag an earlier [`set_at_interrupt`] gave, or end the process.
+pub fn at_interrupt_while(flag: &'static std::sync::atomic::AtomicBool) -> AtInterrupt {
+    let before = INTERRUPT_FLAG.load(std::sync::atomic::Ordering::SeqCst);
+    set_at_interrupt(flag);
+    AtInterrupt { before }
+}
+
+/// What [`at_interrupt_while`] puts back as it drops.
+pub struct AtInterrupt {
+    before: *mut std::sync::atomic::AtomicBool,
+}
+
+impl Drop for AtInterrupt {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        INTERRUPT_FLAG.store(self.before, std::sync::atomic::Ordering::SeqCst);
+        if self.before.is_null() {
+            // SAFETY: removes the handler set_at_interrupt added.
+            unsafe { SetConsoleCtrlHandler(Some(interrupted), 0) };
         }
-        ours.into()
     }
-    INTERRUPT_FLAG.store(std::ptr::from_ref(flag).cast_mut(), Ordering::SeqCst);
-    // SAFETY: stop is a function for the process's life.
-    unsafe { SetConsoleCtrlHandler(Some(stop), 1) };
 }
 
 #[cfg(test)]

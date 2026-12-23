@@ -16,9 +16,12 @@ enum {
 	kRgfxAccelUserClientType = 0x52474658,
 	// A shared event's port ('RGSE', RgfxSharedEventUserClient.hpp): a connection the process
 	// that hands its shared event to another opens on the accelerator. Its send right is the
-	// event's eventPort, which a handle carries to another process, and which that process's
-	// calls on it (kRgfxSharedEventMethodImport) prove it holds. Where the kext's word holds
-	// kRgfxKextFeatureSharedEvents.
+	// event's eventPort, which a process's calls on it (kRgfxSharedEventMethodImport) prove it
+	// holds. Where the kext's word holds kRgfxKextFeatureSharedEvents. The kernel makes a
+	// connection's send right immovable, so it reaches no other process: a send of it in a Mach
+	// message, XPC's among them, ends the sender with EXC_GUARD (kGUARD_EXC_IMMOVABLE). Where the
+	// word holds kRgfxKextFeatureSharedEventTokens, the bundle hands events out by a token's port
+	// instead (kRgfxAccelMethodSharedEventTokenExport).
 	kRgfxSharedEventUserClientType = 0x52475345,
 };
 
@@ -96,16 +99,16 @@ enum {
 	// Posts the client's messages no one waits for that name no block, of its own objects, on
 	// the control ring in one call (kRgfxKextFeatureSubmitBatch): struct in, inline, messages
 	// back to back of the types RgfxSubmitGate's rgfxSubmitBatchSize names (OBJECT_DESTROY,
-	// BUFFER_AT_OFFSET, TEXTURE_CREATE, TEXTURE_VIEW, MANAGED_TEXTURE_CREATE,
-	// MANAGED_BUFFER_CREATE and BUFFER_DID_MODIFY_RANGE), each whole (its header's type and size
-	// set, the size its type's; the kext stamps its seqno) and of an object in the client's
-	// context, at most kRgfxSubmitBatchBytes in all; out: how many were posted, in their order,
-	// each as kRgfxAccelMethodSubmit posts it (a destroy of one of the client's command queues
-	// ends the queue as Submit's does, after the messages before it; an object made for a context
-	// closed since is destroyed behind it). None is posted where any is not such a message
-	// (kIOReturnBadArgument). Succeeds with fewer than all only where the control ring stayed full
-	// or the device stopped: the rest were not posted, and go in a later call, before anything
-	// else of the client's.
+	// BUFFER_CREATE, BUFFER_AT_OFFSET, TEXTURE_CREATE, TEXTURE_VIEW, MANAGED_TEXTURE_CREATE,
+	// MANAGED_BUFFER_CREATE, BUFFER_DID_MODIFY_RANGE and BUFFER_ESCAPED), each whole (its
+	// header's type and size set, the size its type's; the kext stamps its seqno) and of an
+	// object in the client's context, at most kRgfxSubmitBatchBytes in all; out: how many were
+	// posted, in their order, each as kRgfxAccelMethodSubmit posts it (a destroy of one of the
+	// client's command queues ends the queue as Submit's does, after the messages before it; an
+	// object made for a context closed since is destroyed behind it). None is posted where any is
+	// not such a message (kIOReturnBadArgument). Succeeds with fewer than all only where the
+	// control ring stayed full or the device stopped: the rest were not posted, and go in a later
+	// call, before anything else of the client's.
 	// With three scalars in and two out (kRgfxKextFeatureQueuePublish): one of the client's
 	// queues, its submission ring's new producer and the publish's flags (RgfxQueuePublish.hpp's
 	// kRgfxPublish*): once every message is posted, the kext publishes the producer on the queue's
@@ -222,6 +225,28 @@ enum {
 	// that is what makes the token the capability. kIOReturnUnsupported, kIOReturnBadArgument and
 	// kIOReturnNotFound as Export's; kIOReturnNotReady where the token names no texture.
 	kRgfxAccelMethodSharedTextureImport = 24,
+	// Names the caller's shared event for other processes by its token, an IOSurface the process
+	// holds that carries nothing, once per token (kRgfxKextFeatureSharedEventTokens;
+	// RgfxSharedTextureNames.hpp's table, RgfxSharedTextures.cpp): in the caller's context
+	// (OpenContext's out[0]), the event's obj_id, the obj_id of the caller's queue whose completion
+	// ring takes the values other holders give the event, and the token's IOSurfaceID; out the
+	// device's status (RGFX_STATUS_OK, or the refusal). The device has the name when it returns
+	// OK, and the token names the event until no task holds it (SHARED_EVENT_UNNAME). The token's
+	// Mach port is the event's eventPort, which crosses XPC and Mach messages where a connection's
+	// send right cannot (design.md, "Shared events across processes"). kIOReturnUnsupported where
+	// the device offers no shared event names; kIOReturnBadArgument where the context is not the
+	// client's or the ids are not in it; kIOReturnNotFound where the caller's task holds no
+	// surface of that ID; kIOReturnExclusiveAccess where the token names an event already, or its
+	// export is under way; kIOReturnNoResources where the kext names kRgfxSharedTextureNamesMax
+	// events already, or could not watch the token.
+	kRgfxAccelMethodSharedEventTokenExport = 28,
+	// Makes the caller's new shared event from the event a token names: in the caller's context,
+	// the new event's obj_id, its listen queue and the token's IOSurfaceID; out the device's status,
+	// and the event's value, which the new event starts at. Any task that holds the token may call
+	// it, and only one that does: that is what makes the token the capability.
+	// kIOReturnUnsupported, kIOReturnBadArgument and kIOReturnNotFound as Export's;
+	// kIOReturnNotReady where the token names no event.
+	kRgfxAccelMethodSharedEventTokenImport = 29,
 	// A new selector takes the next number design.md's registry gives out.
 };
 
@@ -261,7 +286,10 @@ enum {
 	// rings when it returns. A seventh input, the RGFX_QUEUE_* flags the process wants, asks for
 	// a second output, the flags granted: those whose feature the feature word holds
 	// (kRgfxAccelMethodFeatures, the kext's RgfxFeatures.hpp), which the QUEUE_CREATE carries in
-	// its tail where there are any.
+	// its tail where there are any. An eighth after it, where the kext's word holds
+	// kRgfxKextFeatureQueueCount, is the queue's maxCommandBufferCount, 1 to UINT32_MAX, which
+	// the QUEUE_CREATE carries where the device took QUEUE_COUNT (RgfxFeatures.hpp,
+	// rgfxQueueTail).
 	kRgfxAccelMethodQueueCreate = 0x103,
 	// Closes the client's queue scalarInput[0].
 	kRgfxAccelMethodQueueDestroy = 0x104,
@@ -295,7 +323,9 @@ enum {
 	// becomes when a completion ring of one of the client's queues holds records the client
 	// has not taken (the device's interrupt: RgfxAccelerator::queueFilter, as it arrives, and
 	// queueInterrupt). kIOReturnAborted when the thread is interrupted, kIOReturnNotOpen once the
-	// client's context is released.
+	// client's context is released. Where the kext offers kRgfxKextFeatureGpuTime, a second
+	// scalar in may follow: the GPU time of the client's command buffers completed since its last
+	// call, charged before the wait.
 	kRgfxAccelMethodWaitCompletions = 0x107,
 	// The scanout an IOAccel surface of the client's process is drawn into, for a texture over
 	// it: in the surface's id and its buffer (0, the one buffer); out its region offset, its
@@ -378,10 +408,34 @@ static inline int rgfxAccelContextSelector(unsigned selector)
 	case kRgfxAccelMethodSurfaceWrites:
 	case kRgfxAccelMethodSharedTextureExport:
 	case kRgfxAccelMethodSharedTextureImport:
+	case kRgfxAccelMethodSharedEventTokenExport:
+	case kRgfxAccelMethodSharedEventTokenImport:
 		return 1;
 	default:
 		return 0;
 	}
+}
+
+// The scalar counts of a token-named shared event's calls (kRgfxAccelMethodSharedEventTokenExport
+// and Import), as the bundle makes them: in the context, the event, its listen queue and the
+// token's IOSurfaceID; out the device's status, and the import's event's value.
+enum {
+	kRgfxEventTokenIns = 4,
+	kRgfxEventTokenExportOuts = 1,
+	kRgfxEventTokenImportOuts = 2,
+};
+
+// Whether a call of `selector` with `ins` scalars in, `in`, and `outs` out is a token-named shared
+// event's export or import as the kext takes it (its context methods): the counts above, and the
+// IOSurfaceID in 32 bits.
+static inline int rgfxEventTokenCall(unsigned selector, unsigned ins, unsigned outs,
+                                     const unsigned long long *in)
+{
+	if (ins != kRgfxEventTokenIns || in[3] > 0xffffffffull)
+		return 0;
+	if (selector == kRgfxAccelMethodSharedEventTokenExport)
+		return outs == kRgfxEventTokenExportOuts;
+	return selector == kRgfxAccelMethodSharedEventTokenImport && outs == kRgfxEventTokenImportOuts;
 }
 
 // A shared event's port's selectors (kRgfxSharedEventUserClientType), numbered apart from the
@@ -527,6 +581,24 @@ enum {
 	// RGFX_FEATURE_EXT_SURFACE_HOLD in DRIVER_FEATURES_EXT (RgfxSurfaceHold.hpp): the bundle
 	// posts each texture over a pages buffer with it; the x86-64 and arm64e kexts.
 	kRgfxKextFeatureAnsweredCreates = 1 << 22,
+	// WaitCompletions' (0x107) second scalar in: the GPU time, in nanoseconds, of the client's
+	// command buffers completed since its last call, which the kext charges to the process
+	// (RgfxGpuTime.hpp); set only on macOS 26 (Darwin 25) and later; the x86-64 and arm64e kexts.
+	kRgfxKextFeatureGpuTime = 1 << 23,
+	// QueueCreate's (0x103) eighth input, the queue's maxCommandBufferCount, which the bundle
+	// sends for each queue it makes; the x86-64 and arm64e kexts.
+	kRgfxKextFeatureQueueCount = 1 << 24,
+	// Submit's TEXTURE_FROM_BUFFER with its RgfxTextureFromBufferCreator, and its
+	// TEXTURE_DID_MODIFY_DATA with its RgfxTextureDidModifyDataCause, for every tiled texture,
+	// which the bundle sends where the word holds it; set only where the kext took
+	// RGFX_FEATURE_EXT_TEXTURE_CREATOR in DRIVER_FEATURES_EXT (rgfxCreatorKextWord,
+	// RgfxSurfaceHold.hpp); the x86-64 and arm64e kexts.
+	kRgfxKextFeatureTextureCreator = 1 << 25,
+	// SharedEventTokenExport, 28, and SharedEventTokenImport, 29: a shared event handed to another
+	// process by a token IOSurface's Mach port, which the bundle uses in place of a port's
+	// connection (kRgfxSharedEventUserClientType) where the feature word holds
+	// RGFX_FEATURE_SHARED_EVENT_NAMES too; the x86-64 and arm64e kexts.
+	kRgfxKextFeatureSharedEventTokens = 1 << 26,
 };
 
 // Where a cached block's header holds its surface's CPU generation, a 64-bit count the kext

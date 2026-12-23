@@ -25,7 +25,63 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/task.h>
+#include <libkern/version.h>
 #include <sys/proc.h>
+
+#include "RgfxGpuTime.hpp"
+
+// The kext imports no ml_gpu_stat_update, the kernel's charge of a thread's GPU counter: it is no
+// KPI a third-party kext links, and a weak kernel import is none OpenCore can bind absent
+// (docs/lessons.md; it keeps the kext out of a kernel that lacks it, and one bound to 0 is rebased
+// by the collection's slide). The time goes to the registry (the client's AppUsage and the
+// accelerator's statistics), and to the calling thread through RgfxGate where RgfxGate found the
+// function (rgfxChargeThreadGpu).
+
+bool rgfxGpuTimeKernel()
+{
+	return rgfxGpuTimeRelease(version_major);
+}
+
+namespace {
+// The uptime, in nanoseconds.
+uint64_t rgfxUptimeNs()
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+// AppUsage's period: at most one publish a second for each client.
+constexpr uint64_t kRgfxAppUsagePeriodNs = 1000000000;
+
+// RgfxGate's service and the name of its GPU-time function (kRgfxGpuStatFunction), found once,
+// at the first charge, and kept (retained) for the kext's life; null where it was not found. One
+// look only: RgfxGate matches IOResources at boot, long before a Metal process charges.
+IOService *gRgfxGate = nullptr;
+const OSSymbol *gRgfxGpuStat = nullptr;
+uint32_t gRgfxGateLooked = 0;
+
+// Charges `ns` of GPU time to the calling thread, the process's completion thread, through
+// RgfxGate (ml_gpu_stat_update, which the task's power info sums and Activity Monitor's GPU
+// columns read); nothing where RgfxGate or the function is absent.
+void rgfxChargeThreadGpu(uint64_t ns)
+{
+	if (__atomic_exchange_n(&gRgfxGateLooked, 1u, __ATOMIC_ACQ_REL) == 0) {
+		const OSSymbol *name = OSSymbol::withCString(kRgfxGpuStatFunction);
+		OSDictionary *match = IOService::serviceMatching("RgfxGate");
+		IOService *gate = match && name ? IOService::copyMatchingService(match) : nullptr;
+		OSSafeReleaseNULL(match);
+		if (!gate)
+			OSSafeReleaseNULL(name);
+		gRgfxGpuStat = name;
+		__atomic_store_n(&gRgfxGate, gate, __ATOMIC_RELEASE);
+	}
+	IOService *gate = __atomic_load_n(&gRgfxGate, __ATOMIC_ACQUIRE);
+	if (gate && gRgfxGpuStat)
+		gate->callPlatformFunction(gRgfxGpuStat, false, reinterpret_cast<void *>(ns), nullptr,
+		                           nullptr, nullptr);
+}
+} // namespace
 
 namespace {
 // How a create, a query and a take of a context's answers wait for the device: until the host
@@ -137,6 +193,26 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		memcpy(a->structureOutput, &desc, sizeof(desc));
 		return r;
 	}
+	case kRgfxAccelMethodSharedEventTokenExport: {
+		if (!rgfxEventTokenCall(selector, a->scalarInputCount, a->scalarOutputCount, in))
+			return kIOReturnBadArgument;
+		UInt32 status = RGFX_STATUS_REFUSED;
+		const IOReturn r = owner->exportSharedEventToken(this, task, in[0], in[1], in[2],
+		                                                 static_cast<UInt32>(in[3]), &status);
+		out[0] = status;
+		return r;
+	}
+	case kRgfxAccelMethodSharedEventTokenImport: {
+		if (!rgfxEventTokenCall(selector, a->scalarInputCount, a->scalarOutputCount, in))
+			return kIOReturnBadArgument;
+		UInt32 status = RGFX_STATUS_REFUSED;
+		UInt64 value = 0;
+		const IOReturn r = owner->importSharedEventToken(
+		    this, task, in[0], in[1], in[2], static_cast<UInt32>(in[3]), &status, &value);
+		out[0] = status;
+		out[1] = value;
+		return r;
+	}
 	case kRgfxAccelMethodCpuPats:
 		return cpuPatsMethod(a);
 	case kRgfxAccelMethodResourceIds: {
@@ -178,14 +254,21 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		return owner->freeBlock(this, in[0]);
 	case kRgfxAccelMethodQueueCreate: {
 		// Six inputs, or a seventh of the flags the process wants with a second output of the
-		// flags granted. A queue of WindowServer's is also made unshared where the host took the
-		// feature (rgfxQueueFlagsSent), whatever the process asked: the second output answers only
-		// what it asked for and was granted.
-		const bool flagged = a->scalarInputCount == 7;
+		// flags granted, or an eighth after it, the queue's maxCommandBufferCount as the bundle
+		// holds its command buffers to it (kRgfxKextFeatureQueueCount), 1 to UINT32_MAX, which
+		// the create carries where the framebuffer took QUEUE_COUNT (rgfxQueueTail). A queue of
+		// WindowServer's is also made unshared where the host took the feature
+		// (rgfxQueueFlagsSent), whatever the process asked: the second output answers only what
+		// it asked for and was granted.
+		const bool counted = a->scalarInputCount == 8;
+		const bool flagged = a->scalarInputCount == 7 || counted;
 		if ((a->scalarInputCount != 6 && !flagged) || a->scalarOutputCount != (flagged ? 2u : 1u))
 			return kIOReturnBadArgument;
 		if (flagged && in[6] > UINT32_MAX)
 			return kIOReturnBadArgument;
+		if (counted && (in[7] == 0 || in[7] > UINT32_MAX))
+			return kIOReturnBadArgument;
+		const uint32_t count = counted ? static_cast<uint32_t>(in[7]) : 0;
 		// An ask, so no queue is made or watched for a context releaseContext has closed.
 		UInt32 ctx = 0;
 		Ask ask = {this, beginAsk(&ctx)};
@@ -241,7 +324,9 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		IOLockLock(listLock);
 		creatingQueue = open.obj_id;
 		IOLockUnlock(listLock);
-		UInt32 status = owner->openQueue(open, rgfxQueueFlagsSent(granted, windowServer, word));
+		const UInt32 sent = rgfxQueueFlagsSent(granted, windowServer, word);
+		const RgfxQueueCreateFlags tail = rgfxQueueTail(sent, owner->featureExtTaken(), count);
+		UInt32 status = owner->openQueue(open, tail);
 		IOLockLock(listLock);
 		if (status == RGFX_STATUS_OK)
 			queues[queueCount++] = open.obj_id;
@@ -427,8 +512,11 @@ IOReturn RgfxAcceleratorUserClient::contextMethod(uint32_t selector,
 		if (!owner->poolMemory())
 			kext &= ~static_cast<uint64_t>(kRgfxKextFeaturePool |
 			                               kRgfxKextFeaturePoolAddresses);
-		out[1] = rgfxHoldKextWord(rgfxShtexKextWord(kext, owner->featureExt()),
-		                          owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
+		if (!rgfxGpuTimeRelease(version_major))
+			kext &= ~static_cast<uint64_t>(kRgfxKextFeatureGpuTime);
+		kext = rgfxHoldKextWord(rgfxShtexKextWord(kext, owner->featureExt()),
+		                        owner->surfaceHold() ? RGFX_FEATURE_EXT_SURFACE_HOLD : 0);
+		out[1] = rgfxCreatorKextWord(kext, owner->featureExtTaken());
 		out[2] = kRgfxSelectorMap;
 		return kIOReturnSuccess;
 	}
@@ -1115,8 +1203,14 @@ IOReturn RgfxAcceleratorUserClient::surfaceWritesMethod(IOExternalMethodArgument
 // sleeps here, interruptibly, until a completion ring of the client's holds records for it.
 IOReturn RgfxAcceleratorUserClient::waitCompletionsMethod(IOExternalMethodArguments *a)
 {
-	if (a->scalarInputCount != 1 || a->scalarOutputCount != 1)
+	if ((a->scalarInputCount != 1 && a->scalarInputCount != 2) || a->scalarOutputCount != 1)
 		return kIOReturnBadArgument;
+	// The GPU time the bundle hands over (kRgfxKextFeatureGpuTime), charged before the wait and
+	// before the spin lock, under which nothing may allocate or call out.
+	if (a->scalarInputCount == 2)
+		chargeGpu(a->scalarInput[1]);
+	if (owner)
+		owner->publishVectorCounts();
 	IOReturn r = kIOReturnSuccess;
 	// As IOWorkLoop's thread waits for its interrupt sources' signal: the wait is asserted under
 	// the spin lock the wakers take, then the thread blocks with the lock dropped, so a wake
@@ -1138,6 +1232,41 @@ IOReturn RgfxAcceleratorUserClient::waitCompletionsMethod(IOExternalMethodArgume
 	a->scalarOutput[0] = completionCount;
 	IOSimpleLockUnlockEnableInterrupt(completionSpin, is);
 	return r;
+}
+
+void RgfxAcceleratorUserClient::chargeGpu(uint64_t ns)
+{
+	if (ns == 0 || !rgfxGpuTimeRelease(version_major))
+		return;
+	const uint64_t now = rgfxUptimeNs();
+	ns = rgfxGpuCharge(ns, now, &gpuChargedUntilNs);
+	if (ns == 0)
+		return;
+	rgfxChargeThreadGpu(ns);
+	OSAddAtomic64(static_cast<SInt64>(ns), &gpuChargedNs);
+	if (owner)
+		owner->addGpuBusy(ns);
+	if (gpuLastPublishNs != 0 && now - gpuLastPublishNs < kRgfxAppUsagePeriodNs)
+		return;
+	gpuLastPublishNs = now;
+	// AppUsage, as Apple's IOGPU clients publish it: the API and the GPU time it took.
+	OSDictionary *usage = OSDictionary::withCapacity(3);
+	OSArray *apps = OSArray::withCapacity(1);
+	OSString *api = OSString::withCString("Metal");
+	OSNumber *total = OSNumber::withNumber(static_cast<unsigned long long>(gpuChargedNs), 64);
+	OSNumber *last = OSNumber::withNumber(static_cast<unsigned long long>(now), 64);
+	if (usage && apps && api && total && last) {
+		usage->setObject("API", api);
+		usage->setObject("accumulatedGPUTime", total);
+		usage->setObject("lastSubmittedTime", last);
+		apps->setObject(usage);
+		setProperty("AppUsage", apps);
+	}
+	OSSafeReleaseNULL(last);
+	OSSafeReleaseNULL(total);
+	OSSafeReleaseNULL(api);
+	OSSafeReleaseNULL(apps);
+	OSSafeReleaseNULL(usage);
 }
 
 void RgfxAcceleratorUserClient::wakeCompletions()

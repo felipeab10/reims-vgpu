@@ -10,7 +10,8 @@
 //! Apple (reims_util.rs), before the VM's directory is made, so a download stopped part way leaves
 //! no VM half made, or one given. An installer is used in place, except a DMG, which qemu-img
 //! converts to a raw image in the VM's directory, saying how far it is ([`installer_media`]). A
-//! VM's settings name its graphics: reims-vgpu's own device unless the create chose another.
+//! VM's settings name its graphics: reims-vgpu's own device unless the create chose another, and
+//! its system disk's controller: NVMe ([`DiskController`]).
 //!
 //! An arm64 VM (`vmapple-arm64`) is macOS restored from an IPSW onto a new raw disk
 //! (restore.rs), with the auxiliary storage and ECID the restore leaves beside it, on reims-vgpu's
@@ -87,15 +88,21 @@ pub struct Spec {
     pub gpu: Gpu,
     pub logs: bool,
     pub audio: bool,
-    /// Its network card: on unless said off (an offline installer installs best without one).
+    /// Its network card: on unless said off (an offline installer installs best without one). Off,
+    /// an arm64 VM keeps its card, on no backend (`qemu::nic`).
     pub network: bool,
     pub ssh_port: Option<u16>,
+    /// The host ports forwarded into the guest over user networking ([`Forward`]).
+    pub forwards: Vec<Forward>,
     pub mac: Option<String>,
     // q35
     /// macOS to download from Apple, for the installer.
     pub macos: Option<Download>,
     pub opencore: Option<PathBuf>,
     pub installer: Option<PathBuf>,
+    /// The macOS installer's language, as NVRAM's prev-lang:kbd holds it (`en-US:0`); empty
+    /// leaves it unset, so the installer asks.
+    pub prev_lang: String,
     // vmapple
     /// The IPSW an arm64 VM's macOS is restored from: its path, or `latest`, the current macOS,
     /// downloaded from Apple (ipsw.rs).
@@ -118,20 +125,66 @@ impl Spec {
             audio: true,
             network: true,
             ssh_port: None,
+            forwards: Vec::new(),
             mac: None,
             macos: None,
             opencore: None,
             installer: None,
+            prev_lang: String::new(),
             ipsw: None,
         }
     }
 }
 
-/// The host's logical CPUs.
+/// The logical CPUs this process may run on: on Linux those of its affinity mask, fewer where its
+/// cgroup's CPU quota allows fewer, and on a Mac the online CPUs (std's `available_parallelism`);
+/// on Windows the CPUs of the process's affinity mask ([`crate::os::affinity_cpus`]), which std
+/// does not read there.
 pub fn host_cpus() -> u32 {
-    std::thread::available_parallelism()
-        .map(|n| n.get() as u32)
+    crate::os::affinity_cpus()
+        .or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(|n| n.get() as u32)
+        })
         .unwrap_or(4)
+}
+
+/// The vCPUs a VM that asks for `asked` gets on a host whose process may run on `present` logical
+/// CPUs ([`host_cpus`]): what it asks for, and at most `present`. Its settings keep `asked`, so a
+/// host with as many CPUs gives it all of them again.
+pub fn vm_cpus(asked: u32, present: u32) -> u32 {
+    asked.min(present.max(1))
+}
+
+/// What a start says, after "the VM", where a VM asks for more vCPUs than the host has
+/// ([`vm_cpus`]); None where it gets what it asks for.
+pub fn cpus_note(asked: u32, present: u32) -> Option<String> {
+    let gets = vm_cpus(asked, present);
+    if gets == asked {
+        return None;
+    }
+    Some(format!(
+        "asks for {asked} vCPUs; this host has {present}, so it gets {gets}"
+    ))
+}
+
+/// [`cpus_note`] as a sentence of a QEMU command's comment (`reims-ctl command`, a report's
+/// launch.sh), after a newline; empty where the VM gets what it asks for.
+pub fn cpus_comment(asked: u32, present: u32) -> String {
+    cpus_note(asked, present)
+        .map(|n| format!("\nThe VM {n}."))
+        .unwrap_or_default()
+}
+
+/// The vCPUs `show` and the interface's details give a VM asking for `asked` on a host of
+/// `present` CPUs: the count it asks for, and what it gets where that is fewer.
+pub fn cpus_line(asked: u32, present: u32) -> String {
+    let gets = vm_cpus(asked, present);
+    if gets == asked {
+        return asked.to_string();
+    }
+    format!("{asked} (this host has {present}: the VM gets {gets})")
 }
 
 /// The host's RAM in MiB.
@@ -139,8 +192,104 @@ pub fn host_memory_mib() -> u64 {
     crate::os::memory_mib().unwrap_or(16 * 1024)
 }
 
+/// A new VM's vCPUs, where its create names none: on a Linux host whose kernel lists efficiency
+/// cores (a hybrid Intel CPU, [`crate::os::hybrid_cores`]), its performance cores and half its
+/// efficiency cores, each core counted once whatever its threads, at least 2 and at most 16;
+/// on any other host, and on one whose topology cannot be read, half its logical CPUs, at least 2
+/// and at most 8 ([`cpus_for`]). Windows and Mac hosts take the second.
+///
+/// Measured on a Core Ultra 9 275HX (8 performance and 16 efficiency cores, no SMT) under an RTX
+/// 5080 Laptop GPU, macOS 26.7.2, two cold boots at each count (docs/qemu.md, "x86-64 macOS
+/// guests: the default vCPU count"): Geekbench 7.1.0's multi-core workloads ran 1.14 times as
+/// fast in wall time at 16 vCPUs as at 8, and 1.10 times at 12, the single-core ones the same,
+/// and Unigine Heaven's present intervals no worse at 16. Text Processing (0.985) and Photo
+/// Editor (0.963 to 0.980) ran slower at 16, where a third of the vCPUs' time fell on efficiency
+/// cores; 12 missed only by 1 ms of Heaven's p99 interval, the log's resolution. The half weight
+/// comes from that one host's shape: another hybrid shape's count is extrapolated (6 performance
+/// and 8 efficiency cores give 10, 2 and 8 give 6), and a non-hybrid host above 8 cores keeps 8,
+/// unmeasured.
 pub fn default_cpus() -> u32 {
-    (host_cpus() / 2).clamp(2, 8)
+    cpus_for(host_cpus(), crate::os::hybrid_cores())
+}
+
+/// [`default_cpus`]'s count for a host of `logical` CPUs, whose kernel lists `hybrid` cores where
+/// it is a hybrid one.
+pub fn cpus_for(logical: u32, hybrid: Option<HybridCores>) -> u32 {
+    match hybrid {
+        Some(h) => (h.performance + h.efficiency / 2).clamp(2, 16),
+        None => (logical / 2).clamp(2, 8),
+    }
+}
+
+/// A hybrid CPU's physical cores by kind, each core once however many threads it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HybridCores {
+    pub performance: u32,
+    pub efficiency: u32,
+}
+
+impl HybridCores {
+    /// The hybrid cores Linux's sysfs states, from its text: `online`, the online CPUs'
+    /// list (`/sys/devices/system/cpu/online`); `atom`, the efficiency cores' CPUs
+    /// (`/sys/devices/cpu_atom/cpus`, the hybrid PMU's list, which only a hybrid Intel CPU has);
+    /// and `topology`, each online CPU's `physical_package_id` and `core_id` (its
+    /// `/sys/devices/system/cpu/cpuN/topology/` files). A core is one (package, core) pair, so
+    /// a performance core's two threads count once; a core is an efficiency one where its CPUs
+    /// are in `atom`. None where `atom` is absent or empty (not a hybrid CPU), where any text does
+    /// not parse or a CPU's topology is missing, where `atom` names a CPU that is not online, or
+    /// where one core is listed as both kinds. Linux's alone, and the tests'.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn of_sysfs(
+        online: &str,
+        atom: Option<&str>,
+        topology: impl Fn(u32) -> Option<(String, String)>,
+    ) -> Option<HybridCores> {
+        let online = cpu_list(online)?;
+        let atom = cpu_list(atom?)?;
+        if atom.is_empty() || atom.iter().any(|c| !online.contains(c)) {
+            return None;
+        }
+        let mut performance = std::collections::BTreeSet::new();
+        let mut efficiency = std::collections::BTreeSet::new();
+        for &cpu in &online {
+            let (package, core) = topology(cpu)?;
+            let core = (
+                package.trim().parse::<u32>().ok()?,
+                core.trim().parse::<u32>().ok()?,
+            );
+            if atom.contains(&cpu) {
+                efficiency.insert(core);
+            } else {
+                performance.insert(core);
+            }
+        }
+        if performance.intersection(&efficiency).next().is_some() {
+            return None;
+        }
+        Some(HybridCores {
+            performance: performance.len() as u32,
+            efficiency: efficiency.len() as u32,
+        })
+    }
+}
+
+/// The CPUs a sysfs CPU list names ("0-7,16-23"), in order; None where it does not parse.
+#[cfg(any(target_os = "linux", test))]
+fn cpu_list(text: &str) -> Option<Vec<u32>> {
+    let mut cpus = Vec::new();
+    for part in text.trim().split(',').filter(|p| !p.is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+                if a > b {
+                    return None;
+                }
+                cpus.extend(a..=b);
+            }
+            None => cpus.push(part.parse().ok()?),
+        }
+    }
+    Some(cpus)
 }
 
 pub fn default_memory_mib() -> u64 {
@@ -274,13 +423,21 @@ pub fn create_with(
                 DOWNLOAD_ELSEWHERE,
             )?;
         }
-        // A macOS whose x86-64 guests the host's CPU cannot run is refused before its download
-        // where the asked version names it, and after it where only the download does (a build).
-        let asked = asked_major(&d.version, &reims_util::versions);
-        if let Some(why) = asked.and_then(crate::host::without_avx2) {
-            bail!("{why}");
+        // A macOS below 11, which reims-ctl does not download, and one whose x86-64 guests the
+        // host's CPU cannot run, are refused before the download where the asked version names
+        // it, by reims-util's whole list, and after it where only the download does (a build).
+        if let Some(v) = asked_version(&d.version, &reims_util::listed) {
+            if !reims_util::downloads(&v) {
+                bail!("{}", reims_util::not_downloaded(&v));
+            }
+            if let Some(why) = crate::host::without_avx2(reims_util::major(&v)) {
+                bail!("{why}");
+            }
         }
         let i = reims_util::installer(&d, progress)?;
+        if !reims_util::downloads(&i.version) {
+            bail!("{}", reims_util::not_downloaded(&i.version));
+        }
         if let Some(why) = crate::host::without_avx2(reims_util::major(&i.version)) {
             bail!("{why}");
         }
@@ -507,26 +664,10 @@ fn make_vmapple(
         "restored macOS {} ({})",
         restored.version, restored.build
     ));
-    first_boot(dir, progress);
     Ok(Vm {
         dir: dir.to_path_buf(),
         config: c,
     })
-}
-
-/// What the VM's first boot asks of the create after the restore: one boot, in which macOS makes
-/// its Data volume by EACS and resets the VM, and then reims-restore's finish step, which
-/// reims-ctl doesn't run, so it names the step left. The finish can ask for one more first boot,
-/// where that boot failed or left EACS's request behind (reims-restore's `finish_eacs`).
-fn first_boot(dir: &Path, progress: &mut dyn FnMut(&str)) {
-    progress(&format!(
-        "the VM's first boot is left: macOS makes its Data volume at it and then resets the VM, \
-         which doesn't boot again until it is finished; after that boot, stop the VM and run \
-         `reims-restore finish-eacs {}`. Where it says the VM needs one more first boot, start \
-         it again and finish again after that boot; once it finishes, the next start goes to \
-         Setup Assistant",
-        paths::tilde(dir)
-    ));
 }
 
 /// Marks a directory a VM is being made in, until its vm.toml is written. The create holds a
@@ -1082,26 +1223,31 @@ fn claim(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Claim> {
     })
 }
 
-/// The number of the macOS `asked` names, as `--macos` takes it, without a download: a number
-/// ("26") or a release ("26.6.2") by itself, a name ("tahoe") or `latest` by reims-util's list of
-/// `versions`, newest first. None for a build ("25G83"), which only its download names, or where
-/// the list cannot be read.
-fn asked_major(
+/// The version of the macOS `asked` names, as `--macos` takes it, without a download: a number
+/// ("26") or a release ("26.6.2") by itself, a name or `latest` by reims-util's list of
+/// `versions`, newest first, as that macOS's number ("26"). A name is taken in the forms
+/// reims-util takes: its slug or its name, in any case, with or without spaces, hyphens and
+/// "macOS" before it ("high-sierra", "High Sierra", "highsierra", "macOS High Sierra"). None for
+/// a build ("25G83"), which only its download names, or where the list cannot be read.
+fn asked_version(
     asked: &str,
     versions: &dyn Fn() -> Result<Vec<reims_util::Version>>,
-) -> Option<u32> {
-    let a = asked.trim();
+) -> Option<String> {
+    let a = asked.trim().to_ascii_lowercase();
+    let a = a.strip_prefix("macos").unwrap_or(&a).trim();
     let first = a.split('.').next().unwrap_or_default();
     if !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()) {
-        return first.parse().ok();
+        return Some(a.to_string());
     }
     let list = versions().ok()?;
-    let v = if a.eq_ignore_ascii_case("latest") {
+    let squash = |s: &str| s.to_ascii_lowercase().replace([' ', '-'], "");
+    let v = if a == "latest" {
         list.first()
     } else {
-        list.iter().find(|v| v.slug.eq_ignore_ascii_case(a))
+        list.iter()
+            .find(|v| squash(&v.slug) == squash(a) || squash(v.short_name()) == squash(a))
     }?;
-    v.number().split('.').next()?.parse().ok()
+    Some(v.number().to_string())
 }
 
 fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageFormat) -> VmConfig {
@@ -1127,6 +1273,7 @@ fn base_config(spec: &Spec, profile: Profile, disk: PathBuf, disk_format: ImageF
             enabled: spec.network,
             mac: spec.mac.clone().unwrap_or_else(random_mac),
             ssh_port: spec.ssh_port.and_then(ssh_port),
+            forwards: spec.forwards.clone(),
         },
         logs: Logs {
             enabled: spec.logs,
@@ -1172,12 +1319,27 @@ fn qemu_img(profile: Profile, args: &[&std::ffi::OsStr]) -> Result<()> {
 /// keys and the button for 180 s, and System Events' `shut down` for 120 s, while `sudo shutdown
 /// -h now` over SSH, which no stop can send without the guest's password, powered it off in 6 s;
 /// on the image it booted from before (`--opencore`), Setup Assistant did not run, and the keys
-/// shut it down within 20 s. None where the disk is new, or an image is given.
+/// shut it down within 20 s. On reims-vgpu's own device a stop also asks the guest's drivers,
+/// which shut Setup Assistant down from the second boot on them: the first writes the launchd
+/// job that does it (docs/graphics-kext/design.md, "The stop request"), so only a stop in that
+/// boot powers off. On VMware SVGA no driver of ours runs. None where the disk is new, or an
+/// image is given.
 fn new_mac_note(spec: &Spec) -> Option<&'static str> {
-    (matches!(spec.disk, Some(DiskSource::Existing { .. })) && spec.opencore.is_none()).then_some(
-        "macOS on this disk will boot on a new Mac (a new serial number and UUID), so it opens \
+    if !matches!(spec.disk, Some(DiskSource::Existing { .. })) || spec.opencore.is_some() {
+        return None;
+    }
+    Some(
+        if spec.graphics.unwrap_or_default() == Graphics::ReimsVgpu {
+            "macOS on this disk will boot on a new Mac (a new serial number and UUID), so it opens \
+         Setup Assistant once. From the second boot on reims-vgpu's drivers, a stop with a \
+         timeout shuts Setup Assistant down; the first boot on them sets that up, and a stop in \
+         that boot powers the VM off at its timeout, so finish Setup Assistant in the VM's window \
+         then. --opencore with the image the disk booted from keeps its Mac"
+        } else {
+            "macOS on this disk will boot on a new Mac (a new serial number and UUID), so it opens \
          Setup Assistant once: finish it in the VM's window, since until then it does not shut \
-         down when asked. --opencore with the image the disk booted from keeps its Mac",
+         down when asked. --opencore with the image the disk booted from keeps its Mac"
+        },
     )
 }
 
@@ -1200,11 +1362,14 @@ fn image_beside(disk: &Path) -> Option<PathBuf> {
 /// serial number, MLB and ROM. A VM given that disk in place runs the VM's own macOS, never
 /// beside it (runtime.rs refuses a start on a disk another VM runs on), so it keeps the Mac.
 /// `progress` hears why an image beside the disk is not taken.
+/// The image beside the disk, the Mac it presents and the installer's language it sets, where it
+/// sets one: an image made for the disk keeps that Mac, and its language, as a renewal of the
+/// image does.
 fn disks_mac(
     spec: &Spec,
     copy_of: Option<&str>,
     progress: &mut dyn FnMut(&str),
-) -> Option<(PathBuf, Identity)> {
+) -> Option<(PathBuf, Identity, String)> {
     let Some(DiskSource::Existing { path, .. }) = &spec.disk else {
         return None;
     };
@@ -1218,11 +1383,17 @@ fn disks_mac(
         ));
         return None;
     }
-    match ImageFormat::detect(&image)
-        .and_then(|f| opencore::Config::read(&image, f))
-        .and_then(|c| c.identity())
-    {
-        Ok(id) => Some((image, id)),
+    match ImageFormat::detect(&image).and_then(|f| opencore::Config::read(&image, f)) {
+        Ok(c) => match c.identity() {
+            Ok(id) => Some((image, id, c.prev_lang().unwrap_or_default())),
+            Err(e) => {
+                progress(&format!(
+                    "could not read the Mac {} presents: {e:#}",
+                    paths::tilde(&image)
+                ));
+                None
+            }
+        },
         Err(e) => {
             progress(&format!(
                 "could not read the Mac {} presents: {e:#}",
@@ -1334,23 +1505,30 @@ fn make_q35(
     let mac = spec
         .mac
         .clone()
-        .or_else(|| kept.as_ref().and_then(|(_, id)| mac_of_rom(&id.rom)))
+        .or_else(|| kept.as_ref().and_then(|(_, id, _)| mac_of_rom(&id.rom)))
         .unwrap_or_else(random_mac);
     let (oc_name, oc_format) = match &spec.opencore {
         None => {
             let kexts = reims_util::kext_args(graphics)?;
             let image = dir.join("opencore.qcow2");
             match &kept {
-                Some((beside, id)) => {
+                Some((beside, id, beside_lang)) => {
                     progress(&format!(
                         "presenting the Mac {} presents, the one macOS on this disk ran on: {}",
                         paths::tilde(beside),
                         reims_util::mac_named(&id.model)
                     ));
-                    reims_util::opencore_presenting(&image, id, &kexts, progress)?;
+                    // A renewal of the disk's image keeps its installer language; an image made
+                    // from the disk does too, unless --prev-lang names another.
+                    let prev_lang = if spec.prev_lang.is_empty() {
+                        beside_lang.clone()
+                    } else {
+                        spec.prev_lang.clone()
+                    };
+                    reims_util::opencore_presenting(&image, id, &kexts, &prev_lang, progress)?;
                 }
                 None => {
-                    reims_util::opencore(&image, &mac, macos, &kexts, progress)?;
+                    reims_util::opencore(&image, &mac, macos, &kexts, &spec.prev_lang, progress)?;
                     if let Some(note) = new_mac_note(spec) {
                         progress(note);
                     }
@@ -1404,12 +1582,13 @@ fn make_q35(
     c.q35 = Some(Q35 {
         opencore: oc_name,
         opencore_format: oc_format,
+        opencore_kept: None,
         firmware_code: "OVMF_CODE.fd".into(),
         firmware_vars: "OVMF_VARS.fd".into(),
         installer,
         cpu_model: default_cpu_model(),
         cpu_flags: default_cpu_flags(),
-        disk_controller: DiskController::Ahci,
+        disk_controller: Some(DiskController::Nvme),
         disk_port: 3,
     });
     Ok(Vm {
@@ -1570,7 +1749,7 @@ fn convert_dmg(src: &Path, dst: &Path, progress: &mut dyn FnMut(&str)) -> Result
 /// `progress` how far it is, "`doing`: N%`of`", each whole percent, at most once a second but
 /// for the first and the last. Where `cancel` is set, it stops qemu-img and fails.
 #[allow(clippy::too_many_arguments)]
-fn convert_told(
+pub(crate) fn convert_told(
     img: &Path,
     args: &[&str],
     src: &Path,
@@ -1581,13 +1760,17 @@ fn convert_told(
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
     use std::sync::mpsc::RecvTimeoutError;
-    let mut child = Command::new(img)
-        .args(args)
+    let mut cmd = Command::new(img);
+    cmd.args(args)
         .arg(src)
         .arg(dst)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // On Linux qemu-img ends with reims-ctl, however reims-ctl ends: one left running would go on
+    // writing a copy no start takes, holding its source's lock.
+    crate::reims_util::end_with_parent(&mut cmd);
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("run {}", img.display()))?;
     let stderr = child.stderr.take();
@@ -1709,10 +1892,172 @@ fn own_firmware(opencore: &Path) -> Result<(PathBuf, PathBuf)> {
 mod tests {
     use super::*;
 
+    /// A sysfs topology for [`HybridCores::of_sysfs`]: each online CPU's package and core id,
+    /// as their files hold them (with the newline).
+    fn topology(cores: Vec<u32>) -> impl Fn(u32) -> Option<(String, String)> {
+        move |cpu| {
+            let core = cores.get(cpu as usize)?;
+            Some(("0\n".to_string(), format!("{core}\n")))
+        }
+    }
+
+    /// msi's Core Ultra 9 275HX: 8 performance cores (CPUs 0-7) and 16 efficiency cores
+    /// (CPUs 8-23), no SMT, the shape the default was measured on: 8 + 16 / 2 = 16.
+    #[test]
+    fn default_cpus_of_8_performance_and_16_efficiency_cores_is_16() {
+        let cores = (0..24)
+            .map(|c| if c < 8 { c * 4 } else { 32 + c })
+            .collect();
+        let hybrid = HybridCores::of_sysfs("0-23\n", Some("8-23\n"), topology(cores));
+        let want = HybridCores {
+            performance: 8,
+            efficiency: 16,
+        };
+        assert_eq!(hybrid, Some(want));
+        assert_eq!(cpus_for(24, hybrid), 16);
+    }
+
+    /// 6 performance cores of two threads each (CPUs 0-11, siblings sharing a core id) and 8
+    /// efficiency cores (CPUs 12-19), an i9-13900H's shape: each core counts once, 6 + 8 / 2 =
+    /// 10. And 2 performance cores of two threads and 8 efficiency cores give 2 + 4 = 6.
+    #[test]
+    fn default_cpus_of_hybrid_shapes_counts_each_core_once() {
+        let cores = (0..20)
+            .map(|c| if c < 12 { c / 2 * 4 } else { 24 + c })
+            .collect();
+        let hybrid = HybridCores::of_sysfs("0-19", Some("12-19"), topology(cores));
+        let want = HybridCores {
+            performance: 6,
+            efficiency: 8,
+        };
+        assert_eq!(hybrid, Some(want));
+        assert_eq!(cpus_for(20, hybrid), 10);
+        let cores = (0..12).map(|c| if c < 4 { c / 2 } else { 8 + c }).collect();
+        let hybrid = HybridCores::of_sysfs("0-11", Some("4-11"), topology(cores));
+        assert_eq!(cpus_for(12, hybrid), 6);
+    }
+
+    /// An 8-core SMT AMD CPU (CPUs n and n + 8 one core) has no cpu_atom list: not hybrid, so
+    /// today's rule, half its 16 logical CPUs, 8, unchanged. A 32-thread one stays at 8 too, and a
+    /// 6-core one without SMT gets 3.
+    #[test]
+    fn default_cpus_without_cpu_atom_is_half_the_logical_cpus_at_most_8() {
+        let cores = (0..16).map(|c| c % 8).collect();
+        let hybrid = HybridCores::of_sysfs("0-15", None, topology(cores));
+        assert_eq!(hybrid, None);
+        assert_eq!(cpus_for(16, hybrid), 8);
+        assert_eq!(cpus_for(32, None), 8);
+        assert_eq!(cpus_for(6, None), 3);
+        assert_eq!(cpus_for(2, None), 2);
+    }
+
+    /// A VM asking for more vCPUs than the host's process may run on gets the host's count, and
+    /// the start, `show` and the command's comment say so; one asking for as many or fewer gets
+    /// what it asks for, and none of them says more.
+    #[test]
+    fn a_vm_gets_its_vcpus_up_to_the_hosts_cpus() {
+        assert_eq!(vm_cpus(16, 8), 8);
+        assert_eq!(
+            cpus_note(16, 8).as_deref(),
+            Some("asks for 16 vCPUs; this host has 8, so it gets 8")
+        );
+        assert_eq!(
+            cpus_comment(16, 8),
+            "\nThe VM asks for 16 vCPUs; this host has 8, so it gets 8."
+        );
+        assert_eq!(cpus_line(16, 8), "16 (this host has 8: the VM gets 8)");
+        for asked in [8, 4] {
+            assert_eq!(vm_cpus(asked, 8), asked);
+            assert_eq!(cpus_note(asked, 8), None);
+            assert_eq!(cpus_comment(asked, 8), "");
+            assert_eq!(cpus_line(asked, 8), asked.to_string());
+        }
+    }
+
+    /// The default count's floor of 2 is above a host of one CPU, which gives its VM one.
+    #[test]
+    fn a_default_vm_on_a_host_of_one_cpu_gets_one() {
+        assert_eq!(vm_cpus(cpus_for(1, None), 1), 1);
+        assert_eq!(
+            cpus_note(cpus_for(1, None), 1).as_deref(),
+            Some("asks for 2 vCPUs; this host has 1, so it gets 1")
+        );
+    }
+
+    /// A topology that cannot be read takes today's rule: a CPU whose files are missing, a core
+    /// id that is not a number, a list that does not parse, an efficiency list naming a CPU that
+    /// is not online or naming none, and one core listed as both kinds.
+    #[test]
+    fn default_cpus_of_an_unreadable_topology_is_todays_rule() {
+        let msi = || {
+            (0..24)
+                .map(|c| if c < 8 { c * 4 } else { 32 + c })
+                .collect::<Vec<u32>>()
+        };
+        let short = HybridCores::of_sysfs("0-23", Some("8-23"), topology(msi()[..20].to_vec()));
+        assert_eq!(short, None);
+        let garbled = HybridCores::of_sysfs("0-23", Some("8-23"), |cpu| {
+            Some((
+                "0".into(),
+                if cpu == 3 {
+                    "x".into()
+                } else {
+                    cpu.to_string()
+                },
+            ))
+        });
+        assert_eq!(garbled, None);
+        assert_eq!(
+            HybridCores::of_sysfs("0-a", Some("8-23"), topology(msi())),
+            None
+        );
+        assert_eq!(
+            HybridCores::of_sysfs("23-0", Some("8-23"), topology(msi())),
+            None
+        );
+        assert_eq!(
+            HybridCores::of_sysfs("0-23", Some("8-31"), topology(msi())),
+            None
+        );
+        assert_eq!(
+            HybridCores::of_sysfs("0-23", Some("\n"), topology(msi())),
+            None
+        );
+        let shared = (0..24).map(|c| c % 8).collect();
+        assert_eq!(
+            HybridCores::of_sysfs("0-23", Some("8-23"), topology(shared)),
+            None
+        );
+        assert_eq!(cpus_for(24, None), 8);
+    }
+
+    /// The hybrid count's bounds: at least 2 (1 + 1 / 2 = 1), at most 16 (16 + 16 / 2 = 24).
+    #[test]
+    fn default_cpus_of_hybrid_cores_is_between_2_and_16() {
+        let small = HybridCores {
+            performance: 1,
+            efficiency: 1,
+        };
+        assert_eq!(cpus_for(2, Some(small)), 2);
+        let large = HybridCores {
+            performance: 16,
+            efficiency: 16,
+        };
+        assert_eq!(cpus_for(48, Some(large)), 16);
+    }
+
+    /// A sysfs CPU list: ranges and single CPUs, comma-separated, with the file's newline.
+    #[test]
+    fn cpu_list_reads_ranges_and_single_cpus() {
+        assert_eq!(cpu_list("0-2,5,8-9\n"), Some(vec![0, 1, 2, 5, 8, 9]));
+        assert_eq!(cpu_list(""), Some(vec![]));
+        assert_eq!(cpu_list("1-x"), None);
+    }
+
     /// The macOS `--macos` asks for is known before its download by its number, its release, its
-    /// name or `latest`, the newest of reims-util's list; a build is not, nor a name where the
-    /// list can't be read. A create refuses macOS 13 and later before its download on a CPU
-    /// without AVX2 by it (crate::host::without_avx2).
+    /// name in any form reims-util takes or `latest`, the newest of reims-util's list; a build is
+    /// not, nor a name where the list can't be read. A create refuses macOS below 11, and macOS
+    /// 13 and later on a CPU without AVX2 (crate::host::without_avx2), before its download by it.
     #[test]
     fn the_asked_macos_is_known_before_its_download_but_a_build_s() {
         let v = |name: &str, slug: &str| reims_util::Version {
@@ -1723,16 +2068,91 @@ mod tests {
             Ok(vec![
                 v("macOS Tahoe 26", "tahoe"),
                 v("macOS Sequoia 15", "sequoia"),
+                v("macOS Big Sur 11", "big-sur"),
+                v("macOS High Sierra 10.13", "high-sierra"),
             ])
         };
-        assert_eq!(asked_major("26", &list), Some(26));
-        assert_eq!(asked_major("26.6.2", &list), Some(26));
-        assert_eq!(asked_major("15.7.4", &list), Some(15));
-        assert_eq!(asked_major("tahoe", &list), Some(26));
-        assert_eq!(asked_major("Sequoia", &list), Some(15));
-        assert_eq!(asked_major("latest", &list), Some(26));
-        assert_eq!(asked_major("25G83", &list), None);
-        assert_eq!(asked_major("tahoe", &|| bail!("no reims-util")), None);
+        let asked = |a: &str| asked_version(a, &list);
+        assert_eq!(asked("26").as_deref(), Some("26"));
+        assert_eq!(asked("26.6.2").as_deref(), Some("26.6.2"));
+        assert_eq!(asked("15.7.4").as_deref(), Some("15.7.4"));
+        assert_eq!(asked("macOS 10.15").as_deref(), Some("10.15"));
+        assert_eq!(asked("tahoe").as_deref(), Some("26"));
+        assert_eq!(asked("Sequoia").as_deref(), Some("15"));
+        for name in ["big-sur", "Big Sur", "bigsur", "macOS Big Sur"] {
+            assert_eq!(asked(name).as_deref(), Some("11"), "{name}");
+        }
+        for name in [
+            "high-sierra",
+            "High Sierra",
+            "HIGHSIERRA",
+            "macOS High Sierra",
+        ] {
+            assert_eq!(asked(name).as_deref(), Some("10.13"), "{name}");
+        }
+        assert_eq!(asked("latest").as_deref(), Some("26"));
+        assert_eq!(asked("25G83"), None);
+        assert_eq!(asked("cheetah"), None);
+        assert_eq!(asked_version("tahoe", &|| bail!("no reims-util")), None);
+    }
+
+    /// A create refuses macOS below 11, which reims-ctl does not download, before any download
+    /// where `--macos` names it, by number, release or a name reims-util's whole list gives
+    /// one, and after the download where only that names it (a build): reims-util downloads
+    /// nothing in the first case, and no VM is made in either.
+    #[test]
+    fn a_create_refuses_to_download_macos_below_11() {
+        use crate::host::{Arch, Os};
+        let env = crate::testenv::Env::new("create-below-11");
+        let downloaded = env.root.join("downloaded");
+        let list = r#"{"event":"done","result":[{"name":"macOS Tahoe 26","slug":"tahoe"},{"name":"macOS Big Sur 11","slug":"big-sur"},{"name":"macOS Catalina 10.15","slug":"catalina"},{"name":"macOS High Sierra 10.13","slug":"high-sierra"}]}"#;
+        // A build's offline installer, which turns out to be macOS 10.15.7's.
+        let done =
+            r#"{"event":"done","result":{"installer":{"version":"10.15.7"},"image":"/x.img"}}"#;
+        let script = format!(
+            "#!/bin/sh\nif [ \"$2 $3\" = 'online-installer list' ]; then echo '{list}'; exit; fi\n\
+             touch '{}'\necho '{done}'\n",
+            downloaded.display()
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        let dir = env.root.join("vms/t");
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let refused = |version: &str, offline: bool| {
+            let spec = Spec {
+                dir: Some(dir.clone()),
+                profile: Some(Profile::Q35X86_64),
+                disk: Some(DiskSource::New { size_mib: 1024 }),
+                macos: Some(Download {
+                    version: version.into(),
+                    offline,
+                }),
+                ..Spec::new("t")
+            };
+            let e = format!("{:#}", create(spec, host, &mut |_| {}).unwrap_err());
+            assert!(!dir.exists(), "{version}: {e}");
+            assert!(Registry::load().unwrap().find("t").is_none(), "{version}");
+            e
+        };
+        let not = |v: &str| format!("reims-ctl downloads macOS 11 and later, not macOS {v}");
+        for (asked, v) in [
+            ("10.15", "10.15"),
+            ("10.15.7", "10.15.7"),
+            ("10", "10"),
+            ("catalina", "10.15"),
+            ("High Sierra", "10.13"),
+            ("macOS High Sierra", "10.13"),
+        ] {
+            assert_eq!(refused(asked, false), not(v), "{asked}");
+            assert_eq!(refused(asked, true), not(v), "{asked} offline");
+            assert!(!downloaded.exists(), "{asked}: reims-util downloaded");
+        }
+        // A build is downloaded first, and refused once its download names macOS 10.15.7.
+        assert_eq!(refused("19H15", true), not("10.15.7"));
+        assert!(downloaded.exists());
     }
 
     thread_local! {
@@ -2452,6 +2872,27 @@ esac
         assert_eq!(config(&spec).network.ssh_port, Some(2222));
     }
 
+    /// The forwards `create --forward` was given are the new VM's, and a VM made
+    /// without any has none.
+    #[test]
+    fn a_new_vms_forwards_are_the_ones_given() {
+        let mut spec = Spec::new("t");
+        let config = |spec: &Spec| {
+            base_config(
+                spec,
+                Profile::Q35X86_64,
+                "disk.qcow2".into(),
+                ImageFormat::Qcow2,
+            )
+        };
+        assert!(config(&spec).network.forwards.is_empty());
+        spec.forwards = vec![
+            Forward::parse("tcp:0.0.0.0:1445-:445").unwrap(),
+            Forward::parse("udp:127.0.0.1:5353-:5353").unwrap(),
+        ];
+        assert_eq!(config(&spec).network.forwards, spec.forwards);
+    }
+
     /// `qemu-img convert -p` prints its progress as `    (12.50/100%)`, each over the last.
     #[test]
     fn a_conversions_progress_is_read_as_whole_percents() {
@@ -2504,6 +2945,18 @@ esac
             note.contains("Setup Assistant") && note.contains("--opencore"),
             "{note}"
         );
+        // On reims-vgpu's device the drivers' stop request ends Setup Assistant from the second
+        // boot on them; on VMware SVGA nothing of ours runs, so it never does.
+        assert!(note.contains("From the second boot"), "{note}");
+        let svga = Spec {
+            graphics: Some(Graphics::VmwareSvga),
+            ..spec(existing(), None)
+        };
+        let note = new_mac_note(&svga).expect("a note");
+        assert!(
+            note.contains("does not shut down when asked") && !note.contains("second boot"),
+            "{note}"
+        );
         assert_eq!(
             new_mac_note(&spec(existing(), Some("/vms/mac/opencore.qcow2"))),
             None
@@ -2513,11 +2966,11 @@ esac
     }
 
     /// A create given an existing disk and no image makes the VM an image presenting the Mac the
-    /// image beside the disk presents, the one its macOS ran on, with OVMF beside it, and gives
-    /// the VM's network card that Mac's ROM: macOS on the disk sees no new Mac, so it opens no
-    /// Setup Assistant, which held up every stop (`new_mac_note`). Where no image is beside the
-    /// disk, the image presents a Mac of its own, with the VM's card as its ROM, and the create
-    /// says what that does. A MAC given is the VM's either way. A copy of the disk of a VM
+    /// image beside the disk presents, the one its macOS ran on, with OVMF beside it, and gives the
+    /// VM's network card that Mac's ROM: macOS on the disk sees no new Mac, so it opens no Setup
+    /// Assistant, which ignores a stop's keys and power button (`new_mac_note`). Where no image is
+    /// beside the disk, the image presents a Mac of its own, with the VM's card as its ROM, and the
+    /// create says what that does. A MAC given is the VM's either way. A copy of the disk of a VM
     /// reims-ctl has runs beside that VM, so it is a Mac of its own; given in place, that disk
     /// keeps its Mac.
     #[test]
@@ -2623,6 +3076,43 @@ esac
         let (_, given, said) = create_in("same", kepts, ImportMode::InPlace, None);
         assert_eq!(value(&given, "--serial").as_deref(), Some("C02D40VEPN5T"));
         assert!(!said.contains("Setup Assistant"), "{said}");
+    }
+
+    /// A create puts an x86-64 VM's system disk on NVMe, and its settings name it: settings that
+    /// name no controller are those of a VM made before NVMe was the default, whose disk a start
+    /// moves from SATA (`Q35::moves_to_nvme`).
+    #[test]
+    fn a_created_x86_64_vm_has_its_disk_on_nvme() {
+        use crate::host::{Arch, Os};
+        use crate::opencore::tests::{image, plist, qcow2};
+        let env = crate::testenv::Env::new("create-nvme");
+        let made = env.root.join("made.qcow2");
+        std::fs::write(&made, qcow2(&image(plist("").as_bytes()))).unwrap();
+        let script = format!(
+            "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\ncp '{made}' \"$2\"\n\
+             echo '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+            made = made.display(),
+        );
+        let util = crate::testenv::program(&env.root.join("reims-util"), &script);
+        env.set("REIMS_CTL_UTIL", &util);
+        std::fs::write(env.root.join("disk.img"), b"a disk").unwrap();
+        let mut spec = Spec::new("mac");
+        spec.dir = Some(env.root.join("vms/mac"));
+        spec.disk = Some(DiskSource::Existing {
+            path: env.root.join("disk.img"),
+            mode: ImportMode::Copy,
+        });
+        let host = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let vm = create(spec, host, &mut |_| {}).unwrap();
+        assert_eq!(
+            vm.config.q35.as_ref().unwrap().disk_controller,
+            Some(DiskController::Nvme)
+        );
+        let saved = std::fs::read_to_string(vm.dir.join(crate::vm::CONFIG_FILE)).unwrap();
+        assert!(saved.contains("disk_controller = \"nvme\"\n"), "{saved}");
     }
 
     /// A create given an OpenCore image copies it, and names the Mac it presents with the macOS
@@ -2737,8 +3227,8 @@ esac
     #[test]
     fn a_directory_is_claimed_once() {
         // A claim reads the registry: the test's own, not the user's.
-        let _env = crate::testenv::Env::new("claim");
-        let d = std::env::temp_dir().join(format!("reims-ctl-claim-{}", std::process::id()));
+        let env = crate::testenv::Env::new("claim");
+        let d = env.root.clone();
         let _ = std::fs::remove_dir_all(&d);
         let first = claim(&d, &mut |_| {}).unwrap();
         assert!(first.made);
@@ -3093,9 +3583,10 @@ esac
         assert!(!dir.exists());
     }
 
-    /// The create names the one step left: the VM's first boot, then reims-restore's finish.
+    /// The create names no step to run by hand after the restore: the VM's first start runs its
+    /// first boot, which makes macOS's Data volume, and finishes it.
     #[test]
-    fn an_arm64_create_names_the_step_left() {
+    fn an_arm64_create_names_no_step_by_hand() {
         let env = crate::testenv::Env::new("create-arm64-eacs");
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let mut steps = Vec::new();
@@ -3107,25 +3598,15 @@ esac
             &cancel,
         )
         .unwrap();
-        let dir = paths::tilde(&env.root.join("vms/t"));
-        let left: Vec<&String> = steps
-            .iter()
-            .filter(|s| s.starts_with("the VM's first boot is left"))
-            .collect();
-        assert_eq!(left.len(), 1, "{steps:?}");
         assert!(
-            left[0].contains(&format!("run `reims-restore finish-eacs {dir}`")),
-            "{}",
-            left[0]
+            steps.contains(&"restored macOS 27.2.1 (26B131)".to_string()),
+            "{steps:?}"
         );
-        let at = steps
-            .iter()
-            .position(|s| s == "restored macOS 27.2.1 (26B131)");
-        assert_eq!(
-            at.map(|i| i + 1),
-            steps
+        assert!(
+            !steps
                 .iter()
-                .position(|s| s.starts_with("the VM's first boot is left"))
+                .any(|s| s.contains("first boot") || s.contains("reims-restore")),
+            "{steps:?}"
         );
         assert!(Registry::load().unwrap().open("t").is_ok());
     }
@@ -3398,5 +3879,100 @@ esac
         .to_string();
         assert_eq!(e, crate::host::UNSUPPORTED);
         assert!(!dir.exists());
+    }
+
+    /// On Linux the qemu-img a copy runs ([`convert_told`]) ends when reims-ctl is killed
+    /// (SIGKILL) while it copies: one left running would go on writing a copy no start takes,
+    /// holding its source's lock, so that the next start's QEMU could not lock the disk. The test
+    /// runs itself again as that reims-ctl, copying 32 MiB at the 1 MiB/s `-r` sets, kills it once
+    /// its qemu-img runs, and gives that qemu-img 10 s to end.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_s_qemu_img_ends_when_reims_ctl_is_killed() {
+        const DIR: &str = "REIMS_CTL_TEST_KILLED_COPY_DIR";
+        const IMG: &str = "REIMS_CTL_TEST_KILLED_COPY_IMG";
+        if let (Some(dir), Some(img)) = (std::env::var_os(DIR), std::env::var_os(IMG)) {
+            // The reims-ctl the test kills: it copies until then.
+            let dir = PathBuf::from(dir);
+            let args = ["convert", "-p", "-f", "raw", "-O", "qcow2", "-r", "1M"];
+            let (src, dst) = (dir.join("src.raw"), dir.join("copy.qcow2"));
+            let _ = convert_told(
+                Path::new(&img),
+                &args,
+                &src,
+                &dst,
+                "copying",
+                "",
+                &mut |_| {},
+                None,
+            );
+            return;
+        }
+        // A process's command, and its fields from the state on (state, parent, ..., the start
+        // time 19th), from /proc/PID/stat, whose command may hold spaces and parentheses.
+        fn stat(pid: u32) -> Option<(String, Vec<String>)> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let (head, rest) = stat.rsplit_once(") ")?;
+            let comm = head.split_once(" (")?.1.to_string();
+            Some((comm, rest.split(' ').map(str::to_string).collect()))
+        }
+        let test = "a_copy_s_qemu_img_ends_when_reims_ctl_is_killed";
+        let env = crate::testenv::Env::new("killed-copy");
+        let Some(img) = crate::testenv::qemu_img_for(&env, test) else {
+            return;
+        };
+        // Not zeros, which a copy skips: half a minute at 1 MiB/s.
+        let bytes: Vec<u8> = (0..32u32 << 20).map(|i| (i % 251) as u8 | 1).collect();
+        std::fs::write(env.root.join("src.raw"), bytes).unwrap();
+        let name = format!("create::tests::{test}");
+        let mut reims_ctl = Command::new(std::env::current_exe().unwrap())
+            .args([name.as_str(), "--exact", "--test-threads=1"])
+            .env(DIR, &env.root)
+            .env(IMG, &img)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let me = reims_ctl.id().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid = 'found: loop {
+            for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+                let pid: u32 = entry.file_name().to_string_lossy().parse().unwrap_or(0);
+                let Some((comm, fields)) = stat(pid) else {
+                    continue;
+                };
+                if comm == "qemu-img" && fields[1] == me {
+                    break 'found pid;
+                }
+            }
+            if let Some(status) = reims_ctl.try_wait().unwrap() {
+                panic!("the copying reims-ctl ended first, {status}");
+            }
+            if Instant::now() >= deadline {
+                let _ = reims_ctl.kill();
+                panic!("its qemu-img did not start in 10 s");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let started = stat(pid).expect("its qemu-img runs").1[19].clone();
+        // SIGKILL, as a crash or `kill -9` ends reims-ctl.
+        reims_ctl.kill().unwrap();
+        reims_ctl.wait().unwrap();
+        // It runs while its pid is still its own (the same start time) and it is no zombie.
+        let runs = || match stat(pid) {
+            Some((_, f)) => f[19] == started && f[0] != "Z" && f[0] != "X",
+            None => false,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while runs() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ran_on = runs();
+        if ran_on {
+            // SAFETY: kill(2) on the pid of the qemu-img this test started.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+        assert!(!ran_on, "qemu-img {pid} ran on after reims-ctl was killed");
     }
 }

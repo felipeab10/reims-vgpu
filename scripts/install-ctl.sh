@@ -4,6 +4,7 @@
 # GPU device on this checkout's reims-vgpu.
 #
 #   scripts/install-ctl.sh [--yes] [--update] [--skip-qemu]
+#   scripts/install-ctl.sh --remove-usb-rule [--yes]
 #
 # The library runs on Vulkan everywhere (on a Mac on Mesa's KosmicKrisp, which
 # Homebrew's mesa has on macOS 26 and later), and VMs run on QEMU built on it:
@@ -19,15 +20,16 @@
 # with Ambrosia. This script:
 #   1. checks the build's dependencies, and on Linux vulkan-tools, whose
 #      vulkaninfo reims-ctl report runs, and offers to install those missing
-#      (apt, pacman or dnf, through sudo; on a Mac, Homebrew's, and Xcode's
-#      command line tools are needed), and rustup through rustup.rs, beside
-#      any other cargo, whose installer asks its own questions;
-#   A toolchain already on PATH is used as it is when it meets the version
-#   rust-toolchain.toml pins (a distro's `rust`, as the appliance ships).
-#   2. fetches vendor/qemu, QEMU's source, without QEMU's own submodules (its
-#      build fetches what it needs); cargo fetches metal2vulkan itself, at the
-#      commit the library's Cargo.toml names;
-#   3. builds the library (cargo xtask dist) on Vulkan and QEMU on it, in
+#      (apt, pacman or dnf, through sudo; on Windows, MSYS2's pacman, in up to
+#      three tries; on a Mac, Homebrew's, and Xcode's command line tools are
+#      needed), and rustup through rustup.rs, beside any other cargo, whose
+#      installer asks its own questions;
+#   2. fetches vendor/qemu, QEMU's source, where it is empty or with --update,
+#      without QEMU's own submodules (its build fetches what it needs), and says
+#      where vendor/qemu has another commit checked out than the one this
+#      checkout names, as a git pull by hand leaves it, which QEMU then builds
+#      from; cargo fetches metal2vulkan itself, at the commit the library's
+#      Cargo.toml names;#   3. builds the library (cargo xtask dist) on Vulkan and QEMU on it, in
 #      ~/.cache/reims-ctl, and installs QEMU, with the library's stage helper
 #      beside its binaries, into
 #      ~/.local/share/reims-ctl/qemu/<build>, linking qemu/current to it. A
@@ -35,7 +37,7 @@
 #      with;
 #   4. installs reims-ctl with cargo install (into ~/.cargo/bin, or
 #      CARGO_INSTALL_ROOT's bin), and where arm64 VMs run reims-restore beside
-#      it, whose finish-eacs readies an arm64 VM after its first boot;
+#      it, the restore's own command line;
 #   5. installs reims-util beside it, which makes a new x86-64 VM's OpenCore
 #      image and downloads its macOS installer from Apple, where x86-64 VMs
 #      run, and downloads Ambrosia, the arm64 VMs' firmware, where they run.
@@ -58,6 +60,13 @@
 # --skip-qemu install reims-ctl alone, keeping the installed QEMU, which it
 #             needs; it warns where the QEMU or library this checkout builds
 #             changed since that QEMU's build
+# --remove-usb-rule
+#             on Linux, remove the udev rule an install wrote for USB
+#             passthrough, /etc/udev/rules.d/70-reims-ctl-usb.rules, with sudo,
+#             reload udev's rules and apply them to the USB devices plugged in,
+#             then remove your markers that keep usbmuxd off an iPhone or iPad
+#             a running VM has; build and install nothing. A rule file holding
+#             lines an install did not write is left as it is
 #
 # Environment: CARGO_TARGET_DIR, the library's build (default the checkout's
 # target/); XDG_DATA_HOME and XDG_CACHE_HOME move the install, with reims-ctl's
@@ -79,7 +88,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The PATH this ran with, which the user's shell has; the build's own puts rustup's first.
 START_PATH="$PATH"
-YES=0 UPDATE=0 SKIP_QEMU=0
+YES=0 UPDATE=0 SKIP_QEMU=0 REMOVE_USB_RULE=0
 # Unset, or anything but 1, the host's checks run.
 SKIP_HOST_CHECKS=0
 [[ ${REIMS_INSTALL_SKIP_HOST_CHECKS:-} == 1 ]] && SKIP_HOST_CHECKS=1
@@ -88,6 +97,7 @@ for arg in "$@"; do
     --yes | -y) YES=1 ;;
     --update) UPDATE=1 ;;
     --skip-qemu) SKIP_QEMU=1 ;;
+    --remove-usb-rule) REMOVE_USB_RULE=1 ;;
     -h | --help)
       sed -n '2,/^set -euo/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'
       exit 0
@@ -115,8 +125,81 @@ ask() {
   read -r -p "$1 [Y/n] " a
   [[ -z $a || $a == [yY]* ]]
 }
+# pacman_tries ARGS: pacman ARGS, MSYS2's install on Windows, in up to three
+# tries, 5 seconds apart. A download from MSYS2's mirrors can stall, and pacman
+# then fails the whole transaction, installing nothing (measured: the Release
+# workflow's Windows build of 2026-12-06, "Operation too slow" from every
+# mirror); the packages it did download stay in its cache for the next try.
+# Each failed try says so on a line of its own, and the third one's exit status
+# is the function's, which stops the script.
+pacman_tries() {
+  local try rc
+  for try in 1 2 3; do
+    rc=0
+    pacman "$@" || rc=$?
+    [[ $rc == 0 ]] && return 0
+    if ((try == 3)); then
+      printf '%serror:%s pacman failed (try 3 of 3, exit %s): stopping\n' "$red" "$off" "$rc" >&2
+      return "$rc"
+    fi
+    warn "pacman failed (try $try of 3, exit $rc): trying again in 5 seconds"
+    sleep 5
+  done
+}
 
 OS="$(uname -s)" ARCH="$(uname -m)"
+# The udev rule file USB passthrough takes on Linux, which the host's checks
+# below write. Its first line lets QEMU, running as the user, open USB devices;
+# its second keeps usbmuxd off an iPhone or iPad while a VM given it runs.
+# reims-ctl's usb::UDEV_RULE_FILE, usb::UDEV_RULE and usb::UDEV_HOLD_RULE are
+# the same, which its tests check.
+usb_rule_file=/etc/udev/rules.d/70-reims-ctl-usb.rules
+usb_rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}!="09", GROUP="kvm", MODE="0664", TAG+="uaccess"'
+usb_hold_rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ENV{USBMUX_SUPPORTED}=="1", ATTR{serial}=="?*", TEST=="/run/user/*/reims-ctl/usb-hold/$attr{serial}", ENV{SYSTEMD_WANTS}="", ENV{USBMUX_SUPPORTED}=""'
+usb_rule_header='# reims-ctl: USB devices for VMs (reims-ctl usb --help)'
+# usb_rule_foreign FILE: the lines of FILE an install did not write, one a line;
+# none where it holds only an install's: the header and the first line (an
+# older install's), or the header and both.
+usb_rule_foreign() {
+  grep -vxF -e "$usb_rule_header" -e "$usb_rule" -e "$usb_hold_rule" "$1" || true
+}
+# --remove-usb-rule: the rule file goes, where it holds only an install's lines,
+# and then the markers in the user's runtime directory, which reims-ctl writes
+# while a VM given an iPhone or iPad runs (reims-ctl's usb::hold_ios); another
+# user's do nothing once the file is gone, and go as their runtime directory
+# does. Nothing is built or installed.
+if [[ $REMOVE_USB_RULE == 1 ]]; then
+  if [[ $OS != Linux ]]; then
+    say "There's no udev rule to remove: an install writes one on Linux alone"
+    exit 0
+  fi
+  if [[ -e $usb_rule_file ]]; then
+    foreign="$(usb_rule_foreign "$usb_rule_file")"
+    if [[ -n $foreign ]]; then
+      warn "$usb_rule_file holds lines an install did not write, so it stays as it is: remove reims-ctl's own lines from it yourself, the comment that names reims-ctl and the lines that start SUBSYSTEM==\"usb\", ENV{DEVTYPE}==\"usb_device\". The other lines:"
+      printf '%s\n' "$foreign" >&2
+      exit 1
+    fi
+    if ! ask "Remove the udev rule $usb_rule_file, which lets VMs have this host's USB devices, with sudo?"; then
+      say "Kept $usb_rule_file"
+      exit 0
+    fi
+    sudo rm -f -- "$usb_rule_file"
+    # Applied to the devices plugged in now, as the install's trigger applied the
+    # rule.
+    sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb --action=change ||
+      warn "udev did not apply its rules again: USB devices plugged in now keep the access the removed rule gave them until they're plugged in again, or until a restart"
+    say "Removed $usb_rule_file"
+  else
+    say "There's no $usb_rule_file to remove"
+  fi
+  hold_dir="/run/user/$(id -u)/reims-ctl/usb-hold"
+  if [[ -d $hold_dir ]]; then
+    rm -rf -- "$hold_dir"
+    say "Removed your markers in $hold_dir"
+  fi
+  exit 0
+fi
 # QEMU_TARGETS: QEMU's targets for this host's VMs, x86_64-softmmu for x86-64
 # VMs and aarch64-softmmu for arm64 VMs, each built into a binary of its own,
 # QEMU_BINARIES (qemu-system-x86_64 and qemu-system-aarch64, .exe on Windows),
@@ -125,9 +208,16 @@ OS="$(uname -s)" ARCH="$(uname -m)"
 # without a crypto library QEMU has no AES, which vmapple's AES engine needs (a
 # macOS guest uses it as it mounts its root volume), and refuses to start an
 # arm64 VM. It is enabled by name, so that configure stops where it is
-# missing, as are libusb (usb-host, USB passthrough) and SPICE (-spice, a
-# display a SPICE client connects to): configure leaves out an optional
-# feature whose library it does not find, saying nothing.
+# missing, as are libusb (usb-host, USB passthrough), SPICE (-spice, a
+# display a SPICE client connects to) and, on Linux and Windows, zstd:
+# configure leaves out an optional feature whose library it does not find,
+# saying nothing, and a QEMU without zstd refuses to open a qcow2 whose
+# header names zstd compression: a user's disk that create --disk takes can
+# be one, and compact keeps an image's compression type. On Linux, the VNC
+# server's JPEG encoding is disabled by name: Debian's GTK headers pull in
+# libjpeg, whose library there, libjpeg.so.62, Ubuntu's main archive and Arch
+# do not have (theirs is libjpeg.so.8), so a release archive built on Debian
+# with it would not load on them. reims-ctl starts no VNC server.
 case "$OS/$ARCH" in
   Linux/x86_64)
     PLATFORM=linux-x86_64
@@ -137,8 +227,9 @@ case "$OS/$ARCH" in
     # brltty, libiscsi or sndio installed produced a bundle that could not
     # even start elsewhere (measured: v1.2.0 died on libbrlapi.so.0.8; none
     # is on the vGPU path).
-    QEMU_CONFIGURE=(--enable-kvm --disable-sdl --enable-gtk --enable-slirp
-      --enable-libusb --enable-spice --enable-gnutls
+    QEMU_CONFIGURE=(--enable-kvm --disable-sdl --enable-gtk
+      --enable-slirp --enable-libusb --enable-spice --enable-gnutls
+      --enable-zstd --disable-vnc-jpeg
       --disable-brlapi --disable-libiscsi --disable-sndio)
     ;;
   MINGW*/x86_64 | MSYS*/x86_64)
@@ -149,24 +240,56 @@ case "$OS/$ARCH" in
     # QEMU's usb-redir device, which connects a guest USB port to a usbredir
     # chardev, and which reims-ctl attaches no VM's device through yet; the
     # binaries in the prefix's bin, as reims-ctl runs them (qemu/current/bin);
-    # and no guest agent, which reims-ctl does not use and whose Windows build
-    # needs windmc, which none of the packages below provides.
+    # SPICE's protocol headers, which build the qemu-vdagent chardev that carries
+    # the guest's clipboard to the win32-clipboard object (the host's clipboard),
+    # and the SPICE server (-spice, a display a SPICE client connects to), each
+    # required by name; -Wno-pragma-pack, since MSYS2's SPICE headers open
+    # #pragma pack(push,1) in start-packed.h and close it in end-packed.h, which
+    # clang warns of in every file that includes spice.h; and no guest agent,
+    # which reims-ctl does not use and whose Windows build needs windmc, which
+    # none of the packages below provides.
     QEMU_TARGETS=(x86_64-softmmu aarch64-softmmu)
-    QEMU_CONFIGURE=(--enable-whpx --disable-sdl --enable-gtk --enable-slirp
-      --enable-libusb --enable-usb-redir --enable-gnutls --disable-guest-agent --bindir=bin)
+    QEMU_CONFIGURE=(--enable-whpx --enable-spice-protocol --enable-spice --disable-sdl --enable-gtk
+      --enable-slirp --enable-libusb --enable-usb-redir --enable-gnutls --enable-zstd --disable-guest-agent
+      --extra-cflags=-Wno-pragma-pack --bindir=bin)
     ;;
   Darwin/arm64)
     PLATFORM=macos-arm64
     # HVF, and no window of QEMU's own: the display's window is the library's.
+    # The rest are QEMU's defaults, but for each optional library Homebrew can
+    # supply that an arm64 VM on a Mac does not use, turned off by name, so
+    # that a user's QEMU links none of them whatever else Homebrew holds:
+    # displays and a keymap tool beside the library's window (SDL, GTK,
+    # libepoxy, SPICE, VNC's JPEG and PNG, xkbcommon); sound backends, as an
+    # arm64 VM under HVF has no sound device (JACK, sndio); USB passthrough,
+    # which is for Linux and Windows hosts (libusb, usbredir); disks other
+    # than the VM's own raw files (libssh, libnfs, libiscsi, zstd); lzfse,
+    # which only reads a DMG's lzfse-compressed chunks (the dmg format and its
+    # probe, which each start's check of the VM's disk uses, stay); migration's
+    # and dumps' compression (lzo, snappy); the disassembler (capstone);
+    # virtio-nsm's CBOR (libcbor); VDE networking (vde); and Linux's
+    # interfaces (seccomp, cap-ng, attr, numa, libdw, libudev, FUSE,
+    # keyutils). libfdt is QEMU's own copy, not Homebrew's dtc. What macOS
+    # provides stays on, and so does every feature with no library: not
+    # --without-default-features, which turns those off too, some with no
+    # line in any record of the build (docs/lessons.md).
     QEMU_TARGETS=(aarch64-softmmu)
-    QEMU_CONFIGURE=(--enable-hvf --disable-sdl --disable-gtk --enable-slirp
-      --enable-gnutls)
+    QEMU_CONFIGURE=(--enable-hvf --enable-slirp --enable-gnutls --enable-pixman
+      --enable-fdt=internal
+      --disable-sdl --disable-gtk --disable-opengl --disable-spice-protocol
+      --disable-spice --disable-vnc-jpeg --disable-png --disable-xkbcommon
+      --disable-jack --disable-sndio --disable-libusb --disable-usb-redir
+      --disable-libssh --disable-libnfs --disable-libiscsi --disable-lzfse
+      --disable-zstd --disable-lzo --disable-snappy --disable-capstone
+      --disable-libcbor --disable-vde --disable-seccomp --disable-cap-ng
+      --disable-attr --disable-numa --disable-libdw --disable-libudev
+      --disable-fuse --disable-libkeyutils)
     ;;
   Linux/aarch64)
     PLATFORM=linux-arm64
     QEMU_TARGETS=(aarch64-softmmu)
     QEMU_CONFIGURE=(--enable-kvm --disable-sdl --disable-gtk --enable-slirp
-      --enable-libusb --enable-gnutls)
+      --enable-libusb --enable-gnutls --enable-zstd --disable-vnc-jpeg)
     ;;
   *) die "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, and arm64 VMs on arm64 Macs, arm64 Linux, and Linux and Windows on x86-64; this is $OS on $ARCH" ;;
 esac
@@ -220,7 +343,7 @@ fi
 if [[ $WINDOWS == 1 ]] && ! command -v git >/dev/null; then
   say "Missing package: git (MSYS2's own, which this runs before it installs the other packages)"
   ask "Install it with pacman?" || die "install it (pacman -S --needed git), then run this again"
-  pacman -S --needed --noconfirm git
+  pacman_tries -S --needed --noconfirm git
 fi
 
 # MSYS2's UCRT64 shell, which this script runs on Windows in, has git at
@@ -330,7 +453,7 @@ fi
 # find native static library SDL3"). A Windows user's folder can hold a space
 # (C:\Users\First Last): the checkout and the target directory must be outside
 # one, and QEMU builds beside the library in the target directory where the
-# cache directory is in one (QEMU_BUILDS below). Measured on the mini with a
+# cache directory is in one (QEMU_BUILDS below). Measured on Windows 11 with a
 # profile named "Test User", 2026-11-16: QEMU's configure stopped on the cache,
 # and SDL3 on a checkout in the profile.
 if [[ $WINDOWS == 1 && $SKIP_QEMU == 0 ]]; then
@@ -396,27 +519,28 @@ fi
 # for SDL3's video, which it builds from source), and QEMU (glib, pixman, libslirp; GTK 3 for
 # its own window, which a VM on VMware SVGA shows its display in; pipewire,
 # pulse and ALSA for its audio backends; libusb for USB passthrough; the
-# SPICE server for -spice; gnutls for the arm64 VMs' AES; bzip2 unpacks its
-# firmware); clang, which builds reims-ctl's driver module for Ambrosia, the
-# arm64 VMs' firmware; and vulkan-tools, whose vulkaninfo reims-ctl report runs
-# for a bug report's zip (the same name on Debian and Ubuntu, Fedora and Arch).
+# SPICE server for -spice; gnutls for the arm64 VMs' AES; zstd for qcow2's
+# zstd compression; bzip2 unpacks its firmware); clang, which builds
+# reims-ctl's driver module for Ambrosia, the arm64 VMs' firmware; and
+# vulkan-tools, whose vulkaninfo reims-ctl report runs for a bug report's zip
+# (the same name on Debian and Ubuntu, Fedora and Arch).
 # A new x86-64 VM's OVMF comes from reims-util, with its OpenCore image.
 apt_pkgs=(build-essential git curl ca-certificates pkg-config python3 python3-venv ninja-build
   flex bison bzip2 cmake binutils clang libglib2.0-dev libpixman-1-dev libslirp-dev
   zlib1g-dev libfdt-dev libpipewire-0.3-dev libpulse-dev libasound2-dev libusb-1.0-0-dev
-  libspice-server-dev libgnutls28-dev libvulkan1 vulkan-tools
+  libspice-server-dev libgnutls28-dev libzstd-dev libvulkan1 vulkan-tools
   libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev
   libxtst-dev libxkbcommon-dev libwayland-dev libwayland-bin libdecor-0-dev
   libegl-dev libgl-dev libdrm-dev libgbm-dev libdbus-1-dev libudev-dev libgtk-3-dev)
 pacman_pkgs=(base-devel git curl python ninja pkgconf flex bison bzip2 cmake clang
-  glib2 pixman libslirp zlib dtc pipewire libpulse alsa-lib libusb spice gnutls vulkan-icd-loader vulkan-tools
+  glib2 pixman libslirp zlib dtc pipewire libpulse alsa-lib libusb spice gnutls zstd vulkan-icd-loader vulkan-tools
   libx11 libxext libxrandr libxcursor libxi libxfixes libxss libxtst libxkbcommon
   wayland libdecor mesa libdrm dbus systemd-libs gtk3)
 # Fedora's names for the same, each checked as rpm -q --whatprovides finds it.
 dnf_pkgs=(gcc gcc-c++ make git curl ca-certificates pkgconf-pkg-config python3 ninja-build
   flex bison bzip2 cmake binutils clang glib2-devel pixman-devel libslirp-devel
   zlib-devel libfdt-devel pipewire-devel pulseaudio-libs-devel alsa-lib-devel libusb1-devel
-  spice-server-devel gnutls-devel vulkan-loader vulkan-tools
+  spice-server-devel gnutls-devel libzstd-devel vulkan-loader vulkan-tools
   libX11-devel libXext-devel libXrandr-devel libXcursor-devel libXi-devel libXfixes-devel
   libXScrnSaver-devel libXtst-devel libxkbcommon-devel wayland-devel libdecor-devel
   libglvnd-devel libdrm-devel mesa-libgbm-devel dbus-devel systemd-devel gtk3-devel)
@@ -425,10 +549,11 @@ dnf_pkgs=(gcc gcc-c++ make git curl ca-certificates pkgconf-pkg-config python3 n
 # and lld, which build the library (x86_64-pc-windows-gnullvm) and QEMU, QEMU's
 # build tools and the libraries it links (usbredir for its usb-redir device, which
 # reims-ctl attaches nothing through yet; gnutls and dtc for the arm64 VMs'
-# target); and libva and Mesa, whose VA-API driver on Direct3D 12 (vaon12)
+# target; spice-protocol for the qemu-vdagent chardev, the guest's clipboard,
+# and spice, the SPICE server, for -spice); and libva and Mesa, whose VA-API driver on Direct3D 12 (vaon12)
 # decodes the reims-graphics device's video.
 msys2_pkgs=(git curl diffutils make
-  mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,usbredir,gnutls,dtc,zstd,libva,mesa})
+  mingw-w64-clang-x86_64-{clang,lld,pkgconf,meson,ninja,cmake,python,glib2,pixman,libslirp,gtk3,libusb,usbredir,gnutls,dtc,spice-protocol,spice,zstd,libva,mesa})
 case "$OS $distro_id $distro_like " in
   Darwin*) ;;
   MINGW* | MSYS*)
@@ -438,7 +563,7 @@ case "$OS $distro_id $distro_like " in
     if ((${#missing[@]})); then
       say "Missing packages: ${missing[*]}"
       ask "Install them with pacman?" || die "install them (pacman -S --needed ${missing[*]}), then run this again"
-      pacman -S --needed --noconfirm "${missing[@]}"
+      pacman_tries -S --needed --noconfirm "${missing[@]}"
     fi
     ;;
   *" debian "* | *" ubuntu "*)
@@ -589,20 +714,33 @@ if [[ $OS == Linux && $SKIP_HOST_CHECKS == 0 ]]; then
   # otherwise.
   # This one gives USB devices other than hubs to the kvm group, over SSH too,
   # and to the user at the host's screen (uaccess, which a file sorting before
-  # systemd's 73-seat-late.rules sets). reims-ctl's usb::UDEV_RULE is the same
-  # line, which its tests check.
-  usb_rule_file=/etc/udev/rules.d/70-reims-ctl-usb.rules
-  usb_rule='SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{bDeviceClass}!="09", GROUP="kvm", MODE="0664", TAG+="uaccess"'
-  if ! grep -qsxF "$usb_rule" "$usb_rule_file"; then
-    say "A VM can be given this host's USB devices once QEMU, running as you, may open them"
-    if ask "Add the udev rule $usb_rule_file, giving USB devices other than hubs to the kvm group and to you at this host's screen, with sudo?"; then
-      printf '# reims-ctl: USB devices for VMs (reims-ctl usb --help)\n%s\n' "$usb_rule" |
+  # systemd's 73-seat-late.rules sets), and its second keeps usbmuxd off an
+  # iPhone or iPad while a VM given it runs (usb_rule_file, above). A file an
+  # older install wrote, with the first line alone, is written again; one with
+  # lines an install did not write is left as it is.
+  if [[ -e $usb_rule_file && -n "$(usb_rule_foreign "$usb_rule_file")" ]]; then
+    for line in "$usb_rule" "$usb_hold_rule"; do
+      grep -qsxF "$line" "$usb_rule_file" ||
+        warn "$usb_rule_file holds lines an install did not write, so it stays as it is: add this line to it yourself (reims-ctl usb --help says what it does): $line"
+    done
+  elif ! grep -qsxF "$usb_rule" "$usb_rule_file" || ! grep -qsxF "$usb_hold_rule" "$usb_rule_file"; then
+    if grep -qsxF "$usb_rule" "$usb_rule_file"; then
+      say "The udev rule $usb_rule_file is an older install's: its new line keeps usbmuxd off an iPhone or iPad while a VM given it runs, so the guest can use it"
+      question="Write the udev rule $usb_rule_file again, with that line, with sudo?"
+      without="without the rule's new line, usbmuxd takes an iPhone or iPad a VM is given, and the guest can't use it; reims-ctl usb --help shows it"
+    else
+      say "A VM can be given this host's USB devices once QEMU, running as you, may open them"
+      question="Add the udev rule $usb_rule_file, giving USB devices other than hubs to the kvm group and to you at this host's screen, and keeping usbmuxd off an iPhone or iPad while a VM given it runs, with sudo?"
+      without="without the rule, a VM can be given only the USB devices you may open; reims-ctl usb --help shows it"
+    fi
+    if ask "$question"; then
+      printf '%s\n%s\n%s\n' "$usb_rule_header" "$usb_rule" "$usb_hold_rule" |
         sudo tee "$usb_rule_file" >/dev/null
       # Applied to the devices plugged in now, as to those plugged in later.
       sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb ||
         warn "udev did not reload its rules: unplug a USB device and plug it in again, or restart, before giving it to a VM"
     else
-      warn "without the rule, a VM can be given only the USB devices you may open; reims-ctl usb --help shows it"
+      warn "$without"
     fi
   fi
   # Unless /dev/udmabuf's group, kvm, was the one named above.
@@ -735,6 +873,18 @@ fetch_qemu() {
     die "could not fetch vendor/qemu's commit $(git -C "$ROOT" ls-tree HEAD vendor/qemu | awk '{print $3}') from $(git -C "$ROOT" config -f .gitmodules --get submodule.vendor/qemu.url): check that you can read that repository; a commit it does not have was not pushed to it"
 }
 
+# qemu_moved: a line saying that vendor/qemu has a commit checked out other
+# than the one this checkout's commit names, which QEMU then builds from; none
+# where they are one. A git pull or switch by hand moves the checkout and leaves
+# vendor/qemu as it was, and only an empty vendor/qemu or --update fetches it.
+qemu_moved() {
+  local have want
+  have="$(git -C "$ROOT/vendor/qemu" rev-parse HEAD 2>/dev/null)" || return 0
+  want="$(git -C "$ROOT" rev-parse HEAD:vendor/qemu 2>/dev/null)" || return 0
+  [[ $have == "$want" ]] ||
+    echo "vendor/qemu has ${have:0:10} checked out, and this checkout names ${want:0:10}: QEMU builds from ${have:0:10} (git submodule update vendor/qemu checks out ${want:0:10})"
+}
+
 if [[ $SKIP_QEMU == 0 ]]; then
   # A linked worktree shares the main checkout's module repository: initialising
   # vendor/qemu here would rewrite that repository's core.worktree for every
@@ -750,6 +900,8 @@ if [[ $SKIP_QEMU == 0 ]]; then
   elif [[ $UPDATE == 1 && -n "$gitdir" && "$gitdir" == "$commondir" ]]; then
     fetch_qemu
   fi
+  moved="$(qemu_moved)"
+  [[ -z $moved ]] || warn "$moved"
 fi
 
 # ------------------------------------------------------------------ the library and QEMU
@@ -873,9 +1025,15 @@ if [[ $SKIP_QEMU == 0 ]]; then
   QEMU_SOURCE=$(git -C "$ROOT/vendor/qemu" rev-parse HEAD) || die "could not read vendor/qemu's commit"
   [[ "$(cat "$BUILD/qemu-source" 2>/dev/null)" == "$QEMU_SOURCE" ]] || rm -rf "$BUILD"
   mkdir -p "$BUILD"
-  # No docs and no test suite: users run QEMU, not its tests.
+  # No docs and no test suite: users run QEMU, not its tests. No containers
+  # either, which QEMU uses only to cross-build its TCG tests and, through
+  # make, its firmware, and no probe for them: configure asks
+  # tests/docker/docker.py for a container engine unless it is given one, and
+  # the probe's last try is `sudo -n docker info`, a sudo on the user's host.
+  # "no" is the answer the probe gives where it finds no engine.
   CONFIGURE=("$ROOT/vendor/qemu/configure" --prefix="$PREFIX" "${QEMU_CONFIGURE[@]}"
-    --enable-reims-vgpu --disable-docs --disable-tests --disable-werror)
+    --enable-reims-vgpu --disable-docs --disable-tests --disable-werror
+    --disable-containers --container-command=no)
   CONFIGURED="PKG_CONFIG_PATH=$PC ${CONFIGURE[*]}"
   # Configure again when the source, the options, the package's directory, or
   # the package itself changed: meson keeps the package's flags from configure
@@ -947,7 +1105,7 @@ if [[ $SKIP_QEMU == 0 ]]; then
     # Windows refuses to move a folder while a file in it is open, and just
     # after the stage was written something held one: the move failed with
     # "Permission denied", and the same move succeeded minutes later (measured
-    # on the mini, m3-max-36159 and m3-max-36188). Tried for a minute.
+    # on Windows 11, m3-max-36159 and m3-max-36188). Tried for a minute.
     for _ in $(seq 60); do mv "$STAGE$PREFIX" "$DATA/qemu/$ID" 2>/dev/null && break; sleep 1; done
     [[ -d $DATA/qemu/$ID ]] || mv "$STAGE$PREFIX" "$DATA/qemu/$ID"
   else
@@ -1022,10 +1180,9 @@ fi
 }
 [[ -z $OLD_BIN ]] || put_back "$BIN" "$OLD_BIN"
 [[ -x "$BIN" ]] || die "cargo install left no $(shown "$BIN")"
-# reims-restore beside it, where arm64 VMs run: an arm64 VM's first boot
-# makes macOS's Data volume and resets the VM, and its finish-eacs makes the VM start again, as
-# reims-ctl create says. A step of its own, as QEMU's aarch64-softmmu target is one entry of
-# QEMU_TARGETS: neither needs the other, nor anything of an x86-64 VM's.
+# reims-restore beside it, where arm64 VMs run: the restore's own command line, which inspects
+# and downloads IPSWs and restores one by hand. A step of its own, as QEMU's aarch64-softmmu
+# target is one entry of QEMU_TARGETS: neither needs the other, nor anything of an x86-64 VM's.
 say "Installing reims-restore (cargo install)"
 RESTORE_BIN="$(dirname "$BIN")/reims-restore"
 OLD_RESTORE=""

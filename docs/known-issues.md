@@ -37,19 +37,26 @@ pick there.
 On an Intel Mac guest, About This Mac names your host's processor the way Apple names the
 processors of Intel Macs: its family, with the number of cores in front, such as "Quad-Core Intel
 Core i7". It counts your VM's CPUs rounded up to a power of two, so a VM with 3 CPUs shows
-"Quad-Core" and one with 5, 6 or 7 shows "8-Core". System Information's "Total Number of Cores"
-still shows how many CPUs the VM has. macOS only has names for the core counts Apple's Macs had,
-so where none of them had that many cores in your processor's family, About This Mac says
-"Unknown" instead. It shows a name for:
+"Quad-Core", one with 5, 6 or 7 shows "8-Core", and one with 10 or 12 shows "16-Core". System
+Information's "Total Number of Cores" and `sysctl hw.ncpu` in the guest still show how many CPUs
+the VM has. macOS only has names for the core counts Apple's Macs had, so where none of them had
+that many cores in your processor's family, About This Mac says "Unknown" instead. It shows a name
+for:
 
 - Core i3 with 2 to 4 CPUs;
 - Core i5 and Core i7 with 2 to 8 CPUs;
 - Core i9 with 5 to 8 CPUs;
-- Xeon with 1 to 16 CPUs: Xeon up to 4, and Xeon W from 5.
+- Xeon with 1 to 8 CPUs: Xeon up to 4, and Xeon W from 5;
+- any processor with 9 to 16 CPUs, as "16-Core Intel Xeon W".
 
-So a VM with 10 CPUs on a Core i7 host, or 4 CPUs on a Core i9 host, shows "Unknown". To see the
-name, give the VM a count from the list, such as `reims-ctl set mac --cpus 8`. A new VM gets half
-your host's CPUs, at least 2 and at most 8.
+Apple named only its Xeon W processors with 16 cores, so a VM with 9 to 16 CPUs shows an Intel
+Xeon W whatever your processor is. With more than 16 CPUs, About This Mac says "Unknown". So does a
+VM with 4 CPUs on a Core i9 host, or 6 on a Core i3 host. To see your processor's own family, give
+the VM a count from the list, such as `reims-ctl set mac --cpus 8`. A new VM gets half your host's
+CPUs, at least 2 and at most 8. On a Linux host with an Intel processor that has performance and
+efficiency cores, a new VM gets all the performance cores and half the efficiency cores instead,
+at most 16: 16 on a Core Ultra 9 275HX, for example, which About This Mac shows as "16-Core Intel
+Xeon W".
 
 macOS has names for Intel processors only. On an AMD host, About This Mac shows the Intel family
 of the same rank: a Ryzen 7 shows as a Core i7, and a Threadripper or an EPYC as a Xeon. A newer
@@ -80,6 +87,30 @@ VM while your screen is off or blanked, its window opens when you wake the scree
 hasn't opened after 10 seconds, `reims-ctl start` says so, and says what to try if your screen is on
 and the window still doesn't open.
 
+## On an NVIDIA GTX 10-series GPU on Windows, a VM's window could freeze while it starts
+
+People with a GTX 1050 and a GTX 1070 Max-Q on Windows reported that the VM's window stopped
+changing about 2 seconds after it opened. The GPU stopped working ("device lost"), and the window
+couldn't draw again until the VM was stopped and started again.
+
+As far as their logs show, the device was lost while the window's frames were presented on a
+second queue of the GPU, apart from the queue the guest's graphics ran on. Builds from December 10
+on send the guest's graphics, the window's drawing and the window's presents all to one queue, on
+every GPU. On December 10, a person with a GTX 1070 Max-Q built our code of that day and reported
+that the device is no longer lost.
+
+We don't have one of these GPUs to test on. If yours still loses the device with a build from
+December 10 on, please tell us what happens, with the log.
+
+`REIMS_VGPU_READBACK_PRESENT` and `REIMS_VGPU_FORCE_SCANOUT_DRAW` are gone, and setting them does
+nothing. Before they went, setting both kept the GPU from writing into the window at all: each
+frame was drawn off-screen, read back, and shown through Windows itself. If you set them on a VM,
+you can clear them:
+
+```sh
+reims-ctl set mac --env REIMS_VGPU_READBACK_PRESENT= --env REIMS_VGPU_FORCE_SCANOUT_DRAW=
+```
+
 ## Video on Windows
 
 We've found three bugs when a guest plays 4K H.264 video on a Windows host. We test that on an
@@ -102,6 +133,13 @@ after six plays. An H.264 export in our tests added about 97 MiB a round. On our
 memory is used behind that figure: over two of those 4K plays it grew by 11.5 GiB, while the host's
 available memory didn't drop and its committed memory didn't rise. We haven't measured this on an
 NVIDIA or AMD card on a Windows host.
+
+With Mesa 26.2 on a Windows host, a VP9 video whose picture gets smaller partway through, on a
+frame that isn't a key frame, shows old pictures from that frame on, most likely until its next
+key frame. Mesa's Direct3D 12 video driver turns that frame down and still reports it decoded, so
+nothing tells the guest. Mesa 26.3 changes the code that turns it down; we haven't tried 26.3 yet.
+We've seen this on an Intel UHD 630 with Mesa 26.2.7. VP9 videos that keep one size aren't
+affected.
 
 ## Some video formats don't use your GPU
 
@@ -230,6 +268,47 @@ macOS gets that 2 ms from its own driver for the VM's sound device, which report
 whatever the host does. Telling it the real delay needs a driver of ours in the guest, which we
 don't have yet. We don't know of a workaround.
 
+## On a Windows host, deleting files in macOS doesn't make the VM's disk file smaller
+
+A VM's disk file grows as macOS writes to it. On a Linux host, space you free in an Intel Mac VM
+goes back to the host: in our test, a 4 GiB file deleted in macOS gave the host back 4 GiB. The
+file's size as listed stays the same; what it takes on your disk (`du`) shrinks.
+
+On a Windows host the file keeps the space: QEMU on Windows can't give a file's space back while
+the VM runs, and we haven't tested the option that marks freed space on a Windows host yet.
+macOS writes new files over the space it freed, so the file grows to about the most the guest
+has held at once, and no further. In our test, a new 4 GiB file took only 0.1 GiB more on the
+host, written over space macOS had freed. The same holds on a Linux host for a disk image in
+qcow2's older version 2 format, which reims-ctl never makes but you may have brought in.
+
+When you start a VM, reims-ctl checks whether its disk file takes at least twice the space its
+data needs. If it does, the start copies the disk into a new, smaller file and puts it in place
+of the old one before macOS boots. While it copies, the start says so and shows how far it has
+got; then it tells you how much space that gave back and starts the VM. It copies only where the
+drive with the VM has twice the disk's data free, so the drive never fills while it copies; with
+less, the start says how much it needs and goes on without copying. A disk with snapshots is left
+as it is, since the copy would lose them, and the start tells you that too. We haven't run this
+on a Windows host yet. There it can give back the space macOS freed on a disk on virtio, but not
+yet on one on NVMe, the default.
+
+## VMs made before NVMe became the default move their disk to NVMe
+
+New Intel Mac VMs have their disk on NVMe. In our tests it did small random reads 1.7 to 2.9
+times as fast as SATA, and small random writes 2.9 to 3.7 times as fast. A VM made earlier moves
+its disk from SATA to NVMe by itself the next time you start it, and the start tells you it did.
+If the VM still has an installer attached, its disk stays on SATA until you eject the installer,
+and moves at the start after that.
+
+To keep a VM on SATA, or to move it back after the move:
+
+```sh
+reims-ctl set mac --disk-controller ahci
+```
+
+A VM set to SATA stays on SATA. You can also pick the disk controller in the VM's edit form. If
+an older reims-ctl saves the VM's settings, it forgets the SATA choice, and the VM moves to NVMe
+again at its next start with this one.
+
 ## QEMU uses more memory than you gave the VM
 
 Graphics memory that the guest and the GPU share comes from the host, on top of the VM's RAM.
@@ -283,10 +362,17 @@ screen. In our tests on a 120 Hz screen, a fresh guest disk started at 60 Hz in 
 and the next start of one of those disks ran at 120 Hz; that second part rests on one pair of
 boots. Switching the guest's display to 120 Hz takes effect at once. To have it start at your
 screen's rate, set the VM's refresh rate to it (`reims-ctl set NAME --refresh-rate 120`), and
-the guest is offered that one rate alone. macOS may then start at a smaller size. In our tests on
-a 3840x2400 screen at 120 Hz, a fresh guest disk started at 1680x1050, scaled up to fill the
-window, in all three boots, and macOS didn't list the full 3840x2400 size at 120 Hz. You can
-pick another size, such as 1920x1200, in Displays settings.
+the guest is offered that one rate alone.
+
+On a screen 3840 pixels or more wide or tall, offering only rates above 119 Hz also changes the
+size the guest starts at, since macOS picks the starting size. The first time such a guest's disk
+starts, macOS starts it one size down, in HiDPI, and doesn't list the screen's full size at 1:1.
+In our tests with a macOS 26 guest on a 3840x2400 screen, with the VM's refresh rate set to 120,
+a fresh guest disk started at 1680x1050 HiDPI (drawn at 3360x2100 pixels and scaled up to fill
+the window) in all three boots, and 3840x2400 at 1:1 wasn't listed. You can still pick 1920x1200
+HiDPI at 120 Hz in Displays settings, which draws with all of the screen's 3840x2400 pixels. With
+the refresh rate set to 60 on the same screen, a fresh guest disk started at 1920x1200 HiDPI, and
+3840x2400 at 1:1 was listed.
 
 A rate that doesn't divide your screen's rate evenly also judders a little: at 50 Hz on a 120 Hz
 screen, each frame stays up for two or three of the screen's refreshes in turn. Rates that divide
@@ -305,14 +391,15 @@ When a game hides the mouse cursor while its window has the keyboard and your po
 guest's picture, the window hands the game your mouse's own movement instead of your host's
 pointer. Some apps hide the cursor too when they
 record or share the screen, and draw it into the picture themselves. On an Intel (x86-64) macOS
-guest, the pointer stays normal through macOS's own screen recording, whose hidden cursor the
-window tells apart from a game's, and through Screen Sharing, which doesn't hide the cursor. A
-game you play while macOS records the screen gets the normal pointer too, so it may not turn its
-camera with your mouse until the recording stops. We haven't checked other apps that share the
-screen. On an Apple silicon (arm64) guest the window can't tell a recording's hidden cursor from a
-game's yet, so if a recording hides the cursor there, the pointer switches to the way it works for
-games: it then moves by your mouse's own movement and the guest's mouse settings, and can't move
-on to another of the VM's displays.
+guest we've checked two of them: macOS's own screen recording, whose hidden cursor the window
+tells apart from a game's, so the pointer stays normal, and Screen Sharing, which doesn't hide the
+cursor. A game you play while macOS records the screen gets the normal pointer too, so it may not
+turn its camera with your mouse until the recording stops. On an Apple silicon (arm64) guest,
+macOS's own screen recording hides the cursor and draws it into the picture (checked on macOS 26),
+and the window can't tell that hide from a game's: while it records, the pointer works the way it
+does for games. It moves by your mouse's own movement and the guest's mouse settings, and can't
+move on to another of the VM's displays. We haven't checked other apps that record or share the
+screen.
 
 If the pointer switches while the guest's screen is shared or recorded, press the release chord
 once (Ctrl+Alt+Super, Ctrl+Alt+Win on Windows, or ⌃⌥⌘ on a Mac). The pointer then stays normal
@@ -327,6 +414,34 @@ adds up. macOS's own driver counts scrolling in whole steps, and nothing a devic
 a step smaller. The guest also gets the distance only, not the gesture: macOS doesn't see a swipe
 begin or end. arm64 guests scroll through their own virtual tablet instead, which gets the
 gesture too.
+
+## Text your host composes doesn't reach the guest
+
+The VM's window works like a keyboard plugged into the guest. Each key you press reaches the guest
+as the key in that place on the keyboard, and the guest's own keyboard layout decides which
+character it types. Text that your host puts together doesn't reach the guest: what a host input
+method makes of your keys (for Chinese, Japanese or Korean, say), dictation, and on Windows,
+characters a program sends as text instead of as key presses (`VK_PACKET` input).
+
+To type Chinese, Japanese or Korean, add an input source in the guest's keyboard settings and pick
+it from the input menu in the guest's menu bar. The guest then composes the text itself, with its
+own candidate window.
+
+## Bluetooth's service restarts every 32 seconds on Intel Mac guests
+
+An Intel Mac guest has no Bluetooth, because the VM has no Bluetooth controller. macOS's Bluetooth
+service, bluetoothd, starts anyway. It looks for a controller for about 30 seconds, gives up and
+quits, and macOS starts it again right away. That repeats every 32 seconds for as long as the guest
+runs, and each round starts a process and writes about 1,600 lines to the guest's log, about 50 a
+second (seen on macOS 26.7.2). We don't know of a way to turn it off. The guest accepts
+`sudo launchctl disable system/com.apple.bluetoothd`, but once the guest restarts, macOS no longer
+lists the service as disabled and starts it again. Apple silicon guests don't have this problem:
+their bluetoothd starts once and stays running.
+
+## Bluetooth
+
+With wireless on, a VM can connect to the classic Bluetooth devices your host has paired, as if it
+were your host.
 
 ## A stuck GPU closes the VM when it restarts
 
@@ -364,6 +479,23 @@ during the copy may see other bytes. We know of no app that does any of these.
 | Linux, with an Intel integrated GPU | where it takes the memory by its address |
 | Linux, with an AMD integrated GPU | none we have seen: it takes the memory as a dma-buf |
 | A discrete GPU | none |
+
+## A shader can still reach memory an app freed, for a few seconds
+
+If an app frees a buffer but keeps its GPU address, a shader that uses that address afterwards can
+still reach the buffer's old memory for up to about 12 seconds, even after macOS has given that
+memory to something else in the guest. On a real Mac, that use faults instead. This happens because
+reims-vgpu keeps the host's mapping of that memory for a while after the guest lets it go: setting it
+up again each time the guest reused it made scrolling stutter on an Intel integrated GPU. The memory
+it can reach is the same VM's own, never the host's or another VM's.
+
+## A VM in a very long folder can't be shut down gently right after an update
+
+On Linux and macOS, a VM whose folder path is long enough that the folder's path plus
+`/qmp.sock` comes to 100 bytes or more (the default folders are far shorter) gets its control
+socket in a new place, so if such a VM is still running from before you update,
+`reims-ctl stop` can't ask it to shut down and powers it off when its timeout runs out: shut such
+a VM down before you update.
 
 ## On a Mac
 

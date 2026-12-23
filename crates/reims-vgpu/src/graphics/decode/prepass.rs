@@ -6,11 +6,20 @@
 //! threadgroup memory lengths, the imageblock size and the grid's tiles, which come with each
 //! dispatch), the first dispatch of each shape made it on the walk's thread, and the buffer's
 //! commit, and its process's wait for it, waited the make out. The pre-pass reads a buffer's
-//! dispatches as its queue's service thread begins it, and hands each pipeline not handed before
-//! to the compile pool (`CompileKind::Prepass`, `graphics::compile`, "Turns"), whose threads make
-//! it ([`ComputePipeline::prepare_dispatch`]) while the walk goes on; a dispatch then finds it
-//! made, or waits for the one thread making it.
+//! dispatches before its walk, and hands each pipeline not handed before to the compile pool
+//! (`CompileKind::Prepass`, `graphics::compile`, "Turns"), whose threads make it
+//! ([`ComputePipeline::prepare_dispatch`]) while the walk goes on; a dispatch then finds it made,
+//! or waits for the one thread making it.
 //!
+//! - **Where it reads.** On the queue's service thread as it begins the buffer, where what the
+//!   read finds may have the buffer walked there (below, "Whether every dispatch is made"): one
+//!   walked in its turn, or a short one. Any other buffer, which goes to its lane whatever the
+//!   read finds, is read as its job starts there, before its walk, so the queue's next take waits
+//!   for none of the read: a read takes about 0.3 us a dispatch (`graphics.rs`'s
+//!   `begin_command_buffer`). Two jobs of one queue's lane may read at once, so the compiles of
+//!   one queue may be handed in either order; the memo below is the device's, locked, so each key
+//!   is still handed once, and a buffer's walk makes, at its first dispatch, the shapes its own
+//!   read handed that no thread took, which its read handed before the walk began.
 //! - **What it reads.** Each compute encoder's `dispatchThreads`, `dispatchThreadgroups` and
 //!   indirect `dispatchThreadgroups`, in stream order, with the compute state set before it, the
 //!   threadgroup memory lengths its encoder set before it (each index once, in the order first
@@ -58,7 +67,7 @@
 //!   boot's 52 makes ahead three at a time, after 4265.6 ms of queueing in all, and 384.6 ms in
 //!   15 at makes the walk ran itself, one at each dispatch, while the compile threads were idle,
 //!   those of the 15 shapes past the 32 a buffer then handed at the most, of one buffer of 452
-//!   dispatches with 47 new shapes (um790's RTX 2080, m3-max-65818; measured).
+//!   dispatches with 47 new shapes (an RTX 2080, m3-max-65818; measured).
 //! - **Closed at the walk's end.** Right after the buffer's walk and commit, before the message's
 //!   views of the table close, the pre-pass is closed ([`Prepass::close`]): the shapes no thread
 //!   took are dropped (`dispatch-prepass-dropped`), and the walk's thread waits for those being
@@ -87,6 +96,12 @@
 //!   queue's service thread, which takes the queue's next messages once it is done
 //!   (`graphics.rs`'s `carry_out`); any other goes to its queue's lane, whose thread steps out of
 //!   the lane's walks while it waits (`decode::lane`).
+//! - **What a make ahead made**, in the compile's end line where that line is on
+//!   (`graphics::compile`, "The compile in flight"): the platform's key of the pipeline
+//!   ([`ComputePipeline::dispatch_variant`], as the platform's `Debug` writes it) and the shape it
+//!   was made for: the threadgroup size, the threadgroup memory lengths, the imageblock size and
+//!   the grid, as the read took them ([`made_text`]). A diagnostic, read and written only where
+//!   the line is on: a reader makes the same pipeline again from them, apart from the guest.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -115,6 +130,7 @@ use reims_vgpu_vulkan::core::platform::{Handle, Platform};
 use reims_vgpu_vulkan::core::raise::RaiseResult;
 use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
 
+use super::super::compile::{NotedJob, made_line_on};
 use super::cmdbuf::{op_bodies, ops_of};
 use super::tables::Entry;
 use super::{DecodeError, GraphicsDecoder, ObjHandle, read};
@@ -284,12 +300,11 @@ impl<P: Platform> Prepass<P> {
     }
 
     /// One compile of the pool's: the next shape no thread took yet, made on the calling thread,
-    /// or nothing, where none is left or the pre-pass is closed.
-    pub(crate) fn job(&self) -> Box<dyn FnOnce() + Send> {
+    /// or nothing, where none is left or the pre-pass is closed; noting what it made for the
+    /// compile's end line, where that line is on (the module doc, "What a make ahead made").
+    pub(crate) fn job(&self) -> NotedJob {
         let shared = Arc::clone(&self.shared);
-        Box::new(move || {
-            make_next(&shared);
-        })
+        Box::new(move || make_next(&shared, made_line_on()).flatten())
     }
 
     /// The shapes no thread took yet, for the walk to make at its first dispatch (the module
@@ -438,7 +453,7 @@ impl<P: Platform> Untaken<P> {
     pub(crate) fn make(self, now: impl Fn() -> MonoTime) {
         let began = now();
         let mut made = 0u64;
-        while make_next(&self.shared) {
+        while make_next(&self.shared, false).is_some() {
             made += 1;
         }
         if made == 0 {
@@ -457,15 +472,14 @@ impl<P: Platform> Untaken<P> {
 
 /// A compile of the pool's ([`Prepass::job`]), or one of the walk's ([`Untaken::make`]): the next
 /// shape no thread took, made here, and let go of before it counts as ended, so a close that
-/// waited for it holds none of it; whether there was one.
-fn make_next<P: Platform>(shared: &Shared<P>) -> bool {
+/// waited for it holds none of it; `None` where there was none, else, where `note`, what it made
+/// ([`made_text`]).
+fn make_next<P: Platform>(shared: &Shared<P>, note: bool) -> Option<Option<String>> {
     let mut state = shared.state.lock();
     if state.closed {
-        return false;
+        return None;
     }
-    let Some(item) = state.items.pop_front() else {
-        return false;
-    };
+    let item = state.items.pop_front()?;
     let running = Running {
         obj_id: item.obj_id,
         dispatch: item.shape.dispatch,
@@ -480,6 +494,15 @@ fn make_next<P: Platform>(shared: &Shared<P>) -> bool {
         &shape.lengths,
         shape.imageblock,
     );
+    let made = note.then(|| {
+        let key = (item.state).dispatch_variant(
+            shape.dispatch,
+            shape.threads,
+            &shape.lengths,
+            shape.imageblock,
+        );
+        made_text(key.map(|(key, _)| key), shape)
+    });
     drop(item);
     let mut state = shared.state.lock();
     if let Some(at) = state
@@ -492,7 +515,33 @@ fn make_next<P: Platform>(shared: &Shared<P>) -> bool {
     if state.closed && state.running.is_empty() {
         shared.ended.notify_all();
     }
-    true
+    Some(made)
+}
+
+/// What a make ahead made, for the compile's end line (the module doc, "What a make ahead
+/// made"): the platform's key of the pipeline, `none` where it answers none, and `shape`.
+fn made_text<V: fmt::Debug>(key: Option<V>, shape: &Shape) -> String {
+    let size = |s: MtlSize| format!("{}x{}x{}", s.width, s.height, s.depth);
+    let grid = match shape.dispatch {
+        Dispatch::Threads(s) => format!("{} threads", size(s)),
+        Dispatch::Threadgroups(s) => format!("{} threadgroups", size(s)),
+        Dispatch::ThreadgroupsIndirect => "indirect threadgroups".to_owned(),
+    };
+    let lengths = match shape.lengths.is_empty() {
+        true => "none".to_owned(),
+        false => (shape.lengths.iter())
+            .map(|(index, length)| format!("{index}: {length}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    };
+    format!(
+        "made: key {}; threadgroup {}, threadgroup memory {lengths}, imageblock {}x{}, grid \
+         {grid}",
+        key.map_or_else(|| "none".to_owned(), |key| format!("{key:?}")),
+        size(shape.threads),
+        shape.imageblock[0],
+        shape.imageblock[1],
+    )
 }
 
 /// A command buffer's dispatches as its pre-pass read them ([`GraphicsDecoder::prepass`]).
@@ -668,5 +717,45 @@ impl<P: Platform> GraphicsDecoder<P> {
             closed: false,
         });
         Ahead { prepass, made }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A make ahead's text names the platform's key as its `Debug` writes it, then the shape: the
+    /// threadgroup size, each threadgroup memory length by its index, the imageblock size and the
+    /// grid; `none` for a key the platform answers none of, and for no lengths
+    #[test]
+    fn a_make_ahead_s_text_names_its_key_and_its_shape() {
+        let size = |width, height, depth| MtlSize {
+            width,
+            height,
+            depth,
+        };
+        let shape = Shape {
+            dispatch: Dispatch::Threadgroups(size(120, 68, 1)),
+            threads: size(32, 8, 1),
+            lengths: Box::new([(0, 4096), (2, 256)]),
+            imageblock: IMAGEBLOCK_UNSET,
+        };
+        let key: (u64, [u32; 3]) = (7, [32, 8, 1]);
+        assert_eq!(
+            made_text(Some(key), &shape),
+            "made: key (7, [32, 8, 1]); threadgroup 32x8x1, \
+             threadgroup memory 0: 4096, 2: 256, imageblock 1x1, grid 120x68x1 threadgroups"
+        );
+        let shape = Shape {
+            dispatch: Dispatch::Threads(size(1000, 1, 1)),
+            threads: size(64, 1, 1),
+            lengths: Box::new([]),
+            imageblock: [4, 2],
+        };
+        assert_eq!(
+            made_text(None::<u64>, &shape),
+            "made: key none; threadgroup 64x1x1, threadgroup memory none, imageblock 4x2, \
+             grid 1000x1x1 threads"
+        );
     }
 }

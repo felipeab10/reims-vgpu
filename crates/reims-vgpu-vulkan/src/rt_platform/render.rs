@@ -1,6 +1,7 @@
-//! The rt platform's render encoders ([`RtRenderEncoder`]): rt's, one dynamic rendering of the
-//! pass its descriptor keeps (`super::descriptor`), begun as the encoder is made, into which each
-//! draw records at once.
+//! The rt platform's render encoders ([`RtRenderEncoder`]): rt's, one rendering of the pass its
+//! descriptor keeps (`super::descriptor`), begun as the encoder is made, into which each draw
+//! records at once: a dynamic rendering, or, on a device without the attachment feedback loop, a
+//! render pass object's.
 //!
 //! - **Each command is rt's call.** A list (`set*Buffers:offsets:withRange:`,
 //!   `set*Textures:withRange:`, `set*SamplerStates:withRange:` and its form with LOD clamps) is one
@@ -37,9 +38,14 @@
 //!   and an indexed patch draw through one whose type is `None`
 //!   (`Refusal::IndexedPatchDrawWithoutIndexType`).
 //! - **Attribute strides** (`setVertexBufferOffset:attributeStride:atIndex:`,
-//!   `setVertexBuffers:offsets:attributeStrides:withRange:`) bind as the calls without them: only a
-//!   layout of `MTLBufferLayoutStrideDynamic` reads a stride, and rt refuses such a state as it is
-//!   made.
+//!   `setVertexBuffers:offsets:attributeStrides:withRange:`) are rt's stride-taking binds, which
+//!   keep the stride with the binding: a layout of `MTLBufferLayoutStrideDynamic` at the slot
+//!   draws at it, and a layout of a stride of its own at its own, as Metal draws. A plain bind of
+//!   the slot binds a stride of 0 for such a layout, as an M3 Max reads it (metal2vulkan's case
+//!   `vertex-stride-plain-binds`). A fixed-function draw at a stride Vulkan's vertex input does
+//!   not fetch at (past the device's `maxVertexInputBindingStride`, not a multiple of an
+//!   attribute's component size, or other than 0 below where an attribute ends) is rt's gap
+//!   (`DrawKind::VertexStride`), where Metal draws it.
 //! - **Executions of an indirect command buffer** (`executeCommandsInBuffer:withRange:`, and
 //!   `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` of a range the GPU reads from
 //!   the buffer as the execution runs) are rt's (`super::icb`): each command draws with the
@@ -55,7 +61,8 @@
 //!   bind counts and the device's tokens (`super::icb::ExecutionDetail`).
 //! - **`useResources:`** in each form is rt's `use_resource` of each resource it names but nil, as
 //!   the compute encoder's is (`super::compute`): the command buffer keeps the resource until it
-//!   retires, and rt records nothing. A tiled texture it names is a use of it (`super::tiled`).
+//!   retires, and rt records nothing. A tiled texture the platform takes itself that it names is
+//!   a use of it (`super::tiled`).
 //!   Of usage 0 it declares nothing, and is no refusal, as the compute encoder's (its docs, "No
 //!   usage").
 //!   After a usage that writes a texture made for shader writes with no storage element, each
@@ -85,13 +92,14 @@
 //!   visibility result buffer as it ends; `Disabled`, at any offset, ends the count. Metal's
 //!   refusals, each encoding nothing, counted (`rt-refused-metal`): such a mode in a pass without
 //!   a visibility result buffer, at an offset that is not a multiple of 8 or whose 8 bytes run
-//!   past the buffer, or at an offset the encoder took before. rt's gaps, counted
-//!   (`rt-refused-gap`), each encoding nothing: while a count runs, a command that would end the
-//!   pass's rendering (`Gap::Draw` of `VisibilityResultInterrupt`), which rt's docs list. A pass
-//!   whose `visibilityResultType` is `Accumulate` writes each mode's result as a `Reset` pass does,
-//!   in place of the word at its offset, as Metal on a Radeon Pro 5300M and a UHD Graphics 630
-//!   writes it; Metal on an Apple M3 Max adds a `Counting` result into the word's low 32 bits and
-//!   ORs a `Boolean` one (rt's docs, measured there; docs/accuracy-ledger.md).
+//!   past the buffer, or at an offset the encoder took before. A command that ends the pass's
+//!   rendering while a count runs (rt's docs list them) splits the count, which rt sums into the
+//!   mode's word (rt's `Metrics::visibility_queries_split` and `visibility_results_summed`). A
+//!   pass whose `visibilityResultType` is `Accumulate` adds each `Counting` result into the
+//!   word's low 32 bits, its high 32 bits kept, and ORs each `Boolean` one into the word, as
+//!   Metal on an Apple M3 Max does; Metal on a Radeon Pro 5300M and a UHD Graphics 630 writes it
+//!   in place of the word, as a `Reset` pass does (rt's docs, measured there;
+//!   docs/accuracy-ledger.md).
 //! - **The alpha test's reference** (`setAlphaTestReferenceValue:`) is rt's, which a state of
 //!   rt's private alpha test reads at its draws. No state of the platform's has that test
 //!   (`super::render_pipeline`'s private state has none), so no draw reads the reference.
@@ -131,6 +139,7 @@ use metal2vulkan::metal::{
 };
 use metal2vulkan_runtime as rt;
 
+use crate::core::num::{ToUsize as _, bit32};
 use crate::core::platform::render::{RenderCmd, RenderEncoder, VertexDraw, encode_each};
 use crate::core::platform::types::{MtlScissorRect, MtlViewport};
 use crate::core::platform::{Encoded, Handle, ObjId};
@@ -183,6 +192,68 @@ struct Open {
     /// What its pass and commands name, for a lost device's lines (`super::fault`'s docs, "The
     /// command buffers in flight"), which join its command buffer's as it ends or goes.
     naming: Naming,
+    /// The vertex and fragment buffers over copies that a later draw can write.
+    copied_buffers: CopiedBuffers,
+}
+
+#[derive(Default)]
+struct CopiedBuffers {
+    vertex: CopiedSlots,
+    fragment: CopiedSlots,
+    /// The last pipeline's writable slots, including when it preceded the first bind.
+    writable: (u32, u32),
+}
+
+impl CopiedBuffers {
+    fn draw(&mut self, used: &Used) {
+        self.vertex.write(self.writable.0, used);
+        self.fragment.write(self.writable.1, used);
+    }
+}
+
+/// One stage's buffers over copies. Only a stage that binds one needs the table.
+#[derive(Default)]
+struct CopiedSlots {
+    bound: Option<Box<[Option<RtObj<RtBuffer>>; 31]>>,
+    /// Slots whose current binding has yet to be noted for writing.
+    pending: u32,
+}
+
+impl CopiedSlots {
+    /// After each bind rt accepts, including those before a refusal in a run of binds.
+    /// A refused bind leaves the old buffer in its slot.
+    fn bind(&mut self, index: u32, buffer: Option<&RtObj<RtBuffer>>, used: &Used) {
+        let Some(buffer) = buffer.filter(|b| b.copied().is_some()) else {
+            if let Some(bound) = &mut self.bound {
+                bound[index.to_usize()] = None;
+                self.pending &= !bit32(index);
+            }
+            return;
+        };
+        // An accepted index is in 0..31. A later offset can name even the bytes below
+        // this bind's offset, so note the whole buffer once across changes of offset.
+        let slot = &mut self.bound.get_or_insert_with(Box::default)[index.to_usize()];
+        if slot.as_ref().is_none_or(|old| old.id() != buffer.id()) {
+            used.buffer_read(buffer);
+            *slot = Some(buffer.clone_ref());
+            self.pending |= bit32(index);
+        }
+    }
+
+    /// Once a draw can write a binding, the command buffer keeps that range. A new
+    /// pipeline can add writes to the same bindings without another bind.
+    fn write(&mut self, writable: u32, used: &Used) {
+        let Some(bound) = &self.bound else { return };
+        let mut slots = self.pending & writable;
+        self.pending &= !slots;
+        while slots != 0 {
+            let i = slots.trailing_zeros().to_usize();
+            slots &= slots - 1;
+            if let Some(buffer) = &bound[i] {
+                used.buffer(buffer);
+            }
+        }
+    }
 }
 
 /// What an encoder set that the boot diagnostics read of a refused draw: the textures bound, the
@@ -216,6 +287,7 @@ impl RtRenderEncoder {
                 pipeline: None,
                 seen: Seen::default(),
                 naming: Naming::new(kept.encoded(), names),
+                copied_buffers: CopiedBuffers::default(),
             })),
             mark,
             kept,
@@ -237,11 +309,13 @@ impl RtRenderEncoder {
     }
 
     /// Notes `texture` bound to slot `slot` of stage `stage` (0 vertex, 1 fragment) for the boot
-    /// diagnostics, and as a tiled texture's use (`super::tiled`).
+    /// diagnostics, and as a use of it ([`Kept::used`]), a tiled texture's take among them
+    /// (`super::tiled`).
     fn bound(&self, seen: &mut Seen, stage: usize, slot: u32, texture: Option<&RtObj<RtTexture>>) {
-        seen.bound.set(stage, slot, texture);
+        let made = texture.map(|t| t.made());
+        seen.bound.set(stage, slot, made, &self.targets);
         if let Some(t) = texture {
-            self.kept.used(t, Use::Sampled);
+            self.kept.used(t, Use::DrawSlot);
         }
     }
 
@@ -298,12 +372,39 @@ impl RtRenderEncoder {
                 super::unbuilt::refusal_detail(sel, error, Some(&what));
             });
             match kind {
-                rt::DrawKind::AttachmentRead => self.attachment_read(seen),
+                rt::DrawKind::AttachmentRead { .. } => self.attachment_read(seen),
                 rt::DrawKind::FetchedAttachment => self.fetched_attachment(seen),
                 _ => {}
             }
         }
         functions
+    }
+
+    /// What the count of a refusal of `cmd`, which `stopped` stopped, names, read under the
+    /// encoder's hold with what it set, `seen`: the command's selector and the functions
+    /// ([`Self::refusal_functions`]), the first line of each kind of rt's refusals of a draw or of
+    /// an execution of an indirect command buffer written. Read only where a command is refused:
+    /// a command rt records pays for none of it.
+    #[cold]
+    fn refusal(
+        &self,
+        seen: &Seen,
+        cmd: &RenderCmd<'_, RtPlatform>,
+        stopped: &Stop,
+    ) -> (&'static str, Named) {
+        let sel = cmd.selector();
+        let (draw, primitive) = (draws(cmd), drawn_primitive(cmd));
+        let functions =
+            self.refusal_functions(seen, sel, stopped, draw, primitive, set_viewports(cmd));
+        if let (Stop::Rt(error), Some(what)) = (stopped, execution(cmd))
+            && matches!(
+                error,
+                rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers { .. })
+            )
+        {
+            super::unbuilt::refusal_detail(sel, error, Some(&what));
+        }
+        (sel, functions)
     }
 
     /// Encodes `cmd` but `endEncoding`, which the caller ends.
@@ -312,12 +413,24 @@ impl RtRenderEncoder {
             rt: encoder,
             pipeline,
             seen,
+            copied_buffers,
             ..
         } = open;
         let Some(e) = encoder.as_mut() else {
             return Err(Stop::Metal("a command after endEncoding"));
         };
         match cmd {
+            // rt's `barrier_after_queue_stages`, on every encoder, which takes no stages and
+            // records nothing: rt runs each encoder's commands after the queue's work encoded
+            // before it, all stages after all stages, so a later command never waits for less
+            // than Metal's barrier asks. A pass's first barrier runs it after every earlier
+            // command; each blit command that reads or writes memory begins with a global barrier
+            // after every earlier command; a compute encoder that wrote owes one at its end,
+            // which the next command records; and each Vulkan command buffer ends with one, every
+            // queue's going to the device's one `VkQueue` (metal2vulkan-runtime's encoder docs).
+            // One pass holds a parallel pass's sub-encoders, so their barriers come after its
+            // first.
+            RenderCmd::BarrierAfterQueueStages { .. } => e.barrier_after_queue_stages(),
             RenderCmd::DrawPrimitives {
                 primitive_type,
                 vertex_start,
@@ -634,12 +747,14 @@ impl RtRenderEncoder {
             RenderCmd::SetRenderPipelineState { pipeline_state } => {
                 let Some(state) = pipeline_state else {
                     *pipeline = None;
+                    copied_buffers.writable = (0, 0);
                     seen.state = None;
                     return Ok(());
                 };
                 e.set_render_pipeline_state(state.rt())?;
                 let id = state.id();
                 if *pipeline != Some(id) {
+                    copied_buffers.writable = state.rt().writable_buffer_masks();
                     self.kept.keep(id, || Box::new(state.clone_ref()));
                     *pipeline = Some(id);
                     seen.state = Some(state.clone_ref());
@@ -670,16 +785,32 @@ impl RtRenderEncoder {
                 buffer,
                 offset,
                 index,
-            } => e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, small(index)?)?,
+            } => {
+                let index = small(index)?;
+                e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                copied_buffers
+                    .vertex
+                    .bind(index, buffer, self.kept.copies());
+            }
             RenderCmd::SetFragmentBuffer {
                 buffer,
                 offset,
                 index,
-            } => e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, small(index)?)?,
-            RenderCmd::SetVertexBufferOffset { offset, index }
-            | RenderCmd::SetVertexBufferOffsetAttributeStride { offset, index, .. } => {
+            } => {
+                let index = small(index)?;
+                e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                copied_buffers
+                    .fragment
+                    .bind(index, buffer, self.kept.copies());
+            }
+            RenderCmd::SetVertexBufferOffset { offset, index } => {
                 e.set_vertex_buffer_offset(offset, small(index)?)?;
             }
+            RenderCmd::SetVertexBufferOffsetAttributeStride {
+                offset,
+                stride,
+                index,
+            } => e.set_vertex_buffer_offset_with_attribute_stride(offset, stride, small(index)?)?,
             RenderCmd::SetFragmentBufferOffset { offset, index } => {
                 e.set_fragment_buffer_offset(offset, small(index)?)?;
             }
@@ -691,6 +822,9 @@ impl RtRenderEncoder {
                 let at = slots(range, &[buffers.len(), offsets.len()])?;
                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
                     e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                    copied_buffers
+                        .vertex
+                        .bind(index, *buffer, self.kept.copies());
                 }
             }
             RenderCmd::SetVertexBuffersAttributeStrides {
@@ -700,8 +834,17 @@ impl RtRenderEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len(), strides.len()])?;
-                for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                    e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                let binds = buffers.iter().zip(offsets).zip(strides).zip(at);
+                for (((buffer, &offset), &stride), index) in binds {
+                    e.set_vertex_buffer_with_attribute_stride(
+                        buffer.map(|b| b.rt()),
+                        offset,
+                        stride,
+                        index,
+                    )?;
+                    copied_buffers
+                        .vertex
+                        .bind(index, *buffer, self.kept.copies());
                 }
             }
             RenderCmd::SetFragmentBuffers {
@@ -712,6 +855,9 @@ impl RtRenderEncoder {
                 let at = slots(range, &[buffers.len(), offsets.len()])?;
                 for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
                     e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                    copied_buffers
+                        .fragment
+                        .bind(index, *buffer, self.kept.copies());
                 }
             }
             RenderCmd::SetFragmentTexture { texture, index } => {
@@ -1056,14 +1202,22 @@ fn scissor(r: MtlScissorRect) -> rt::ScissorRect {
     }
 }
 
-/// Notes the copies `cmd` uses in `used` ([`Used`]): those the buffers it sets or draws from and
-/// the heaps and resources it declares lie over, each in a use that can write it but an index,
-/// indirect or tessellation factor buffer's and a resource's declared for reading alone. Its
-/// textures are noted as they bind ([`Kept::used`]), its pass's attachments at its making
-/// ([`super::PassFields::note_copies`]).
-fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
+/// The copies used by a command, apart from the buffers noted on a successful bind
+/// ([`CopiedSlots::bind`]), textures ([`Kept::used`]) and its pass's attachments
+/// ([`super::PassFields::note_copies`]). A draw can write the slots its pipeline
+/// names. Keep every bound slot writable for an execution of indirect commands.
+fn note_copies(buffers: &mut CopiedBuffers, used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
     if !super::copied::any() {
         return;
+    }
+    if draws(cmd) {
+        buffers.draw(used);
+    } else if matches!(
+        cmd,
+        RenderCmd::ExecuteCommandsInBuffer { .. } | RenderCmd::ExecuteCommandsIndirect { .. }
+    ) {
+        buffers.vertex.write(u32::MAX, used);
+        buffers.fragment.write(u32::MAX, used);
     }
     match cmd {
         RenderCmd::DrawIndexedPatchesIndirect {
@@ -1107,9 +1261,6 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
         | RenderCmd::SetTessellationFactorBuffer { buffer, .. } => {
             buffer.iter().for_each(|b| used.buffer_read(b));
         }
-        RenderCmd::SetFragmentBuffer { buffer, .. } | RenderCmd::SetVertexBuffer { buffer, .. } => {
-            buffer.iter().for_each(|b| used.buffer(b));
-        }
         RenderCmd::DrawIndexedPrimitives {
             index_buffer: buffer,
             ..
@@ -1130,11 +1281,6 @@ fn note_copies(used: &Used, cmd: &RenderCmd<'_, RtPlatform>) {
             indirect_range_buffer: buffer,
             ..
         } => used.buffer_read(buffer),
-        RenderCmd::SetFragmentBuffers { buffers, .. }
-        | RenderCmd::SetVertexBuffersAttributeStrides { buffers, .. }
-        | RenderCmd::SetVertexBuffers { buffers, .. } => {
-            buffers.iter().flatten().for_each(|b| used.buffer(b));
-        }
         RenderCmd::UseHeaps { heaps } | RenderCmd::UseHeapsStages { heaps, .. } => {
             heaps.iter().flatten().for_each(|h| used.heap(h));
         }
@@ -1202,8 +1348,8 @@ impl RtObj<RtRenderEncoder> {
     /// `draws` under one hold of the encoder, each draw's bind and draw rt's call in order, as
     /// the commands one at a time would make them ([`RenderEncoder::encode_draws`]): each bound
     /// buffer named for the command buffers in flight (`super::fault`), and the copy each lies
-    /// over noted as it binds, a use that can write it, as a `setVertexBuffer:offset:atIndex:`
-    /// notes it ([`note_copies`]). A refused bind or draw is reported once, as alone, and the
+    /// over read as it binds and marked for writeback as its pipeline requires on each
+    /// draw ([`note_copies`]). A refused bind or draw is reported once, as alone, and the
     /// draws after it go one at a time. Answers recorded where rt recorded every bind and draw,
     /// and refused where it refused any, as the commands one at a time answer. `None`, taking
     /// none of them, where the recorder records (its tool path, off by default, records each call
@@ -1227,11 +1373,13 @@ impl RtObj<RtRenderEncoder> {
             pipeline,
             seen,
             naming,
+            copied_buffers,
         } = &mut *open;
         let (Some(encoder), Some(_), Some(names)) = (rt, pipeline, naming.names()) else {
             return None;
         };
         let used = self.kept.copies();
+        let has_copies = super::copied::any();
         let mut last = None;
         let mut buffer = None;
         for (i, draw) in draws.iter().enumerate() {
@@ -1242,19 +1390,23 @@ impl RtObj<RtRenderEncoder> {
             if key != last {
                 last = key;
                 buffer = draw.buffer.map(|b| b.rt());
-                draw.buffer.iter().for_each(|b| used.buffer(b));
             }
             let bound = small(draw.index).and_then(|index| {
                 encoder
                     .set_vertex_buffer(buffer, draw.offset, index)
-                    .map_err(Stop::from)
+                    .map_err(Stop::from)?;
+                if has_copies {
+                    copied_buffers.vertex.bind(index, draw.buffer, used);
+                    copied_buffers.draw(used);
+                }
+                Ok(())
             });
             // A refusal is reported once. After a refused bind, the draw still sees the
             // encoder's existing binding, and only commands that have yet to run go to encode.
             if let Err(stop) = bound {
                 drop(open);
                 drop(held);
-                report(draw.vertex_buffer().selector(), Some(stop));
+                report(draw.vertex_buffer().selector(), stop);
                 if let Err(raise) = self.encode(on, draw.primitives()) {
                     return Some(Err(raise));
                 }
@@ -1272,7 +1424,7 @@ impl RtObj<RtRenderEncoder> {
                     self.refusal_functions(seen, sel, &stop, true, Some(draw.primitive_type), None);
                 drop(open);
                 drop(held);
-                naming_functions(functions, || report(sel, Some(stop)));
+                naming_functions(functions, || report(sel, stop));
                 // The draw was refused: so is the run, whatever the rest answer.
                 return Some(encode_each(self, on, &draws[i + 1..]).map(|_| Encoded::REFUSED));
             }
@@ -1289,46 +1441,28 @@ impl RenderEncoder<RtPlatform> for RtObj<RtRenderEncoder> {
         let recorded_call = crate::recorder::rec_call!(@cmd self, cmd);
         let recorded_answer = crate::recorder::run(|| -> RaiseResult<Encoded> {
             let _ = on;
-            let sel = cmd.selector();
             let ending = matches!(cmd, RenderCmd::EndEncoding);
-            note_copies(self.kept.copies(), &cmd);
-            let primitive = drawn_primitive(&cmd);
-            let execution = execution(&cmd);
-            let draw = draws(&cmd);
-            let viewports = set_viewports(&cmd);
             let held = self.open.lock();
             let mut open = held.borrow_mut();
+            note_copies(&mut open.copied_buffers, self.kept.copies(), &cmd);
             if let Some(names) = open.naming.names() {
                 note_names(names, &cmd);
             }
-            let stopped = self.command(&mut open, cmd).err();
-            let functions = stopped.as_ref().map_or_else(Vec::new, |stop| {
-                self.refusal_functions(&open.seen, sel, stop, draw, primitive, viewports)
-            });
-            let icb_gap = |error: &rt::Error| {
-                matches!(
-                    error,
-                    rt::Error::Unsupported(rt::Gap::IndirectCommandBuffers { .. })
-                )
-            };
-            if let (Some(Stop::Rt(error)), Some(what)) = (&stopped, &execution)
-                && icb_gap(error)
-            {
-                super::unbuilt::refusal_detail(sel, error, Some(what));
-            }
+            let refused = (self.command(&mut open, cmd).err())
+                .map(|stop| (self.refusal(&open.seen, &cmd, &stop), stop));
             if ending && let Some(e) = open.rt.take() {
                 e.end_encoding();
                 self.mark.end();
+                open.copied_buffers = CopiedBuffers::default();
                 open.naming.end();
             }
             drop(open);
             drop(held);
-            let encoded = match stopped {
-                None => Encoded::RECORDED,
-                Some(_) => Encoded::REFUSED,
+            let Some(((sel, functions), stop)) = refused else {
+                return Ok(Encoded::RECORDED);
             };
-            naming_functions(functions, || report(sel, stopped));
-            Ok(encoded)
+            naming_functions(functions, || report(sel, stop));
+            Ok(Encoded::REFUSED)
         });
         crate::recorder::rec_done!(recorded_call, recorded_answer);
         recorded_answer
@@ -1653,6 +1787,122 @@ mod tests {
         made.status()
     }
 
+    /// `barrierAfterQueueStages:beforeStages:` on a compute, a render and a blit encoder is rt's
+    /// `barrier_after_queue_stages`, and each encoder after one sees what the encoders before it
+    /// in the command buffer wrote: a blit fill, a compute step of the filled words, a render
+    /// pass's clear, and a blit copy of the compute step's words, each encoder after the first
+    /// beginning with the call. rt's call records nothing, as rt runs every encoder after the
+    /// queue's work encoded before it, so the encoders run alike without it: no test of the
+    /// platform's tells the call from no call (rt's own test counts the same submissions,
+    /// passes, copies and barriers both ways). This one holds that each encoder takes it and
+    /// that the order stands.
+    #[test]
+    fn a_queue_barrier_on_each_encoder_keeps_the_encoders_in_order_on_vulkan() {
+        const ADD: &[u8] = include_bytes!("../../../../tests/shaders/compute_add.metallib");
+        // `MTLStageFragment`, `MTLStageDispatch` and `MTLStageBlit`.
+        const FRAGMENT: u64 = 1 << 1;
+        const DISPATCH: u64 = 1 << 27;
+        const BLIT: u64 = 1 << 28;
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let buffer = || {
+            let made = device.new_buffer_of_length(on, 16, 0);
+            made.expect("never a raise").expect("a buffer")
+        };
+        let (filled, added, copied) = (buffer(), buffer(), buffer());
+        let add = {
+            let function = function(&device, ADD, "add_one");
+            let made = device.new_compute_pipeline_state_for_function(Some(&function));
+            made.expect("a compute state").expect("a compute state")
+        };
+        let target = device.new_texture(
+            on,
+            &platform.texture_descriptor(&TextureDesc {
+                width: 4,
+                height: 4,
+                usage: 5,
+                ..TextureDesc::default()
+            }),
+        );
+        let target = target.expect("never a raise").expect("a texture");
+        let made = queue.command_buffer(on).expect("never a raise");
+        let made = made.expect("a command buffer");
+        let blit = |cmds: Vec<BlitCmd<'_, RtPlatform>>| {
+            let encoder = made.blit_encoder(on).expect("never a raise");
+            let encoder = encoder.expect("a blit encoder");
+            for cmd in cmds {
+                assert_eq!(encoder.encode(on, cmd).map(Encoded::go_on), Ok(()));
+            }
+            let end = encoder.encode(on, BlitCmd::EndEncoding);
+            assert_eq!(end, Ok(Encoded::RECORDED));
+        };
+        blit(vec![BlitCmd::FillBuffer {
+            buffer: &filled,
+            range: NsRange::new(0, 16),
+            value: 0x21,
+        }]);
+        let encoder = made.compute_encoder(on).expect("never a raise");
+        let encoder = encoder.expect("a compute encoder");
+        let buffers = [Some(&added), Some(&filled)];
+        let cmds = [
+            ComputeCmd::BarrierAfterQueueStages {
+                after_queue_stages: BLIT,
+                before_stages: DISPATCH,
+            },
+            ComputeCmd::SetComputePipelineState { state: Some(&add) },
+            ComputeCmd::SetBuffers {
+                buffers: &buffers,
+                offsets: &[0, 0],
+                range: NsRange::new(0, 2),
+            },
+            ComputeCmd::DispatchThreads {
+                threads_per_grid: MtlSize::new(4, 1, 1),
+                threads_per_threadgroup: MtlSize::new(4, 1, 1),
+            },
+            ComputeCmd::EndEncoding,
+        ];
+        for cmd in cmds {
+            assert_eq!(encoder.encode(on, cmd).map(Encoded::go_on), Ok(()));
+        }
+        let encoder = made.render_encoder(on, &pass(&target, 2));
+        let encoder = encoder.expect("never a raise").expect("a render encoder");
+        let barrier = RenderCmd::BarrierAfterQueueStages {
+            after_queue_stages: DISPATCH,
+            before_stages: FRAGMENT,
+        };
+        assert_eq!(encoder.encode(on, barrier).map(Encoded::go_on), Ok(()));
+        let end = encoder.encode(on, RenderCmd::EndEncoding);
+        assert_eq!(end, Ok(Encoded::RECORDED));
+        blit(vec![
+            BlitCmd::BarrierAfterQueueStages {
+                after_queue_stages: DISPATCH | FRAGMENT,
+                before_stages: BLIT,
+            },
+            BlitCmd::CopyBufferToBuffer {
+                source_buffer: Some(&added),
+                source_offset: 0,
+                destination_buffer: Some(&copied),
+                destination_offset: 0,
+                size: 16,
+            },
+        ]);
+        assert_eq!(made.commit(on), Ok(()));
+        assert_eq!(made.wait_until_completed(on), Ok(()));
+        assert_eq!(made.status(), CommandBufferStatus::COMPLETED);
+        // SAFETY: a Shared buffer of 16 bytes, read after the command buffer completed.
+        let words = unsafe { std::slice::from_raw_parts(copied.contents().as_ptr::<u32>(), 4) };
+        assert_eq!(
+            words, [0x2121_2122; 4],
+            "the copy read the compute step's words"
+        );
+        let mut texels = [0u8; 64];
+        target.read_pixels(&mut texels, 16);
+        let red: [u8; 64] = std::array::from_fn(|i| [255, 0, 0, 255][i % 4]);
+        assert_eq!(texels, red, "the pass cleared its target");
+    }
+
     /// The function `name` of the metallib `bytes`, made on `device`.
     fn function(device: &RtObj<RtDevice>, bytes: &[u8], name: &str) -> RtObj<RtFunction> {
         let library = device.new_library(bytes).expect("never a raise");
@@ -1669,12 +1919,22 @@ mod tests {
         device: &RtObj<RtDevice>,
         fragment: &RtObj<RtFunction>,
     ) -> RtObj<RtRenderPipeline> {
+        vdesc_state_strided(device, fragment, 12)
+    }
+
+    /// [`vdesc_state`] with buffer 0's layout of the stride `stride`, Metal's raw value:
+    /// `u64::MAX` is `MTLBufferLayoutStrideDynamic`, the stride its bind sets.
+    fn vdesc_state_strided(
+        device: &RtObj<RtDevice>,
+        fragment: &RtObj<RtFunction>,
+        stride: u64,
+    ) -> RtObj<RtRenderPipeline> {
         let vdesc = function(device, VDESC, "render_vdesc");
         let mut desc = FullRenderPipelineDesc::new(&vdesc, Some(fragment));
         desc.vertex_descriptor = Some(VertexDesc {
             layouts: vec![BufferLayoutDesc {
                 buffer_index: 0,
-                stride: 12,
+                stride,
                 step_function: 1,
                 step_rate: 1,
             }],
@@ -2160,6 +2420,136 @@ mod tests {
         Ok(())
     }
 
+    /// One copied block holds vertex data and a fragment result. Rebind the fragment slot
+    /// from the first buffer to the second, then change pipelines without rebinding. Only
+    /// the second buffer is scanned on completion, and the write reaches the host.
+    #[test]
+    fn only_a_draw_s_writable_slots_merge_back_on_vulkan() -> Result<(), &'static str> {
+        use super::super::copied::{self, BYTES_CODES, CHUNK};
+        use std::ptr::NonNull;
+
+        const WRITE: &[u8] = include_bytes!("../../../../tests/shaders/mutdec_fwrite.metallib");
+        const RESULT: usize = 16 * CHUNK;
+        let platform = RtPlatform::new();
+        let device = platform.system_default_device().ok_or("no Vulkan device")?;
+        let queue = device.new_command_queue().ok_or("no command queue")?;
+        let on = OnFault::Return;
+        let mut pages = vec![0u8; RESULT + CHUNK];
+        let len = pages.len().to_u64();
+        let home = NonNull::new(pages.as_mut_ptr()).expect("nonempty pages");
+        // SAFETY: the vector keeps its allocation, mapped and writable until the copy goes.
+        let block = unsafe {
+            copied::import(
+                device.rt(),
+                (home, len),
+                copied::Kind::Merges,
+                Box::new(move || drop(pages)),
+            )
+        }
+        .map_err(|_| "copy")?;
+        let _fresh = copied::Fresh(block.id);
+        let make = |offset: usize, length: usize| {
+            let rt = device
+                .rt()
+                .new_buffer(block.id, offset.to_u64(), length.to_u64(), None)
+                .expect("buffer in the copy");
+            let copy = copied::of(block.id).expect("a copy");
+            super::super::buffer::buffer_of(&device, rt, 0, (false, Some(copy)), None)
+        };
+        let vertex = make(0, 2 * CHUNK);
+        let result = make(RESULT, CHUNK);
+        let green = [0, 255, 0, 255];
+        let data = vertices(&[green]);
+        let sentinel = 0x1122_3344u32.to_le_bytes();
+        // SAFETY: the two chunks are writable, and neither the copy nor the pages are in use.
+        unsafe {
+            home.as_ptr().copy_from_nonoverlapping(sentinel.as_ptr(), 4);
+            home.as_ptr()
+                .add(CHUNK)
+                .copy_from_nonoverlapping(data.as_ptr(), data.len());
+        }
+        let plain = vdesc_state(&device, &function(&device, COLOR, "render_color"));
+        let store = vdesc_state(&device, &function(&device, WRITE, "mutdec_fwrite"));
+        assert_eq!(plain.rt().writable_buffer_masks(), (0, 0));
+        assert_eq!(store.rt().writable_buffer_masks(), (0, 1));
+        let target = device
+            .new_texture(
+                on,
+                &platform.texture_descriptor(&TextureDesc {
+                    width: 1,
+                    height: 1,
+                    usage: 5,
+                    ..TextureDesc::default()
+                }),
+            )
+            .expect("no raise")
+            .ok_or("render target")?;
+        let pass = pass(&target, 2);
+        let draw = || RenderCmd::DrawPrimitives {
+            primitive_type: TRIANGLE,
+            vertex_start: 0,
+            vertex_count: 3,
+        };
+        let cb = queue
+            .command_buffer(on)
+            .expect("no raise")
+            .ok_or("a command buffer")?;
+        let before = counted(BYTES_CODES[0]);
+        let status = run(
+            &cb,
+            &pass,
+            vec![
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(&plain),
+                },
+                RenderCmd::SetVertexBuffer {
+                    buffer: Some(&vertex),
+                    offset: CHUNK.to_u64(),
+                    index: 0,
+                },
+                RenderCmd::SetFragmentBuffer {
+                    buffer: Some(&vertex),
+                    offset: 0,
+                    index: 0,
+                },
+                RenderCmd::SetFragmentBuffers {
+                    buffers: &[Some(&result)],
+                    offsets: &[0],
+                    range: NsRange::new(0, 1),
+                },
+                draw(),
+                RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(&store),
+                },
+                draw(),
+            ],
+        );
+        assert_eq!(status, CommandBufferStatus::COMPLETED);
+        let compared = counted(BYTES_CODES[0]) - before;
+        // SAFETY: the command buffer finished. Both four-byte reads lie in live buffers.
+        let (preceding, flag) = unsafe {
+            (
+                vertex.contents().as_ptr::<[u8; 4]>().read(),
+                home.as_ptr().add(RESULT).cast::<[u8; 4]>().read(),
+            )
+        };
+        assert_eq!(
+            preceding, sentinel,
+            "the read includes bytes before the offset"
+        );
+        assert_eq!(
+            flag,
+            1u32.to_le_bytes(),
+            "the later pipeline wrote fragment buffer 0"
+        );
+        assert_eq!(
+            compared,
+            (4 * CHUNK).to_u64(),
+            "three chunks in and one back"
+        );
+        Ok(())
+    }
+
     /// A run of `encoding` holds the encoder: the run's own commands go through and draw, and a
     /// command another thread sends meanwhile waits for the run to end, then goes through.
     #[test]
@@ -2238,6 +2628,88 @@ mod tests {
         let mut texels = [0u8; 64];
         target.read_pixels(&mut texels, 16);
         assert_eq!(texels, std::array::from_fn(|i| [0, 255, 0, 255][i % 4]));
+    }
+
+    /// A state whose vertex layout's stride is set per bind (`MTLBufferLayoutStrideDynamic`)
+    /// draws at the stride the bind sets, through each stride-taking bind
+    /// (`setVertexBuffers:offsets:attributeStrides:withRange:`,
+    /// `setVertexBufferOffset:attributeStride:atIndex:`), as a state of that stride of its own
+    /// draws; after a plain bind of the slot it reads a stride of 0, as an M3 Max reads it
+    /// (metal2vulkan's case `vertex-stride-plain-binds`), so each vertex is the first and the
+    /// triangle covers no pixel. A state of a stride of its own draws at its own whatever the
+    /// bind's, as Metal draws.
+    #[test]
+    fn a_stride_set_per_bind_draws_at_the_bind_s_stride_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = || {
+            let made = queue.command_buffer(on).expect("never a raise");
+            made.expect("a command buffer")
+        };
+        let color = function(&device, COLOR, "render_color");
+        let dynamic = vdesc_state_strided(&device, &color, u64::MAX);
+        let fixed = vdesc_state(&device, &color);
+        let buffer = triangle(&device);
+        let target = device.new_texture(
+            on,
+            &platform.texture_descriptor(&TextureDesc {
+                width: 4,
+                height: 4,
+                usage: 5,
+                ..TextureDesc::default()
+            }),
+        );
+        let target = target.expect("never a raise").expect("a render target");
+        let bound = [Some(&buffer)];
+        // Each draw in a pass cleared to red: the target's texels after it.
+        let drawn = |state, binds| {
+            let mut cmds: Vec<RenderCmd<'_, RtPlatform>> =
+                vec![RenderCmd::SetRenderPipelineState {
+                    pipeline_state: Some(state),
+                }];
+            cmds.extend::<Vec<_>>(binds);
+            cmds.push(RenderCmd::DrawPrimitives {
+                primitive_type: TRIANGLE,
+                vertex_start: 0,
+                vertex_count: 3,
+            });
+            let done = CommandBufferStatus::COMPLETED;
+            assert_eq!(run(&made(), &pass(&target, 2), cmds), done);
+            let mut texels = [0u8; 64];
+            target.read_pixels(&mut texels, 16);
+            texels
+        };
+        let every = |texel: [u8; 4]| -> [u8; 64] { std::array::from_fn(|i| texel[i % 4]) };
+        let (red, green) = ([255, 0, 0, 255], [0, 255, 0, 255]);
+        let strided =
+            |strides: &'static [u64]| RenderCmd::<RtPlatform>::SetVertexBuffersAttributeStrides {
+                buffers: &bound,
+                offsets: &[0],
+                strides,
+                range: NsRange::new(0, 1),
+            };
+        let plain = || RenderCmd::<RtPlatform>::SetVertexBuffer {
+            buffer: Some(&buffer),
+            offset: 0,
+            index: 0,
+        };
+
+        // The fixed state of a stride of 12 draws the triangle.
+        assert_eq!(drawn(&fixed, vec![plain()]), every(green));
+        // The dynamic state at a bind's stride of 12 draws it the same.
+        assert_eq!(drawn(&dynamic, vec![strided(&[12])]), every(green));
+        let offset = RenderCmd::SetVertexBufferOffsetAttributeStride {
+            offset: 0,
+            stride: 12,
+            index: 0,
+        };
+        assert_eq!(drawn(&dynamic, vec![plain(), offset]), every(green));
+        // A plain bind gives it a stride of 0: three equal vertices, no pixel covered.
+        assert_eq!(drawn(&dynamic, vec![plain()]), every(red));
+        // The fixed state fetches at its own stride whatever the bind's.
+        assert_eq!(drawn(&fixed, vec![strided(&[24])]), every(green));
     }
 
     /// Render encoders clear, load and store their pass's attachment, draw through a pipeline
@@ -2375,10 +2847,12 @@ mod tests {
         assert_eq!(result(0), 16);
         assert_ne!(result(8), 0);
 
-        // A pass of `Accumulate` writes as a pass of `Reset` does, each mode's result in place of
-        // the word at its offset, with no gap counted; the draws draw.
-        // SAFETY: as above; no command buffer is in flight.
-        unsafe { results.contents().as_ptr::<u8>().write_bytes(0xa5, 16) };
+        // A pass of `Accumulate` adds the `Counting` result into the low 32 bits of the word at
+        // its offset, its high 32 bits kept, and ORs the `Boolean` one into its word, with no gap
+        // counted; the draws draw.
+        let held = [0x7_0000_0005_u64, 1 << 63];
+        // SAFETY: as above; no command buffer is in flight, and the buffer holds 16 bytes.
+        unsafe { (results.contents().as_ptr::<u64>()).copy_from_nonoverlapping(held.as_ptr(), 2) };
         let accumulated = pass(&target, 2);
         accumulated.set_pass(&PassSet {
             visibility_result_buffer: Some(Some(&results)),
@@ -2389,9 +2863,9 @@ mod tests {
         assert_eq!(run(&made(), &accumulated, draws()), done);
         assert_eq!(counted(RtRefusal::Gap.code()), gaps);
         assert_eq!(texels(), every(green));
-        assert_eq!(result(0), 16);
-        assert_ne!(result(8), 0);
-        assert_ne!(result(8), u64::from_le_bytes([0xa5; 8]));
+        assert_eq!(result(0), 0x7_0000_0005 + 16);
+        assert_eq!(result(8) >> 63, 1, "the Boolean word's bit 63 kept");
+        assert_ne!(result(8), 1 << 63, "the Boolean result ORed in");
 
         // A visibility result type Metal has none of: Metal's refusal at the encoder's creation,
         // nil, counted.
@@ -2614,6 +3088,7 @@ mod tests {
             heap_type: 0,
             options: vec![OptionSet::ResourceOptions(0)],
             pinned_gpu_address: None,
+            pin_block: None,
         });
         let heap = heap.expect("never a raise").heap.expect("a heap");
         // The Shared block the heap holds.
@@ -3307,8 +3782,9 @@ mod tests {
     /// state that tests and writes depth, a render pipeline state, a compute pipeline state whose
     /// kernel writes a texture it does not read, and a block-compressed texture (where the device
     /// makes one) each count their own notes once, at their make; three draws under those states
-    /// and three dispatches of that kernel count none; and a pass that resolves counts its note
-    /// at each encoder made of it.
+    /// and three dispatches of that kernel count none, and the pass of the draws, which clears its
+    /// RGBA8Unorm target, counts its note once, at its encoder's make; and a pass that clears and
+    /// resolves counts both its notes at each encoder made of it.
     #[test]
     fn precision_notes_are_counted_at_each_make_and_never_at_a_draw_on_vulkan() {
         let platform = RtPlatform::new();
@@ -3457,9 +3933,14 @@ mod tests {
         assert_eq!(commands.commit(on), Ok(()));
         assert_eq!(commands.wait_until_completed(on), Ok(()));
         assert_eq!(commands.status(), done);
-        assert_eq!((note_counts(), refusals()), (before, refused));
+        // The pass's `MTLLoadActionClear` of a unorm target: the device's conversion of the clear
+        // colour, the pass's note, counted at its encoder's make alone.
+        let clear = rt::PrecisionNote::DeviceColorConversion.code();
+        assert_eq!(rise(&before, &note_counts()), [(clear.to_owned(), 1)]);
+        assert_eq!(refusals(), refused);
+        assert!(crate::rt_platform::precision::said(clear));
 
-        // A pass that resolves, its encoder made twice.
+        // A pass that clears and resolves, its encoder made twice.
         // `MTLTextureType2DMultisample` of 4 samples, render target usage and Private storage.
         let samples = TextureDesc {
             texture_type: 4,
@@ -3484,7 +3965,8 @@ mod tests {
         let before = note_counts();
         assert_eq!(run(&made(), &resolving, Vec::new()), done);
         assert_eq!(run(&made(), &resolving, Vec::new()), done);
-        assert_eq!(rise(&before, &note_counts()), [(resolve.to_owned(), 2)]);
+        let both = [(clear.to_owned(), 2), (resolve.to_owned(), 2)];
+        assert_eq!(rise(&before, &note_counts()), both);
         assert!(crate::rt_platform::precision::said(resolve));
     }
 
@@ -3562,19 +4044,20 @@ mod tests {
         Some(stored && made.is_ok())
     }
 
-    /// A render encoder's `useResources:` reaches rt: once it declares a write of a texture with
-    /// no storage element, a draw whose fragment function writes a texture beyond its slots
-    /// (through an argument buffer) is rt's refusal, which draws nothing and is counted under
-    /// `rt-refused-gap`, as the compute encoder's dispatch of a kernel that writes the same
-    /// texture at a slot is, wherever that dispatch is, and also for an 8-bit sRGB texture,
-    /// whose write beyond the slots has no storage element on any device. A kernel's write of
-    /// that texture at a slot is stored through its UNORM twin exactly where the device's own
+    /// A render encoder's `useResources:` reaches rt: once it declares a write of a texture with no
+    /// storage element, a draw whose fragment function writes a texture beyond its slots (through
+    /// an argument buffer) is rt's refusal, which draws nothing and is counted under
+    /// `rt-refused-gap`, as the compute encoder's dispatch of a kernel that writes the same texture
+    /// at a slot is, wherever that dispatch is, and also for an 8-bit sRGB texture and an `A8Unorm`
+    /// one, whose write beyond the slots has no storage element on any device (rt's storage
+    /// aliases, `StorageElementCase::SlotAlias`, where a slot's write is stored). A kernel's write
+    /// of that texture at a slot is stored through its UNORM twin exactly where the device's own
     /// answers say so ([`twin_stores`]), and is rt's refusal, counted, elsewhere: a driver that
-    /// makes no such extended image for an 8-bit sRGB texture made for shader writes leaves it
-    /// no storage element (rt's known gaps of textures; Intel's Windows driver on the UHD 630
-    /// answers no). The same draw before the declaration, after a declaration for reading
-    /// alone, and after a declared write of a texture with a storage element draws, and so does
-    /// a draw of a function that reaches no texture beyond its slots after the declared write.
+    /// makes no such extended image for an 8-bit sRGB texture made for shader writes leaves it no
+    /// storage element (rt's known gaps of textures; Intel's Windows driver on the UHD 630 answers
+    /// no). The same draw before the declaration, after a declaration for reading alone, and after
+    /// a declared write of a texture with a storage element draws, and so does a draw of a function
+    /// that reaches no texture beyond its slots after the declared write.
     #[test]
     fn a_draw_after_a_declared_write_of_a_texture_with_no_storage_element_is_refused_on_vulkan() {
         // `MTLResourceUsageRead`, `MTLResourceUsageWrite` and `MTLRenderStageFragment`.
@@ -3703,7 +4186,10 @@ mod tests {
                     "{format}: whether a slot's write is stored"
                 );
             }
-            let declared_refused = unstored || srgb8;
+            // An 8-bit sRGB texture and an `A8Unorm` one, which rt holds in red, have no storage
+            // element at their resource IDs on any device, whether or not a slot's write is
+            // stored (through rt's storage alias of the format, where the device has one).
+            let declared_refused = unstored || srgb8 || format == 1;
             let declared = [Some(ResourceRef::Texture(&candidate))];
 
             // A declared write, then the draw: rt's gap where the texture has no storage
@@ -3808,6 +4294,9 @@ mod tests {
 
     /// `MTLIndirectCommandTypeDrawIndexed`.
     const DRAW_INDEXED: u64 = 2;
+
+    /// `MTLIndirectCommandTypeConcurrentDispatch`.
+    const CONCURRENT_DISPATCH: u64 = 1 << 5;
 
     /// A descriptor of indexed draws that inherit the pipeline state and bind `vertex` vertex
     /// buffers and one fragment buffer each.
@@ -3950,16 +4439,16 @@ mod tests {
     }
 
     /// Indirect command buffers are rt's (`super::super::icb`): a buffer of indexed draws alone,
-    /// or of plain draws alone, that inherit the pipeline state is made with Metal's answers, a
-    /// kernel encodes its commands
+    /// of plain draws alone, or of both, that inherit the pipeline state is made with Metal's
+    /// answers, a kernel encodes its commands
     /// through its `gpuResourceID`, and an execution of a range the CPU gives or a buffer holds
     /// draws those commands with the encoder's pipeline state, the last drawn on top; an empty
     /// range draws nothing. A blit's reset of a command leaves it drawing nothing until a kernel
     /// encodes it again, and an optimize and a synchronize record nothing. A range past the
     /// commands, a range buffer's offset off a multiple of 4 or without 8 bytes after it, and an
     /// execution with no pipeline state set or in a compute encoder are Metal's refusals; a state
-    /// made without `supportIndirectCommandBuffers` and a buffer of two draw kinds together, of
-    /// commands that set their own pipeline state, of 32 vertex buffers or of no commands are
+    /// made without `supportIndirectCommandBuffers` and a buffer of draws and dispatches together,
+    /// of commands that set their own pipeline state, of 32 vertex buffers or of no commands are
     /// rt's gaps;
     /// the CPU's encodes, reset and copies and a buffer of a resource index are unbuilt; each is
     /// counted and draws or makes nothing. On a device without
@@ -3999,16 +4488,22 @@ mod tests {
         let other = make(&icb_desc(1), 1).expect("a second buffer");
         assert!(other.unique_identifier() > icb.unique_identifier());
 
-        // Plain draws alone are made. Plain and indexed draws together, commands that set their
-        // own pipeline state, 32 vertex buffers and no commands: rt's gaps. A resource index:
-        // unbuilt.
+        // Plain draws alone are made, and so are plain and indexed draws together. Plain draws
+        // and dispatches together, commands that set their own pipeline state, 32 vertex buffers
+        // and no commands: rt's gaps. A resource index: unbuilt.
         let plain = IcbDesc {
             command_types: 1,
             ..icb_desc(1)
         };
         assert_eq!(make(&plain, 2).expect("a buffer of plain draws").size(), 2);
-        let drawing = IcbDesc {
+        let both = IcbDesc {
             command_types: 1 | DRAW_INDEXED,
+            ..icb_desc(1)
+        };
+        let both = make(&both, 2).expect("a buffer of plain and indexed draws");
+        assert_eq!(both.size(), 2);
+        let drawing = IcbDesc {
+            command_types: 1 | CONCURRENT_DISPATCH,
             ..icb_desc(1)
         };
         let own_states = IcbDesc {

@@ -21,7 +21,8 @@ runtime device (reims-vgpu's `graphics/video_choice.rs`):
 2. VA-API, on the device's render node, whatever its vendor (`graphics/vaapi.rs`,
    [vaapi.md](vaapi.md)).
 
-On Windows the device's video runs on VA-API alone, through libva-win32 on the DXGI adapter of
+On Windows the device also tries NVIDIA first. If that arm declines, it
+uses VA-API through libva-win32 on the DXGI adapter of
 the runtime device's GPU (the LUID Vulkan answers for it) and Mesa's VA-API driver on Direct3D 12,
 `vaon12`, which reims-ctl's install takes from MSYS2's CLANG64 packages. Windows makes no
 dma-buf: its pictures decode into shared Direct3D 12 textures, which the runtime device's GPU
@@ -31,11 +32,10 @@ back through `vaGetImage` and the CPU's copy ([vaapi.md](vaapi.md), "Loading lib
 0 and profile 2 at 10 bits, all 4:2:0 and up to 8192x4352, and encodes nothing: it lists no AV1,
 no HEVC range extensions, no VP9 at 12 bits or other than 4:2:0, and no encoder entrypoint
 (**measured** with libva-utils' `vainfo -a`, Mesa 26.3.1, 2026-12-02, potluck job m3-max-78560).
-The Windows arm answers no
+The Windows VA-API arm answers no
 encoder on any GPU, whatever `vaon12` encodes (`open_on_rt` in
 `crates/reims-vgpu/src/graphics/vaapi.rs` opens with `encodes: false`): rt imports no shared
-Direct3D 12 texture, which an encoder's input would be written through. So on a Windows host the
-device lists no encoder, and the guest encodes in software, on every GPU.
+Direct3D 12 texture, which an encoder's input would be written through.
 
 On a Mac host the device's video is VideoToolbox's arm (`graphics/videotoolbox.rs`), and it is
 an arm64 guest's alone, as no x86-64 guest runs on a Mac host: it serves the guest's paravirtual
@@ -106,8 +106,8 @@ ring 0. The host lists a decoder for each H.264, HEVC or VP9 decode entry of the
 decodes AV1 ("AV1 on arm64 guests", below), and an encoder for each codec its arm encodes a
 profile of (`guest_encoders` in `graphics/vaapi.rs`, `graphics/nvidia.rs` and
 `graphics/videotoolbox.rs`). So on a Linux host an arm64 guest decodes H.264, HEVC and VP9 and
-encodes H.264 and HEVC Main and Main 10 in hardware; on a Windows host it decodes alone, as the
-Windows arm answers no encoder; on a Mac host it decodes and encodes H.264 and HEVC, as above. Its decoders
+encodes H.264 and HEVC Main and Main 10 in hardware; on a Windows host the
+VA-API arm decodes alone; on a Mac host it decodes and encodes H.264 and HEVC, as above. Its decoders
 land 4:2:0 pictures, and HEVC's range extensions, 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits,
 where the arm's own query lists a decoder of the stream at its size (`guest_declines`; "A stream
 outside the host decoder's sizes" and "HEVC's range extensions on arm64 guests", below). The
@@ -127,17 +127,23 @@ least of 512, 1024, 2048 and 4096 bytes that makes the luma plane's rows whole p
 (`output_row_alignment` in `paravirt/decoder.rs`, which says what it costs), and a tile session's
 `TDrs` for planes on a page and rows of 512. So the chroma plane lies whole rows after the luma,
 and radeonsi and iHD write each picture into the buffer in place, by their video processing
-([vaapi.md](vaapi.md), zero copy). The 64-byte rows and 256-byte planes asked before put the
-luma plane 512 bytes into the buffer's first page, as the guest's CoreVideo lays it out
-(**measured** in an arm64 macOS 26 guest, 2026-12-03, m3-max-84840), which iHD writes no picture
-into: on the Iris Xe every picture of H.264 at 1080p and HEVC at 1080p and 4K, 8 and 10 bits,
-was copied by the CPU. Each arm answers the alignments it asks (`Backend::output_alignment` and
-`tile_alignment`, `GraphicsVideo::guest_output_alignment` and `guest_tile_alignment`): the VA-API
-and NVDEC arms ask these, and VideoToolbox's on a Mac host asks rows of 64 bytes and planes of 256
-for both (`OutputAlignment::PICTURES_OWN`), as its own GPU copy lands a picture in the lent pages
-at any pitch. With the 2048-byte rows of a 1080p 8-bit picture, rt refused 92 of the guest's
-textures over the lent pages in place for their pitch (`rt-shape-in-place-refused-pitch`) and
-made 22 in place in a boot, where the 64-byte rows' boot made 118 and refused none for its pitch
+([vaapi.md](vaapi.md), zero copy). A tile right of the first column in a buffer's bottom row has
+a chroma plane whose whole last row runs past the buffer, though its samples end inside it: where
+a driver writes whole rows into its target (VA-API's in place), a target is taken only where it
+holds that row, which a device cache's buffer holds past its surface (`video_cache_length` in
+`graphics/decode/surface_cache.rs`), and where our code copies the rows (the NVDEC arm, the VA-API
+arm's GPU copy, the Mac's), the bound is the last row's samples (the NVDEC arm's
+`GuestTarget::of_copies`, `core/device_memory.rs`). The 64-byte rows and 256-byte planes asked
+before put the luma plane 512 bytes into the buffer's first page, as the guest's CoreVideo lays it
+out (**measured** in an arm64 macOS 26 guest, 2026-12-03, m3-max-84840), which iHD writes no
+picture into: on the Iris Xe every picture of H.264 at 1080p and HEVC at 1080p and 4K, 8 and 10
+bits, was copied by the CPU. Each arm answers the alignments it asks (`Backend::output_alignment`
+and `tile_alignment`, `GraphicsVideo::guest_output_alignment` and `guest_tile_alignment`): the
+VA-API and NVDEC arms ask these, and VideoToolbox's on a Mac host asks rows of 64 bytes and planes
+of 256 for both (`OutputAlignment::PICTURES_OWN`), as its own GPU copy lands a picture in the lent
+pages at any pitch. With the 2048-byte rows of a 1080p 8-bit picture, rt refused 92 of the guest's
+textures over the lent pages in place for their pitch (`rt-shape-in-place-refused-pitch`) and made
+22 in place in a boot, where the 64-byte rows' boot made 118 and refused none for its pitch
 (**measured** on the M3 Max, macOS 27.0.1, m3-max-85387 and m3-max-85316;
 `graphics/videotoolbox.rs`, "Its output buffers"). Where a driver declines a buffer in place all
 the same, as iHD does rows that are not whole 64 bytes (a 1366-wide picture's), the session's
@@ -386,9 +392,14 @@ the device info (`GraphicsDevice::with_platform`, in `graphics.rs`):
   `guest/bundle/src/RgfxVideoDriver.cpp`, `PixelRequirement`).
 - **What an encode entry takes**: an `RgfxVideoEncodeCaps` per entry (`encode`): the rate
   controls (a bit each of CQP, CBR and VBR, as the arm's API lists them for the codec's
-  profiles), the most consecutive B pictures, 0 on both arms, whose encoders keep frames in
-  display order, and in `flags`, `RGFX_VIDEO_ENCODE_CAP_IN_PLACE` where the arm codes a frame in
-  place of the last one ("An encode", below): always on VA-API; on NVENC where NVENC says it
+  profiles), the most consecutive B pictures, 0 on both arms, whose encoders make no B pictures
+  of their own, and in `flags`: `RGFX_VIDEO_ENCODE_CAP_REORDERED` on both arms, which take
+  frames in the order a guest's encoder codes them ("An encode", below);
+  `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE` on NVENC's H.264 entry alone, whose sessions take frames
+  in display order with the guest choosing which P pictures are references ("An encode",
+  below); and
+  `RGFX_VIDEO_ENCODE_CAP_IN_PLACE` where the arm codes a frame in
+  place of the last one: always on VA-API; on NVENC where NVENC says it
   codes a frame without advancing its state (`NV_ENC_CAPS_DISABLE_ENC_STATE_ADVANCE`) for every
   profile of the codec, and a session of the codec with a state buffer coded a frame, the frame
   again in its place and a frame after it at the device's start (`checked_in_place`,
@@ -445,7 +456,8 @@ entry serves VideoToolbox's paravirtual decoders alone ("Which hardware"), and a
   would on a Mac's GPU. Each queue's latest such buffer is the cache's mark for that queue, the
   value of the queue's end event at its end; a decode waits for every mark, an encode, which
   only reads its source, for the writers' alone. An output that lies in the pages and no device
-  cache keeps no marks, and its decode waits for none (docs/known-issues.md). The caches' summary
+  cache keeps no marks, and its decode waits for none ([known-issues.md](../known-issues.md), "A
+  decoded video picture can mix with the next one in a rare case"). The caches' summary
   line counts these waits, the longest, and the other queues' uses they found in flight. Each
   wait lasts as long as that takes, as a Mac's video work waits for the GPU's
   earlier work on its surface: a GPU slowed by other work slows the picture and fails nothing.
@@ -561,6 +573,29 @@ entry serves VideoToolbox's paravirtual decoders alone ("Which hardware"), and a
 
 ## An encode
 
+VideoToolbox's H.264 encoder with low-latency rate control
+(`EnableLowLatencyRateControl`) has AppleGVA code each frame as a pair of encode commands where
+the driver lists the pair: an analysis pass (sub-ID 0x40) and a final pass (0x80), whose
+access unit AppleGVA reads as the final pass's schedule returns, with no status query after it
+(**cited**: pull request 285, measured there on an x86-64 macOS 26.7.3 guest, 25G342). The
+guest's video driver lists the pair, with the process function beside it (0x800), on an x86-64
+guest of Darwin 25 or later (`kern.osrelease`; x86-64 macOS ends at 26), where the host's H.264
+entry lists NV12, constant QP and `RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`, which NVENC's alone
+sets. The analysis pass needs no host encode. The final pass is taken only where its block
+holds that build's layout, checked at each schedule: its bitstream buffer one of the driver's,
+an IOSurface source of a format and size the host encodes, a slice table, a NAL record of a
+coded slice (`nal_unit_type` 1 or 5, `nal_ref_idc` 0 to 3), a QP of 0 to 51 and an SPS of that
+surface's picture, of a profile the host encodes. A block that fails is logged once and left
+as AppleGVA wrote it, its length too, and nothing is sent (`encodeInteractive`,
+`guest/bundle/src/RgfxVideoDriver.cpp`). From a block that passes, the host takes the QP, the
+profile and the PPS's entropy mode: Baseline CAVLC, Main and High CAVLC or CABAC.
+
+`RGFX_VIDEO_ENCODE_INTERACTIVE` starts a sequence in display order with no B pictures, on
+NVENC's H.264 alone. Within it, `RGFX_VIDEO_ENCODE_NON_REFERENCE`, which the guest sets where
+the final pass's `nal_ref_idc` is 0, codes a P picture from the last reference without
+replacing it, so a receiver can decode the base layer alone. A change of that bit or of the QP
+keeps the session.
+
 An encode is an op (`ENCODE_H264` 0x4002, `ENCODE_H265` 0x4003) in a video encoder of a command
 buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.rs`):
 
@@ -569,7 +604,9 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   entry's sizes, and the buffers the access unit and its result go in. A refusal faults the
   command buffer.
 - **A change of settings** that makes a new sequence (the size, format, profile, level,
-  entropy coder, B pictures, keyframe interval or colour) makes the arm a new encoder, whose
+  entropy coder, B pictures, keyframe interval, colour, `RGFX_VIDEO_ENCODE_REORDERED`
+  or `RGFX_VIDEO_ENCODE_INTERACTIVE`) makes
+  the arm a new encoder, whose
   first access unit is a keyframe;
   a change of the bitrates, QPs or frame rate goes to the encoder from the next frame.
   `min_qp`, `max_qp` and a change of `quality` alone are not taken.
@@ -577,13 +614,32 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   in the order the encodes were taken, once the command buffer's waits are done. The runtime
   device's GPU copies its two planes, where they lie, in the surface's pages or its device
   caches, into the encoder's own input: on VA-API a buffer of the runtime device's, a dma-buf
-  the encoder's display imports as an input surface (on Linux; on Windows the arm answers no
+  the encoder's display imports as an input surface (on Linux; on Windows VA-API answers no
   encoder, as the runtime imports no shared Direct3D 12 texture), or on NVENC an exportable
   buffer CUDA imported, which NVENC registers and maps for the frame. The margin past the
   picture to the coded size is written as the upload writes it. Where the arm
   declines that copy (said once a session), the planes are read as host bytes, in the surface's
   pages, or, for a plane in a device cache, in a staging buffer the GPU copies it into first, and
   the encoder's upload copies them. The encoder codes the same bytes either way.
+- **Frames in coding order** (`RGFX_VIDEO_ENCODE_REORDERED` in the settings, from a guest that
+  read the caps flag) come in the order the guest's encoder codes them, each at its place in
+  display order, its `frame_index`, at most one frame ahead of its place. The x86-64 guest's
+  driver sends a stream so where macOS's encoder codes B pictures (frame reordering allowed),
+  its places from the order counts the encoder gives each picture
+  ([design.md](../graphics-kext/design.md), "Frames in coding order"). The arm codes each frame
+  as it comes, at its place: an IDR picture at the stream's first frame, a forced keyframe, the
+  keyframe interval, or a place not past its IDR picture's; a reference P picture where its place
+  is past every place since its IDR picture; else a picture nothing predicts from, a B picture
+  between the references before and after it where the profile codes B slices, or a P picture
+  from the last reference (H.264 Baseline). Its order count is its place's (H.264's
+  `pic_order_cnt_lsb` twice its distance from its IDR picture, HEVC's `PicOrderCntVal` that
+  distance), and its SPS says one frame may come out of display order
+  (`max_num_reorder_frames`, `sps_max_num_reorder_pics`), so a decoder puts the frames back in
+  display order. The VA crate's encoder plans the pictures (`EncoderSettings::coding_order`,
+  `CodingOrder` in `crates/reims-vgpu-video/src/codec/encode/gop.rs`); on NVENC the NVIDIA crate
+  plans them the same way, and sets each picture's type, order count and reference flag with
+  NVENC's picture type decision off (`EncodeParams::coding_order`). Without the flag the frames
+  come in display order and the arms code them as before.
 - **A frame coded in place** (`RGFX_VIDEO_ENCODE_IN_PLACE`, from a guest that read the caps
   flag) replaces the last frame, whose access unit the guest drops: it is coded from the
   references the last one was coded from, with its order count, at the QP the settings give
@@ -605,7 +661,10 @@ buffer of an encode session's process (reims-vgpu's `graphics/video_host/encode.
   its parameter sets first, and the frame's `RgfxVideoEncodeResult` after it. One past the
   capacity is not written (`RGFX_VIDEO_ENCODE_OVERFLOW`, with the bytes it needed), and the
   next frame is made a keyframe; a frame the hardware fails gets `RGFX_VIDEO_ENCODE_FAILED`.
-  Either way the command buffer completes as any other.
+  Either way the command buffer completes as any other. On the x86-64 guest, the driver writes
+  an HEVC-with-alpha stream's colour layer's VPS again, as one of two layers, before macOS's
+  encoder takes the access unit ([design.md](../graphics-kext/design.md), "HEVC with alpha: the
+  colour layer's VPS is written as one of two layers").
 - **The command buffer's later work, and its completion, wait** for the session's event to
   reach the value the encode signals once its result is written.
 
@@ -686,6 +745,46 @@ H.264 at 32x32, HEVC Main at 128x128 and Main 10 at 128x96, each under the 3090'
 and `NVDEC decodes HEVC 4:2:0 from 144x144, not ...`, and the guest decoded each stream's 30
 pictures in software, every one the same as a decode that allows no hardware decoder; H.264 and
 HEVC Main at 640x360 decoded in hardware, every picture the same.
+
+## A picture whose reference is missing
+
+A picture predicts from a reference the session's decoder does not hold where a VideoToolbox
+decoder session starts past its stream's random access point, as a guest's player may start a
+new session in the middle of a stream it plays: each H.264 or HEVC picture before the next IDR
+or IRAP picture, each VP9 or AV1 frame before the next key frame, and in HEVC each picture after
+one that did not decode, before the next IRAP picture. The video crate's codec modules refuse
+such a picture before any of it reaches the hardware (`Error::MissingReference`, and HEVC's
+`Error::Unrecovered`), and the arms answer it as one (`BackendError::MissingReference`: on
+VA-API and NVDEC for every codec; on a Mac host, where the host's VideoToolbox answers −17694
+itself).
+
+On an arm64 guest, every arm answers it the same way for every codec
+(`reims_vgpu_video::paravirt`'s `decoder`, `graphics/vt.rs`; **read**):
+- the session emits the frame (`Demt`) with `kVTVideoDecoderReferenceMissingErr` (−17694),
+  `kVTDecodeInfo_FrameDropped` set and no image, names the guest's buffer unused (`Dfub`), and
+  answers the frame's `dfrm` noErr;
+- the next decode is handed the record's parameter sets again, and from the random access point
+  on each picture lands;
+- each such picture is counted (`vt-decode-reference-missing`, logged at info once a boot) and
+  no decode failed (`vt-decode-failed` does not move), and the session's end line counts it
+  dropped with its status (`2 dropped with no picture decoded (2 with a status: -17694 x2)`).
+
+Before, the host failed such a frame: −12909 (`kVTVideoDecoderBadDataErr`), but VP9's on VA-API
+and a Mac host's −17694, which it failed −12911 (`kVTVideoDecoderMalfunctionErr`).
+
+A Mac's hardware decoders answer such a picture each their own way:
+- H.264: no error, and an image decoded against a reference of zeros, which shows green
+  (**measured**, "A Mac's picture of an H.264 stream started at a P picture", in "A decode"
+  above);
+- HEVC: −12909 or −17694, and no image (**measured**, "A picture the stream's random access
+  skips", in "A decode" above);
+- VP9 and AV1: not measured. Apple's VP9 decoder is supplemental, and the Mac of 2019 the
+  answers above were measured on has no AV1 decoder.
+
+So ours differs from a Mac's for H.264, which a Mac decodes against zeros, and for HEVC where a
+Mac answers −12909: an accepted difference ([bugs.md](bugs.md), D37). The x86-64 guests' route
+(AppleGVA's decoders over the device's decode ops) is unchanged: such a picture lands nothing,
+its command buffer completing as any ("A decode", above).
 
 ## HEVC's range extensions on arm64 guests
 

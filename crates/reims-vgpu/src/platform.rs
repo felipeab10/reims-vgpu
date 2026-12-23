@@ -29,9 +29,8 @@ use crate::memory::MemoryMap;
 /// ([`ApiPlatform::view_imports`]): given the device, the view's first byte, on a host page, its
 /// length, how the block's process maps its pages (read-only: the import then drops the GPU's
 /// writes to them, as Metal's GPU does; and unchanging: it may then read them once), and what
-/// runs once the platform freed the import (which holds the view's mapping until then), the
-/// import's GPU address, at the view's first byte, and what forgets the block, which runs as the
-/// last buffer over the view at that address goes. `None` where the platform refuses it, counted.
+/// runs once the platform freed the import (which holds the view's mapping until then), its
+/// [`ViewImport`]. `None` where the platform refuses it, counted.
 pub type ViewImports<P> = Arc<
     dyn Fn(
             &<P as Platform>::Device,
@@ -39,10 +38,29 @@ pub type ViewImports<P> = Arc<
             u64,
             PagesAccess,
             Box<dyn FnOnce() + Send>,
-        ) -> Option<(u64, Box<dyn FnOnce() + Send>)>
+        ) -> Option<ViewImport>
         + Send
         + Sync,
 >;
+
+/// A pages block's view imported as a block the platform knows ([`ViewImports`]): the import's
+/// GPU address, at the view's first byte, what forgets the block, which runs as the last buffer
+/// over the view at that address goes, and its [`KnownSwitch`].
+pub type ViewImport = (u64, Box<dyn FnOnce() + Send>, KnownSwitch);
+
+/// What switches a platform's known import of a pages block's view ([`ViewImports`]) between
+/// known and not, the import kept either way: `false` forgets the block for now, so no buffer
+/// pinned at an address in it is made in it, and `true` knows it again at its address. It answers
+/// whether the block is known after. Once the forget that [`ViewImports`] answers ran, it knows
+/// nothing again.
+pub type KnownSwitch = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// A [`KnownSwitch`] that keeps no state and answers what it is asked: the tests' fakes, whose
+/// imports no pin resolves in.
+#[cfg(test)]
+pub(crate) fn fake_known_switch() -> KnownSwitch {
+    Arc::new(|known| known)
+}
 
 /// Why the platform made no shape's image in place over its surface's pages
 /// ([`ApiPlatform::shape_image_in_place`]), and where the refusal holds for every buffer of a kind
@@ -72,6 +90,19 @@ impl InPlaceRefused {
     }
 }
 
+/// The identity and layout of a texture the platform made on memory a host compositor can import
+/// ([`ApiPlatform::exported_plane`]).
+#[cfg(target_os = "linux")]
+pub struct ExportedPlane {
+    /// Its key, which no other texture takes while it lives; a later texture may take it again.
+    pub key: u64,
+    /// Its life: the texture holds the token's one strong reference, so a token of a key is the
+    /// texture's alone, and is gone with it.
+    pub life: std::sync::Weak<()>,
+    /// Its buffer's layout.
+    pub layout: reims_vgpu_window::direct::PlaneLayout,
+}
+
 /// What the API asks of a platform beyond core's: the process's instance, its GPU device, a
 /// texture's pixels, what it holds of the guest's RAM, a graphics device's region and its video.
 pub trait ApiPlatform: Platform {
@@ -88,9 +119,11 @@ pub trait ApiPlatform: Platform {
     const PLACED_SHAPE_IMAGES: bool = false;
 
     /// Whether the platform keeps a pinned buffer's or heap's GPU address only inside a block it
-    /// knows, and places it at an address of its own elsewhere (metal2vulkan-runtime's): a graphics
-    /// device on it counts each pin not kept by the kind of object
-    /// (`graphics::decode::unkept`). False by default: the platform keeps every pin.
+    /// knows that the make names (a Private block of the sender's, `BufferDesc::pin_block`, or the
+    /// block whose mapping holds a no-copy buffer's bytes), and places it at an address of its own
+    /// elsewhere (metal2vulkan-runtime's): a graphics device on it counts each pin not kept by the
+    /// kind of object (`graphics::decode::unkept`). False by default: the platform keeps every
+    /// pin.
     const PINS_IN_BLOCKS: bool = false;
 
     /// Whether a graphics device on the platform stages its IOSurface device caches' copies
@@ -109,15 +142,52 @@ pub trait ApiPlatform: Platform {
     /// The process's platform, made on first use.
     fn process() -> Arc<Self>;
 
+    /// Whether `platform` is the process's own ([`ApiPlatform::process`]) rather than one a test
+    /// made: a graphics device on the process's platform holds the process's degradation counts'
+    /// rewrite (`graphics::CountsRewrite`), and one on a test's starts no thread. It answers
+    /// without making the process's platform. False by default, which only the testkit's platform
+    /// keeps: `RtPlatform`, the one platform the C API builds on (`DefaultPlatform`), answers.
+    fn is_process(platform: &Arc<Self>) -> bool {
+        let _ = platform;
+        false
+    }
+
     /// The Metal device a config names: `None` is the system's default device, `Some(id)` the
     /// device whose registry ID is `id`. `None` when there is no such device.
     fn metal_device(&self, registry_id: Option<u64>) -> Option<Self::Device>;
 
+    /// The most bytes of the host's memory the platform's device may hold for the guest at once,
+    /// `bytes` (`None`: no limit), told before the graphics device asks for its device
+    /// ([`Self::metal_device`]): the guest's RAM (`graphics::GraphicsDevice::with_platform`), as a
+    /// Mac's GPU holds what it keeps outside its own memory in the Mac's RAM. A platform whose
+    /// device holds host memory for the guest past its own memory (metal2vulkan-runtime's: the
+    /// Shared pool's allocations and Private memory that spilled out of the GPU's) refuses an
+    /// allocation that would take it past them, as one for memory. Nothing by default.
+    fn limit_host_memory(&self, bytes: Option<u64>) {
+        let _ = bytes;
+    }
+
     /// Copies the whole of `texture` into `dst`: `height` rows of `width * 4` bytes, each
-    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them. The tests'
-    /// read-back of what a draw wrote: the display's reads take their pixels from their target's
-    /// buffer (`graphics::read`), with no call here.
+    /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
+
+    /// The layout of the dma-buf `texture`'s pixels lie in, every memory plane of it, where the
+    /// platform made it on memory a host compositor can import, and its identity: what a window's
+    /// plane can show with no draw of the window's own (`graphics::direct`). `None` where it did
+    /// not, by default: every texture on the Vulkan platform today.
+    #[cfg(target_os = "linux")]
+    fn exported_plane(texture: &Self::Texture) -> Option<ExportedPlane> {
+        let _ = texture;
+        None
+    }
+
+    /// A file of the dma-buf [`Self::exported_plane`] names for `texture`; `None` where there is
+    /// none.
+    #[cfg(target_os = "linux")]
+    fn exported_file(texture: &Self::Texture) -> Option<std::os::fd::OwnedFd> {
+        let _ = texture;
+        None
+    }
 
     /// A texture of `desc` on `device` of the platform's own, for a helper the guest never
     /// reaches (the window's glyph of the guest's cursor, `graphics::sink`'s `cursor`), so that no
@@ -249,12 +319,17 @@ pub trait ApiPlatform: Platform {
         Ok(())
     }
 
-    /// A graphics device's region of `len` bytes (BAR 2, `reims_vgpu_graphics::region::Region`)
-    /// in memory of the platform's own, where its GPUs import that better than the region's own
-    /// private anonymous memory; `None` by default, and where the host gives none, for the
-    /// region's own ([`crate::GraphicsDevice::with_platform`]).
-    fn graphics_region(&self, len: usize) -> Option<reims_vgpu_graphics::region::Region> {
-        let _ = len;
+    /// A graphics device's region of `len` bytes (BAR 2, `reims_vgpu_graphics::region::Region`),
+    /// with its scanouts' tail of `tail` bytes past them (BAR 5, `Region::over_with_tail`; 0 for
+    /// none), in memory of the platform's own, where its GPUs import that better than the
+    /// region's own private anonymous memory; `None` by default, and where the host gives none,
+    /// for the region's own ([`crate::GraphicsDevice::with_platform`]).
+    fn graphics_region(
+        &self,
+        len: usize,
+        tail: usize,
+    ) -> Option<reims_vgpu_graphics::region::Region> {
+        let _ = (len, tail);
         None
     }
 
@@ -279,7 +354,7 @@ pub(crate) fn test_region<P: ApiPlatform>(
     platform: &P,
     len: usize,
 ) -> reims_vgpu_graphics::region::Region {
-    (platform.graphics_region(len))
+    (platform.graphics_region(len, 0))
         .or_else(|| reims_vgpu_graphics::region::Region::new(len))
         .expect("a region")
 }
@@ -374,15 +449,28 @@ pub(crate) use dma_buf::host_dma_buf;
 
 #[cfg(any(test, feature = "testkit"))]
 mod fake {
-    use reims_vgpu_vulkan::core::platform::Handle as _;
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
     use reims_vgpu_vulkan::core::testkit::platform::FAKE_REGISTRY_ID;
-    use reims_vgpu_vulkan::core::testkit::{Arg, FakePlatform};
 
     use super::*;
 
     thread_local! {
         /// Each test thread's process.
         static PLATFORM: Arc<FakePlatform> = Arc::new(FakePlatform::new());
+        /// What a fake process on this thread was told of the host memory its device may hold
+        /// ([`ApiPlatform::limit_host_memory`]), in order, each with whether a device had been
+        /// asked for on the thread before it (`fake_host_memory_limits`, in tests).
+        static HOST_MEMORY_LIMITS: std::cell::RefCell<Vec<(Option<u64>, bool)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// Whether a fake process was asked for a device on this thread.
+        static DEVICE_ASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// What fake processes on this thread were told of the host memory their device may hold,
+    /// in order, each with whether a device had been asked for on the thread before it.
+    #[cfg(test)]
+    pub(crate) fn fake_host_memory_limits() -> Vec<(Option<u64>, bool)> {
+        HOST_MEMORY_LIMITS.with(|told| told.borrow().clone())
     }
 
     /// The fake processes that import their pages blocks' views as blocks they know, each with
@@ -420,32 +508,86 @@ mod fake {
         }
 
         fn metal_device(&self, registry_id: Option<u64>) -> Option<<Self as Platform>::Device> {
+            DEVICE_ASKED.with(|asked| asked.set(true));
             match registry_id {
                 None => Some(self.device()),
                 Some(id) => (id == FAKE_REGISTRY_ID).then(|| self.device()),
             }
         }
 
-        /// Zeros, logged as rt's read-back is sent (`getBytes:bytesPerRow:fromRegion:
-        /// mipmapLevel:` on the texture), so a test sees each read-back.
+        /// Recorded, with whether a device was asked for on the thread before it
+        /// (`fake_host_memory_limits`, in tests); the fake's device holds no host memory of the
+        /// guest's past its own.
+        fn limit_host_memory(&self, bytes: Option<u64>) {
+            let asked = DEVICE_ASKED.with(std::cell::Cell::get);
+            HOST_MEMORY_LIMITS.with(|told| told.borrow_mut().push((bytes, asked)));
+        }
+
         fn read_pixels(
             &self,
-            texture: &<Self as Platform>::Texture,
+            _texture: &<Self as Platform>::Texture,
             dst: &mut [u8],
-            bytes_per_row: usize,
+            _bytes_per_row: usize,
         ) {
-            self.call_log().push(
-                texture.id(),
-                "MTLTexture",
-                "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
-                vec![Arg::U64(u64::try_from(bytes_per_row).unwrap_or(u64::MAX))],
-            );
             dst.fill(0);
         }
+
+        /// The plane a test gave the texture (`fake_exported_plane`, in tests).
+        #[cfg(all(test, target_os = "linux"))]
+        fn exported_plane(texture: &<Self as Platform>::Texture) -> Option<ExportedPlane> {
+            let id = reims_vgpu_vulkan::core::platform::Handle::id(texture);
+            (EXPORTED.lock().iter().rev()).find(|(t, _)| *t == id).map(
+                |(_, (key, life, layout))| ExportedPlane {
+                    key: *key,
+                    life: life.clone(),
+                    layout: *layout,
+                },
+            )
+        }
+
+        /// `/dev/null`, for a texture a test gave a plane.
+        #[cfg(all(test, target_os = "linux"))]
+        fn exported_file(texture: &<Self as Platform>::Texture) -> Option<std::os::fd::OwnedFd> {
+            Self::exported_plane(texture)?;
+            std::fs::File::open("/dev/null").ok().map(Into::into)
+        }
+    }
+
+    /// A texture's dma-buf plane, as `fake_exported_plane` gave it: its key, life and layout.
+    #[cfg(all(test, target_os = "linux"))]
+    type Exported = (
+        u64,
+        std::sync::Weak<()>,
+        reims_vgpu_window::direct::PlaneLayout,
+    );
+
+    /// The textures a test gave a dma-buf plane, as a platform that made them on exported memory
+    /// would, with their keys, lives and layouts (`fake_exported_plane`, in tests).
+    #[cfg(all(test, target_os = "linux"))]
+    static EXPORTED: Mutex<Vec<(reims_vgpu_vulkan::core::platform::ObjId, Exported)>> =
+        parking_lot::const_mutex(Vec::new());
+
+    /// Has the fake platform answer `texture` as lying on an exported dma-buf plane of `layout`,
+    /// under `key` ([`ApiPlatform::exported_plane`]): the texture's life token, which the test
+    /// holds as the texture would, and drops where the texture goes.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn fake_exported_plane(
+        texture: &<FakePlatform as Platform>::Texture,
+        key: u64,
+        layout: reims_vgpu_window::direct::PlaneLayout,
+    ) -> std::sync::Arc<()> {
+        let life = std::sync::Arc::new(());
+        EXPORTED.lock().push((
+            reims_vgpu_vulkan::core::platform::Handle::id(texture),
+            (key, std::sync::Arc::downgrade(&life), layout),
+        ));
+        life
     }
 }
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use fake::fake_exported_plane;
 #[cfg(test)]
-pub(crate) use fake::fake_view_imports;
+pub(crate) use fake::{fake_host_memory_limits, fake_view_imports};
 
 #[cfg(test)]
 mod tests {

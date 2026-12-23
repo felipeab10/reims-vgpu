@@ -97,8 +97,9 @@ enum {
 // unlock seed (rgfxSurfaceUnlockSeedExported), SubmitBatch's publish of a queue's ring,
 // OpenContext's doorbell page, on x86-64 CpuPats (RgfxPat.hpp), ZeroedBlocks (RgfxBlockZero.hpp),
 // Pool and PoolAddresses, which Features leaves out where the device has no pool (poolMemory),
-// PrivateBlocks, ImportAddresses, UnchangingPages and SoleHolderPages. Each bit is set by the
-// change that lands its call.
+// PrivateBlocks, ImportAddresses, UnchangingPages, SoleHolderPages, GpuTime, which Features
+// leaves out before macOS 26 (rgfxGpuTimeRelease, RgfxGpuTime.hpp), QueueCount and
+// SharedEventTokens. Each bit is set by the change that lands its call.
 constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePagesChunked |
                                           kRgfxKextFeatureSubmitBatch |
@@ -117,7 +118,10 @@ constexpr uint64_t kRgfxKextFeatureWord = kRgfxKextFeaturePagesBlock |
                                           kRgfxKextFeaturePrivateBlocks |
                                           kRgfxKextFeatureImportAddresses |
                                           kRgfxKextFeatureUnchangingPages |
-                                          kRgfxKextFeatureSoleHolderPages;
+                                          kRgfxKextFeatureSoleHolderPages |
+                                          kRgfxKextFeatureGpuTime |
+                                          kRgfxKextFeatureQueueCount |
+                                          kRgfxKextFeatureSharedEventTokens;
 
 class RgfxAccelerator;
 class RgfxAcceleratorUserClient;
@@ -243,6 +247,9 @@ bool rgfxSurfaceLocksAttach(RgfxAccelerator *accel, task_t task, uint32_t surfac
 // The device raised its vector: the locks waiting for a surface look at the queues' completions
 // again.
 void rgfxSurfaceLocksWake();
+// The locks waiting now on the GPU's writes or on a raised hold word (RgfxPassWanted.hpp): any
+// context, the device vector's filter's at primary interrupt context among them.
+uint32_t rgfxSurfaceLocksWaiting();
 // The device stopped (ReimsGraphics::quiesce): every wait of the locks wakes, finds the device
 // answering no more (RgfxAccelerator::deviceAnswers), and ends.
 void rgfxSurfaceLocksStopped();
@@ -252,8 +259,9 @@ OSObject *rgfxSurfaceLocksLookup(RgfxAccelerator *accel, task_t task, uint32_t s
 // IOSurfaceRoot, found at the first call (the accelerator ID of the kext's caches for CPU locks
 // is its), or null where there is none. Under no lock of the kext's.
 void *rgfxSurfaceLocksRoot(RgfxAccelerator *accel);
-// The device stopped (RgfxSharedTextures.cpp): the host forgot every shared texture's name at its
-// reset, so the kext lets go of its tokens, on the sweep's thread call.
+// The device stopped (RgfxSharedTextures.cpp): the host forgot every shared texture's and every
+// token-named shared event's name at its reset, so the kext lets go of their tokens, on the
+// sweeps' thread calls.
 void rgfxSharedTexturesStopped();
 // Whether this release's IOSurface exports its unlock seed (rgfxIOSurfaceUnlockSeed).
 bool rgfxSurfaceUnlockSeedExported();
@@ -378,6 +386,10 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
 	                       OSDictionary *properties, IOUserClient **handler) override;
 
+	// GPU time a client charged (RgfxGpuTime.hpp): summed into the device's busy time, whose share
+	// of each second the accelerator publishes (PerformanceStatistics). Any thread, no lock held.
+	void addGpuBusy(uint64_t ns);
+
 	// Reached from the user client. The BAR-2 device region to map into the Metal
 	// client's task (retained for the caller), and the doorbell write that wakes the
 	// host's consumer of ring `ringId`.
@@ -394,6 +406,14 @@ public:
 	// draws.10k's encode took 7.7 ms with the spans write-back, 1.05-1.3 ms write-combined.
 	// Defined with the contexts' state (RgfxAcceleratorContexts.cpp).
 	IODeviceMemory *copyWriteCombinedRegion() const;
+	// BAR 5, the scanouts of displays 1 and up, whose byte x is region offset
+	// RGFX_SCANOUTS_OFFSET + x (RgfxDisplayTable.hpp, rgfxDisplayRoom), retained for the caller:
+	// null where the framebuffer did not take DISPLAY_CONNECT, or the BAR is short of the span.
+	// Defined with the contexts' state (RgfxAcceleratorContexts.cpp).
+	IODeviceMemory *copyScanouts();
+	// The region offsets a client's window covers (RgfxAcceleratorUserClient::openWindow): BAR
+	// 2's, and BAR 5's past them where the framebuffer took DISPLAY_CONNECT.
+	UInt64 windowSpan();
 	// The device's Shared pool (RgfxPoolBlocks.hpp), defined with the contexts' state: its range
 	// as a descriptor of its own, made at the first call where the kext took RGFX_FEATURE_POOL
 	// and the device reads a range of it, and kept for the kernel's life (not retained for the
@@ -469,6 +489,21 @@ public:
 	                             UInt32 *status, RgfxTextureDescriptor *desc);
 	void unnameSharedTexture(UInt64 name);
 	static UInt64 sharedTextureRefusals();
+	// Shared events named by a token (RgfxSharedTextures.cpp, its table of event tokens): the
+	// export of the caller's shared event `eventId`, its listen queue `listen`, by the IOSurface
+	// `surfaceId` that `task` holds, posted through `client` (its SHARED_EVENT_NAME of a name
+	// takeSharedEventName gives, the device's status in `*status`), and the import of the event a
+	// token names as the caller's new event `eventId` (its SHARED_EVENT_IMPORT, the status and the
+	// event's value in `*status` and `*value`); each returns as
+	// kRgfxAccelMethodSharedEventTokenExport and Import say (RgfxUserClientABI.hpp). Each calls
+	// into IOSurface, so under no lock of the kext's. A name goes (unnameSharedEvent) once its
+	// token is held by nothing but the kext.
+	IOReturn exportSharedEventToken(RgfxAcceleratorUserClient *client, task_t task, UInt64 ctx,
+	                                UInt64 eventId, UInt64 listen, UInt32 surfaceId,
+	                                UInt32 *status);
+	IOReturn importSharedEventToken(RgfxAcceleratorUserClient *client, task_t task, UInt64 ctx,
+	                                UInt64 eventId, UInt64 listen, UInt32 surfaceId,
+	                                UInt32 *status, UInt64 *value);
 	uint32_t featureExt() const;
 	// Whether the framebuffer took SURFACE_HOLD in DRIVER_FEATURES_EXT as it started the device
 	// (RgfxSurfaceHold.hpp): a read-write lock of a cached surface then waits while its block's
@@ -681,11 +716,13 @@ public:
 	bool findSharedPipeline(const UInt8 *key, UInt64 seqno, UInt64 objId,
 	                        RgfxPipelineReflection *out);
 	void learnSharedPipeline(const UInt8 *reply, UInt32 length);
-	// `flags` (RGFX_QUEUE_*, granted by rgfxQueueFlagsGranted) go in the QUEUE_CREATE's tail;
-	// with none, the message has no tail.
-	UInt32 openQueue(const RgfxQueueCreate &create, UInt32 flags);
+	// `tail` (rgfxQueueTail: the RGFX_QUEUE_* flags sent and the queue's count) follows the
+	// QUEUE_CREATE where it holds a flag; with none, the message has no tail.
+	UInt32 openQueue(const RgfxQueueCreate &create, const RgfxQueueCreateFlags &tail);
 	// The device's feature word (kRgfxAccelMethodFeatures), read from its registers.
 	uint64_t featureWord() const;
+	// Feature bits 64 to 95 the framebuffer took (DRIVER_FEATURES_EXT), read from the register.
+	uint32_t featureExtTaken() const;
 	void closeQueue(UInt64 objId);
 	// The completion rings of the clients' queues: watchQueue maps queue `objId`'s ring header
 	// at region offset `completeOffset`, and from then on each interrupt of the device's vector
@@ -696,13 +733,17 @@ public:
 	IOReturn watchQueue(RgfxAcceleratorUserClient *client, UInt64 objId, UInt64 completeOffset);
 	void unwatchQueue(RgfxAcceleratorUserClient *client, UInt64 objId);
 	// A kernel mapping of the ring header at region offset `offset`, write-back as the bundle maps
-	// the region, with `*header` the header in it; nullptr where it lies outside the region or
-	// none is made. A watched completion ring's, and a submission ring's the kext publishes on
-	// (RgfxQueuePublish.hpp).
+	// the region, with `*header` the header in it, held for the caller, who releases it: a retain
+	// of the kept mapping of the blocks' range where the header lies there, else a mapping of the
+	// header's own pages; nullptr where it lies outside the region or none is made. A watched
+	// completion ring's, and a submission ring's the kext publishes on (RgfxQueuePublish.hpp).
 	IOMemoryMap *mapRingHeader(UInt64 offset, volatile UInt8 **header);
 	void unwatchClient(RgfxAcceleratorUserClient *client);
 	void queueInterrupt();
 	void queueFilter();
+	// The vector's counts as the registry property RgfxVectorCounts, at most once a second
+	// (RgfxVectorCounts.hpp). Thread context.
+	void publishVectorCounts();
 	// The seqno the device last completed on queue `objId` (RgfxRingHeader::completed_seqno, 0
 	// where it writes none), read from its watched completion ring; 0 where it is not watched.
 	UInt64 queueCompleted(UInt64 objId);

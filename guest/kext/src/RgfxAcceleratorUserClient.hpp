@@ -71,7 +71,9 @@ public:
 	bool isWindowServer() const { return windowServer; }
 
 	// A shared event's port's calls (RgfxSharedEventUserClient), for the port's caller `caller`
-	// in its context `ctx`: whether this client holds that context open for that task
+	// in its context `ctx`, and a token's (RgfxAccelerator::exportSharedEventToken and
+	// importSharedEventToken, for this client's own task): whether this client holds that context
+	// open for that task
 	// (rgfxPortCallerHolds); and the export and the import, each an ask of this client's, so its
 	// close waits for them, posted on the control ring and answered by the device: the export's
 	// SHARED_EVENT_NAME of the caller's shared event `eventId` as `name`, its status in
@@ -135,6 +137,10 @@ private:
 	IOReturn submitBatchMethod(IOExternalMethodArguments *arguments);
 	IOReturn takeAnswersMethod(IOExternalMethodArguments *arguments);
 	IOReturn waitCompletionsMethod(IOExternalMethodArguments *arguments);
+	// Charges `ns` of the process's GPU time (RgfxGpuTime.hpp), on its completion thread with no
+	// lock held: to the client's total, published as AppUsage at most once a second, and to the
+	// device's busy time.
+	void chargeGpu(uint64_t ns);
 	void releaseContext();
 	// An ask the close must not overtake begins (RgfxAskGate.hpp): false where the context is not
 	// open or its close has begun, else `*ctx` is the context it asks for. endAsk ends one begun,
@@ -250,6 +256,13 @@ private:
 	UInt64 completionCount;
 	bool completionsClosed;
 
+	// The process's GPU time charged so far (chargeGpu), added atomically; and, the completion
+	// thread's (its one caller in the bundle), the uptime in nanoseconds the charges have reached
+	// (rgfxGpuCharge) and that of the last AppUsage published, 0 before the first.
+	volatile SInt64 gpuChargedNs;
+	UInt64 gpuChargedUntilNs;
+	UInt64 gpuLastPublishNs;
+
 	// Under windowLock: the window's memory and its mapping in the task, its base there and its
 	// size, null and 0 while closed; how many spans were mapped in and taken back, and the time
 	// it took, logged at the close.
@@ -260,8 +273,10 @@ private:
 	UInt64 windowSize;
 	UInt64 grants;
 	UInt64 grantNs;
+	UInt64 grantMaxNs;
 	UInt64 revokes;
 	UInt64 revokeNs;
+	UInt64 revokeMaxNs;
 
 	task_t task;
 	// Whether the task is WindowServer (initWithTask), whose blocks may take the reserve the

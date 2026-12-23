@@ -74,6 +74,7 @@ pub fn run() -> Result<()> {
     ratatui::restore();
     stop_restores();
     stop_snapshots();
+    stop_compactions();
     result?;
     if app.update_requested {
         return run_update(app.update_channel);
@@ -109,6 +110,17 @@ fn stop_snapshots() {
         eprintln!(
             "warning: a snapshot being taken or restored did not stop within 2 minutes: check its \
              VM with reims-ctl snapshot list before you start it"
+        );
+    }
+}
+
+/// Stops the compactions of VMs' disks that starts run as the interface ends, and waits while
+/// each removes its copy, which leaves its disk as it was.
+fn stop_compactions() {
+    if !crate::compact::stop_all(Duration::from_secs(120)) {
+        eprintln!(
+            "warning: a compaction of a VM's disk did not stop within 2 minutes: its unfinished \
+             copy beside the disk is removed at the VM's next start"
         );
     }
 }
@@ -189,6 +201,9 @@ enum Msg {
     /// Whether QEMU has paused a running VM, by its name and QEMU's pid, because the host's disk
     /// is full, as its QMP socket answered, or why it did not answer (probe_paused).
     Paused(String, i32, Result<Option<runtime::DiskFull>, String>),
+    /// A line of the wait on an arm64 VM's first boot (watch_first_boot), which leaves the VM
+    /// free for other work, its stop among it.
+    FirstBoot(Level, String),
 }
 
 enum Overlay {
@@ -1024,6 +1039,11 @@ impl App {
                     r.paused = full;
                 }
             }
+            Msg::FirstBoot(level, line) => {
+                self.say(&line, level);
+                // Its QEMU ended, or runs again.
+                let _ = self.reload();
+            }
             Msg::Progress(vm, id, s) => {
                 self.say(&format!("{vm}: {s}"), Level::Info);
                 if let Some(Overlay::Form(_, f)) = &mut self.overlay
@@ -1580,12 +1600,23 @@ impl App {
         }
         // What runtime::warnings finds shows in the VM's details, not here.
         let host = self.host;
+        let tx = self.tx.clone();
         self.spawn(&vm.config.name.clone(), "starting", move |p| {
             // What the start did to its settings first, and why, follows the start's line.
             let mut vm = vm;
             let mut said = Vec::new();
             let warned = runtime::prepare(&mut vm, &mut |s| said.push(s.to_string()));
-            let started = runtime::start(&vm, host, false, p)?;
+            // A start that fails still tells what was done to the VM first, as the move of its
+            // disk to NVMe, which stays.
+            let started =
+                match runtime::start(&vm, host, false, &runtime::StartExtras::default(), p) {
+                    Ok(started) => started,
+                    Err(e) if said.is_empty() => return Err(e),
+                    Err(e) => bail!("{e:#}; before that, {}", said.join("; ")),
+                };
+            if started.first_boot {
+                watch_first_boot(vm.clone(), host, tx);
+            }
             let mut s = started_line(vm.name(), started.pid, &started.window);
             for n in said.iter().chain(&warned).chain(&started.note) {
                 s.push_str("; ");
@@ -1733,6 +1764,11 @@ impl App {
     }
 
     fn ask_update(&mut self) {
+        // A system's package: its updates replace reims-ctl (update::refuse_packaged).
+        if let Err(e) = update::refuse_packaged(install::packaged_here()) {
+            self.say(&format!("{e:#}"), Level::Info);
+            return;
+        }
         let i = match install::Install::load() {
             Ok(Some(i)) => i,
             Ok(None) => {
@@ -2116,9 +2152,8 @@ impl App {
         if self.offer_restart() {
             return;
         }
-        match runtime::invocation_for_print(&vm, self.host) {
-            Ok(inv) => {
-                let script = inv.shell_script(&cli::script_comment(&vm));
+        match cli::start_script(&vm, self.host, false, None, &[]) {
+            Ok(script) => {
                 self.overlay = Some(Overlay::Text {
                     title: format!(
                         "{}: the QEMU command  (w write launch.sh · y copy · Esc close)",
@@ -2332,7 +2367,7 @@ impl App {
         fields.extend([
             Field::choice("source", "macOS from", opts(&[("download", "Download it from Apple"), ("installer", "An installer image of my own"), ("disk", "A disk that has macOS already")]), "download", "reims-ctl downloads the installer, makes the VM's OpenCore image and a new disk, and the VM boots into the installer."),
             Field::choice("macos", "macOS version", options, &first, &version_help).show_if("source", &["download"]),
-            Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network (macOS 11 and later). Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
+            Field::choice("installer_kind", "Installer", opts(&[("online", "Online, about 1 GB"), ("offline", "Offline, 13 to 20 GB")]), "online", "Online is Apple's recovery image: macOS downloads the newest release as it installs. Offline holds one release whole, and installs with no network. Either is kept for the next VM, and a stopped download picks up where it stopped.").show_if("source", &["download"]),
             Field::text("release", "Release", "", "Optional: an exact release of that macOS, such as 26.6.2; empty for the newest. reims-util offline-installer list lists them.").placeholder("the newest").show_if("installer_kind", &["offline"]),
             Field::path("installer", "Installer image", "", "An installer to boot (Tab completes): a raw image, such as a recovery image's BaseSystem.img, or a DMG, converted to a raw image in the VM's directory. Once macOS is installed, eject it in the edit form (e), with the VM running or not: it goes at the VM's next start.").show_if("source", &["installer"]),
             Field::text("disk_size", "Disk size", "128G", "The new disk's size; it takes only what the guest writes.").show_if("source", &["download", "installer"]),
@@ -2485,12 +2520,14 @@ impl App {
                 "disk_controller",
                 "Disk controller",
                 options.to_vec(),
-                q.disk_controller.id(),
+                q.controller_at_start().id(),
                 "SATA, NVMe or virtio. macOS's installers and macOS find the disk on SATA or \
                  NVMe. On virtio an installed macOS 26 starts; other releases and the installers \
                  have not been tried there. Once macOS is installed, eject the installer before \
                  a move, or OpenCore may start it instead. Both can change while the VM runs, \
-                 and take effect at its next start.",
+                 and take effect at its next start. A VM made before NVMe was the default moves \
+                 to NVMe by itself at its first start with no installer attached; pick SATA to \
+                 keep it there.",
             ));
             fields.push(
                 Field::path(
@@ -2515,13 +2552,13 @@ impl App {
         let extra = c
             .extra_args
             .iter()
-            .map(|a| crate::qemu::quote(a))
+            .map(|a| crate::vm::quote_word(a))
             .collect::<Vec<_>>()
             .join(" ");
         let env = c
             .extra_env
             .iter()
-            .map(|(k, v)| format!("{k}={}", crate::qemu::quote(v)))
+            .map(|(k, v)| format!("{k}={}", crate::vm::quote_word(v)))
             .collect::<Vec<_>>()
             .join(" ");
         fields.extend([
@@ -2529,7 +2566,8 @@ impl App {
                 "extra_args",
                 "Extra QEMU args",
                 &extra,
-                "More arguments for QEMU, shell-quoted.",
+                "More arguments for QEMU, shell-quoted; one with a backslash, as a Windows path \
+                 has, in '...'.",
             )
             .placeholder("none"),
             Field::text(
@@ -2537,7 +2575,7 @@ impl App {
                 "Extra environment",
                 &env,
                 "KEY=VALUE pairs for QEMU's environment, shell-quoted; a KEY is letters, digits \
-                 and _, not starting with a digit.",
+                 and _, not starting with a digit; a VALUE with a backslash in '...'.",
             )
             .placeholder("none"),
         ]);
@@ -2585,11 +2623,9 @@ impl App {
                     let vm = create::create(spec, host, p)?;
                     if vm.config.profile == Profile::VmappleArm64 {
                         return Ok(format!(
-                            "created {} in {}: its macOS is restored · s starts it; after its \
-                             first boot, which makes its Data volume, stop it and run \
-                             reims-restore finish-eacs {}",
+                            "created {} in {}: its macOS is restored · s starts it, and its \
+                             first start makes its Data volume and starts it again",
                             vm.name(),
-                            paths::tilde(&vm.dir),
                             paths::tilde(&vm.dir)
                         ));
                     }
@@ -2651,7 +2687,7 @@ impl App {
                     self.spawn_for(f, name, first, move |p| {
                         let mut done = Vec::new();
                         if image {
-                            done.push(opencore::renew(&mut vm, picker, p)?);
+                            done.push(opencore::renew_keeping(&mut vm, picker, p)?);
                         }
                         if let Some(path) = installer {
                             done.push(set_installer(&mut vm, path, p)?);
@@ -2789,12 +2825,6 @@ impl App {
                 offline,
             });
         }
-        if !version.has_offline() {
-            bail!(
-                "{} has no offline installer (macOS 11 and later do): choose Online",
-                version.name
-            );
-        }
         let release = f.text("release");
         if release.is_empty() {
             return Ok(reims_util::Download {
@@ -2876,8 +2906,13 @@ impl App {
                 choice,
             }) => {
                 let rows = self.usb_rows(vm, devices);
-                let running = self.rows.iter().any(|r| &r.name == vm && r.pid.is_some());
-                draw_usb(f, area, vm, running, &rows, devices, *choice);
+                let row = self.rows.iter().find(|r| &r.name == vm);
+                let running = row.is_some_and(|r| r.pid.is_some());
+                let profile = row
+                    .and_then(|r| r.vm.as_ref().ok())
+                    .map_or(Profile::Q35X86_64, |v| v.config.profile);
+                let max = usb::devices_max(profile);
+                draw_usb(f, area, vm, max, running, &rows, devices, *choice);
             }
             Some(Overlay::Disks {
                 vm,
@@ -3175,7 +3210,7 @@ fn vm_menu(row: &VmRow, all: bool, host: Host) -> Vec<(VmCommand, &'static str)>
 fn usb_available(host: Host, vm: &Vm) -> Result<(), String> {
     crate::usb::available(host)?;
     if vm.config.profile == Profile::VmappleArm64 && host.os != Os::Linux {
-        return Err(format!("{}: {}", vm.name(), crate::usb::LINUX_ONLY));
+        return Err(format!("{}: {}", vm.name(), crate::usb::ONLY));
     }
     Ok(())
 }
@@ -3238,10 +3273,14 @@ fn gpu_from_choice(id: &str, list: &[GpuInfo]) -> crate::vm::Gpu {
 }
 
 const RESOLUTION_HELP: &str = "The size each window opens at, WIDTHxHEIGHT in the desktop's \
-     points, shrunk to fit the screen: one size for every display, or one for each display, \
-     comma-separated (2560x1440,1920x1080). The guest takes the window's size in pixels, and \
-     follows it as you resize it. It starts a HiDPI desktop by itself on a display whose window \
-     is at least 3840 pixels wide. On a headless start (reims-ctl start NAME --headless) it is \
+     points, shrunk to fit the screen, or the shape it keeps, WIDTH:HEIGHT: one for every \
+     display, or one for each display, comma-separated (2560x1440,16:9). The guest takes the \
+     window's size in pixels, and follows it as you resize it. It starts a HiDPI desktop by \
+     itself on a display whose window is at least 3840 pixels wide. A shape (16:9, 16:10, 4:3, \
+     21:9) keeps every size you drag the window to a whole number of the shape's steps (16:9 \
+     steps by 32x18 pixels), so the image fills the window, opening at the largest size of whole \
+     steps at most 1080 pixels high (16:9 at 1920x1080); a shape whose step is more than 256 \
+     pixels either way is refused. On a headless start (reims-ctl start NAME --headless) it is \
      each display's mode.";
 
 const REFRESH_RATE_HELP: &str = "The one refresh rate, in Hz, such as 60 or 59.94, that each \
@@ -3377,10 +3416,16 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
     if f.is_shown("graphics") {
         c.graphics = Some(Graphics::parse(&f.choice("graphics"))?);
     }
+    // The form shows the controller the next start puts the disk on, and only a choice changed
+    // from it is saved: a VM whose settings name none keeps naming none, and moves to NVMe at a
+    // start as it would without the edit (Q35::moves_to_nvme), while SATA picked is saved.
     if f.is_shown("disk_controller")
         && let Some(q) = &mut c.q35
     {
-        q.disk_controller = DiskController::parse(&f.choice("disk_controller"))?;
+        let picked = DiskController::parse(&f.choice("disk_controller"))?;
+        if picked != q.controller_at_start() {
+            q.disk_controller = Some(picked);
+        }
     }
     // Hidden on VMware SVGA, which has one display, the displays, the resolution, the windows'
     // first size, borderless and the refresh rate stay as they were.
@@ -3416,10 +3461,9 @@ fn apply_edit(vm: &mut Vm, f: &Form, gpus: Option<&[GpuInfo]>) -> Result<()> {
         .text("stop_timeout")
         .parse()
         .context("shutdown timeout: seconds")?;
-    c.extra_args =
-        shlex::split(&f.text("extra_args")).context("extra QEMU args: unbalanced quotes")?;
+    c.extra_args = crate::vm::split_args(&f.text("extra_args"), "extra QEMU args")?;
     c.extra_env.clear();
-    for kv in shlex::split(&f.text("extra_env")).context("extra environment: unbalanced quotes")? {
+    for kv in crate::vm::split_args(&f.text("extra_env"), "extra environment")? {
         let (k, v) = kv
             .split_once('=')
             .with_context(|| format!("extra environment takes KEY=VALUE, not {kv:?}"))?;
@@ -3443,6 +3487,28 @@ fn ssh_port_field(f: &Form) -> Result<Option<u16>> {
 /// on a host where no window can open, with why where reims-vgpu said (as for a GPU that presents
 /// to no window system of the desktop), or that its window has not shown yet, and the key that
 /// shows its screen in this terminal.
+/// Waits on the first boot of `vm`, which the interface's start just started, on a thread of its
+/// own, as the command line's start does ([`crate::first_boot::wait`]), telling the interface each
+/// line. The VM is not busy meanwhile, so it can be stopped; where the interface quits first, the
+/// VM's next start finishes it.
+fn watch_first_boot(vm: Vm, host: Host, tx: Sender<Msg>) {
+    std::thread::spawn(move || {
+        let name = vm.name().to_string();
+        let say = |level, line: String| {
+            let _ = tx.send(Msg::FirstBoot(level, line));
+        };
+        let extras = runtime::StartExtras::default();
+        let waited = crate::first_boot::wait(&vm, host, false, &extras, &mut |s| {
+            say(Level::Info, format!("{name}: {s}"))
+        });
+        match waited {
+            Ok(Some(started)) => say(Level::Ok, started_line(&name, started.pid, &started.window)),
+            Ok(None) => {}
+            Err(e) => say(Level::Error, format!("{name}: {e:#}")),
+        }
+    });
+}
+
 fn started_line(name: &str, pid: i32, window: &StartWindow) -> String {
     let view = VmCommand::View.key();
     match window {
@@ -3626,8 +3692,8 @@ of its own. A VM runs reims-vgpu's own GPU device unless its settings choose ano
               you want to keep it. A restore cut off part way (a power cut, say) holds
               the VM until Enter on that snapshot finishes it. More in reims-ctl
               snapshot --help
-  c           show the QEMU command it runs, to write as launch.sh (w) or copy (y):
-              run it yourself, without reims-ctl
+  c           show a script that starts it as start does, with the QEMU command it
+              runs, to write as launch.sh (w) or copy (y)
   v           show a running VM's screen here, in the terminal, and use its keyboard and
               mouse from here: for a host with no screen or a VM started headless, over SSH
               too. Ctrl-] comes back
@@ -3763,12 +3829,14 @@ fn draw_confirm(
 }
 
 /// Draws the USB devices' view of the VM `vm`: each of `rows` with a box checked where the VM
-/// has the device, its name, IDs and notes, `choice` highlighted, and what lets QEMU open the
-/// devices this user can't.
+/// has the device, its name, IDs and notes, `choice` highlighted, what lets QEMU open the
+/// devices this user can't, and the most devices its machine takes, `max`.
+#[allow(clippy::too_many_arguments)]
 fn draw_usb(
     f: &mut Frame,
     area: Rect,
     vm: &str,
+    max: usize,
     running: bool,
     rows: &[usb::Row],
     devices: &[usb::HostDevice],
@@ -3791,10 +3859,10 @@ fn draw_usb(
     );
     lines.push(Line::from(""));
     let first_row = lines.len();
-    if rows.is_empty() {
-        lines.push(Line::from(
-            "No USB devices are plugged into this host, other than hubs.",
-        ));
+    // Why none is listed, where QEMU's libusb, which lists them on Windows, can't be loaded.
+    let unlisted = devices.is_empty().then(usb::unlisted).flatten();
+    if rows.is_empty() || unlisted.is_some() {
+        lines.push(Line::from(usb::none_listed(unlisted)));
     }
     let name_w = rows
         .iter()
@@ -3810,7 +3878,9 @@ fn draw_usb(
             name.push('…');
         }
         let notes = r.notes(devices);
-        closed |= r.device.as_ref().is_some_and(|d| !d.usable());
+        // The hint below is for devices QEMU can't open, not for one holding a disk the host uses,
+        // which the guard refuses whatever its driver.
+        closed |= (r.device.as_ref()).is_some_and(|d| !d.usable() && d.holds().is_none());
         let text = format!(
             "{} [{}] {name:<name_w$}  {}{}",
             if i == choice { "›" } else { " " },
@@ -3839,8 +3909,7 @@ fn draw_usb(
     }
     lines.push(
         Line::from(format!(
-            "Space give or take back · r rescan · Esc close · up to {} devices a VM",
-            crate::vm::USB_DEVICES_MAX
+            "Space give or take back · r rescan · Esc close · up to {max} devices for {vm}"
         ))
         .dim(),
     );
@@ -4574,6 +4643,39 @@ mod tests {
         assert_eq!((app.quit, app.restart), (true, Some(exe)));
     }
 
+    /// The create form's macOS versions are those reims-ctl downloads, macOS 11 and later, of
+    /// reims-util's list, newest first and chosen: one below 11 is not offered.
+    #[test]
+    fn the_create_form_offers_macos_11_and_later() {
+        let env = crate::testenv::Env::new("tui-versions");
+        let list = r#"{"event":"done","result":[{"name":"macOS Tahoe 26","slug":"tahoe"},{"name":"macOS Big Sur 11","slug":"big-sur"},{"name":"macOS Catalina 10.15","slug":"catalina"},{"name":"macOS High Sierra 10.13","slug":"high-sierra"}]}"#;
+        let util = crate::testenv::program(
+            &env.root.join("reims-util"),
+            &format!("#!/bin/sh\necho '{list}'\n"),
+        );
+        env.set("REIMS_CTL_UTIL", &util);
+        let mut app = App::with(Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        });
+        // x86-64, the first of the host's two
+        press(&mut app, [KeyCode::Char('n'), KeyCode::Enter]);
+        let f = form(&app);
+        let field = f.fields.iter().find(|f| f.key == "macos").unwrap();
+        let form::Value::Choice { options, .. } = &field.value else {
+            panic!("the macOS version is no choice");
+        };
+        let offered: Vec<_> = options
+            .iter()
+            .map(|(slug, name)| (slug.as_str(), name.as_str()))
+            .collect();
+        assert_eq!(
+            offered,
+            [("tahoe", "macOS Tahoe 26"), ("big-sur", "macOS Big Sur 11")]
+        );
+        assert_eq!(f.choice("macos"), "tahoe");
+    }
+
     #[test]
     fn a_create_that_fails_keeps_its_form_open_with_the_error() {
         // The create and the list it reads again use these VMs, not the user's.
@@ -4840,6 +4942,7 @@ mod tests {
             id: "fffe:0001".into(),
             port: None,
             name: "Gadget Away".into(),
+            serial: None,
         }];
         vm.save().unwrap();
         let mut reg = Registry::default();
@@ -4863,7 +4966,7 @@ mod tests {
         press(&mut app, [KeyCode::Char('p')]);
         assert!(app.overlay.is_none());
         let said = &app.status.as_ref().unwrap().0;
-        assert_eq!(said, crate::usb::LINUX_ONLY);
+        assert_eq!(said, crate::usb::ONLY);
 
         let mut app = App::with(LINUX);
         app.reload().unwrap();
@@ -5066,42 +5169,113 @@ mod tests {
         assert!(draw_lacks(&mut terminal, &mut app).0);
     }
 
-    /// A VM's edit form offers its disk's controller as its settings have it, and saves the one
-    /// picked.
+    /// The edit form's extra QEMU args and extra environment refuse a backslash typed outside
+    /// single quotes, which the shell's quoting would drop from a Windows path.
+    #[test]
+    fn the_edit_form_refuses_a_backslash_outside_single_quotes() {
+        for (key, typed) in [
+            ("extra_args", r"-qmp unix:D:\vms\fe.sock"),
+            ("extra_env", r"VK_DRIVER_FILES=C:\icd\a.json"),
+        ] {
+            let mut app = test_app(vec![vm_row("t")]);
+            app.open_edit();
+            for _ in 0..form(&app).fields.len() {
+                if form(&app).focused_key() == key {
+                    break;
+                }
+                press(&mut app, [KeyCode::Down]);
+            }
+            press(&mut app, typed.chars().map(KeyCode::Char));
+            assert_eq!(form(&app).text(key), typed);
+            let mut vm = vm_row("t").vm.unwrap();
+            let e = apply_edit(&mut vm, form(&app), None).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("backslash outside single quotes"),
+                "{key}: {e:#}"
+            );
+        }
+    }
+
+    /// The edit form shows a VM's saved QEMU args and environment so that saving it unchanged
+    /// keeps them: a word with a backslash, or with quotes of both kinds, shows between single
+    /// quotes, which the form reads back as written.
+    #[test]
+    fn the_edit_form_keeps_saved_words_with_backslashes() {
+        let args = [r"unix:D:\vms\fe.sock", r#"it's "x""#, "a b", r"\\srv\share"];
+        let mut row = vm_row("t");
+        let c = &mut row.vm.as_mut().unwrap().config;
+        c.extra_args = args.map(String::from).to_vec();
+        c.extra_env = [("VK_DRIVER_FILES".to_string(), r"C:\icd\a.json".to_string())].into();
+        let mut app = test_app(vec![row]);
+        app.open_edit();
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.extra_args, args);
+        let driver = vm.config.extra_env.get("VK_DRIVER_FILES");
+        assert_eq!(driver.map(String::as_str), Some(r"C:\icd\a.json"));
+    }
+
+    /// A VM's edit form offers its disk's controller as its next start has it, and saves the one
+    /// picked where it differs: a VM whose settings name none, made before NVMe was the default,
+    /// shows NVMe, which the start moves it to, with no installer attached, and SATA with one,
+    /// and keeps naming none unless another is picked; SATA picked is saved.
     #[test]
     fn the_edit_form_picks_a_vms_disk_controller() {
         let mut nvme = vm_row("n");
         let q = nvme.vm.as_mut().unwrap().config.q35.as_mut().unwrap();
-        q.disk_controller = DiskController::Nvme;
-        let mut app = test_app(vec![vm_row("t"), nvme]);
+        q.disk_controller = Some(DiskController::Nvme);
+        let mut installer = vm_row("i");
+        let q = installer.vm.as_mut().unwrap().config.q35.as_mut().unwrap();
+        q.installer = Some("/isos/BaseSystem.img".into());
+        let mut app = test_app(vec![vm_row("t"), nvme, installer]);
         app.table.select(Some(1));
         app.open_edit();
         assert_eq!(form(&app).choice("disk_controller"), "nvme");
+        // With its installer attached, it shows SATA, and an edit keeps it naming none.
+        app.overlay = None;
+        app.table.select(Some(2));
+        app.open_edit();
+        assert_eq!(form(&app).choice("disk_controller"), "ahci");
+        let mut vm = app.selected_vm().unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.q35.unwrap().disk_controller, None);
+        // With none, it shows NVMe, and an edit keeps it naming none.
         app.overlay = None;
         app.table.select(Some(0));
         app.open_edit();
-        assert_eq!(form(&app).choice("disk_controller"), "ahci");
+        assert_eq!(form(&app).choice("disk_controller"), "nvme");
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.q35.unwrap().disk_controller, None);
         for _ in 0..form(&app).fields.len() {
             if form(&app).focused_key() == "disk_controller" {
                 break;
             }
             press(&mut app, [KeyCode::Down]);
         }
-        press(&mut app, [KeyCode::Right]);
-        let mut vm = vm_row("t").vm.unwrap();
-        apply_edit(&mut vm, form(&app), None).unwrap();
-        assert_eq!(vm.config.q35.unwrap().disk_controller, DiskController::Nvme);
-        // virtio is the next, and SATA again after it.
+        // virtio is the next, then SATA, each saved as picked.
         press(&mut app, [KeyCode::Right]);
         assert_eq!(form(&app).choice("disk_controller"), "virtio");
         let mut vm = vm_row("t").vm.unwrap();
         apply_edit(&mut vm, form(&app), None).unwrap();
         assert_eq!(
             vm.config.q35.unwrap().disk_controller,
-            DiskController::Virtio
+            Some(DiskController::Virtio)
         );
         press(&mut app, [KeyCode::Right]);
         assert_eq!(form(&app).choice("disk_controller"), "ahci");
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(
+            vm.config.q35.unwrap().disk_controller,
+            Some(DiskController::Ahci)
+        );
+        // NVMe again names none still: the start moves it.
+        press(&mut app, [KeyCode::Right]);
+        assert_eq!(form(&app).choice("disk_controller"), "nvme");
+        let mut vm = vm_row("t").vm.unwrap();
+        apply_edit(&mut vm, form(&app), None).unwrap();
+        assert_eq!(vm.config.q35.unwrap().disk_controller, None);
     }
 
     /// A VM's edit form shows its refresh rate, auto where it has none, and saves what is typed

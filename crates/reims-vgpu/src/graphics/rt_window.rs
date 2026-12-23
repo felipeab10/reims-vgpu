@@ -23,6 +23,12 @@
 //! to its end. The sink makes no presenter on a lost device, nor the window's surface: a window
 //! made after the loss stays empty.
 //!
+//! **The window's plane.** On Linux under Wayland, a presenter keeps the window's direct route
+//! (`super::direct`), over the plane its window gives it: each draw first has the route decide
+//! the frame (`ScanoutDraw::on_plane`), and a frame shown on the plane takes no image of the
+//! swapchain and draws nothing. The plane shows frames only once the swapchain has presented one
+//! of the drawable's size, so the window's own surface has a buffer of its size under the plane.
+//!
 //! **A frame's GPU time** is counted for the host's summary where it counts the window's times
 //! (`reims_vgpu_vulkan::rt_platform::window_times`): a completed handler of the frame's command
 //! buffer, added after its presents' handler and before its commit, hands on its GPU start and
@@ -126,6 +132,11 @@ impl FrameSink for RtScanoutSink {
             Ok(swapchain) => Some(Box::new(RtPresenter {
                 draw: Arc::clone(&self.draw),
                 swapchain,
+                last_present: None,
+                #[cfg(target_os = "linux")]
+                direct: target.direct_plane().map(super::direct::DirectRoute::new),
+                #[cfg(target_os = "linux")]
+                presented_size: None,
             })),
             Err(refused) => {
                 log::warn!(
@@ -164,15 +175,40 @@ fn swapchain_over(
 }
 
 /// A graphics window's presenter on the rt platform: the scanout's draw and the window's
-/// swapchain, on its render thread.
+/// swapchain, on its render thread, and on Linux the window's direct route, where its window
+/// system gives it a plane (`super::direct`).
 struct RtPresenter {
     /// The scanout's buffer, the queue and the scanout.
     draw: Arc<ScanoutDraw<RtPlatform>>,
     /// The swapchain.
     swapchain: RtSwapchain,
+    /// The latest guest `PRESENT_SURFACE` number shown by the window's previous swapchain present,
+    /// or `None` when the previous present showed a scanout or none has been presented yet.
+    last_present: Option<u64>,
+    /// The window's direct route, over its plane, where the window system gives one: dropped
+    /// with the presenter, before the window goes, as the swapchain is.
+    #[cfg(target_os = "linux")]
+    direct: Option<super::direct::DirectRoute>,
+    /// The drawable's size the swapchain last presented: the plane shows frames only once the
+    /// window's own surface has a buffer of the window's size under it.
+    #[cfg(target_os = "linux")]
+    presented_size: Option<(u64, u64)>,
 }
 
 impl Presenter for RtPresenter {
+    /// The window's direct route's look, where the window has one and it waits on a release
+    /// (`super::direct`): nothing otherwise, with no runtime entry, as on every host without a
+    /// plane.
+    fn look(&mut self) -> reims_vgpu_window::Look {
+        #[cfg(target_os = "linux")]
+        if let Some(route) = self.direct.as_mut()
+            && route.waits()
+        {
+            return entry::run(|_| self.draw.look(route));
+        }
+        reims_vgpu_window::Look::default()
+    }
+
     /// The next image, the display drawn into it, with `cursor` drawn over it where the window
     /// draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and `overlay` over all
     /// of it where the window shows one ("The window's overlay"), and its present once
@@ -188,6 +224,23 @@ impl Presenter for RtPresenter {
     ) -> Drawn {
         entry::run(|_| {
             self.draw.drawn(drawable, scale);
+            #[cfg(target_os = "linux")]
+            if let Some(route) = self.direct.as_mut() {
+                let device = &self.draw.device;
+                let here = |node: (u32, u32)| device.composited_here(node);
+                let frame = super::sink::PlaneFrame {
+                    drawable,
+                    scale,
+                    region,
+                    cursor: cursor.is_some(),
+                    overlay: overlay.is_some(),
+                    own_pass: self.presented_size != Some(drawable),
+                    here: &here,
+                };
+                if self.draw.on_plane(route, &frame) == super::direct::Took::Plane {
+                    return Drawn::Presented;
+                }
+            }
             let frame = match self.swapchain.acquire(drawable) {
                 Acquired::Image(frame) => frame,
                 Acquired::Retry => return Drawn::Retry,
@@ -202,6 +255,7 @@ impl Presenter for RtPresenter {
             let committed = self.draw.scoped(|| {
                 let (command_buffer, presents) =
                     self.draw.encode(texture, region, cursor, overlay)?;
+                let latest = presents.latest().0;
                 // A draw dropped here answers its presents at the next refresh.
                 if !swapchain.encode_ready(frame, &command_buffer) {
                     return None;
@@ -215,26 +269,60 @@ impl Presenter for RtPresenter {
                     no_catch(command_buffer.add_completed_handler(OnFault::Die, ran));
                 }
                 no_catch(command_buffer.commit(OnFault::Die));
-                Some(command_buffer)
+                Some((command_buffer, latest))
             });
-            let Some(command_buffer) = committed else {
+            let Some((command_buffer, latest)) = committed else {
                 return Drawn::Nothing;
             };
             match self.swapchain.present(frame, &command_buffer) {
-                true => Drawn::Presented,
+                true => {
+                    if is_surface_redraw(self.last_present, latest) {
+                        window_times::redraw();
+                    }
+                    self.last_present = latest;
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.presented_size = Some(drawable);
+                        if let Some(route) = self.direct.as_mut() {
+                            self.draw.presented_own(route);
+                        }
+                    }
+                    Drawn::Presented
+                }
                 false => Drawn::Nothing,
             }
         })
     }
 }
 
+/// Whether a swapchain present showing guest surface `latest` redrew the same presented guest
+/// surface as the window's `previous` swapchain present: scanout draws (`None`) and new guest
+/// presents are not surface redraws.
+fn is_surface_redraw(previous: Option<u64>, latest: Option<u64>) -> bool {
+    latest.is_some() && latest == previous
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
 
     use ash::vk;
+    use reims_vgpu_window::{Window, WindowConfig};
 
     use super::*;
+
+    /// A swapchain present counts as a surface redraw only when it presents the same guest
+    /// `PRESENT_SURFACE` number as the window's previous swapchain present.
+    #[test]
+    fn surface_redraw_detects_repeated_guest_present_only() {
+        assert!(!is_surface_redraw(None, None));
+        assert!(!is_surface_redraw(None, Some(0)));
+        assert!(!is_surface_redraw(Some(0), Some(1)));
+        assert!(is_surface_redraw(Some(1), Some(1)));
+        assert!(!is_surface_redraw(Some(1), None));
+        assert!(!is_surface_redraw(Some(42), Some(0)));
+    }
 
     /// A window that makes no surface, counting the surfaces asked of it.
     #[derive(Default)]
@@ -296,10 +384,56 @@ mod tests {
     #[test]
     #[ignore = "opens a window on the host's desktop"]
     fn on_vulkan_a_window_shows_on_the_desktop() {
-        use std::time::Duration;
+        let showed = on_the_desktop(WindowConfig::default(), (1280, 720), |_| {
+            // Up for a few seconds more, for a look at the desktop.
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        assert!(showed, "the window presented no frame in 20 s");
+    }
 
-        use reims_vgpu_window::{Window, WindowConfig};
+    /// On the host's desktop, the reims-graphics display's window keeping 16:9 shows, and stays
+    /// up while the test's standard input stays open, ten minutes at most, a new frame each
+    /// 50 ms: the window the shape lock's legs on X11 and Wayland drag, reading its size from the
+    /// window system after each move and after the release (`reims-vgpu-window`'s
+    /// `features.md`, "A shape kept"). It prints `SHAPED WINDOW SHOWN` once it shows. Ignored,
+    /// as it opens a window on the desktop; run as the test above is, with the window system's
+    /// `WAYLAND_DISPLAY` or `DISPLAY`
+    #[test]
+    #[ignore = "opens a window on the host's desktop"]
+    fn on_vulkan_a_shaped_window_stays_up_for_a_drag() {
+        use std::io::Read as _;
+        use std::sync::mpsc;
 
+        let config = WindowConfig {
+            keeps_its_size: true,
+            shape: Some(reims_vgpu_window::geometry::Shape::new(16, 9).expect("16:9")),
+            ..WindowConfig::default()
+        };
+        let showed = on_the_desktop(config, (1920, 1080), |window| {
+            println!("SHAPED WINDOW SHOWN");
+            let (closed, input) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("drag-stdin".into())
+                .spawn(move || {
+                    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+                    let _ = closed.send(());
+                })
+                .expect("the thread reading standard input");
+            for _ in 0..12_000 {
+                if input.try_recv().is_ok() {
+                    break;
+                }
+                window.new_frame();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        assert!(showed, "the window presented no frame in 20 s");
+    }
+
+    /// Opens a display's window with `config` on rt's device, offering `mode`, and waits up to
+    /// 20 s for it to show, a new frame each 50 ms; where it shows, `held` has it, and it then
+    /// closes. Whether it showed.
+    fn on_the_desktop(config: WindowConfig, mode: (u16, u16), held: impl FnOnce(&Window)) -> bool {
         reims_vgpu_vulkan::core::logging::init();
         let platform = crate::rt_test_end::platform();
         let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
@@ -310,15 +444,10 @@ mod tests {
             ..Shown::default()
         });
         let presented = Arc::new(Presented::<RtPlatform>::default());
-        let window = Window::new(
-            WindowConfig::default(),
-            0,
-            reims_vgpu_window::handle::title(0),
-        );
-        window.offered_mode(1280, 720);
+        let window = Window::new(config, 0, reims_vgpu_window::handle::title(0));
+        window.offered_mode(mode.0, mode.1);
         let made = entry::run(|_| sink(Arc::clone(&platform), &region, &shown, &presented));
         window.attach(made.expect("a sink on rt's device"));
-        // 20 s at most, a new frame each 50 ms.
         for _ in 0..400 {
             if window.shown() {
                 break;
@@ -327,9 +456,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         let showed = window.shown();
-        // Up for a few seconds more, for a look at the desktop.
-        std::thread::sleep(Duration::from_secs(4));
+        if showed {
+            held(&window);
+        }
         entry::run(|_| window.close());
-        assert!(showed, "the window presented no frame in 20 s");
+        showed
     }
 }

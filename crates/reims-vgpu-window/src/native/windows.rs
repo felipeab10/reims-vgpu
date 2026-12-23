@@ -24,6 +24,18 @@
 //!   3.4.18's code, `WIN_GrabKeyboard`). No hook sees Win+L or Ctrl+Alt+Del: they stay
 //!   Windows' own. Windows calls the hook on that thread, so it is answered
 //!   between the thread's events and jobs.
+//! - **The host's input method is off** in every window ([`input_method_off`]): the guest takes
+//!   keys, not text, and an input method (IME) that composes, as Japanese, Chinese and Korean
+//!   ones do, would compose the keys typed in the window and show its own composition over it,
+//!   while each key reached the guest too: SDL sends a key the IME takes (`VK_PROCESSKEY`) with
+//!   the scan code its message carries. SDL turns the input method off as it makes each window
+//!   (`WIN_StopTextInput`), but keeps one input method state for the process, set up from its
+//!   first window, whose input context alone it then takes away (read from SDL 3.4.18's code,
+//!   `IME_Init`, `IME_Disable`, `WIN_WindowProc`): the second and later windows kept theirs. So
+//!   the library takes away each window's input context itself as SDL makes it, before it shows
+//!   (`ImmAssociateContextEx` with no context and no flags), on the UI thread, which made it. SDL
+//!   gives a window a context again only as text input starts (`SDL_StartTextInput`), which the
+//!   library never calls, and its first window as its video ends (`IME_Quit`).
 //! - **The compositor's GPU**: Windows names none to a window's client ([`compositor_device`]),
 //!   so the window presents on the runtime's device, as a window does where Linux names none.
 //! - **The release chord's keys** ([`HOST_OS`]): the Windows keys are SDL's GUI keys, the keys
@@ -57,6 +69,20 @@
 //!   one does (`super::sdl_thread::sdl::fit_offered`). Windows tells it by `IsWindowArranged`,
 //!   which the window looks up in user32 as it first asks, so the process starts on a Windows
 //!   whose user32 has no such export, where no window counts as arranged.
+//! - **A shape kept** ([`keep_shape`]): a window that keeps a shape (`crate::geometry::Shape`)
+//!   takes whole steps of it through the person's drag. Windows' sizing loop sends the window
+//!   `WM_SIZING` with the frame's rectangle as the pointer moves, before it sizes the window, and
+//!   takes the rectangle back as the handler leaves it. SDL calls its message hook with each
+//!   message a window gets during a modal loop, the rectangle's pointer among them, before it
+//!   handles the message itself, and takes the message back as the hook leaves it (read from
+//!   SDL 3.4.18's code, `WIN_WindowProc` and `DispatchModalLoopMessageHook`); SDL itself changes
+//!   the rectangle only for a window given an aspect ratio, which this one is not. So the hook
+//!   makes the rectangle the frame of the most whole steps inside it, led by the edge dragged
+//!   (`crate::sdl::units::shaped_drag`): the window never takes a size off its steps, and the
+//!   dragged edges give up the difference, the others staying where they were. The content's
+//!   borders are the frame's rectangle less the client area's (`GetWindowInfo`), measured at
+//!   each message. A maximized or arranged window is sized by the system and sends none, and
+//!   keeps the size it is given (`super::sdl_thread::sdl::fit_offered`).
 //! - **The close's question** ([`ask_in_a_message_box`]) is the system's message box
 //!   (`MessageBoxW`), which the window owns, shown on the question thread
 //!   (`super::sdl_thread::dialog`), not the UI thread: a message box runs its modal loop on the
@@ -66,7 +92,7 @@
 //!   (`SetDlgItemTextW`): Turn Off left of Cancel, the default, which Return and Escape answer. The
 //!   display's end sends it Cancel ([`end_message_box`]).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::OnceLock;
@@ -77,7 +103,7 @@ use sdl3_sys::everything::{
     SDL_Window,
 };
 use windows_sys::Win32::Foundation::{
-    FALSE, HWND, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
+    FALSE, HWND, LPARAM, LRESULT, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, TRUE, WPARAM,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -85,17 +111,21 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Input::Ime::{ImmAssociateContextEx, ImmGetContext, ImmReleaseContext};
 use windows_sys::Win32::UI::Shell::TaskbarList;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, HCBT_ACTIVATE, HCBT_DESTROYWND, IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING,
-    MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW, SetDlgItemTextW,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WM_COMMAND, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE,
+    CallNextHookEx, GetWindowInfo, HCBT_ACTIVATE, HCBT_DESTROYWND, IDCANCEL, IDOK, MB_DEFBUTTON2,
+    MB_ICONWARNING, MB_OKCANCEL, MB_SETFOREGROUND, MSG as WinMsg, MessageBoxW, PostMessageW,
+    SetDlgItemTextW, SetWindowsHookExW, UnhookWindowsHookEx, WH_CBT, WINDOWINFO, WM_COMMAND,
+    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_SIZING,
 };
 use windows_sys::core::{BOOL, GUID, HRESULT};
 
 use super::sdl_thread::dialog::{self, Ender};
 use crate::close::{self, Answer};
+use crate::geometry::Shape;
 use crate::grab::HostOs;
+use crate::sdl::units::{self, Edge, Units};
 
 /// The OS whose names the title gives the release chord's keys: Ctrl+Alt+Win (the module doc).
 pub(super) const HOST_OS: HostOs = HostOs::Windows;
@@ -173,6 +203,53 @@ pub(super) unsafe fn handle_of(window: *mut SDL_Window) -> *mut c_void {
     }
 }
 
+/// Turns the host's input method off in SDL's window `window`, titled `title` (the module doc,
+/// "The host's input method is off"): the window is given no input context, so no input method
+/// composes the keys typed in it. Where SDL names no window handle, or the window still has a
+/// context after it (`has_input_context`), it is logged.
+///
+/// # Safety
+///
+/// On the UI thread, which made `window`, a window SDL has open.
+pub(super) unsafe fn input_method_off(window: *mut SDL_Window, title: &str) {
+    // SAFETY: the caller's promise.
+    let hwnd = unsafe { handle_of(window) };
+    let refused = if hwnd.is_null() {
+        Some("SDL names no window handle")
+    } else {
+        // SAFETY: the window's handle, on the thread that made it; no input context, for that
+        // window alone (no flags). What it answers is not read: the window's context after it
+        // is, which is what the call is for.
+        unsafe { ImmAssociateContextEx(hwnd, null_mut(), 0) };
+        // SAFETY: as above.
+        unsafe { has_input_context(hwnd) }.then_some("the window kept its input context")
+    };
+    if let Some(why) = refused {
+        log::warn!(
+            target: "reims_vgpu_window", kind:% = why;
+            "window {title:?}: the host's input method stays on ({why}), so it can compose the \
+             keys typed in it"
+        );
+    }
+}
+
+/// Whether the window whose handle is `hwnd` has an input context, which an input method composes
+/// the keys typed in the window with (`ImmGetContext`); a context taken is given back.
+///
+/// # Safety
+///
+/// On the thread that made `hwnd`, a live window.
+unsafe fn has_input_context(hwnd: HWND) -> bool {
+    // SAFETY: the caller's promise.
+    let context = unsafe { ImmGetContext(hwnd) };
+    if context.is_null() {
+        return false;
+    }
+    // SAFETY: the context just taken, of that window, given back once.
+    unsafe { ImmReleaseContext(hwnd, context) };
+    true
+}
+
 /// Sets SDL's hook of the UI thread's window messages (the module doc, "Modal loops"), as SDL's
 /// video starts on it.
 pub(super) fn hook_messages() {
@@ -180,10 +257,11 @@ pub(super) fn hook_messages() {
     unsafe { SDL_SetWindowsMessageHook(Some(message_hook), null_mut()) };
 }
 
-/// SDL's message hook (the module doc, "Modal loops"), on the UI thread: each message SDL takes
-/// from the thread's queue, and each a window gets as a modal loop starts and while it runs. A
-/// loop's start has the window's input lift what it holds; SDL handles every message as it would
-/// without the hook.
+/// SDL's message hook (the module doc, "Modal loops" and "A shape kept"), on the UI thread: each
+/// message SDL takes from the thread's queue, and each a window gets as a modal loop starts and
+/// while it runs. A loop's start has the window's input lift what it holds, and a drag of a
+/// window that keeps a shape is made whole steps of it ([`shape_drag`]); SDL handles every
+/// message as it would without the hook.
 unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool {
     // SAFETY: SDL hands a Win32 MSG, which sdl3-sys leaves opaque without a windows-sys feature
     // of its own (it has none for this windows-sys): windows-sys's is the same C struct.
@@ -193,7 +271,106 @@ unsafe extern "C" fn message_hook(_userdata: *mut c_void, msg: *mut MSG) -> bool
     if starts_modal_loop(msg.message) {
         super::sdl_thread::sdl::modal_loop_started(msg.hwnd);
     }
+    if msg.message == WM_SIZING {
+        // SAFETY: a `WM_SIZING` of Windows' sizing loop, whose `lParam` is its rectangle.
+        unsafe { shape_drag(msg) };
+    }
     true
+}
+
+thread_local! {
+    /// The UI thread's windows that keep a shape, by handle, with SDL's sizes on their screen
+    /// ([`keep_shape`]).
+    static SHAPED: RefCell<Vec<(usize, Shape, Units)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Has the window whose handle is `hwnd`, of this thread, keep `shape` through the person's drag
+/// (the module doc, "A shape kept"), in SDL's sizes `units` on its screen.
+pub(super) fn keep_shape(hwnd: *mut c_void, shape: Shape, units: Units) {
+    SHAPED.with(|shaped| {
+        let mut shaped = shaped.borrow_mut();
+        shaped.retain(|&(at, ..)| at != hwnd as usize);
+        shaped.push((hwnd as usize, shape, units));
+    });
+}
+
+/// The window whose handle is `hwnd` is in SDL's sizes `units` now, where it keeps a shape: its
+/// screen changed.
+pub(super) fn shape_units(hwnd: *mut c_void, units: Units) {
+    SHAPED.with(|shaped| {
+        if let Some(kept) = shaped
+            .borrow_mut()
+            .iter_mut()
+            .find(|(at, ..)| *at == hwnd as usize)
+        {
+            kept.2 = units;
+        }
+    });
+}
+
+/// The window whose handle is `hwnd` keeps no shape: it goes.
+pub(super) fn forget_shape(hwnd: *mut c_void) {
+    SHAPED.with(|shaped| shaped.borrow_mut().retain(|&(at, ..)| at != hwnd as usize));
+}
+
+/// The shape the window whose handle is `hwnd` keeps, with SDL's sizes on its screen.
+fn shape_of(hwnd: HWND) -> Option<(Shape, Units)> {
+    SHAPED.with(|shaped| {
+        shaped
+            .borrow()
+            .iter()
+            .find(|&&(at, ..)| at == hwnd as usize)
+            .map(|&(_, shape, units)| (shape, units))
+    })
+}
+
+/// A drag of an edge of a window (`WM_SIZING`, whose `wParam` names the edge and whose `lParam`
+/// points at the frame's rectangle, in screen pixels): where the window keeps a shape, the
+/// rectangle becomes the frame of the most whole steps inside it, led by the edge
+/// (`units::shaped_drag`, the module doc's "A shape kept"). Nothing where the window keeps none,
+/// or Windows names no edge or tells no borders.
+///
+/// # Safety
+///
+/// `msg` is a `WM_SIZING` of Windows' sizing loop, on the UI thread, whose `lParam` is null or
+/// points at its rectangle.
+unsafe fn shape_drag(msg: &WinMsg) {
+    let Some((shape, units)) = shape_of(msg.hwnd) else {
+        return;
+    };
+    let (Some(edge), Some(chrome)) = (Edge::of_wmsz(msg.wParam), chrome_of(msg.hwnd)) else {
+        return;
+    };
+    // SAFETY: the rectangle the message points at (the caller's promise), Windows' to take back.
+    let Some(rect) = (unsafe { (msg.lParam as *mut RECT).as_mut() }) else {
+        return;
+    };
+    let dragged = [rect.left, rect.top, rect.right, rect.bottom];
+    let [left, top, right, bottom] = units::shaped_drag(edge, dragged, chrome, shape, units);
+    *rect = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+}
+
+/// The borders of the window whose handle is `hwnd` past its content, each side (left, top,
+/// right, bottom), in screen pixels: its frame's rectangle, the one a drag sizes, less its client
+/// area's (`GetWindowInfo`). `None` where Windows tells neither.
+fn chrome_of(hwnd: HWND) -> Option<[i32; 4]> {
+    // SAFETY: WINDOWINFO is plain data, for which all zeroes is a valid value.
+    let mut info: WINDOWINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<WINDOWINFO>() as u32;
+    // SAFETY: a window handle, and a WINDOWINFO of its size to fill.
+    let told = unsafe { GetWindowInfo(hwnd, &raw mut info) } != FALSE;
+    let (frame, client) = (info.rcWindow, info.rcClient);
+    told.then_some([
+        client.left - frame.left,
+        client.top - frame.top,
+        frame.right - client.right,
+        frame.bottom - client.bottom,
+    ])
 }
 
 /// Whether window message `message` starts a modal loop of Windows' over the window: moving or
@@ -552,16 +729,207 @@ mod tests {
     }
 
     /// The hook lets SDL handle every message, a modal loop's start over a window that is none of
-    /// the library's among them
+    /// the library's among them, and a drag of one with no rectangle
     #[test]
     fn the_hook_lets_sdl_handle_every_message() {
         use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
-        for message in [WM_ENTERSIZEMOVE, WM_ENTERMENULOOP, WM_KEYDOWN] {
+        for message in [WM_ENTERSIZEMOVE, WM_ENTERMENULOOP, WM_KEYDOWN, WM_SIZING] {
             // SAFETY: MSG is plain data, for which all zeroes is a valid value.
             let mut msg: WinMsg = unsafe { std::mem::zeroed() };
             msg.message = message;
             // SAFETY: a valid MSG, on a thread with no window open.
             assert!(unsafe { message_hook(null_mut(), (&raw mut msg).cast()) });
         }
+    }
+
+    /// Every window the library opens has the host's input method off, the second as the first
+    /// (the module doc, "The host's input method is off"): two windows SDL makes as the library
+    /// makes them (`sdl::create_window`) have no input context. A third, which SDL makes alone
+    /// after them, has one where Windows turns input methods on (`SM_IMMENABLED`): SDL takes
+    /// away its first window's context alone, and the check sees a context where there is one.
+    /// The windows are never shown
+    #[test]
+    fn every_window_opens_with_the_host_input_method_off() {
+        use sdl3_sys::everything::{
+            SDL_CreateWindow, SDL_DestroyWindow, SDL_INIT_VIDEO, SDL_Init, SDL_Quit,
+            SDL_WINDOW_HIDDEN,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_IMMENABLED};
+
+        use crate::sdl::{c_string, sdl_error};
+
+        /// Whether SDL's window `window`, of this thread, has an input context.
+        fn has_context(window: *mut SDL_Window) -> bool {
+            // SAFETY: SDL's window, open, on this thread, which made it.
+            let hwnd = unsafe { handle_of(window) };
+            assert!(!hwnd.is_null(), "SDL names no window handle");
+            // SAFETY: the window's handle, on the thread that made it.
+            unsafe { has_input_context(hwnd) }
+        }
+
+        // SAFETY: SDL's video starts on this thread, which SDL takes for its main thread.
+        assert!(
+            unsafe { SDL_Init(SDL_INIT_VIDEO) },
+            "SDL's video: {}",
+            sdl_error()
+        );
+        let names = ["first", "second"];
+        let made = names.map(|name| {
+            // SAFETY: SDL's video runs on this thread.
+            let window = unsafe {
+                super::super::sdl_thread::sdl::create_window(
+                    &c_string(name),
+                    name,
+                    (640, 360),
+                    SDL_WINDOW_HIDDEN,
+                )
+            };
+            assert!(!window.is_null(), "the {name} window: {}", sdl_error());
+            window
+        });
+        // SAFETY: as above; the title is copied.
+        let alone = unsafe { SDL_CreateWindow(c"alone".as_ptr(), 640, 360, SDL_WINDOW_HIDDEN) };
+        assert!(
+            !alone.is_null(),
+            "the window SDL makes alone: {}",
+            sdl_error()
+        );
+        for (window, name) in made.iter().zip(names) {
+            assert!(
+                !has_context(*window),
+                "the {name} window has an input context"
+            );
+        }
+        // SAFETY: a system metric, which any thread reads.
+        if unsafe { GetSystemMetrics(SM_IMMENABLED) } != 0 {
+            assert!(
+                has_context(alone),
+                "a window SDL makes after its first has no input context: the check sees none"
+            );
+        } else {
+            eprintln!("Windows has input methods off (SM_IMMENABLED 0): no window has a context");
+        }
+        // SAFETY: the windows made above, on this thread, then SDL's video.
+        unsafe {
+            for window in made.into_iter().chain([alone]) {
+                SDL_DestroyWindow(window);
+            }
+            SDL_Quit();
+        }
+    }
+
+    /// A window of this thread, never shown, framed as the library's are (`WS_OVERLAPPEDWINDOW`:
+    /// a title bar and sizing borders), of the system's static class.
+    fn hidden_window() -> HWND {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
+        let class = wide("STATIC");
+        // SAFETY: a NUL-terminated class name of the system's; no parent, menu or data.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                1200,
+                800,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            )
+        };
+        assert!(!hwnd.is_null(), "no window");
+        hwnd
+    }
+
+    /// The person drags each edge and corner of a window that keeps 16:9, through the hook as
+    /// Windows' sizing loop sends it (`WM_SIZING`, the module doc's "A shape kept"), at 100% and
+    /// 150%: each rectangle the hook hands back is the frame of whole steps (32 x 18 pixels), and
+    /// the edges not dragged stay where they were. A window that keeps no shape gets its
+    /// rectangle back as it was. The window is never shown.
+    #[test]
+    fn the_hook_keeps_a_shaped_window_s_drag_on_whole_steps() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
+        let hwnd = hidden_window();
+        let chrome = chrome_of(hwnd).expect("the window's borders");
+        let (across, down) = (chrome[0] + chrome[2], chrome[1] + chrome[3]);
+        let shape = Shape::new(16, 9).expect("16:9");
+        let send = |edge: usize, rect: &mut RECT| {
+            // SAFETY: MSG is plain data, for which all zeroes is a valid value.
+            let mut msg: WinMsg = unsafe { std::mem::zeroed() };
+            msg.hwnd = hwnd;
+            msg.message = WM_SIZING;
+            msg.wParam = edge;
+            msg.lParam = std::ptr::from_mut(rect) as LPARAM;
+            // SAFETY: a valid MSG, on the thread that made the window, whose rectangle lives.
+            assert!(unsafe { message_hook(null_mut(), (&raw mut msg).cast()) });
+        };
+        for units in [Units::new(1.0, 1.0), Units::new(1.0, 1.5)] {
+            keep_shape(hwnd, shape, units);
+            for wmsz in 1..=8 {
+                let edge = Edge::of_wmsz(wmsz).expect("an edge");
+                let mut was = RECT {
+                    left: 100,
+                    top: 100,
+                    right: 100 + 1920 + across,
+                    bottom: 100 + 1080 + down,
+                };
+                for delta in [-7, -33, -1, -150, 12, 260, 3, -900, 40, 1] {
+                    let mut rect = was;
+                    let left = matches!(wmsz, 1 | 4 | 7);
+                    let right = matches!(wmsz, 2 | 5 | 8);
+                    let top = matches!(wmsz, 3..=5);
+                    let bottom = matches!(wmsz, 6..=8);
+                    if left {
+                        rect.left -= delta;
+                    }
+                    if right {
+                        rect.right += delta;
+                    }
+                    if top {
+                        rect.top -= delta;
+                    }
+                    if bottom {
+                        rect.bottom += delta;
+                    }
+                    send(wmsz, &mut rect);
+                    let content = (
+                        rect.right - rect.left - across,
+                        rect.bottom - rect.top - down,
+                    );
+                    let pixels = (content.0 as u64, content.1 as u64);
+                    assert!(shape.holds(pixels), "{edge:?} by {delta}: {content:?}");
+                    if !left {
+                        assert_eq!(rect.left, was.left, "{edge:?} by {delta}: the left edge");
+                    }
+                    if !top {
+                        assert_eq!(rect.top, was.top, "{edge:?} by {delta}: the top edge");
+                    }
+                    if !right && left {
+                        assert_eq!(rect.right, was.right, "{edge:?} by {delta}: the right edge");
+                    }
+                    if !bottom && top {
+                        assert_eq!(rect.bottom, was.bottom, "{edge:?} by {delta}: the bottom");
+                    }
+                    was = rect;
+                }
+            }
+        }
+        forget_shape(hwnd);
+        let mut rect = RECT {
+            left: 100,
+            top: 100,
+            right: 1001,
+            bottom: 777,
+        };
+        send(2, &mut rect);
+        assert_eq!(
+            (rect.left, rect.top, rect.right, rect.bottom),
+            (100, 100, 1001, 777)
+        );
+        // SAFETY: the window made above, on this thread.
+        unsafe { DestroyWindow(hwnd) };
     }
 }

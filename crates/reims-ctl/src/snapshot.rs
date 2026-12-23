@@ -149,7 +149,7 @@ struct Parts {
 
 /// `p`, a path of the VM's settings, relative to its directory, where it is in it: one of the
 /// VM's own files.
-fn own(vm: &Vm, p: &Path) -> Option<PathBuf> {
+pub(crate) fn own(vm: &Vm, p: &Path) -> Option<PathBuf> {
     let rel = vm.path(p).strip_prefix(&vm.dir).ok()?.to_path_buf();
     let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
     (plain && !rel.as_os_str().is_empty()).then_some(rel)
@@ -1047,7 +1047,8 @@ pub fn refuse_cut_off(vm: &Vm) -> Result<()> {
     }
 }
 
-/// Where a test cuts a restore off, as a host that dies there would ([`tests::CUT`]).
+/// Where a test cuts a restore off, as a host that dies there would (`tests::CUT`, a test-only
+/// switch).
 fn cut(_at: &str) -> Result<()> {
     #[cfg(test)]
     if tests::CUT.with(|c| c.borrow().as_deref() == Some(_at)) {

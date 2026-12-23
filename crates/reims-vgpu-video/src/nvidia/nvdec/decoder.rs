@@ -12,7 +12,13 @@
 //! decoder's handle alive, so a frame can be copied after its decoder was
 //! replaced. Calls on one handle are made one at a time, under its lock,
 //! with the GPU's context pushed: the decoder is made without NVDEC's
-//! context lock (`vidLock`).
+//! context lock (`vidLock`). Its one output surface ([`OUTPUT_SURFACES`]) is
+//! held by a picture's copy from its map to its unmap ([`Inner::mapping`]),
+//! with the handle's lock taken for each call alone, so the decoder's next
+//! picture goes to NVDEC while the copy runs; the picture being copied keeps
+//! its decode surface, which no later decode takes before its unmap
+//! (`docs/video/nvidia.md`, "The binding": NVIDIA's NVDEC programming guide
+//! 13.0, sections 4.2.2, 4.2.4 and 4.4).
 //!
 //! **A decoder is kept once its last user goes**, for the next decoder of
 //! its shape to take instead of making one ([`Decoder::new`]). Making one
@@ -141,6 +147,11 @@ pub(crate) const MAX_SURFACES: u32 = 32;
 /// a frame the session still holds does not stall the next decode.
 pub(crate) const SPARE_SURFACES: usize = 2;
 
+/// The decoder's output surfaces (`ulNumOutputSurfaces`): how many of its
+/// pictures may be mapped at once. A picture is mapped only while it is
+/// copied, one at a time ([`Inner::mapping`]).
+const OUTPUT_SURFACES: c_ulong = 1;
+
 /// `pictures` surfaces as a [`DecoderSpec`] counts them, up to
 /// [`MAX_SURFACES`].
 pub(crate) fn surface_count(pictures: usize) -> u32 {
@@ -214,10 +225,18 @@ struct Inner {
     handle: CUvideodecoder,
     spec: DecoderSpec,
     output: SurfaceFormat,
-    /// Held across each call on the handle, with the size the decoder's
-    /// post-processing writes a mapped frame at: `ulTargetWidth` and
-    /// `ulTargetHeight`, last set by creation or reconfiguration.
-    calls: Mutex<(u32, u32)>,
+    /// Held across each call on the handle, one call at a time, and across
+    /// copies into pageable memory made on the call thread while they are in
+    /// flight (module docs).
+    calls: Mutex<()>,
+    /// The decoder's output surface ([`OUTPUT_SURFACES`]): held by a picture's
+    /// copy from its reconfiguration and map to its unmap
+    /// ([`Picture::with_mapped`]), so that no more of its pictures are mapped
+    /// at once than it has output surfaces, and it is reconfigured only while
+    /// none is; with the size the decoder's post-processing writes a mapped
+    /// frame at: `ulTargetWidth` and `ulTargetHeight`, last set by creation or
+    /// reconfiguration. Taken before `calls`, never while it is held.
+    mapping: Mutex<(u32, u32)>,
     /// The surface indices no picture holds.
     free: Mutex<Vec<c_int>>,
     /// Host memory a mapped picture is copied into, its planes' rows packed
@@ -298,8 +317,8 @@ impl Inner {
     }
 
     /// Sets the decoder's coded and target sizes to `size`, a picture's,
-    /// so that the next map writes it unscaled. The caller holds `calls`,
-    /// with the GPU's context pushed.
+    /// so that the next map writes it unscaled. The caller holds `mapping`
+    /// and `calls`, with the GPU's context pushed.
     fn reconfigure(&self, size: (u32, u32)) -> Result<(), Error> {
         let inner = self;
         let mut info = reconfiguration(size, inner.spec.surfaces);
@@ -335,7 +354,7 @@ impl Drop for Inner {
             nvdec: self.nvdec,
             spec: self.spec,
             output: self.output,
-            target: *self.calls.lock(),
+            target: *self.mapping.lock(),
             handle: self.handle(),
             stream,
         };
@@ -679,8 +698,7 @@ impl Decoder {
         info.DeinterlaceMode = ffi::cudaVideoDeinterlaceMode_Weave;
         info.ulTargetWidth = width;
         info.ulTargetHeight = height;
-        // A picture is mapped only while it is copied, one at a time.
-        info.ulNumOutputSurfaces = 1;
+        info.ulNumOutputSurfaces = OUTPUT_SURFACES;
         let stream = Stream::new(&gpu)?;
         let mut handle: CUvideodecoder = std::ptr::null_mut();
         {
@@ -726,7 +744,8 @@ impl Decoder {
                 handle,
                 spec,
                 output,
-                calls: Mutex::new(target),
+                calls: Mutex::new(()),
+                mapping: Mutex::new(target),
                 free: Mutex::new((0..surface_count).rev().collect()),
                 staging: Mutex::new(Staging::None),
                 stream: ManuallyDrop::new(stream),
@@ -1210,8 +1229,9 @@ impl Picture {
             Err(Missed::Stalled(mut unfinished)) => {
                 // The copies may still write the staging memory: it goes
                 // with the work, and the decoder makes no other, as it
-                // fails every later call.
+                // fails every later call. Nothing it writes is lent.
                 unfinished.keep_also(Box::new(std::mem::replace(&mut *staging, Staging::None)));
+                unfinished.lent = false;
                 return Err(unfinished.keep());
             }
         };
@@ -1274,6 +1294,9 @@ impl Picture {
                 for kept in written {
                     unfinished.keep_also(kept);
                 }
+                // A decode not done by its deadline had no copy made: the
+                // destinations are written by nothing it kept.
+                unfinished.lent = !matches!(unfinished.waiting, Waiting::Decode);
                 Err(unfinished.keep())
             }
         }
@@ -1282,10 +1305,14 @@ impl Picture {
     /// Waits for the picture's decode, maps it, gives `plan` where `crop` of
     /// it lies on the GPU, makes the copies `plan` gives (the luma's, then
     /// the chroma's) and waits for them, and unmaps it, on every path. The
-    /// decoder's handle is held, with the GPU's context pushed, for each ask
-    /// after the decode alone, so that the decoder's next picture reaches
-    /// NVDEC while this one decodes, and then from the map to the unmap.
-    /// Each wait asks after its work until `deadline`
+    /// decoder's handle is held, with the GPU's context pushed, for each call
+    /// alone: each ask after the decode, the reconfiguration and map, and the
+    /// unmap, and for copies into pageable memory while they are made; so the
+    /// decoder's next picture reaches NVDEC while this one decodes, and while
+    /// its copies run. Its output surface ([`Inner::mapping`]) is held from
+    /// the reconfiguration and map to the unmap, and the picture, which this
+    /// borrows, keeps its decode surface, which no later decode takes, until
+    /// then. Each wait asks after its work until `deadline`
     /// (module docs): copies into pageable memory are made on the
     /// call thread, and their answer waited for, the rest queued on the
     /// decoder's stream, and the stream asked after. A decode NVDEC answered
@@ -1312,10 +1339,15 @@ impl Picture {
     ) -> Result<Result<T, Error>, Missed> {
         let inner = &self.inner;
         let deadline = deadline.at();
+        // A test's slow decode ([`Point::DecodeWait`]): none in any other build.
+        let decoding = video_delay::at(Point::DecodeWait);
         // The decode is asked after first, so that the map finds it done, with the handle held
         // for each ask alone: the decoder's next picture goes to NVDEC meanwhile, and decodes
         // while this one is copied.
         let status = wait::poll(deadline, || {
+            if decoding.holds() {
+                return None;
+            }
             let asked = (|| {
                 let _calls = inner.calls.lock();
                 inner.check_not_stalled()?;
@@ -1328,22 +1360,27 @@ impl Picture {
             }
         });
         let Some(status) = status else {
-            return Err(self.stalled(Waiting::Decode, None, Delay::none()));
+            return Err(self.stalled(Waiting::Decode, None, decoding));
         };
         if let Some(failed) = after_status(status?, on_failed)? {
             self.copied_failed.store(failed, Ordering::Release);
         }
-        let mut target = inner.calls.lock();
-        inner.check_not_stalled()?;
+        // The output surface, held to the unmap: no other picture is mapped meanwhile, nor the
+        // decoder reconfigured.
+        let mut target = inner.mapping.lock();
         let _current = inner.gpu.push()?;
         let size = self.size();
-        if *target != size {
-            inner.reconfigure(size)?;
-            *target = size;
-        }
-        #[cfg(test)]
-        tests::before_map(inner.stream().raw());
-        let frame = MappedFrame::map(inner, self.index)?;
+        let frame = {
+            let _calls = inner.calls.lock();
+            inner.check_not_stalled()?;
+            if *target != size {
+                inner.reconfigure(size)?;
+                *target = size;
+            }
+            #[cfg(test)]
+            tests::before_map(inner.stream().raw());
+            MappedFrame::map(inner, self.index)?
+        };
         let mapped = Mapped::of(
             frame.address,
             frame.pitch,
@@ -1355,6 +1392,9 @@ impl Picture {
         let (copies, planned) = plan(&mapped);
         let copied = match copies.pageable.then(|| inner.caller()).flatten() {
             Some(caller) => {
+                // Held while the call thread's copies are in flight: nothing of the decoder's is
+                // touched meanwhile (module docs).
+                let _calls = inner.calls.lock();
                 let order = PageableCopies {
                     inner: Arc::clone(inner),
                     copies,
@@ -1378,7 +1418,10 @@ impl Picture {
             None => unsafe { copies.make(inner.gpu.cuda(), inner.stream().raw()) },
         };
         // Whatever was queued, before a copy failed too, is waited for
-        // before the frame is unmapped.
+        // before the frame is unmapped, with the handle let go of: the
+        // decoder's next picture goes to NVDEC meanwhile.
+        #[cfg(test)]
+        tests::copies_queued();
         let done = wait::poll(deadline, || match inner.stream().is_done() {
             _ if delay.holds() => None,
             Ok(false) => None,
@@ -1402,6 +1445,7 @@ impl Picture {
         self.inner.stall();
         Missed::Stalled(Box::new(UnfinishedPicture {
             kept: Vec::new(),
+            lent: true,
             mapped,
             waiting,
             delay,
@@ -1488,10 +1532,14 @@ enum Waiting {
 pub(crate) struct UnfinishedPicture {
     /// What the copies write.
     kept: Vec<Box<dyn Any + Send>>,
+    /// Whether the work may write what its caller lent
+    /// ([`Unfinished::writes_lent`]): `true` until the caller says otherwise.
+    lent: bool,
     /// Where the frame is mapped, for copies still queued.
     mapped: Option<c_ulonglong>,
     waiting: Waiting,
-    /// Before which the work is not done: a test's slow device ([`Point::WriteWait`]).
+    /// Before which the work is not done: a test's slow device ([`Point::WriteWait`], and
+    /// [`Point::DecodeWait`] for its decode).
     delay: Delay,
     index: c_int,
     /// The picture's surface, which no new picture takes meanwhile.
@@ -1550,6 +1598,28 @@ impl Unfinished for UnfinishedPicture {
             Waiting::Stream | Waiting::Copies(_) => inner.stream().is_done().unwrap_or(false),
         }
     }
+
+    /// `false` where nothing the work can still write is the caller's:
+    ///
+    /// - **Its decode** not done by its deadline ([`Waiting::Decode`]), of a write into the
+    ///   caller's destinations ([`Picture::write_into`]): [`Picture::with_mapped`] gave up at
+    ///   `cuvidGetDecodeStatus`'s wait, before the frame's map and before the plan that makes the
+    ///   copies, so no copy into the destinations (the caller's registered pages, or a device
+    ///   cache's import) was queued. NVDEC writes the picture's decode surface alone, the
+    ///   decoder's own memory, which the work keeps (`_surface`, and the decoder's handle in
+    ///   `inner`): no other picture takes it, and the decoder is never kept for another session
+    ///   ([`Inner`]'s drop destroys a stalled one). The destinations' registrations and imports
+    ///   are kept with it all the same, leaked as it is.
+    /// - **A read back's** work, at any wait ([`Picture::read_back`]): its map's post-processing
+    ///   writes NVDEC's own mapped frame, and its copies the decoder's staging memory, which the
+    ///   work keeps (`kept`); the CPU's copy into the caller's planes, after them, was not made.
+    ///
+    /// `true` for a write into the caller's destinations past its decode ([`Waiting::Stream`]):
+    /// its copies, queued on the decoder's stream, may still write the registered pages or the
+    /// cache's import, and no documented call stops them (`docs/video/bugs.md`, D38).
+    fn writes_lent(&self) -> bool {
+        self.lent
+    }
 }
 
 impl Drop for UnfinishedPicture {
@@ -1577,9 +1647,10 @@ impl Drop for UnfinishedPicture {
 /// and pitch on the GPU, unmapped once: by [`MappedFrame::unmap`], or as it
 /// drops on any other path, a panic's unwinding included, so that the
 /// decoder's one output surface is free for its next map; or never, where
-/// it is [`MappedFrame::forget`]ed for copies still queued. It is made and
-/// dropped inside the decoder's call lock, with the GPU's context pushed
-/// ([`Picture::with_mapped`]).
+/// it is [`MappedFrame::forget`]ed for copies still queued. It lives inside
+/// the hold of the decoder's output surface, with the GPU's context pushed;
+/// it is made under the decoder's call lock, and unmapped under it, which
+/// the unmap takes ([`Picture::with_mapped`]).
 struct MappedFrame<'a> {
     inner: &'a Inner,
     address: c_ulonglong,
@@ -1590,8 +1661,8 @@ struct MappedFrame<'a> {
 
 impl<'a> MappedFrame<'a> {
     /// Maps surface `index` of `inner`'s decoder, its post-processing
-    /// queued on the decoder's stream. The caller holds `calls`, with the
-    /// GPU's context pushed, and has waited for the decode.
+    /// queued on the decoder's stream. The caller holds `mapping` and
+    /// `calls`, with the GPU's context pushed, and has waited for the decode.
     fn map(inner: &'a Inner, index: c_int) -> Result<Self, Error> {
         let mut proc = ffi::CUVIDPROCPARAMS::zeroed();
         proc.progressive_frame = 1;
@@ -1611,6 +1682,8 @@ impl<'a> MappedFrame<'a> {
             )
         };
         inner.gpu.cuda().check("cuvidMapVideoFrame64", result)?;
+        #[cfg(test)]
+        tests::mapped(1);
         Ok(Self {
             inner,
             address,
@@ -1635,11 +1708,15 @@ impl<'a> MappedFrame<'a> {
         if !std::mem::take(&mut self.mapped) {
             return Ok(());
         }
+        let _calls = self.inner.calls.lock();
         // SAFETY: the frame `map` mapped on this handle, unmapped once (the
-        // flag), still under `calls` with the context pushed.
+        // flag), under `calls`, inside the output surface's hold, with the
+        // context pushed.
         let result = unsafe {
             (self.inner.nvdec.f.cuvidUnmapVideoFrame64)(self.inner.handle(), self.address)
         };
+        #[cfg(test)]
+        tests::mapped(-1);
         self.inner
             .gpu
             .cuda()
@@ -1967,6 +2044,28 @@ pub(crate) mod tests {
     /// Set, the next taken kept decoder's reconfiguration fails, once.
     pub(crate) static FAIL_RESIZE: AtomicBool = AtomicBool::new(false);
 
+    /// What the next picture's copy runs once its copies are queued, before it waits for them,
+    /// on whichever thread copies, once: a test's work.
+    pub(crate) static COPIES_QUEUED: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    /// How many frames are mapped now, process-wide (`MappedFrame`), and the most at once.
+    pub(crate) static MAPPED: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+    /// Runs the test's work set for the next queued copies, where it set any.
+    pub(super) fn copies_queued() {
+        let work = COPIES_QUEUED.lock().take();
+        if let Some(work) = work {
+            work();
+        }
+    }
+
+    /// Counts a frame mapped (`by` 1) or unmapped (`by` -1).
+    pub(super) fn mapped(by: isize) {
+        let mut mapped = MAPPED.lock();
+        mapped.0 = mapped.0.saturating_add_signed(by);
+        mapped.1 = mapped.1.max(mapped.0);
+    }
+
     /// Queues the test's work on `stream`, where it set any.
     pub(super) fn before_map(stream: CUstream) {
         if let Some(work) = BEFORE_MAP.with_borrow_mut(Option::take) {
@@ -2216,6 +2315,51 @@ pub(crate) mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// A taken kept decoder's reconfiguration (`Made::fit`) asks the picture's own size as both
+    /// its coded and its target size, its display area the whole picture from the origin, and
+    /// the surfaces given, with no target rectangle and nothing else set, so that NVDEC maps each
+    /// picture unscaled at the size the session asked.
+    #[test]
+    fn a_reconfiguration_asks_the_pictures_size_unscaled_and_the_surfaces_given() {
+        for (size, surfaces) in [((400, 258), 8), ((1920, 1088), 5), ((3840, 2160), 20)] {
+            let info = reconfiguration(size, surfaces);
+            let what = format!("{size:?} with {surfaces} surfaces");
+            assert_eq!(
+                (info.ulWidth, info.ulHeight),
+                size,
+                "the coded size, {what}"
+            );
+            assert_eq!(
+                (info.ulTargetWidth, info.ulTargetHeight),
+                size,
+                "the target size, {what}"
+            );
+            assert_eq!(info.ulNumDecodeSurfaces, surfaces, "the surfaces, {what}");
+            let area = info.display_area;
+            let whole = (
+                0,
+                0,
+                i16::try_from(size.0).unwrap(),
+                i16::try_from(size.1).unwrap(),
+            );
+            assert_eq!(
+                (area.left, area.top, area.right, area.bottom),
+                whole,
+                "the display area, {what}"
+            );
+            let rect = info.target_rect;
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (0, 0, 0, 0),
+                "no target rectangle, {what}"
+            );
+            assert!(
+                (info.reserved1.iter().chain(&info.reserved2)).all(|&word| word == 0),
+                "the reserved words, {what}"
+            );
+        }
     }
 
     /// A 4K HEVC decoder's spec at `bit_depth` with `surfaces`.

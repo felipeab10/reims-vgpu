@@ -18,6 +18,7 @@ use reims_vgpu_video::core::sync::{Condvar, MutexGuard};
 use reims_vgpu_video::nvidia::{
     EncodeParams, EncodeProfile, EncodeRateControl, NvencEncoder, RawFrame, Tuning,
 };
+use reims_vgpu_video::paravirt::TileRegion;
 use reims_vgpu_vulkan::RtPlatform;
 use reims_vgpu_vulkan::core::platform::Platform;
 use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
@@ -26,6 +27,7 @@ use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 
 use super::*;
 use crate::graphics::video_choice::tested_gpu::Arm;
+use crate::graphics::vt::region_layout;
 
 /// What the GPU's copies must leave as it was: the bytes past each row.
 const UNTOUCHED: u8 = 0xee;
@@ -63,6 +65,7 @@ fn params(profile: EncodeProfile, width: u32, height: u32) -> EncodeParams {
         buffer_milliseconds: 1000,
         gop_length: Some(30),
         b_frames: 0,
+        coding_order: false,
         level: None,
         cabac: None,
         full_range: false,
@@ -359,6 +362,10 @@ impl Runtime for Naming {
         deadline: MonoTime,
     ) -> TimedOut {
         self.platform.wait_until(cv, rings, deadline)
+    }
+
+    fn sleep_until(&self, deadline: MonoTime) {
+        self.platform.sleep_until(deadline);
     }
 
     fn exit_step_at(&self, site: &'static Location<'static>) -> Option<ExitStep> {
@@ -695,6 +702,223 @@ fn a_videotoolbox_picture_lands_in_the_lent_surfaces_pages_as_it_reads_back() {
     });
 }
 
+/// A `format` surface of 2048x1536, luma from its first byte and chroma right after it, rows
+/// 2048 samples apart, and the part of it its 512x512 tile at (512, 1024), right of the first
+/// column in the bottom row, lands in ([`region_layout`]): that part and the surface's bytes.
+fn bottom_row_tile(format: [u8; 4]) -> (SurfaceLayout, usize) {
+    let sample = if format == *b"x420" { 2 } else { 1 };
+    let pitch = 2048 * sample;
+    let surface = SurfaceLayout {
+        pixel_format: FourCc::new(format),
+        width: 2048,
+        height: 1536,
+        planes: vec![
+            PlaneLayout {
+                offset: 0,
+                bytes_per_row: pitch,
+                width: 2048,
+                height: 1536,
+            },
+            PlaneLayout {
+                offset: pitch * 1536,
+                bytes_per_row: pitch,
+                width: 1024,
+                height: 768,
+            },
+        ],
+        bytes_per_row: 0,
+    };
+    let region = TileRegion {
+        source_x: 0,
+        source_y: 0,
+        width: 512,
+        height: 512,
+        x: 512,
+        y: 1024,
+    };
+    let tile = region_layout(&surface, region).expect("the tile's part");
+    (tile, pitch * (1536 + 768))
+}
+
+/// The surface's pages, `len` bytes of them, as the host's video takes a lent surface's.
+fn pages_memory(len: usize) -> PagesMemory {
+    PagesMemory {
+        life: MemoryLife::new(),
+        pages: Pages::new(len),
+    }
+}
+
+/// A picture lands in a tile right of a surface's first column in its bottom row, of 8-bit and
+/// of 10-bit samples, though its chroma's whole last row would run past the surface: every way
+/// the arm lands a picture writes each row's samples alone, and the chroma's last row's samples
+/// end inside the surface. Memory a byte shorter than those samples is refused, as a target
+/// bounded by whole rows refuses the surface itself.
+#[test]
+fn a_tile_right_of_the_first_column_in_the_bottom_row_is_a_landing_target() {
+    for format in [*b"420v", *b"x420"] {
+        let at = String::from_utf8_lossy(&format).into_owned();
+        let sample = if format == *b"x420" { 2 } else { 1 };
+        let (tile, length) = bottom_row_tile(format);
+        let [luma, chroma] = [tile.planes[0], tile.planes[1]];
+        let pitch = 2048 * sample;
+        assert_eq!(luma.offset, 1024 * pitch + 512 * sample, "{at}");
+        assert_eq!(
+            chroma.offset,
+            1536 * pitch + 512 * pitch + 512 * sample,
+            "{at}"
+        );
+        let rows_end = chroma.offset + 256 * pitch;
+        let samples_end = rows_end - pitch + 512 * sample;
+        assert!(rows_end > length && samples_end <= length, "{at}");
+        let surface = pages_memory(length);
+        let whole_rows = GuestTarget::new(&tile, &surface).map(|_| ());
+        assert_eq!(
+            whole_rows,
+            Err(format!(
+                "chroma: ends at {rows_end}, past the surface's {length} bytes"
+            )),
+            "{at}"
+        );
+        for memory in [surface, pages_memory(samples_end)] {
+            let len = memory.length();
+            let target = match landing_target(&tile, &memory) {
+                Ok(target) => target,
+                Err(error) => panic!("{at} over {len} bytes: {error:?}"),
+            };
+            let planes = target.planes().map(|plane| {
+                let TargetPlane {
+                    offset,
+                    bytes_per_row,
+                    row_bytes,
+                    rows,
+                } = plane;
+                (offset, bytes_per_row, row_bytes, rows)
+            });
+            assert_eq!(
+                planes,
+                [
+                    (luma.offset, pitch, 512 * sample, 512),
+                    (chroma.offset, pitch, 512 * sample, 256),
+                ],
+                "{at} over {len} bytes"
+            );
+        }
+        let short = pages_memory(samples_end - 1);
+        let refused = landing_target(&tile, &short).map(|_| ());
+        let said = match &refused {
+            Err(VideoError::Unsupported(why)) => why.as_str(),
+            _ => "",
+        };
+        assert_eq!(
+            said,
+            format!(
+                "chroma: ends at {samples_end}, past the surface's {} bytes",
+                samples_end - 1
+            ),
+            "{at}: {refused:?}"
+        );
+    }
+}
+
+/// Each picture of NVENC's H.264 and HEVC at 512x512 lands, through a VideoToolbox decoder of the
+/// arm, as the tile right of the first column in the bottom row of a lent 2048x1536 `420v`
+/// surface ([`bottom_row_tile`]), whose chroma's whole last row would run 512 bytes past the
+/// surface: by the GPU into the pages registered with CUDA, with no picture copied by the CPU.
+/// Each of the tile's rows is as a decoder of the same access units reads its picture back, and
+/// every other byte of the surface is as it was.
+#[test]
+#[ignore = "needs an NVIDIA GPU: run on the NVIDIA host"]
+fn a_tile_right_of_the_first_column_in_the_bottom_row_lands_in_the_lent_surfaces_pages() {
+    let platform = crate::rt_test_end::platform();
+    crate::entry::run(|_| {
+        let device = platform.system_default_device().expect("an rt device");
+        crate::graphics::video_choice::tested_gpu::check_rt(&device, Arm::Nvidia);
+        let runtime = crate::video::runtime::PlatformRuntime::of(&platform);
+        let gpu = super::super::video_choice::rt_nvidia_gpu(&device);
+        let video = NvidiaVideo::<RtPlatform>::new(&device, gpu, &runtime);
+        let video = Arc::new(video.expect("NVDEC on the device's GPU"));
+        let (tile, length) = bottom_row_tile(*b"420v");
+        let pitch = tile.planes[0].bytes_per_row;
+        let (width, height) = (tile.width, tile.height);
+        let columns = usize::try_from(width).expect("columns");
+        let rows = usize::try_from(height).expect("rows");
+        for (profile, codec) in [
+            (EncodeProfile::H264High, AnnexBCodec::H264),
+            (EncodeProfile::HevcMain, AnnexBCodec::Hevc),
+        ] {
+            let at = format!("{codec:?}");
+            let params = params(profile, width, height);
+            let mut encoder =
+                NvencEncoder::new(Arc::clone(&video.gpu), &params).expect("an NVENC session");
+            let mut guest = NvGuestDecoder::<RtPlatform> {
+                decoder: AnnexBDecoder::new(&video.gpu, codec, &runtime),
+                said: Vec::new(),
+                gathers: Err("a 4:2:0 stream's".to_owned()),
+                gathered: 0,
+            };
+            let mut reference = AnnexBDecoder::new(&video.gpu, codec, &runtime);
+            reference
+                .parameter_sets(encoder.sequence_parameters())
+                .expect("the parameter sets");
+            let memory = pages_memory(length);
+            let output = GuestOutput {
+                layout: tile.clone(),
+                memory: &memory,
+                buffer: None,
+                buffer_on_ask: None,
+            };
+            let mut pictures = 0;
+            for n in 0..6 {
+                let (y, uv) = frame(columns, rows, n);
+                let packets = (encoder.encode(&RawFrame {
+                    luma: (&y, columns),
+                    chroma: (&uv, columns),
+                    index: n,
+                    force_idr: n == 0,
+                }))
+                .expect("a frame NVENC takes");
+                for packet in packets {
+                    let packet = packet.expect("a packet");
+                    let sets: &[u8] = if pictures == 0 {
+                        encoder.sequence_parameters()
+                    } else {
+                        &[]
+                    };
+                    memory.pages.fill(UNTOUCHED);
+                    let region = [0, 0, width, height];
+                    let landed = guest.decode_region(sets, &packet.data, &output, region);
+                    assert!(
+                        matches!(landed, Ok(Decoded::Landed(_))),
+                        "{at}: picture {n}: {landed:?}"
+                    );
+                    let picture = (reference.decode(&packet.data))
+                        .expect("a decode")
+                        .expect("a picture");
+                    let read = picture.read_back((width, height)).expect("a read back");
+                    let mut expected = vec![UNTOUCHED; length];
+                    for (read, plane) in read.planes().iter().zip(&tile.planes) {
+                        assert_eq!(read.bytes_per_row, columns, "{at}");
+                        for row in 0..usize::try_from(read.rows).expect("rows") {
+                            expected[plane.offset + row * pitch..][..columns]
+                                .copy_from_slice(&read.bytes[row * columns..][..columns]);
+                        }
+                    }
+                    let bytes = memory.pages.bytes();
+                    let first = bytes.iter().zip(&expected).position(|(a, b)| a != b);
+                    assert_eq!(first, None, "{at}: picture {n}: the first byte off");
+                    pictures += 1;
+                }
+            }
+            assert_eq!(pictures, 6, "{at}");
+            assert_eq!(
+                guest.said,
+                Vec::<String>::new(),
+                "{at}: pictures copied by the CPU"
+            );
+        }
+    });
+}
+
 /// The card test's streams ([`an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it`]):
 /// each one's name in `RVG_NV_STREAMS`, its chroma format, depth and size. x265 wrote them from
 /// ffmpeg's `testsrc2` with no reordering (`--bframes 0`), so that decode order is display order.
@@ -863,6 +1087,9 @@ fn an_hevc_picture_lands_in_its_guest_format_as_the_software_decode_has_it() {
                 match landed {
                     Ok(Decoded::Landed(_)) => {}
                     Ok(Decoded::Skipped) => continue,
+                    Ok(Decoded::ReferenceMissing) => {
+                        panic!("{name}: access unit {n}: an arm's answer is no missing reference")
+                    }
                     Err(error) => panic!("{name}: access unit {n}: {error:?}"),
                 }
                 let bytes = memory.pages.bytes();
@@ -1490,9 +1717,10 @@ fn vp9_s_caps_are_nvdec_s_answers_and_decline_what_they_lack() {
     }
 }
 
-/// A VideoToolbox decoder sees a stream that does not decode, or a picture NVDEC failed, as bad
-/// data; what NVDEC does not decode as unsupported; a skipped leading picture as skipped; and the
-/// rest, a picture too small among them, as its malfunction.
+/// A VideoToolbox decoder sees a picture whose reference the decoder does not hold as a missing
+/// reference; a stream that does not decode, or a picture NVDEC failed, as bad data; what NVDEC
+/// does not decode as unsupported; a skipped leading picture as skipped; and the rest, a picture
+/// too small among them, as its malfunction.
 #[test]
 fn nvidia_errors_reach_videotoolbox_as_their_kind() {
     use reims_vgpu_video::nvidia::Error;
@@ -1502,8 +1730,14 @@ fn nvidia_errors_reach_videotoolbox_as_their_kind() {
         VideoError::BadData("bad bitstream: a short slice".to_owned())
     );
     assert_eq!(
-        video_error(Error::Picture(said("a reference frame is missing"))),
-        VideoError::BadData("bad bitstream: a reference frame is missing".to_owned())
+        video_error(Error::MissingReference(said(
+            "a reference frame is missing"
+        ))),
+        VideoError::MissingReference("bad bitstream: a reference frame is missing".to_owned())
+    );
+    assert_eq!(
+        video_error(Error::Picture(said("a picture names too many references"))),
+        VideoError::BadData("bad bitstream: a picture names too many references".to_owned())
     );
     assert_eq!(
         video_error(Error::DecodeFailed(said("slice data"))),

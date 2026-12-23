@@ -330,8 +330,13 @@
 //!   copies as a copied one does (`CachePages::Copied`, "Deferred blocks", above), its block
 //!   named by its runs with no view ([`super::surface_pages`], "By runs"), and a deferred block's
 //!   pages taken so at their naming. A fill is the host's CPU reading the pages' bytes into
-//!   Shared pieces of its own, which the GPU then copies into the cache; a download is the GPU's
-//!   copy of the cache into such pieces, which the CPU empties into the pages once it is done.
+//!   Shared pieces of its own, which the GPU then copies into the cache. Each such read (a
+//!   cache's fill, [`SurfaceCaches::fill`], from its pages or a deferred block's carried ones,
+//!   the refill of a buffer that lacks the pages, and a straight fill of the shapes owed) is
+//!   made with the caches' lock let go of, before the commit of the command buffer that copies
+//!   its pieces ([`OwedRead`]); a release's answer, and a naming's, which give the pages back
+//!   to the guest, wait for it. A download is the GPU's copy of the cache into such pieces,
+//!   which the CPU empties into the pages once it is done.
 //!   A copy lays the bytes it moves back to back in pieces of at most metal2vulkan-runtime's unit
 //!   ([`PIECE`], 16 MiB), a range that crosses a piece's end split there ([`pack`]), so no
 //!   piece takes an allocation of a surface's length: rt carves each from its pool's free
@@ -340,29 +345,30 @@
 //!   the surface's bytes into them ([`CopiedPages`] hold them all), and a download's CPU copy
 //!   reads only the bytes its GPU copy wrote, the surface's texels where its layout is known
 //!   (rows alone, with no padding between them or bytes past the last), else all of them. The
-//!   caches keep [`SPARE_BYTES`] of pieces, two whole ones ([`Spares`]), which circulate: a copy
+//!   caches keep [`SPARE_BYTES`] of pieces, four whole ones ([`Spares`]), which circulate: a copy
 //!   takes an idle one for each piece it needs in place of a make, and gives it back once its
 //!   command buffer has completed and its CPU copy is done, so a copy in flight never shares
 //!   one. The first copies that find none idle make them, whole, each on its own thread, until
-//!   two are kept; nothing makes one after, and none is let go of. A copy that finds none idle
-//!   once both are kept makes a scratch piece of the length it needs on its own thread, let go
-//!   of once its copy is done. A copy out whose bytes take more pieces than the two kept ones
+//!   four are kept; nothing makes one after, and none is let go of. A copy that finds none idle
+//!   once all four are kept makes a scratch piece of the length it needs on its own thread, let
+//!   go of once its copy is done. A copy out whose bytes take more than two pieces
 //!   circulates two ([`Rounds`]): it moves its bytes a piece's length at a time, each round
 //!   into one of its two pieces on a command buffer of its own, the first two on the transfer
 //!   queue with the copy and each later one on a queue of the rounds' own, committed by the host
 //!   once its CPU has moved the round before it in that piece into the pages. The GPU copies one
 //!   round while the CPU moves the one before it, the transfer queue's other copies go on
-//!   between the rounds, and the copy takes two pieces, whatever its length: the kept ones where
+//!   between the rounds, and the copy takes two pieces, whatever its length: kept ones where
 //!   idle, else made, let go of with the copy. Such a copy signals no value of the transfer
 //!   event: an event of its own stands for it, which the host sets once the last round's bytes
 //!   are in the pages, and which a use of the cache after it waits for, a fill or a copy out of
 //!   it on the transfer queue among them ([`OutCopy`]). A use's
-//!   fill, at once or deferred, a present's fill, a download's
+//!   fill, at once or deferred, a present's fill, a placed shape's first fill, a download's
 //!   copy out and a release's find their pieces made ahead: where the idle kept pieces and the
 //!   pieces reserved for the block lack some a copy of all of the bytes it may move would take
 //!   ([`SurfaceCaches::lacking`]), the kept pieces that serve it are taken into the block's
 //!   reserve under the lock, so no other copy takes them and no other block's reservation counts
-//!   them,
+//!   them; where the copies reserved for together lack more pieces than are idle, the longest
+//!   lengths take the idle ones ([`SurfaceCaches::reserve_pieces`]),
 //!   and the rest are made with no lock of the caches' held and reserved for the block
 //!   ([`SurfaceCaches::reserved`]): a fill's by the thread that begins the use's command
 //!   buffer, the lock let go of once for them ([`Caches::before_answering`]), or by the present's
@@ -401,6 +407,25 @@
 //!   KiB, and the nanoseconds the host's CPU spent on them (`rt-fills-cache-view`,
 //!   `rt-fills-cache-view-kib`, `rt-fills-cache-view-cpu-ns`, and the same of `rt-downloads-`),
 //!   beside the surfaces the guest presented (`rt-presents`), which a frame's share falls out of.
+//!
+//! - **Encodes from the pages.** Where the caches' copies are staged, a use of a block whose
+//!   command buffer's work is video alone, and whose block its encodes alone read (an encode
+//!   names it, and the use writes nothing), reads the surface's pages rather than its cache where
+//!   the CPU wrote the surface last: the use's generation is newer than the one the cache holds,
+//!   or will hold once the fills asked of it are made ([`SurfaceCaches::encode_reads_pages`]).
+//!   Its begin makes no fill of the cache, which owes the fill still: the next use that reads the
+//!   cache makes it, at that use's generation, once, as any use of a newer generation does. The
+//!   begin gives the walk the blocks it so read ([`Uses::pages_read`]), and each plane of an
+//!   encode over one is copied by the host's CPU out of the pages' runs into a Shared buffer of
+//!   the host's own ([`Caches::encode_pages`]), which the encode reads as a plane in the pages
+//!   (`super::video`'s encode op), counted per frame as `video-encode-fills-from-pages`. A frame
+//!   the CPU wrote so takes the host CPU's copy and the encoder's read of it, where the cache took
+//!   its fill's two copies and its planes' fills before the encoder's read. The generation says
+//!   which wrote last: a CPU lock after a GPU write has the write copied into the pages first
+//!   (Download, above), so pages of a newer generation hold both writes; a GPU write after the
+//!   CPU's has its use fill the cache first, so the cache of the same generation holds both. A
+//!   use that asks a refill of the generation the cache holds (Refill, above) fills the cache as
+//!   before, as the guest asks it of one use alone.
 //!
 //! - **Written ranges.** In the per-shape form the GPU's work writes the shapes' images, not the
 //!   cache's buffer, so the buffer differs from its pages only where the host's own copies wrote
@@ -599,7 +624,6 @@
 //! [`RGFX_SURFACE_PAGES_CACHED`]: reims_vgpu_graphics::wire::RGFX_SURFACE_PAGES_CACHED
 
 use std::any::Any;
-use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::{Deref, DerefMut, Range};
@@ -623,14 +647,15 @@ use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue, Co
 use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent as _};
 use reims_vgpu_vulkan::core::platform::os::clock::MonoTime;
-#[cfg(unix)]
 use reims_vgpu_vulkan::core::platform::resource::SurfaceHandle;
 use reims_vgpu_vulkan::core::platform::resource::{Buffer as _, MemoryFor, Texture as _};
-use reims_vgpu_vulkan::core::platform::types::NsRange;
+use reims_vgpu_vulkan::core::platform::types::{CommandBufferStatus, NsRange};
 use reims_vgpu_vulkan::core::platform::values::{PagesPlane, TextureDesc};
 use reims_vgpu_vulkan::core::platform::{Encoded, Handle, Platform};
 use reims_vgpu_vulkan::core::raise::{OnFault, Raise, RaiseResult, refusals};
-use reims_vgpu_vulkan::core::sync::{Condvar, Mutex, MutexGuard};
+use reims_vgpu_vulkan::core::sync::{
+    Condvar, Mutex, MutexGuard, ReentrantMutex, ReentrantMutexGuard,
+};
 use reims_vgpu_vulkan::rt_platform::RestoreFence;
 
 use super::refusing;
@@ -953,6 +978,12 @@ pub(crate) struct Unshaped {
     pub(crate) block: u64,
     pub(crate) writes: bool,
     pub(crate) span: std::ops::Range<u64>,
+    /// For a two-plane `RGB10A8_2P_XR10` texture over plane 0 that lies over the buffer for
+    /// reading or rendering without storage (`surface_shapes::xr10_alpha`), the bytes of plane 1,
+    /// its alpha bytes, that its rows reach; `None` for any other texture. An encoder other than
+    /// a blit that writes the texture notes them beside `span` for its end to copy into the
+    /// shapes over them; a blit encoder notes `span` alone (`GraphicsDecoder::note_unshaped`).
+    pub(crate) alpha: Option<std::ops::Range<u64>>,
     #[allow(dead_code)] // held for its count alone
     live: Arc<()>,
 }
@@ -1916,6 +1947,19 @@ fn after_landings(mut landings: Vec<Arc<Landing>>, answers: CopyAnswers) {
     }
 }
 
+/// `answers`, done once every read of `reads` is made too ([`OwedRead`]), on the thread that makes
+/// the last: a release's, whose pages the guest takes back at its answer.
+fn after_reads(reads: Vec<Arc<Landing>>, answers: CopyAnswers) -> CopyAnswers {
+    if reads.is_empty() {
+        return answers;
+    }
+    let failed = answers.clone();
+    CopyAnswers::new(
+        Box::new(move || after_landings(reads, answers)),
+        Box::new(move |raise| failed.failed(raise)),
+    )
+}
+
 /// The degradation code of a copy of the host's own between a cache and its shapes, home or
 /// pages that the platform refused a command or the encoder of, counted at each refusal (the
 /// module doc, "Refused copies"; docs/conventions.md).
@@ -2294,6 +2338,8 @@ impl<P: Platform> ReleasePace<P> {
                 .name(RELEASE_PACE_THREAD.into())
                 .spawn(move || {
                     reims_vgpu_vulkan::pacing::name_this_thread();
+                    // Off the guest's wake path, maybe started from a thread on it.
+                    reims_vgpu_vulkan::os::keep_kernel_slice();
                     ReleasePace::drain(&caches)
                 })
         };
@@ -2478,10 +2524,400 @@ impl<P: Platform> Named<P> {
     }
 }
 
+/// The minimum surface bytes for [`CopiedPages::copy`] to split across the copy pool's worker
+/// threads ([`CopyPool`]).
+const PARALLEL_COPY_BYTES: u64 = 512 << 10;
+
+/// The minimum bytes assigned to each worker chunk when [`CopiedPages::copy`] runs in parallel.
+const PARALLEL_COPY_MIN_CHUNK: u64 = 256 << 10;
+
+/// The most worker threads (including the caller) [`CopiedPages::copy`] uses at once.
+const PARALLEL_COPY_MAX_THREADS: usize = 4;
+
+/// How many threads, the caller's among them, a copy of `total` bytes splits across: one, the
+/// caller's alone, below [`PARALLEL_COPY_BYTES`]; else one for each [`PARALLEL_COPY_MIN_CHUNK`]
+/// of its bytes, at most the host's parallelism and [`PARALLEL_COPY_MAX_THREADS`].
+fn copy_threads(total: u64) -> usize {
+    if total < PARALLEL_COPY_BYTES {
+        return 1;
+    }
+    let max_workers = usize::try_from(total / PARALLEL_COPY_MIN_CHUNK).unwrap_or(usize::MAX);
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(PARALLEL_COPY_MAX_THREADS)
+        .min(max_workers)
+}
+
+/// A `Send + Sync` pointer of a [`DirectCopy`], for disjoint slice copies across worker threads.
+#[derive(Clone, Copy)]
+struct SendPtr(*mut u8);
+
+// SAFETY: [`split_direct_chunks`] partitions strictly disjoint copies into disjoint chunks, each
+// copied by one thread ([`CopyPool::try_run_direct`]).
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+/// A single direct `(src, dst, len)` copy slice for parallel carried-page fills.
+#[derive(Clone, Copy)]
+struct DirectCopy {
+    src: SendPtr,
+    dst: SendPtr,
+    len: usize,
+}
+
+/// A single in-flight parallel copy dispatch shared with [`CopyPool`] workers while the caller
+/// waits for completion.
+#[derive(Clone, Copy)]
+enum CopyJob {
+    RunSpans {
+        runs_ptr: *const (HostPtr, u64),
+        runs_len: usize,
+        prefix_ptr: *const u64,
+        prefix_len: usize,
+        chunks_ptr: *const Vec<(Range<u64>, *mut u8)>,
+        chunks_len: usize,
+        next_chunk: *const std::sync::atomic::AtomicUsize,
+        into: bool,
+    },
+    Direct {
+        chunks_ptr: *const Vec<DirectCopy>,
+        chunks_len: usize,
+        next_chunk: *const std::sync::atomic::AtomicUsize,
+    },
+}
+
+// SAFETY: All pointers in `CopyJob` reference immutable slices (`runs`, `prefix_ends`, `chunks`)
+// or an `AtomicUsize` owned by the caller on the stack; [`CopyPool::run`] does not return until
+// every claimed worker has finished touching the job and decremented `remaining` to zero.
+unsafe impl Send for CopyJob {}
+
+struct CopyPoolState {
+    generation: u64,
+    job: Option<CopyJob>,
+    to_claim: usize,
+    remaining: usize,
+    /// The workers alive: those spawned, less those whose thread a panic in a copy ended.
+    live: usize,
+    /// Whether a worker's copy of the job panicked, which [`CopyPool::dispatch`] then resumes.
+    panicked: bool,
+}
+
+struct CopyPoolShared {
+    state: Mutex<CopyPoolState>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+struct CopyWorkerGuard<'a>(&'a CopyPoolShared);
+
+impl Drop for CopyWorkerGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock();
+        // A panic in a copy ends this worker's thread: no later job counts on it.
+        if std::thread::panicking() {
+            g.live = g.live.saturating_sub(1);
+            g.panicked = true;
+        }
+        g.remaining = g.remaining.saturating_sub(1);
+        if g.remaining == 0 {
+            g.job = None;
+            self.0.done.notify_one();
+        }
+    }
+}
+
+/// Held by [`CopyPool::dispatch`] while its workers may use its job: dropped, it waits until
+/// every worker that claimed the job is done with it.
+struct DispatchWait<'a>(&'a CopyPoolShared);
+
+impl Drop for DispatchWait<'_> {
+    fn drop(&mut self) {
+        let mut g = self.0.state.lock();
+        while g.remaining > 0 {
+            self.0.done.wait(&mut g);
+        }
+        g.job = None;
+    }
+}
+
+/// The worker threads of [`CopiedPages::copy`] and of a staged fill's copy from carried pages
+/// ([`ReadFrom::Carried`]), `reims-vgpu.page-copy.N`: spawned once, at the first copy that
+/// splits across threads, and kept, each waiting for the next copy's chunks, so a copy spawns
+/// no thread. One copy uses them at a time: a copy that finds them busy, or none spawned,
+/// copies on its caller alone.
+struct CopyPool {
+    serialize: Mutex<()>,
+    shared: Arc<CopyPoolShared>,
+}
+
+impl CopyPool {
+    fn global() -> &'static CopyPool {
+        static POOL: OnceLock<CopyPool> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let shared = Arc::new(CopyPoolShared {
+                state: Mutex::new(CopyPoolState {
+                    generation: 0,
+                    job: None,
+                    to_claim: 0,
+                    remaining: 0,
+                    live: 0,
+                    panicked: false,
+                }),
+                wake: Condvar::new(),
+                done: Condvar::new(),
+            });
+            let mut spawned = 0usize;
+            for idx in 0..PARALLEL_COPY_MAX_THREADS.saturating_sub(1) {
+                let worker_shared = Arc::clone(&shared);
+                let ok = std::thread::Builder::new()
+                    .name(format!("reims-vgpu.page-copy.{idx}"))
+                    .spawn(move || copy_worker_loop(worker_shared))
+                    .is_ok();
+                if ok {
+                    spawned += 1;
+                }
+            }
+            shared.state.lock().live = spawned;
+            CopyPool {
+                serialize: Mutex::new(()),
+                shared,
+            }
+        })
+    }
+
+    unsafe fn dispatch(
+        &self,
+        job: CopyJob,
+        chunk_count: usize,
+        next: &std::sync::atomic::AtomicUsize,
+        exec_chunk: impl Fn(usize),
+    ) -> bool {
+        let Some(_serial) = self.serialize.try_lock() else {
+            return false;
+        };
+        {
+            let mut g = self.shared.state.lock();
+            let active = chunk_count.saturating_sub(1).min(g.live);
+            if active == 0 {
+                return false;
+            }
+            g.generation = g.generation.wrapping_add(1);
+            g.job = Some(job);
+            g.to_claim = active;
+            g.remaining = active;
+            g.panicked = false;
+            if active >= g.live {
+                self.shared.wake.notify_all();
+            } else {
+                for _ in 0..active {
+                    self.shared.wake.notify_one();
+                }
+            }
+        }
+        // The workers read `job`'s slices and `next` until `remaining` is zero: `wait` waits
+        // for that however this frame is left, the unwind of a panic in `exec_chunk` among them.
+        let wait = DispatchWait(&self.shared);
+        // Caller executes chunk 0 and helps drain any remaining chunks.
+        exec_chunk(0);
+        loop {
+            let idx = next.fetch_add(1, Ordering::Relaxed);
+            if idx >= chunk_count {
+                break;
+            }
+            exec_chunk(idx);
+        }
+        drop(wait);
+        // A worker's chunk panicked, the copy left undone: the caller panics, as where its own
+        // chunk does.
+        if std::mem::take(&mut self.shared.state.lock().panicked) {
+            std::panic::resume_unwind(Box::new("a page-copy worker's copy panicked"));
+        }
+        true
+    }
+
+    /// Executes disjoint `chunks` across the caller and up to `chunks.len() - 1` idle pool
+    /// workers. Returns `false` if the pool has no workers or is already busy (caller executes
+    /// inline without blocking).
+    ///
+    /// # Safety
+    /// Same as [`CopiedPages::copy`], restricted to the disjoint byte ranges in `chunks`.
+    unsafe fn try_run(
+        &self,
+        runs: &[(HostPtr, u64)],
+        prefix_ends: &[u64],
+        chunks: &[Vec<(Range<u64>, *mut u8)>],
+        into: bool,
+    ) -> bool {
+        let next = std::sync::atomic::AtomicUsize::new(1);
+        let job = CopyJob::RunSpans {
+            runs_ptr: runs.as_ptr(),
+            runs_len: runs.len(),
+            prefix_ptr: prefix_ends.as_ptr(),
+            prefix_len: prefix_ends.len(),
+            chunks_ptr: chunks.as_ptr(),
+            chunks_len: chunks.len(),
+            next_chunk: &next,
+            into,
+        };
+        // SAFETY: `chunks` partitions strictly disjoint ranges; `dispatch` waits for all workers
+        // before returning and dropping stack references.
+        unsafe {
+            self.dispatch(job, chunks.len(), &next, |idx| {
+                copy_run_spans(runs, prefix_ends, chunks[idx].as_slice(), into);
+            })
+        }
+    }
+
+    /// Executes disjoint direct `(src, dst, len)` `chunks` across the caller and idle pool
+    /// workers. Returns `false` if the pool has no workers or is already busy.
+    ///
+    /// # Safety
+    /// Every entry in `chunks` must point to valid, readable `src` and valid, writable `dst`
+    /// ranges of `len` bytes, with all destination ranges strictly disjoint from each other and
+    /// from all source ranges.
+    unsafe fn try_run_direct(&self, chunks: &[Vec<DirectCopy>]) -> bool {
+        let next = std::sync::atomic::AtomicUsize::new(1);
+        let job = CopyJob::Direct {
+            chunks_ptr: chunks.as_ptr(),
+            chunks_len: chunks.len(),
+            next_chunk: &next,
+        };
+        // SAFETY: `dispatch` waits for all workers before returning and dropping stack references.
+        unsafe {
+            self.dispatch(job, chunks.len(), &next, |idx| {
+                copy_direct_chunk(chunks[idx].as_slice());
+            })
+        }
+    }
+}
+
+/// Copies a slice of disjoint `(src, dst, len)` entries.
+///
+/// # Safety
+/// Same as [`CopyPool::try_run_direct`].
+unsafe fn copy_direct_chunk(entries: &[DirectCopy]) {
+    for entry in entries {
+        #[cfg(test)]
+        copy_panics::reached(entry.src.0.addr());
+        // SAFETY: caller guarantees valid, non-overlapping `src` and `dst` of `len` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(entry.src.0.cast_const(), entry.dst.0, entry.len);
+        }
+    }
+}
+
+/// Splits direct `(src, dst, len)` entries (`total` bytes) into up to `workers` disjoint chunks.
+fn split_direct_chunks(entries: &[DirectCopy], total: u64, workers: usize) -> Vec<Vec<DirectCopy>> {
+    let target = total.div_ceil(workers as u64).max(1);
+    let mut chunks = Vec::with_capacity(workers);
+    let mut current: Vec<DirectCopy> = Vec::new();
+    let mut current_bytes = 0u64;
+    for entry in entries {
+        let len = entry.len as u64;
+        let mut off = 0u64;
+        while off < len {
+            let last_chunk = chunks.len() + 1 >= workers;
+            if !last_chunk && current_bytes >= target {
+                chunks.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            let take = if chunks.len() + 1 >= workers {
+                len - off
+            } else {
+                (len - off).min(target - current_bytes)
+            };
+            // SAFETY: `off < len`, staying within both `src` and `dst` bounds.
+            let (src, dst) = unsafe {
+                (
+                    SendPtr(entry.src.0.add(off.to_usize())),
+                    SendPtr(entry.dst.0.add(off.to_usize())),
+                )
+            };
+            current.push(DirectCopy {
+                src,
+                dst,
+                len: take.to_usize(),
+            });
+            off += take;
+            current_bytes += take;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn copy_worker_loop(shared: Arc<CopyPoolShared>) {
+    let mut seen = 0u64;
+    loop {
+        let job = {
+            let mut g = shared.state.lock();
+            let job = loop {
+                let posted = g.job;
+                match posted {
+                    Some(job) if g.generation != seen && g.to_claim != 0 => break job,
+                    _ => shared.wake.wait(&mut g),
+                }
+            };
+            seen = g.generation;
+            g.to_claim -= 1;
+            job
+        };
+        let _guard = CopyWorkerGuard(&shared);
+        // SAFETY: `CopyPool::dispatch` keeps `job`'s backing slices and `next_chunk` alive until
+        // `CopyWorkerGuard::drop` decrements `remaining` to zero.
+        unsafe {
+            match job {
+                CopyJob::RunSpans {
+                    runs_ptr,
+                    runs_len,
+                    prefix_ptr,
+                    prefix_len,
+                    chunks_ptr,
+                    chunks_len,
+                    next_chunk,
+                    into,
+                } => {
+                    let runs = std::slice::from_raw_parts(runs_ptr, runs_len);
+                    let prefix_ends = std::slice::from_raw_parts(prefix_ptr, prefix_len);
+                    let chunks = std::slice::from_raw_parts(chunks_ptr, chunks_len);
+                    let next = &*next_chunk;
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= chunks.len() {
+                            break;
+                        }
+                        copy_run_spans(runs, prefix_ends, chunks[idx].as_slice(), into);
+                    }
+                }
+                CopyJob::Direct {
+                    chunks_ptr,
+                    chunks_len,
+                    next_chunk,
+                } => {
+                    let chunks = std::slice::from_raw_parts(chunks_ptr, chunks_len);
+                    let next = &*next_chunk;
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        if idx >= chunks.len() {
+                            break;
+                        }
+                        copy_direct_chunk(chunks[idx].as_slice());
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The pages of a copied cache ([`CachePages::Copied`]): each run of them the guest's RAM
 /// mapping holds contiguously, as its host address and its bytes, in the surface's order.
 struct CopiedPages {
     runs: Vec<(HostPtr, u64)>,
+    /// Cumulative surface byte offset at the end of each entry in [`Self::runs`], for O(log R)
+    /// lookup of the starting run matching a span range.
+    prefix_ends: Vec<u64>,
     /// What holds the mapping the runs lie in, where they lie in a view's, or in the guest's RAM
     /// through what makes a view of them ([`Self::of_view`], [`Self::of_runs`]).
     _hold: Option<Arc<dyn Any + Send + Sync>>,
@@ -2497,6 +2933,7 @@ impl CopiedPages {
     /// is made with them ([`CopiedPages::block_size`]); `None` otherwise.
     fn new(runs: &[(HostPtr, u64)], length: u64, block_size: Option<u64>) -> Option<Self> {
         let mut merged: Vec<(HostPtr, u64)> = Vec::new();
+        let mut prefix_ends: Vec<u64> = Vec::new();
         let mut total = 0u64;
         for &(at, bytes) in runs {
             total = total.checked_add(bytes)?;
@@ -2504,12 +2941,21 @@ impl CopiedPages {
                 start.addr().to_u64().checked_add(len) == Some(at.addr().to_u64())
             };
             match merged.last_mut() {
-                Some(last) if follows(last) => last.1 += bytes,
-                _ => merged.push((at, bytes)),
+                Some(last) if follows(last) => {
+                    last.1 += bytes;
+                    if let Some(end) = prefix_ends.last_mut() {
+                        *end = total;
+                    }
+                }
+                _ => {
+                    merged.push((at, bytes));
+                    prefix_ends.push(total);
+                }
             }
         }
         (total >= length && length != 0).then_some(CopiedPages {
             runs: merged,
+            prefix_ends,
             _hold: None,
             block_size,
         })
@@ -2555,37 +3001,228 @@ impl CopiedPages {
     /// their block is named, which the guest's CPU may write meanwhile, as on a GPU of its own
     /// memory.
     unsafe fn copy(&self, spans: &[(Range<u64>, *mut u8)], into: bool) {
-        let mut spans = spans.iter().peekable();
-        let mut at = 0u64;
-        for &(host, bytes) in &self.runs {
-            let end = at.saturating_add(bytes);
-            while let Some((span, buffer)) = spans.peek() {
-                let (from, to) = (span.start.max(at), span.end.min(end));
-                if from < to {
-                    // SAFETY: the caller's; the run holds the bytes from `from - at` to
-                    // `to - at`, and the span's address those from `from - span.start` to
-                    // `to - span.start`.
-                    unsafe {
-                        let here = buffer.add((from - span.start).to_usize());
-                        let page = host.as_ptr::<u8>().add((from - at).to_usize());
-                        let n = (to - from).to_usize();
-                        if into {
-                            std::ptr::copy_nonoverlapping(here, page, n);
-                        } else {
-                            std::ptr::copy_nonoverlapping(page, here, n);
-                        }
+        #[cfg(test)]
+        read_holds::reached(self.runs.first().map(|&(host, _)| host.addr()), into);
+        debug_assert!(spans.windows(2).all(|w| w[0].0.end <= w[1].0.start));
+        let total: u64 = spans
+            .iter()
+            .map(|(r, _)| r.end.saturating_sub(r.start))
+            .sum();
+        if total == 0 {
+            return;
+        }
+        let workers = copy_threads(total);
+        if workers <= 1 {
+            // SAFETY: guaranteed by caller.
+            unsafe { copy_run_spans(&self.runs, &self.prefix_ends, spans, into) };
+            return;
+        }
+        let chunks = split_copy_chunks(spans, total, workers);
+        // SAFETY: `chunks` partitions `spans` into strictly disjoint, ascending ranges; `try_run`
+        // blocks until all participating pool workers complete. On contention or spawn failure,
+        // execute inline without spawning threads or blocking behind another copy.
+        if !unsafe { CopyPool::global().try_run(&self.runs, &self.prefix_ends, &chunks, into) } {
+            for chunk in &chunks {
+                unsafe { copy_run_spans(&self.runs, &self.prefix_ends, chunk.as_slice(), into) };
+            }
+        }
+    }
+}
+
+/// Copies ascending, disjoint `spans` against `runs` (`prefix_ends` cumulative ends).
+///
+/// # Safety
+/// Same as [`CopiedPages::copy`], restricted to the byte ranges in `spans`.
+unsafe fn copy_run_spans(
+    runs: &[(HostPtr, u64)],
+    prefix_ends: &[u64],
+    spans: &[(Range<u64>, *mut u8)],
+    into: bool,
+) {
+    let Some((first, _)) = spans.first() else {
+        return;
+    };
+    let first_idx = prefix_ends.partition_point(|&end| end <= first.start);
+    if first_idx >= runs.len() {
+        return;
+    }
+    let mut spans = spans.iter().peekable();
+    let mut at = if first_idx == 0 {
+        0
+    } else {
+        prefix_ends[first_idx - 1]
+    };
+    for &(host, bytes) in &runs[first_idx..] {
+        let end = at.saturating_add(bytes);
+        while let Some((span, buffer)) = spans.peek() {
+            let (from, to) = (span.start.max(at), span.end.min(end));
+            if from < to {
+                // SAFETY: caller guarantees disjoint valid page runs and staging buffers.
+                unsafe {
+                    let here = buffer.add((from - span.start).to_usize());
+                    let page = host.as_ptr::<u8>().add((from - at).to_usize());
+                    let n = (to - from).to_usize();
+                    if into {
+                        std::ptr::copy_nonoverlapping(here, page, n);
+                    } else {
+                        std::ptr::copy_nonoverlapping(page, here, n);
                     }
                 }
-                if span.end > end {
-                    // The span goes on past the run, into the next one's bytes.
-                    break;
-                }
-                spans.next();
             }
-            if spans.peek().is_none() {
+            if span.end > end {
+                // The span goes on past the run, into the next one's bytes.
                 break;
             }
-            at = end;
+            spans.next();
+        }
+        if spans.peek().is_none() {
+            break;
+        }
+        at = end;
+    }
+}
+
+/// Splits `spans` (`total` bytes) into up to `workers` roughly equal, disjoint byte chunks.
+fn split_copy_chunks(
+    spans: &[(Range<u64>, *mut u8)],
+    total: u64,
+    workers: usize,
+) -> Vec<Vec<(Range<u64>, *mut u8)>> {
+    let target = total.div_ceil(workers as u64).max(1);
+    let mut chunks = Vec::with_capacity(workers);
+    let mut current: Vec<(Range<u64>, *mut u8)> = Vec::new();
+    let mut current_bytes = 0u64;
+    for (range, ptr) in spans {
+        let len = range.end.saturating_sub(range.start);
+        let mut off = 0u64;
+        while off < len {
+            let last_chunk = chunks.len() + 1 >= workers;
+            if !last_chunk && current_bytes >= target {
+                chunks.push(std::mem::take(&mut current));
+                current_bytes = 0;
+            }
+            let take = if chunks.len() + 1 >= workers {
+                len - off
+            } else {
+                (len - off).min(target - current_bytes)
+            };
+            // SAFETY: `off < len`, staying within the span's backing buffer allocation.
+            let chunk_ptr = unsafe { ptr.add(off.to_usize()) };
+            current.push((range.start + off..range.start + off + take, chunk_ptr));
+            off += take;
+            current_bytes += take;
+        }
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// The tests' panics of direct copies ([`copy_direct_chunk`]), each over a range of source
+/// addresses (a test's own bytes), so a test's panic stops no other test's copies.
+#[cfg(test)]
+pub(super) mod copy_panics {
+    use std::ops::Range;
+    use std::sync::OnceLock;
+
+    use reims_vgpu_vulkan::core::sync::Mutex;
+
+    /// The source addresses whose copies panic.
+    fn at() -> &'static Mutex<Vec<Range<usize>>> {
+        static AT: OnceLock<Mutex<Vec<Range<usize>>>> = OnceLock::new();
+        AT.get_or_init(Mutex::default)
+    }
+
+    /// Has every direct copy from a source address in `from` panic.
+    pub(crate) fn arm(from: Range<usize>) {
+        at().lock().push(from);
+    }
+
+    /// Lets the direct copies from the source addresses in `from` go on again.
+    pub(crate) fn disarm(from: &Range<usize>) {
+        at().lock().retain(|r| r != from);
+    }
+
+    /// A direct copy from `from` begins: it panics where a test armed the address.
+    pub(super) fn reached(from: usize) {
+        let armed = at().lock().iter().any(|r| r.contains(&from));
+        if armed {
+            panic!("a test's direct copy from {from:#x} panics");
+        }
+    }
+}
+
+/// The tests' holds of the host's CPU reads out of copied pages ([`CopiedPages::copy`]), each
+/// over a range of host addresses the pages' first byte lies in (a test's guest RAM), so a test's
+/// hold stops no other test's reads: a read of held pages waits until the test lets it go, as a
+/// large surface's read takes milliseconds.
+#[cfg(test)]
+pub(super) mod read_holds {
+    use std::ops::Range;
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+
+    use reims_vgpu_vulkan::core::sync::{Condvar, Mutex};
+
+    /// A hold: whether a read reached it, and whether the test let the reads go; their moves.
+    #[derive(Default)]
+    pub(crate) struct ReadHold {
+        state: Mutex<(bool, bool)>,
+        moved: Condvar,
+    }
+
+    impl ReadHold {
+        /// Waits, `timeout` at most, for a read to reach the hold; whether one did.
+        pub(crate) fn reached(&self, timeout: Duration) -> bool {
+            let mut state = self.state.lock();
+            if !state.0 {
+                let _ = self.moved.wait_while_for(&mut state, |s| !s.0, timeout);
+            }
+            state.0
+        }
+
+        /// Lets every read that reached the hold, or reaches it, go on.
+        pub(crate) fn open(&self) {
+            self.state.lock().1 = true;
+            self.moved.notify_all();
+        }
+    }
+
+    /// Each hold, by the host addresses it holds the reads of pages from.
+    type Holds = Mutex<Vec<(Range<usize>, Arc<ReadHold>)>>;
+
+    /// The holds.
+    fn holds() -> &'static Holds {
+        static HOLDS: OnceLock<Holds> = OnceLock::new();
+        HOLDS.get_or_init(Mutex::default)
+    }
+
+    /// Holds the reads of the pages whose first byte lies at a host address in `at`, before any
+    /// hold made earlier over it.
+    pub(crate) fn hold(at: Range<usize>) -> Arc<ReadHold> {
+        let hold = Arc::new(ReadHold::default());
+        holds().lock().insert(0, (at, Arc::clone(&hold)));
+        hold
+    }
+
+    /// A copy of the pages whose first byte lies at `at` begins, a read unless `into`: a read
+    /// of held pages waits there until the test lets it go.
+    pub(super) fn reached(at: Option<usize>, into: bool) {
+        let Some(at) = at.filter(|_| !into) else {
+            return;
+        };
+        let held = (holds().lock().iter())
+            .find(|(of, _)| of.contains(&at))
+            .map(|(_, hold)| Arc::clone(hold));
+        let Some(hold) = held else {
+            return;
+        };
+        let mut state = hold.state.lock();
+        state.0 = true;
+        hold.moved.notify_all();
+        while !state.1 {
+            hold.moved.wait(&mut state);
         }
     }
 }
@@ -3094,6 +3731,9 @@ pub(crate) struct SurfaceCaches<P: Platform> {
     /// The transfer queue's command buffers encoded whole under the caches' lock and not yet
     /// committed, in the order encoded: committed once the lock is let go of ([`Commits`]).
     owed_commits: Vec<P::CommandBuffer>,
+    /// The staged copies' reads of their pages owed, made once the lock is let go of
+    /// ([`OwedRead`]).
+    owed_reads: OwedReads<P>,
     /// Each command queue's end event, by the queue's id, and the last value signalled: made with
     /// the queue ([`Caches::queue_made`]), or at its first buffer that uses a cache where it was
     /// not; let go of once the queue is gone and no cache names it any more
@@ -3492,6 +4132,11 @@ enum Asked<P: Platform> {
         shapes: bool,
         /// The command buffer whose begin asked it ([`SurfaceCaches::asker`]).
         by: Option<Asker>,
+        /// Asked only by a use's [`RGFX_SURFACE_USE_REFILL`] ([`Refill::Fill`]), at the
+        /// generation the cache holds, while it held no command buffer's write: where a command
+        /// buffer it follows wrote the cache by the time it is made, which its walk may tell only
+        /// at its finish, it is not made and the cache is kept, as [`Refill::Kept`] keeps it.
+        refill: bool,
     },
     /// A copy out of the cache.
     Out(CopyOut<P>),
@@ -3602,6 +4247,10 @@ impl<P: Platform> SurfaceCaches<P> {
             by_block: HashMap::default(),
             transfer: None,
             owed_commits: Vec::new(),
+            owed_reads: OwedReads {
+                owed: Vec::new(),
+                by_block: HashMap::default(),
+            },
             ends: HashMap::default(),
             gone: HashSet::default(),
             watched,
@@ -4440,6 +5089,18 @@ impl<P: Platform> SurfaceCaches<P> {
             .map(|c| c.length)
     }
 
+    /// Marks a deferred cache (and optional shape) as populated after snapshot texture restore.
+    pub(crate) fn mark_restored_texture(&mut self, block: u64, shape_id: Option<u64>) {
+        if let Some(cache) = self.by_block.get_mut(&block) {
+            cache.written = true;
+            cache.first_fill = None;
+            cache.zeros = false;
+            if let Some(id) = shape_id {
+                cache.shapes.mark_restored(id);
+            }
+        }
+    }
+
     /// The cache of the block `m` names where the block has no view: a deferred block's while its
     /// pages are not named, or where they are copied, and a cache made with its pages copied
     /// ([`Caches::make_copied`]); where the block's size holds the `m.block_size` bytes `m` names
@@ -4926,6 +5587,30 @@ impl<P: Platform> SurfaceCaches<P> {
         encodes_alone && self.encode_reads_planes(block) && self.writes_back_planes_alone(block)
     }
 
+    /// Whether a use of the block at `block` whose command buffer's encodes alone read it
+    /// (`encodes_alone`: its work is video alone, an encode names the block and the use writes
+    /// nothing) reads the surface's pages rather than its cache (the module doc, "Encodes from
+    /// the pages"): the CPU wrote the surface last (`newer`: the use's generation is newer than
+    /// the one the cache holds, or will hold once the fills asked of it are made), and the cache
+    /// copies its pages through the host's CPU, by their runs in the guest's RAM, which the
+    /// encode's planes are copied out of ([`CachePages::Copied`]).
+    fn encode_reads_pages(&self, block: u64, newer: bool, encodes_alone: bool) -> bool {
+        encodes_alone
+            && newer
+            && (self.by_block.get(&block))
+                .is_some_and(|cache| matches!(cache.pages, Some(CachePages::Copied(_))))
+    }
+
+    /// [`Self::encode_reads_pages`] of the use `u` of a command buffer that reaches `reach`.
+    fn use_reads_pages(&self, u: &RgfxOpSurfaceUse, reach: &Reach) -> bool {
+        let block = u.block_offset;
+        let encoded = (reach.named.iter()).any(|&(b, encoded)| b == block && encoded);
+        let alone = reach.video && !reach.work && encoded && u.flags & RGFX_SURFACE_USE_WRITES == 0;
+        let newer = (self.will_hold(block))
+            .is_some_and(|(held, _)| held.is_none_or(|held| u.cpu_gen > held));
+        self.encode_reads_pages(block, newer, alone)
+    }
+
     /// Whether a guest texture over the block at `block`'s cache's buffer itself lives
     /// ([`SurfaceCache::unshaped_live`]).
     fn unshaped_live(&self, block: u64) -> bool {
@@ -4951,6 +5636,25 @@ impl<P: Platform> SurfaceCaches<P> {
     fn owes_shape_fill(&self, block: u64) -> bool {
         (self.by_block.get(&block)).is_some_and(|cache| cache.shapes.owes())
             && !self.fill_deferred(block)
+    }
+
+    /// Whether the use `u` asks a fill of its block's shapes alone: one owes a fill, or a
+    /// dirty shape must be written back first for video or a texture over the buffer itself.
+    fn fills_shapes(
+        &self,
+        u: &RgfxOpSurfaceUse,
+        video: bool,
+        decoded: Option<&[PagesPlane; 2]>,
+        encoded: bool,
+    ) -> bool {
+        let block = u.block_offset;
+        self.owes_shape_fill(block)
+            || (video
+                && !self.decodes_into_surface(block, decoded)
+                && self.writes_back_first(block)
+                && !self
+                    .encodes_read_planes(block, encoded && u.flags & RGFX_SURFACE_USE_WRITES == 0))
+            || (self.unshaped_live(block) && self.writes_back_first(block))
     }
 
     /// Whether the use `u` fills its block's cache from its pages as its command buffer begins,
@@ -5032,7 +5736,10 @@ impl<P: Platform> SurfaceCaches<P> {
     /// first, as a fill of the shapes makes it take them (the module doc, "Straight fills").
     /// Where they read it by encodes alone (`encoded`, an encode names it, and the use writes
     /// nothing) and the encodes read the cache's surface's planes, every write the buffer lacks
-    /// being a plane's, nothing is written back first ([`exported`]'s "Encodes").
+    /// being a plane's, nothing is written back first ([`exported`]'s "Encodes"). Where they read
+    /// it by encodes alone and the CPU wrote the surface last, they read its pages, and the fill
+    /// is not made: the cache owes it still, and the block goes in `pages`
+    /// ([`Self::encode_reads_pages`]; the module doc, "Encodes from the pages").
     fn before_one(
         &mut self,
         device: &P::Device,
@@ -5045,6 +5752,7 @@ impl<P: Platform> SurfaceCaches<P> {
             bool,
             bool,
         ),
+        pages: &mut Vec<u64>,
     ) -> (Option<Count>, RaiseResult<(bool, Option<u64>)>) {
         let block = u.block_offset;
         if let Some(planes) = decoded {
@@ -5070,26 +5778,27 @@ impl<P: Platform> SurfaceCaches<P> {
         // made now.
         let takes_pages = named && self.lacks(block) && !self.fill_deferred(block);
         let mut filled = Ok(());
-        if older || host_wrote || refill == Refill::Fill {
+        let encodes_alone = video && encoded && u.flags & RGFX_SURFACE_USE_WRITES == 0;
+        if self.encode_reads_pages(block, older, encodes_alone) {
+            // The CPU wrote the surface last: its encodes read the pages, and the cache owes its
+            // fill still, for the next use that reads it (the module doc, "Encodes from the
+            // pages").
+            pages.push(block);
+        } else if older || host_wrote || refill == Refill::Fill {
             if !older && host_wrote {
                 self.counts.host_writes += 1;
             } else if !older {
                 self.counts.refills += 1;
             }
             if waits {
-                self.defer_fill(device, block, u.cpu_gen);
+                // A refill alone is decided again as it is made ([`Asked::Fill`]'s `refill`): a
+                // command buffer it follows may write the cache in its walk.
+                let refill_only = !older && !host_wrote;
+                self.defer_fill_as(device, block, u.cpu_gen, refill_only);
             } else {
                 filled = self.fill(device, block, u.cpu_gen).map(|_| ());
             }
-        } else if self.owes_shape_fill(block)
-            || (video
-                && !self.decodes_into_surface(block, decoded)
-                && self.writes_back_first(block)
-                && !self
-                    .encodes_read_planes(block, encoded && u.flags & RGFX_SURFACE_USE_WRITES == 0))
-            || (self.unshaped_live(block) && self.writes_back_first(block))
-            || takes_pages
-        {
+        } else if self.fills_shapes(u, video, decoded, encoded) || takes_pages {
             self.counts.buffer_refills_named += u64::from(takes_pages);
             if waits {
                 self.defer_shapes_fill(device, block);
@@ -5929,19 +6638,16 @@ impl<P: Platform> SurfaceCaches<P> {
         }
     }
 
-    /// A new shape was not made in place over the pages, for `why` (the module doc of [`shapes`],
-    /// "In place"): counted by why ([`shapes::IN_PLACE_REFUSED`]), the first of each why logged.
-    fn refuse_in_place(&mut self, block: u64, why: &str) {
+    /// A new shape of the block at `block`'s cache, its image of `desc`, was not made in place
+    /// over the pages, for `why` (the module doc of [`shapes`], "In place"): counted by why
+    /// ([`shapes::IN_PLACE_REFUSED`]), the first of each kind, its why and the image's format, size
+    /// and usage, logged ([`note_refused_in_place`]).
+    fn refuse_in_place(&mut self, block: u64, desc: &TextureDesc, why: &'static str) {
         self.counts.shapes.in_place_refused += 1;
-        let (code, first) = in_place_refused_code(why);
+        let code = in_place_refused_code(why);
         reims_vgpu_vulkan::answer::count_kind(code);
-        if first {
-            log::info!(
-                target: "reims_vgpu::graphics", kind:% = code;
-                "the IOSurface block at {block:#x}: a shape not made in place over its pages \
-                 ({why}); it takes the platform's own image ({code}; the rest are counted)"
-            );
-        }
+        let kind = (desc.pixel_format, desc.width, desc.height, desc.usage);
+        note_refused_in_place(block, code, why, kind);
     }
 
     /// The why the platform refused an image of `desc` in place for over a buffer of the kind of
@@ -6016,7 +6722,8 @@ impl<P: Platform> SurfaceCaches<P> {
     /// Whether the pages of the block at `block` may not be copied out and back now
     /// ([`HoldFence::before`]): a command buffer begun and not finished uses its cache, or one
     /// committed has not ended on the GPU; a copy of the cache waits for command buffers; a copy
-    /// into its pages, or a fill out of them, is in flight; or the pages lack a byte the cache
+    /// into its pages, or a fill out of them, is in flight, a staged copy's read of them owed
+    /// among it ([`OwedRead`]); or the pages lack a byte the cache
     /// holds ([`SurfaceCache::behind`]), which a download inside the span would copy into them.
     /// Each would read or write the pages inside the span. True for a block with no cache.
     fn hold_busy(&mut self, block: u64) -> bool {
@@ -6039,7 +6746,10 @@ impl<P: Platform> SurfaceCaches<P> {
             || (cache.read_back.copies.iter()).any(|(_, landing)| !landing.landed())
             || (cache.read_back.copy.as_ref()).is_some_and(|c| !c.landing.landed());
         let filling = cache.filled_at != 0 && fills.is_some_and(|f| !f.reached(cache.filled_at));
-        copying || filling || self.unended(block, false, 0, u64::MAX).is_some()
+        copying
+            || filling
+            || self.unended(block, false, 0, u64::MAX).is_some()
+            || !self.owed_reads.of(block).is_empty()
     }
 
     /// Whether a make in place over the pages of the block at `block` would copy their bytes out
@@ -6705,6 +7415,18 @@ impl<P: Platform> SurfaceCaches<P> {
     /// whole use as under one lock, and waited for on the GPU by the uses counted after it. What
     /// it made, once it is.
     fn defer_fill(&mut self, device: &P::Device, block: u64, generation: u64) -> Arc<DeferredFill> {
+        self.defer_fill_as(device, block, generation, false)
+    }
+
+    /// [`Self::defer_fill`], `refill` where only a use's [`RGFX_SURFACE_USE_REFILL`] asks it
+    /// ([`Asked::Fill`]'s `refill`).
+    fn defer_fill_as(
+        &mut self,
+        device: &P::Device,
+        block: u64,
+        generation: u64,
+        refill: bool,
+    ) -> Arc<DeferredFill> {
         let held = self.will_hold(block).and_then(|(held, _)| held);
         let generation = held.map_or(generation, |held| held.max(generation));
         let filled = DeferredFill::new();
@@ -6714,6 +7436,7 @@ impl<P: Platform> SurfaceCaches<P> {
             filled: Arc::clone(&filled),
             shapes: false,
             by: self.asker.take(),
+            refill,
         };
         self.defer(device, block, false, fill);
         self.owes_none(block);
@@ -6735,6 +7458,7 @@ impl<P: Platform> SurfaceCaches<P> {
             filled: Arc::clone(&filled),
             shapes: true,
             by: self.asker.take(),
+            refill: false,
         };
         self.defer(device, block, false, fill);
         self.counts.shapes.fills_deferred += 1;
@@ -6808,10 +7532,23 @@ impl<P: Platform> SurfaceCaches<P> {
                 filled,
                 shapes,
                 by,
+                refill,
                 ..
             } => {
+                // A refill alone, where a command buffer it follows wrote the cache by now: the
+                // cache is kept, as a refill asked then would have kept it ([`Refill::Kept`]), and
+                // only the shapes that owe a fill are filled, as a use the refill kept would have
+                // asked; the buffer's dirty shapes, marked in that buffer's finish, keep its write.
+                let kept = refill && self.by_block.get(&block).is_some_and(|c| c.written);
+                if kept {
+                    self.counts.refills = self.counts.refills.saturating_sub(1);
+                    self.counts.refills_kept += 1;
+                    if let Some(cache) = self.by_block.get_mut(&block) {
+                        cache.changed = Changed::All;
+                    }
+                }
                 self.asker = by;
-                let made = match refusing(|| match shapes {
+                let made = match refusing(|| match shapes || kept {
                     true => self.fill_shapes(&device, block),
                     false => self.fill(&device, block, generation),
                 }) {
@@ -7174,7 +7911,8 @@ impl<P: Platform> SurfaceCaches<P> {
             // view, which needs no piece. A copy not made, its command buffer not committed,
             // leaves it lacking them still.
             let (lacks, changed) = (cache.lacks, cache.changed.clone());
-            let staging = (None, &self.spares, &mut Vec::new());
+            // A view or runs: the host's CPU reads none of the pages.
+            let staging = (None, &self.spares, &mut Vec::new(), None);
             let mut whole = refill::<P>(device, &cb, cache, block, &mut self.counts, staging)?;
             let view = match &cache.pages {
                 Some(CachePages::View(pages)) => Some(pages),
@@ -7326,6 +8064,9 @@ impl<P: Platform> SurfaceCaches<P> {
         // An image in place over the pages holds them already (the module doc of [`shapes`], "In
         // place").
         let every: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.in_place.is_none();
+        // Its staged read of the pages is made once the lock is let go of, before its command
+        // buffer's commit ([`OwedRead`]).
+        let mut read = None;
         let staged = copy::<P>(
             device,
             &cb,
@@ -7333,7 +8074,7 @@ impl<P: Platform> SurfaceCaches<P> {
             (Way::In, block, straight.then_some(every)),
             &mut self.counts,
             (timed, &self.spares, &mut reserve),
-            None,
+            (None, Some(&mut read)),
         );
         if !reserve.is_empty() {
             self.left_over.insert(block, reserve);
@@ -7374,7 +8115,9 @@ impl<P: Platform> SurfaceCaches<P> {
                 fills.finished(value)
             }),
         )?;
+        let at = self.owed_commits.len();
         self.owed_commits.push(cb);
+        self.owed_reads.owe(block, Some(at), read);
         if signal.is_some() {
             self.signal_with = None;
         }
@@ -7485,6 +8228,9 @@ impl<P: Platform> SurfaceCaches<P> {
         let mut reserve = self.reserved.remove(&block).unwrap_or_default();
         reserve.extend(self.left_over.remove(&block).unwrap_or_default());
         let owed: &dyn Fn(&shapes::Shape<P::Texture>) -> bool = &|s| s.owed;
+        // Its staged read of the pages is made once the lock is let go of, before its command
+        // buffer's commit ([`OwedRead`]).
+        let mut read = None;
         let mut filled = || -> RaiseResult<(Vec<u64>, Encoded)> {
             if clearing {
                 let (surface, counts) = (&cache.surface, &mut self.counts.shapes);
@@ -7499,8 +8245,9 @@ impl<P: Platform> SurfaceCaches<P> {
                 // [`shapes`], "In place").
                 cache.shapes.in_place_took_pages();
                 let way = (Way::In, block, Some(owed));
+                let reads = (None, Some(&mut read));
                 let (staged, copied) =
-                    copy::<P>(device, &cb, cache, way, &mut self.counts, staging, None)?;
+                    copy::<P>(device, &cb, cache, way, &mut self.counts, staging, reads)?;
                 if let Some(staged) = staged {
                     cb.add_completed_handler(ON, Box::new(move |_: CompletedInfo| staged.done()))?;
                 }
@@ -7509,6 +8256,7 @@ impl<P: Platform> SurfaceCaches<P> {
             // A buffer that lacks the pages takes them first, the dirty shapes' writes over them,
             // and the shapes owed take the buffer once it holds both: none from a buffer whose
             // refill or write-back was refused (the module doc, "Refused copies").
+            let staging = (staging.0, staging.1, staging.2, Some(&mut read));
             let refilled = refill::<P>(device, &cb, cache, block, &mut self.counts, staging)?;
             if !refilled.recorded() {
                 return Ok((Vec::new(), refilled));
@@ -7544,7 +8292,9 @@ impl<P: Platform> SurfaceCaches<P> {
                 fills.finished(value)
             }),
         )?;
+        let at = self.owed_commits.len();
         self.owed_commits.push(cb);
+        self.owed_reads.owe(block, Some(at), read);
         if signal.is_some() {
             self.signal_with = None;
         }
@@ -7770,8 +8520,9 @@ impl<P: Platform> SurfaceCaches<P> {
     /// (`RGFX_BLOCK_RELEASE_UNHELD`) copies nothing, no process holding the surface to read the
     /// pages, where `clients`, the count of the surface's clients in the block's header as the
     /// copy is made, is still 0; past 0, a process took the surface again before the answer
-    /// (the kext marks it so), and the cache is copied. The cache is returned, for the caller to
-    /// let go of.
+    /// (the kext marks it so), and the cache is copied. Either way `answers` wait for the staged
+    /// copies' reads of the pages owed and not made yet ([`OwedRead`]), as the kext gives the
+    /// pages back at the answer. The cache is returned, for the caller to let go of.
     #[allow(clippy::too_many_arguments)] // the release's, and its trace
     pub(crate) fn released(
         &mut self,
@@ -7787,6 +8538,7 @@ impl<P: Platform> SurfaceCaches<P> {
         if let Some(trace) = trace {
             trace.cache(&self.by_block, block);
         }
+        let answers = after_reads(self.owed_reads.of(block), answers);
         let written = self.written_since_host(block);
         let flagged = flags & RGFX_BLOCK_RELEASE_UNHELD != 0;
         let unheld = written && flagged && clients == Some(0);
@@ -7908,9 +8660,9 @@ impl<P: Platform> SurfaceCaches<P> {
     /// [`Self::lacking`] of each staged copy of `wants`, by block and way, by block: the copies of
     /// one block taken together, as each takes what the one before it left of the pieces reserved
     /// for it ([`Self::left_over`]). None for a block whose copies would make none. Each piece is
-    /// served as the copy serves it ([`Spares::pieces_from`]): by the shortest piece reserved for
-    /// the block that holds it, else by an idle kept piece, which is taken into the block's
-    /// reserve ([`Self::reserved`]) now, counted as taken as a copy counts it ([`piece_taken`]).
+    /// served by the shortest piece reserved for the block that holds it ([`Spares::pieces_from`]).
+    /// Of the rest the longest that fit take the idle kept pieces into their blocks' reserves
+    /// ([`Self::reserved`]) now, counted as taken as a copy counts them ([`piece_taken`]).
     /// So the kept pieces counted for a copy are its own while the lock is let go of to make what
     /// they lack: no other copy takes them meanwhile, and no other block's reservation counts
     /// them.
@@ -7925,40 +8677,74 @@ impl<P: Platform> SurfaceCaches<P> {
                 None => by_block.push((block, lens, first)),
             }
         }
-        let mut lacking = Vec::new();
-        for (block, lens, first) in by_block {
-            let mut reserved: Vec<u64> = (self.reserved.get(&block).into_iter().flatten())
+        self.reserve_pieces(by_block)
+    }
+
+    /// The lengths of `by_block` left to make, by block, in their copies' order: those neither
+    /// a piece reserved for their block nor an idle kept piece serves. A block's reserve serves
+    /// its lengths first, each with its shortest piece that holds it. The idle kept pieces then
+    /// go to the longest of the rest that a kept piece holds, of equal ones the first in block
+    /// order, each reserved for its length's block and counted as taken ([`piece_taken`]): a
+    /// kept piece is whole whatever length it serves, where a scratch piece is made only as long
+    /// as its copy needs, so a kept piece spares the longest make where it serves the longest
+    /// length. No more are taken than there are such lengths, so each piece taken serves one.
+    fn reserve_pieces(
+        &mut self,
+        mut by_block: Vec<(u64, Vec<u64>, bool)>,
+    ) -> Vec<(u64, Vec<u64>, bool)> {
+        let mut fits = 0;
+        for (block, lens, _) in &mut by_block {
+            let mut reserved: Vec<u64> = (self.reserved.get(block).into_iter().flatten())
                 .map(|b| b.length())
                 .collect();
-            let (mut taken, mut short) = (Vec::new(), Vec::new());
-            for length in lens {
+            lens.retain(|&length| {
                 let at = (reserved.iter().enumerate())
                     .filter(|&(_, &l)| l >= length)
                     .min_by_key(|&(_, &l)| l)
                     .map(|(at, _)| at);
                 if let Some(at) = at {
                     reserved.swap_remove(at);
-                    continue;
+                    return false;
                 }
-                let at = self.staged.as_ref().map(|now| now());
-                match self.spares.take(length) {
-                    Some(piece) => {
-                        if let (Some(now), Some(at)) = (&self.staged, at) {
-                            piece_taken(true, now().saturating_duration_since(at));
-                        }
-                        taken.push(piece);
-                    }
-                    None => short.push(length),
-                }
+                fits += usize::from(length <= self.spares.piece);
+                true
+            });
+        }
+        // Take at most the kept spare pieces. Only look for a longest fit where they fall short.
+        let mut idle = [const { None }; (SPARE_BYTES / PIECE) as usize];
+        let mut taken = 0;
+        for slot in idle.iter_mut().take(fits) {
+            let at = self.staged.as_ref().map(|now| now());
+            let Some(piece) = self.spares.take(self.spares.piece) else {
+                break;
+            };
+            if let (Some(now), Some(at)) = (&self.staged, at) {
+                piece_taken(true, now().saturating_duration_since(at));
             }
-            if !taken.is_empty() {
-                self.reserved.entry(block).or_default().extend(taken);
-            }
-            if !short.is_empty() {
-                lacking.push((block, short, first));
+            *slot = Some(piece);
+            taken += 1;
+        }
+        for piece in idle.into_iter().flatten() {
+            let mut lengths = by_block
+                .iter()
+                .enumerate()
+                .flat_map(|(i, (_, lens, _))| {
+                    lens.iter().enumerate().map(move |(j, &len)| (i, j, len))
+                })
+                .filter(|&(_, _, len)| len <= self.spares.piece);
+            let picked = if taken == fits {
+                lengths.next()
+            } else {
+                lengths.rev().max_by_key(|&(_, _, len)| len)
+            };
+            if let Some((i, j, _)) = picked {
+                let (block, lens, _) = &mut by_block[i];
+                lens.remove(j);
+                self.reserved.entry(*block).or_default().push(piece);
             }
         }
-        lacking
+        by_block.retain(|(_, lens, _)| !lens.is_empty());
+        by_block
     }
 
     /// The staged copies the finish of a command buffer whose counts are `counts` may make: those
@@ -8152,8 +8938,10 @@ impl<P: Platform> SurfaceCaches<P> {
         reserve.extend(self.left_over.remove(&block).unwrap_or_default());
         // A buffer that lacks the pages takes them first ("Straight fills"), so the copy moves
         // the pages' own bytes beside the shapes' writes; not for a copy that moves none or goes
-        // straight, which reads nothing of the buffer.
-        let staging = (timed, &self.spares, &mut reserve);
+        // straight, which reads nothing of the buffer. Its staged read of the pages is made once
+        // the lock is let go of, before the commit ([`OwedRead`]).
+        let mut read = None;
+        let staging = (timed, &self.spares, &mut reserve, Some(&mut read));
         let refilled = if moves_none || straight {
             Ok(Encoded::RECORDED)
         } else {
@@ -8205,7 +8993,10 @@ impl<P: Platform> SurfaceCaches<P> {
                 (Way::Out, block, straight.then_some(dirty)),
                 &mut self.counts,
                 (timed, &self.spares, &mut reserve),
-                (transfer.rounds.as_ref()).map(|rounds| (&transfer.queue, rounds)),
+                (
+                    (transfer.rounds.as_ref()).map(|rounds| (&transfer.queue, rounds)),
+                    None,
+                ),
             ),
             false => Ok((None, Encoded::REFUSED)),
         };
@@ -8325,8 +9116,10 @@ impl<P: Platform> SurfaceCaches<P> {
                 cb.add_completed_handler(ON, Box::new(move |_: CompletedInfo| drop(held)))?;
             }
         }
+        let at = self.owed_commits.len();
         self.owed_commits.push(cb);
         self.owed_commits.extend(second);
+        self.owed_reads.owe(block, Some(at), read);
         if let Some(trace) = trace {
             trace.made(users, &landing);
         }
@@ -8427,8 +9220,11 @@ impl<P: Platform> SurfaceCaches<P> {
         let mut stagings = Vec::new();
         let mut whole = Encoded::RECORDED;
         // The buffer takes the pages first where it lacks them, so the copy moves the pages' own
-        // bytes beside the shapes' writes ("Straight fills").
+        // bytes beside the shapes' writes ("Straight fills"). Its staged read of the pages is
+        // made once the lock is let go of, before the guest's command buffer is committed
+        // ([`OwedRead`]).
         let mut copied = Ok(());
+        let mut read = None;
         if cache.lacks {
             // A fill leaves the record whole where it copies nothing, as [`copy`]'s does.
             cache.changed = Changed::All;
@@ -8441,7 +9237,7 @@ impl<P: Platform> SurfaceCaches<P> {
                 ways,
                 &mut self.counts,
                 staging,
-                (None, false),
+                (None, false, Some(&mut read)),
             ) {
                 Ok((staged, refilled)) => {
                     stagings.extend(staged);
@@ -8476,7 +9272,7 @@ impl<P: Platform> SurfaceCaches<P> {
                 ways,
                 &mut self.counts,
                 staging,
-                (None, false),
+                (None, false, None),
             ) {
                 Ok((staged, out)) => {
                     stagings.extend(staged);
@@ -8489,6 +9285,7 @@ impl<P: Platform> SurfaceCaches<P> {
         if !reserve.is_empty() {
             self.left_over.insert(block, reserve);
         }
+        self.owed_reads.owe(block, None, read);
         copied?;
         self.counts.synchronized += 1;
         if whole.recorded() {
@@ -8815,10 +9612,9 @@ pub(crate) struct Caches<P: Platform> {
 }
 
 /// The counts' code of a shape not made in place over its pages for `why`
-/// ([`shapes::IN_PLACE_REFUSED`]), and whether the why is met for the first time
-/// ([`why_code`]).
-fn in_place_refused_code(why: &str) -> (&'static str, bool) {
-    why_code(shapes::IN_PLACE_REFUSED, why)
+/// ([`shapes::IN_PLACE_REFUSED`], [`why_code`]).
+fn in_place_refused_code(why: &str) -> &'static str {
+    why_code(shapes::IN_PLACE_REFUSED, why).0
 }
 
 /// A descriptor whose refusal in place is kept ([`SurfaceCaches::keep_refusal`]): the image's
@@ -8854,21 +9650,22 @@ fn why_code(prefix: &'static str, why: &str) -> (&'static str, bool) {
     (code, true)
 }
 
-/// Logs at info, where it is the first of its kind for the process ([`first_move_kind`]), a move
-/// in place of a shape of the IOSurface block at `block` refused for `why` and counted under
+/// Logs at info, where it is the first of its kind for the process ([`first_refused_kind`]), a
+/// move in place of a shape of the IOSurface block at `block` refused for `why` and counted under
 /// `code`, of an image of `kind` (its pixel format, width, height and usage): one line a kind, of
-/// the first [`MOVE_KINDS_LOGGED`] kinds. The line names no `kind` for the library's logger,
+/// the first [`REFUSED_KINDS_LOGGED`] kinds. The line names no `kind` for the library's logger,
 /// which writes an info line that names one once per call site and class of that text, the text
 /// up to its first digit (`reims_vgpu_vulkan::core::logging`'s `class`): the code alone, so it
 /// would write the first kind of each why and drop the others at debug, each still spending one
-/// of the kinds [`first_move_kind`] keeps.
+/// of the kinds [`first_refused_kind`] keeps.
 fn note_refused_move(
     block: u64,
     code: &'static str,
     why: &'static str,
     kind: (u64, u64, u64, u64),
 ) {
-    if !first_move_kind(why, kind) {
+    static KINDS: Mutex<Vec<RefusedKind>> = Mutex::new(Vec::new());
+    if !first_refused_kind(&KINDS, why, kind) {
         return;
     }
     let (format, width, height, usage) = kind;
@@ -8877,27 +9674,58 @@ fn note_refused_move(
         "the IOSurface block at {block:#x}: a shape of pixel format {format}, {width} by \
          {height}, of usage {usage:#x} in all its textures, made before it could lie in place \
          over its pages, was not moved there ({why}); it keeps the platform's own image ({code}; \
-         each of the first {MOVE_KINDS_LOGGED} such kinds logged once, every move counted)"
+         each of the first {REFUSED_KINDS_LOGGED} such kinds logged once, every move counted)"
     );
 }
 
-/// Whether a move in place refused for `why`, of an image of `kind` (its pixel format, width,
-/// height and usage), is the first of its kind for the process: each kind is logged once, of
-/// the first [`MOVE_KINDS_LOGGED`] kinds (docs/conventions.md, [`note_refused_move`]).
-fn first_move_kind(why: &'static str, kind: (u64, u64, u64, u64)) -> bool {
-    /// A refused move's why, and its image's pixel format, width, height and usage.
-    type MoveKind = (&'static str, (u64, u64, u64, u64));
-    static KINDS: Mutex<Vec<MoveKind>> = Mutex::new(Vec::new());
-    let mut kinds = KINDS.lock();
-    if kinds.len() >= MOVE_KINDS_LOGGED || kinds.contains(&(why, kind)) {
+/// Logs at info, where it is the first of its kind for the process ([`first_refused_kind`]), a
+/// new shape of the IOSurface block at `block` not made in place over its pages for `why` and
+/// counted under `code`, of an image of `kind` (its pixel format, width, height and usage): one
+/// line a kind, of the first [`REFUSED_KINDS_LOGGED`] kinds, the kinds apart from the refused
+/// moves'. The line names no `kind` for the library's logger, as [`note_refused_move`]'s does not.
+fn note_refused_in_place(
+    block: u64,
+    code: &'static str,
+    why: &'static str,
+    kind: (u64, u64, u64, u64),
+) {
+    static KINDS: Mutex<Vec<RefusedKind>> = Mutex::new(Vec::new());
+    if !first_refused_kind(&KINDS, why, kind) {
+        return;
+    }
+    let (format, width, height, usage) = kind;
+    log::info!(
+        target: "reims_vgpu::graphics",
+        "the IOSurface block at {block:#x}: a shape of pixel format {format}, {width} by \
+         {height}, of usage {usage:#x}, was not made in place over its pages ({why}); it takes \
+         the platform's own image ({code}; each of the first {REFUSED_KINDS_LOGGED} such kinds \
+         logged once, every refusal counted)"
+    );
+}
+
+/// A refusal's why, and its image's pixel format, width, height and usage.
+type RefusedKind = (&'static str, (u64, u64, u64, u64));
+
+/// Whether a refusal for `why`, of an image of `kind` (its pixel format, width, height and
+/// usage), is the first of its kind in `kinds` for the process: each kind is logged once, of the
+/// first [`REFUSED_KINDS_LOGGED`] kinds (docs/conventions.md, [`note_refused_move`],
+/// [`note_refused_in_place`]).
+fn first_refused_kind(
+    kinds: &Mutex<Vec<RefusedKind>>,
+    why: &'static str,
+    kind: (u64, u64, u64, u64),
+) -> bool {
+    let mut kinds = kinds.lock();
+    if kinds.len() >= REFUSED_KINDS_LOGGED || kinds.contains(&(why, kind)) {
         return false;
     }
     kinds.push((why, kind));
     true
 }
 
-/// The kinds of refused move in place whose first is logged ([`first_move_kind`]).
-const MOVE_KINDS_LOGGED: usize = 64;
+/// The kinds of each refusal, of a make in place and of a move there, whose first is logged
+/// ([`first_refused_kind`]).
+const REFUSED_KINDS_LOGGED: usize = 64;
 
 /// Lets go of `gone`, shapes' images of the block at `block` that went, with no lock held, a
 /// refusal logged.
@@ -9063,13 +9891,6 @@ pub(crate) struct InPlaceAsk {
 /// the scroll's begins for 14 to 25 ms each; made outside it, none of the same scroll's begins
 /// took 2 ms or more for its caches (**measured** 2026-11-09, the same guest and host).
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(
-    windows,
-    expect(
-        dead_code,
-        reason = "Windows makes no exportable or dma-buf buffer: `make_laid` reads these on Unix"
-    )
-)]
 struct CacheMaker {
     /// Caches of surfaces of two planes are made exportable, for the host's video to import
     /// ([`Caches::set_exportable`]).
@@ -9148,12 +9969,23 @@ impl CacheMaker {
         };
         let length = repitched.map_or(length, Repitched::length);
         let two_planes = layout.is_some_and(|planes| planes.len() == 2);
+        // A cache of two planes made for the host's video holds a row of its last plane past its
+        // bytes, whichever maker makes it ([`video_cache_length`]).
+        #[cfg(windows)]
+        let drawn = self.drawn;
+        #[cfg(not(windows))]
+        let drawn = false;
+        let length = match layout {
+            Some(planes) if two_planes && (self.exportable || self.dma_buf || drawn) => {
+                video_cache_length(length, planes, repitched)
+            }
+            _ => length,
+        };
         let mut counts = MakerCounts::default();
         let life = || Some(MemoryLife::new());
         // In the per-shape form the guest's textures over a video cache are views of its shapes'
         // images, its planes' in its surface where it takes one, and the buffer's memory, exported
         // as the host's video takes it, is made at its first use alone ("Deferred memory").
-        #[cfg(unix)]
         let video_made = |handle| match self.shaped {
             true => device.new_deferred_exportable_buffer_of_length(
                 ON,
@@ -9163,7 +9995,7 @@ impl CacheMaker {
                 handle,
             ),
             false => match handle {
-                SurfaceHandle::OpaqueFd => {
+                SurfaceHandle::Opaque => {
                     device.new_exportable_buffer_of_length(ON, length, STORAGE_PRIVATE, aligned)
                 }
                 SurfaceHandle::DmaBuf => device.new_dma_buf_buffer_of_length_padding_unobserved(
@@ -9174,9 +10006,8 @@ impl CacheMaker {
                 ),
             },
         };
-        #[cfg(unix)]
         if self.exportable && two_planes {
-            let made = video_made(SurfaceHandle::OpaqueFd)?;
+            let made = video_made(SurfaceHandle::Opaque)?;
             if let Some(cache) = made {
                 counts.exportable = true;
                 counts.aligned = aligned.is_some();
@@ -9184,7 +10015,6 @@ impl CacheMaker {
             }
             counts.unexportable = true;
         }
-        #[cfg(unix)]
         if self.dma_buf && two_planes {
             let made = video_made(SurfaceHandle::DmaBuf)?;
             if let Some(cache) = made {
@@ -9222,6 +10052,41 @@ impl CacheMaker {
         }
         Ok(NewCache::new(made.map(|cache| (cache, None)), counts))
     }
+}
+
+/// The bytes of the buffer of a cache of two planes made for the host's video
+/// ([`CacheMaker::make_laid`]: exportable, a dma-buf, or on Windows drawn into): the cache's own
+/// `length` and a row of the plane that lies last in it, at its pitch there (`repitched`'s where
+/// the cache lays its planes out at the GPU's pitch, else `planes`'). A picture the driver writes
+/// in place into a tile of the surface is bounded by whole rows of its planes against the cache's
+/// memory (`reims_vgpu_video`'s `GuestTarget::new`, as radeonsi refuses an import whose planes
+/// run past its dma-buf), and a tile right of the first column in the bottom row ends past the
+/// surface's last byte by its column's bytes, less than a row: with the row the buffer holds past
+/// them, it lands in place, where it was copied by the GPU (measured on radeonsi in a walk: three
+/// of a 2048x1536 surface's twelve 512x512 tiles, copied in 1.3 ms each on average, 1.8 ms at
+/// most). The driver's run writes only the picture's samples, so nothing reaches the row:
+/// measured on radeonsi for a picture within the surface
+/// (`vaapi`'s `a_picture_written_into_a_dma_buf_cache_by_video_processing_is_the_cpus_copy`), and
+/// shown for a tile that ends past it by
+/// `a_picture_in_a_bottom_row_tile_right_of_the_first_column_lands_in_place_in_a_video_cache`.
+/// The caches' budget counts the cache's own bytes, without the row ([`SurfaceCache::bytes`]); the
+/// platform's gauges of the device's memory count the memory made, the row with it. NVDEC's arm
+/// and the Mac's write each row's samples alone, within the cache's own bytes, so the row is
+/// theirs too but unused.
+pub(crate) fn video_cache_length(
+    length: u64,
+    planes: &[PagesPlane],
+    repitched: Option<&Repitched>,
+) -> u64 {
+    // A cache laid out at the GPU's pitch lays its planes in order, each past the one before.
+    let pitch = match repitched {
+        Some(laid) => laid.planes.last().map(|plane| plane.bytes_per_row),
+        None => {
+            let last = planes.iter().max_by_key(|plane| plane.offset);
+            last.map(|plane| plane.bytes_per_row)
+        }
+    };
+    length.saturating_add(pitch.unwrap_or(0))
 }
 
 /// What a cache's make counts ([`CacheCounts`]'s `exportable`, `unexportable`, `dma_buf`,
@@ -9545,9 +10410,19 @@ pub(crate) struct Uses<P: Platform> {
     video: bool,
     /// What it waits for on the GPU of other queues' buffers ([`Self::waits_on`]).
     holds: Vec<(u64, Arc<Marks>, u64)>,
+    /// The blocks whose pages its encodes read, their caches' fills not made at its begin
+    /// ([`Self::pages_read`]).
+    pages: Vec<u64>,
 }
 
 impl<P: Platform> Uses<P> {
+    /// The blocks whose caches' fills its begin left owed, as the CPU wrote their surfaces last,
+    /// for its encodes to read their pages instead ([`SurfaceCaches::encode_reads_pages`]; the
+    /// module doc, "Encodes from the pages").
+    pub(crate) fn pages_read(&self) -> &[u64] {
+        &self.pages
+    }
+
     /// The command buffer waits on the GPU for `holds`, buffers of other queues, each its queue,
     /// the queue's marks and the value of its surface timeline waited for
     /// ([`super::surface_order::OrderWait::held`]): kept where they have not finished as it is
@@ -9628,70 +10503,100 @@ fn by_block<'u>(
 /// copy encodes whole under the lock is owed its commit ([`SurfaceCaches::owed_commits`]), handed
 /// here in the order encoded as the lock is let go of ([`Locked`]), and committed then, in that
 /// order, by the first thread to take [`Self::committing`], so the transfer event's values are
-/// signalled in order. A commit runs the platform's work at it, a sync of the guest's pages it
+/// signalled in order, across threads too: each is owed under the lock, so in the order encoded,
+/// and one with staged copies in is committed once their reads of the pages are made
+/// ([`OwedRead`]). A thread waits for reads only through the last command buffer it handed
+/// over as it let go of the lock. One that owes none, a make in place's fence among them
+/// ([`HoldFence`]), waits for none.
+///
+/// A commit runs the platform's work at it, a sync of the guest's pages it
 /// imported as copies among it (2.4 ms a commit and up to 9.4 ms on the Radeon 780M host, at most
 /// 0.1 ms of it rt's own commit: **measured** 2026-11-19, a macOS guest's desktop walk, job
 /// m3-max-55211), which under the lock held every begin of a buffer that uses a cache.
 struct Commits<P: Platform> {
     /// Owed, in the order encoded.
-    owed: Mutex<VecDeque<P::CommandBuffer>>,
-    /// Held while committing, so the commits are made in the order owed.
-    committing: Mutex<()>,
+    owed: Mutex<OwedCommits<P>>,
+    /// Held from taking a command buffer off the front through its commit. A handler run
+    /// inside that commit leaves what it owes to the loop that called it.
+    committing: ReentrantMutex<()>,
+    /// A test holds one commit until another thread has come to commit behind it.
+    #[cfg(test)]
+    contended: AtomicBool,
 }
 
-thread_local! {
-    /// Whether this thread is committing the transfer queue's command buffers
-    /// ([`Commits::commit_owed`]): a handler a commit runs on it that lets go of the caches' lock
-    /// leaves what it owes to that commit's loop, which takes it next.
-    static COMMITTING: Cell<bool> = const { Cell::new(false) };
+/// The transfer queue's command buffers handed over, numbered from one in the order owed.
+struct OwedCommits<P: Platform> {
+    /// How many have been taken off the front.
+    taken: u64,
+    /// Those still to commit, each with the reads its commit waits for.
+    pending: VecDeque<OwedCommit<P>>,
 }
 
-/// Marks this thread committing ([`COMMITTING`]) until dropped.
-struct CommittingHere;
-
-impl CommittingHere {
-    fn mark() -> CommittingHere {
-        COMMITTING.set(true);
-        CommittingHere
-    }
-}
-
-impl Drop for CommittingHere {
-    fn drop(&mut self) {
-        COMMITTING.set(false);
-    }
-}
+/// A command buffer owed its commit ([`Commits`]), with the reads of the pages its commit waits
+/// for, those of its staged copies in ([`OwedRead`]).
+type OwedCommit<P> = (<P as Platform>::CommandBuffer, Vec<Arc<Landing>>);
 
 impl<P: Platform> Commits<P> {
     fn new() -> Self {
         Commits {
-            owed: Mutex::new(VecDeque::new()),
-            committing: Mutex::new(()),
+            owed: Mutex::new(OwedCommits {
+                taken: 0,
+                pending: VecDeque::new(),
+            }),
+            committing: ReentrantMutex::new(()),
+            #[cfg(test)]
+            contended: AtomicBool::new(false),
         }
     }
 
     /// Hands over `owed`, encoded under the caches' lock, which the caller holds: after those
-    /// handed over before it.
-    fn owe(&self, owed: Vec<P::CommandBuffer>) {
-        if !owed.is_empty() {
-            self.owed.lock().extend(owed);
+    /// handed over before it. The number of the last one handed over, where there was one.
+    fn owe(&self, owed: Vec<OwedCommit<P>>) -> Option<u64> {
+        if owed.is_empty() {
+            return None;
         }
+        let mut all = self.owed.lock();
+        all.pending.extend(owed);
+        Some(all.taken + all.pending.len().to_u64())
     }
 
-    /// Commits every command buffer owed, in order, once a commit on another thread ends: those
-    /// it hands over meanwhile among them. A refusal is logged where it was returned. Nothing on
-    /// a thread already committing them.
-    fn commit_owed(&self) {
-        if COMMITTING.get() || self.owed.lock().is_empty() {
+    /// Commits in order through the last command buffer this thread handed over, then as
+    /// long as the front is ready. A handler run by a commit here makes its reads before it
+    /// returns, so this loop takes its work too. Where a later read still holds the front,
+    /// the thread making it has yet to call here and takes up the queue then.
+    /// A refusal is logged where it was returned.
+    fn commit_owed(&self, through: Option<u64>) {
+        let Some(through) = through else {
+            return;
+        };
+        if self.committing.is_owned_by_current_thread() {
             return;
         }
-        let _turn = self.committing.lock();
-        let _here = CommittingHere::mark();
+        #[cfg(test)]
+        if self.committing.is_locked() {
+            self.contended.store(true, Ordering::Relaxed);
+        }
+        let mut turn = self.committing.lock();
         loop {
-            let next = self.owed.lock().pop_front();
-            let Some(cb) = next else {
+            let mut owed = self.owed.lock();
+            if let Some((_, reads)) = owed.pending.front()
+                && let Some(read) = reads.iter().find(|read| !read.landed())
+            {
+                if owed.taken >= through {
+                    break;
+                }
+                // An earlier read. Let the threads whose fills went before it return while
+                // it is made. Any of them may have committed ours when we take the turn again.
+                let read = Arc::clone(read);
+                drop(owed);
+                ReentrantMutexGuard::unlocked(&mut turn, || read.wait(&mut || false));
+                continue;
+            }
+            let Some((cb, _)) = owed.pending.pop_front() else {
                 break;
             };
+            owed.taken += 1;
+            drop(owed);
             if let Err(raise) = cb.commit(ON) {
                 log::warn!(
                     target: "reims_vgpu::graphics", kind:% = raise;
@@ -9704,9 +10609,10 @@ impl<P: Platform> Commits<P> {
 }
 
 /// The caches' lock, held ([`Caches::lock`]). As it is let go of, the transfer queue's command
-/// buffers encoded under it are handed over and committed ([`Commits`]); so are they before a
-/// wait on it ([`Self::wait`]) and before work with it let go of ([`Self::unlocked`]), so
-/// nothing waits for a copy its own thread owes.
+/// buffers encoded under it are handed over and committed ([`Commits`]), the staged copies' reads
+/// of their pages made first, with the lock let go of ([`OwedRead`]); so are they before a wait
+/// on it ([`Self::wait`]) and before work with it let go of ([`Self::unlocked`]), so nothing
+/// waits for a copy its own thread owes. A lock that encoded none commits none.
 pub(crate) struct Locked<'a, P: Platform> {
     /// `None` only as it is let go of.
     guard: Option<MutexGuard<'a, SurfaceCaches<P>>>,
@@ -9733,49 +10639,77 @@ impl<P: Platform> DerefMut for Locked<'_, P> {
     }
 }
 
-/// What [`Locked::hand_over`] gives to let go of once the lock is let go of: the scratch pieces,
-/// and the images of the shapes the age rule took out at a use ([`SurfaceCaches::aged`]).
-type LetGo<P> = (Vec<<P as Platform>::Buffer>, Vec<<P as Platform>::Texture>);
+/// What [`Locked::hand_over`] gives to let go of once the lock is let go of, in this order: the
+/// staged copies' reads of their pages, made as they go ([`OwedRead`]), the scratch pieces, and
+/// the images of the shapes the age rule took out at a use ([`SurfaceCaches::aged`]).
+type LetGo<P> = (
+    Vec<OwedRead<P>>,
+    Vec<<P as Platform>::Buffer>,
+    Vec<<P as Platform>::Texture>,
+);
 
 impl<P: Platform> Locked<'_, P> {
     /// Hands over the command buffers owed their commits under the lock, and gives back the
-    /// pieces left over ([`SurfaceCaches::left_over`]); whether any commits were owed, and what
+    /// pieces left over ([`SurfaceCaches::left_over`]); the last commit owed, if any, and what
     /// to let go of once the lock is let go of ([`LetGo`]).
-    fn hand_over(&mut self) -> (bool, LetGo<P>) {
+    fn hand_over(&mut self) -> (Option<u64>, LetGo<P>) {
         for (_, left) in std::mem::take(&mut self.left_over) {
             self.give_back(left);
         }
+        let owed = std::mem::take(&mut self.owed_commits);
+        let reads = std::mem::take(&mut self.owed_reads.owed);
+        // Each command buffer goes with what its commit waits for, its staged copies' reads.
+        let owed = (owed.into_iter().enumerate())
+            .map(|(at, cb)| {
+                let of = (reads.iter()).filter(|(of, _)| *of == Some(at));
+                (cb, of.map(|(_, read)| Arc::clone(&read.made)).collect())
+            })
+            .collect();
+        let through = self.commits.owe(owed);
         let gone = (
+            reads.into_iter().map(|(_, read)| read).collect(),
             std::mem::take(&mut self.let_go),
             std::mem::take(&mut self.aged),
         );
-        let owed = std::mem::take(&mut self.owed_commits);
-        let any = !owed.is_empty();
-        self.commits.owe(owed);
-        (any, gone)
+        (through, gone)
     }
 
-    /// `f` with the lock let go of, the commits owed made first ([`Commits::commit_owed`]).
+    /// `f` with the lock let go of, the reads and commits this lock owes made first, where it owes
+    /// any ([`Commits::commit_owed`]). A lock that owes none waits for no other thread's reads.
     pub(crate) fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        let (_, gone) = self.hand_over();
+        let (owed, gone) = self.hand_over();
         let commits = self.commits;
         match &mut self.guard {
             Some(guard) => MutexGuard::unlocked(guard, || {
                 drop(gone);
-                commits.commit_owed();
+                commits.commit_owed(owed);
                 f()
             }),
             None => unreachable!("the caches' lock is held until let go of"),
         }
     }
 
+    /// `gone` let go of with the lock let go of, its reads made first, then, where this lock
+    /// `owed` commits, the commits owed made ([`Commits::commit_owed`]), which wait for those
+    /// reads.
+    fn let_go_of(&mut self, owed: Option<u64>, gone: LetGo<P>) {
+        let commits = self.commits;
+        match &mut self.guard {
+            Some(guard) => MutexGuard::unlocked(guard, || {
+                drop(gone);
+                commits.commit_owed(owed);
+            }),
+            None => unreachable!("the caches' lock is held until let go of"),
+        }
+    }
+
     /// Waits on `moved` with the lock let go of, as `Condvar::wait`, and may wake without
-    /// cause, as it does; where this thread owes commits, or holds scratch pieces to let go of,
-    /// makes or lets go of them with the lock let go of instead, and returns.
+    /// cause, as it does; where this thread owes commits or reads, or holds scratch pieces to let
+    /// go of, makes or lets go of them with the lock let go of instead, and returns.
     fn wait(&mut self, moved: &Condvar) {
         let (owed, gone) = self.hand_over();
-        if owed || !gone.0.is_empty() || !gone.1.is_empty() {
-            self.unlocked(|| drop(gone));
+        if owed.is_some() || !gone.0.is_empty() || !gone.1.is_empty() || !gone.2.is_empty() {
+            self.let_go_of(owed, gone);
             return;
         }
         match &mut self.guard {
@@ -9789,8 +10723,8 @@ impl<P: Platform> Locked<'_, P> {
     /// [`Self::wait`], for `timeout` at most.
     fn wait_for(&mut self, moved: &Condvar, timeout: std::time::Duration) {
         let (owed, gone) = self.hand_over();
-        if owed || !gone.0.is_empty() || !gone.1.is_empty() {
-            self.unlocked(|| drop(gone));
+        if owed.is_some() || !gone.0.is_empty() || !gone.1.is_empty() || !gone.2.is_empty() {
+            self.let_go_of(owed, gone);
             return;
         }
         match &mut self.guard {
@@ -9803,11 +10737,14 @@ impl<P: Platform> Locked<'_, P> {
 }
 
 impl<P: Platform> Drop for Locked<'_, P> {
+    /// Hands over what the lock owes, lets go of it, makes its reads and lets go of the rest, then
+    /// commits what is owed where it owed any: a lock that encoded no commit waits for no other
+    /// thread's ([`Commits`]).
     fn drop(&mut self) {
-        let (_, gone) = self.hand_over();
+        let (owed, gone) = self.hand_over();
         drop(self.guard.take());
         drop(gone);
-        self.commits.commit_owed();
+        self.commits.commit_owed(owed);
     }
 }
 
@@ -9982,12 +10919,14 @@ impl<P: Platform> Caches<P> {
         self.staged.store(true, Ordering::Release);
     }
 
-    /// Lays the staged copies' bytes in pieces of `piece` bytes from now on, two of them kept
-    /// spare, in place of rt's unit ([`PIECE`]): a test's surfaces are shorter than it.
+    /// Lays the staged copies' bytes in pieces of `piece` bytes from now on, in place of rt's
+    /// unit ([`PIECE`]), as a test's surfaces are shorter than it, [`TEST_SPARE_PIECES`] of them
+    /// kept spare.
     #[cfg(test)]
     pub(crate) fn set_staging_piece(&self, piece: u64) {
         let mut state = self.lock();
-        let was = std::mem::replace(&mut state.spares, Arc::new(Spares::new(2 * piece, piece)));
+        let spares = Spares::new(TEST_SPARE_PIECES * piece, piece);
+        let was = std::mem::replace(&mut state.spares, Arc::new(spares));
         drop(state);
         drop(was);
     }
@@ -10139,13 +11078,13 @@ impl<P: Platform> Caches<P> {
         let (source, pages) = {
             let mut st = self.lock();
             if let Some(why) = st.not_in_place(block, &key, ask.generation) {
-                st.refuse_in_place(block, why);
+                st.refuse_in_place(block, &narrowed, why);
                 return Some(Err(why));
             }
             let cache = st.by_block.get(&block)?;
             let (source, pages) = (cache.in_place.source()?, cache.in_place.unmade.clone());
             if let Some(why) = st.known_refusal(&narrowed) {
-                st.refuse_in_place(block, why);
+                st.refuse_in_place(block, &narrowed, why);
                 return Some(Err(why));
             }
             (source, pages)
@@ -10155,7 +11094,7 @@ impl<P: Platform> Caches<P> {
         {
             Ok(made) => made,
             Err(why) => {
-                self.lock().refuse_in_place(block, why);
+                self.lock().refuse_in_place(block, &narrowed, why);
                 return Some(Err(why));
             }
         };
@@ -10187,7 +11126,7 @@ impl<P: Platform> Caches<P> {
             Some(None) => {}
         }
         if let Some(why) = st.not_in_place(block, &key, ask.generation) {
-            st.refuse_in_place(block, why);
+            st.refuse_in_place(block, &narrowed, why);
             st.let_go.push(import);
             drop(st);
             let_go_of_shapes(block, vec![image]);
@@ -10454,7 +11393,20 @@ impl<P: Platform> Caches<P> {
     ) -> Option<Option<Held<P::Texture>>> {
         let mut st = self.lock();
         let bytes = key.bytes();
-        match st.find_shape(block, &key) {
+        let busy = |st: &SurfaceCaches<P>| st.pending(block, false) > 0 || st.deferring(block);
+        let mut found = st.find_shape(block, &key);
+        // Make the pieces before adding the shape, so that no use finds the placed image
+        // before its fill. Look again for the shape and for users after the make.
+        if matches!(found, Some(None)) && st.lacks(block) && !busy(&st) {
+            // A block named again over other pages takes the platform's own image.
+            if !self.reserve_shape_fill(&mut st, device, block) && st.has(block) {
+                drop(st);
+                let_go_of_shapes(block, vec![image]);
+                return None;
+            }
+            found = st.find_shape(block, &key);
+        }
+        match found {
             None => {
                 drop(st);
                 let_go_of_shapes(block, vec![image]);
@@ -10467,7 +11419,7 @@ impl<P: Platform> Caches<P> {
             }
             Some(None) => {}
         }
-        if st.pending(block, false) > 0 || st.deferring(block) {
+        if busy(&st) {
             st.counts.shapes.unplaced_busy += 1;
             reims_vgpu_vulkan::answer::count_kind(shapes::UNPLACED_BUSY);
             drop(st);
@@ -10647,6 +11599,12 @@ impl<P: Platform> Caches<P> {
         self.lock().has(block)
     }
 
+    /// Whether the block at `block` has a cache, and where it has one, whether one of its shapes
+    /// lies in place over the surface's pages (`shapes`, "In place"); `None` where it has none.
+    pub(crate) fn in_place(&self, block: u64) -> Option<bool> {
+        (self.lock().by_block.get(&block)).map(|cache| cache.shapes.any_in_place())
+    }
+
     /// In the per-shape form, the hold of a guest texture that lies over the buffer of the block
     /// at `block`'s cache itself, covering `span` of it, its usage letting a shader write it where
     /// `writes` ([`Unshaped`]); `None` in the default form and where the block has no cache.
@@ -10665,6 +11623,7 @@ impl<P: Platform> Caches<P> {
             block,
             writes,
             span,
+            alpha: None,
             live: Arc::clone(&cache.unshaped),
         })
     }
@@ -10738,8 +11697,10 @@ impl<P: Platform> Caches<P> {
     /// `synchronizeResource:` or `synchronizeTexture:slice:level:` of a texture over the block at
     /// `block`'s surface, an op of the guest's blit encoder `blit` on `device`, after a walk that
     /// saw the block's shapes `written` so far: the cache's write goes into the pages there
-    /// ([`SurfaceCaches::synchronize`]). How the command buffer fails, and what lands a staged
-    /// copy's bytes in the pages once it completes, before its completion is posted.
+    /// ([`SurfaceCaches::synchronize`]), a staged refill's read of the pages made as the lock is
+    /// let go of here, before the caller commits the guest's command buffer ([`OwedRead`]). How
+    /// the command buffer fails, and what lands a staged copy's bytes in the pages once it
+    /// completes, before its completion is posted.
     pub(crate) fn synchronize(
         &self,
         device: &P::Device,
@@ -11259,11 +12220,19 @@ impl<P: Platform> Caches<P> {
         }
         // The pieces the uses' staged fills would make for want of a spare are made with the
         // lock let go of, once, and reserved for their blocks (the module doc, "Staged copies").
+        // A use whose encodes read its pages makes no fill (the module doc, "Encodes from the
+        // pages").
+        let video = reach.video && !reach.work;
         let fills: Vec<(u64, Way)> = (picked.iter())
             .filter(|u| {
                 let block = u.block_offset;
-                let shapes = state.owes_shape_fill(block) || named.contains(&block);
-                state.fills(u) || (state.lacks(block) && shapes)
+                // Every encode's block is named. A buffer of video alone may have a dirty
+                // shape written back even where no video op names the block.
+                !state.use_reads_pages(u, reach)
+                    && (state.fills(u)
+                        || (state.lacks(block)
+                            && (named.contains(&block)
+                                || state.fills_shapes(u, video, decoded_of(block), false))))
             })
             .map(|u| (u.block_offset, Way::In))
             .collect();
@@ -11318,21 +12287,21 @@ impl<P: Platform> Caches<P> {
             shapes: Vec::new(),
             named: Vec::new(),
             over: Vec::new(),
-            video: reach.video && !reach.work,
+            video,
             holds: Vec::new(),
+            pages: Vec::new(),
         };
         let mut waits = reached;
         let mut raised = None;
         state.failed = Failure::None;
         for u in &picked {
             let decoded = decoded_of(u.block_offset);
-            let video = reach.video && !reach.work;
             let named = named.contains(&u.block_offset);
             let encoded = (reach.named.iter()).any(|&(b, encoded)| b == u.block_offset && encoded);
             let reaches = (decoded, video, reach.video, named, encoded);
             // The fill the use makes or asks, if any, takes it ([`SurfaceCaches::asker`]).
             state.asker = asker.cloned();
-            let (count, follows) = state.before_one(device, cb, u, reaches);
+            let (count, follows) = state.before_one(device, cb, u, reaches, &mut held.pages);
             state.asker = None;
             // Counted at once, so a later copy of the block follows this buffer.
             held.blocks.extend(count);
@@ -11346,6 +12315,21 @@ impl<P: Platform> Caches<P> {
                     raised = Some(raise);
                     break;
                 }
+            }
+        }
+        // A fill may have gone while the lock was let go of, or been refused before it
+        // took its pieces. Only a deferred copy keeps them past this begin. The pieces another
+        // thread reserved for the same block meanwhile, a release's ([`Reserve::make`]) among
+        // them, go back with these: a cost of time alone, as the copy they were made for takes
+        // the idle kept pieces and makes what it still lacks.
+        for (block, _) in fills {
+            if state.reserved.is_empty() {
+                break;
+            }
+            if !state.deferring(block)
+                && let Some(pieces) = state.reserved.remove(&block)
+            {
+                state.give_back(pieces);
             }
         }
         failure = failure.max(std::mem::take(&mut state.failed));
@@ -11531,6 +12515,44 @@ impl<P: Platform> Caches<P> {
         done
     }
 
+    /// Reserve the pieces of an immediate fill of a cache's shapes where its buffer lacks
+    /// the pages. Whether the block still holds the cache whose pages the fill would read.
+    fn reserve_shape_fill(
+        &self,
+        state: &mut Locked<'_, P>,
+        device: &P::Device,
+        block: u64,
+    ) -> bool {
+        let copied = |st: &SurfaceCaches<P>| match &st.by_block.get(&block)?.pages {
+            Some(CachePages::Copied(pages)) => Some(Arc::downgrade(pages)),
+            _ => None,
+        };
+        let pages = copied(state);
+        let mut pieces = Vec::new();
+        // A deferred fill finds its pieces at the finish ([`SurfaceCaches::deferred_ways`]).
+        if state.lacks(block) && state.pending(block, false) == 0 && !state.deferring(block) {
+            // Keep the idle ones with this fill while the lock is let go of to make the rest.
+            // As at a begin, a piece the platform refuses is left to the copy.
+            let lacking = state.lacking(block, Way::In);
+            pieces = state.reserved.remove(&block).unwrap_or_default();
+            if let Some((lens, first)) = lacking {
+                let (spares, timed) = (Arc::clone(&state.spares), state.staged.clone());
+                let made = state.unlocked(|| spares.pieces(device, &lens, first, timed.as_ref()));
+                if let Ok(Some(made)) = made {
+                    pieces.extend(made);
+                }
+            }
+        }
+        // No read inside a make's span over the pages, waited for after the last make.
+        self.wait_unmade(state, &[block]);
+        // The caller looks again. Where it makes no fill, or the platform refuses the fill
+        // before it takes its pieces, give them back as the lock is let go of.
+        if !pieces.is_empty() {
+            state.left_over.entry(block).or_default().extend(pieces);
+        }
+        pages.is_none_or(|then| copied(state).is_some_and(|now| Weak::ptr_eq(&now, &then)))
+    }
+
     /// Fills the cache of the block at `block` where a present of it at `generation` needs it
     /// ([`SurfaceCaches::fill_now`]), after every command buffer begun and not finished that uses
     /// it, waiting for none: the wait for the fill, which the caller hands to the present, waiting
@@ -11549,18 +12571,282 @@ impl<P: Platform> Caches<P> {
         }
         // The pieces its staged fill would make for want of a spare are made with the lock let
         // go of, and reserved for the block (the module doc, "Staged copies").
-        if state.fills_at(block, generation)
-            && let Some((lens, first)) = state.lacking(block, Way::In)
-        {
-            reserve_unlocked(&mut state, device, vec![(block, lens, first)]);
+        if state.fills_at(block, generation) {
+            if let Some((lens, first)) = state.lacking(block, Way::In) {
+                reserve_unlocked(&mut state, device, vec![(block, lens, first)]);
+            }
+            self.wait_unmade(&mut state, &[block]);
+        } else {
+            // A block named again over other pages meanwhile has another cache, which the look
+            // below fills where it needs it.
+            self.reserve_shape_fill(&mut state, device, block);
         }
-        // Its fill reads the pages: none inside a make's span over them, waited for once the lock
-        // was let go of for the last time before the fill.
-        self.wait_unmade(&mut state, &[block]);
         if !state.needs_fill_at(block, generation) {
             return Ok(None);
         }
         state.fill_now(device, block, generation)
+    }
+
+    /// A Shared buffer of the host's own on `device` holding the surface's bytes `span` of the
+    /// block at `block`, from its first byte, copied by the host's CPU out of the runs of the
+    /// guest's RAM its cache copies its pages through: a plane of an encode whose command buffer's
+    /// begin left the cache's fill owed, which reads the pages instead (the module doc, "Encodes
+    /// from the pages"). `Err` says why none is made: the block's cache copies its pages
+    /// otherwise, or has none, the span lies past them, or the device made no such buffer.
+    pub(crate) fn encode_pages(
+        &self,
+        device: &P::Device,
+        block: u64,
+        span: Range<u64>,
+    ) -> RaiseResult<Result<P::Buffer, String>> {
+        let pages = {
+            let state = self.lock();
+            match (state.by_block.get(&block)).and_then(|cache| cache.pages.as_ref()) {
+                Some(CachePages::Copied(copied)) => Arc::clone(copied),
+                _ => {
+                    return Ok(Err(format!(
+                        "the block at {block:#x} has no pages its cache copies by the host's CPU"
+                    )));
+                }
+            }
+        };
+        let bytes: u64 = pages.runs.iter().map(|&(_, bytes)| bytes).sum();
+        if span.is_empty() || span.end > bytes {
+            return Ok(Err(format!(
+                "the bytes {span:?} of the block at {block:#x}, whose pages hold {bytes}"
+            )));
+        }
+        let length = span.end - span.start;
+        let made = device.new_scratch_buffer_of_length(ON, length, STORAGE_SHARED)?;
+        let Some(buffer) = made.filter(|buffer| !buffer.contents().is_null()) else {
+            return Ok(Err(format!("no Shared buffer of {length} bytes")));
+        };
+        // SAFETY: the buffer is the host's own, `length` bytes from its contents, which no work
+        // uses yet; the span lies in the pages (above): runs of the guest's RAM, held mapped by
+        // the cache's pages, which the kext holds wired while the block is named and the guest's
+        // CPU does not write while the command buffer whose encode reads them is in flight.
+        unsafe { pages.copy(&[(span, buffer.contents().as_ptr::<u8>())], false) };
+        Ok(Ok(buffer))
+    }
+
+    /// Returns all currently tracked surface cache block offsets for pre-snapshot flushing.
+    pub(crate) fn attached_live_blocks(&self) -> Vec<u64> {
+        self.lock()
+            .by_block
+            .iter()
+            .filter(|(_, c)| c.pages.is_some())
+            .map(|(&block, _)| block)
+            .collect()
+    }
+
+    /// Exports the GPU buffer bytes of the deferred IOSurface device caches whose guest pages are
+    /// not named (`pages.is_none()`), each dirty per-shape texture written into its cache's
+    /// buffer first, for a snapshot.
+    pub(crate) fn export_unattached(
+        &self,
+        device: &P::Device,
+    ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
+        self.export_unattached_with(
+            device,
+            |queue| queue.command_buffer(ON),
+            |cb| cb.commit(ON),
+            || device.wait_idle(),
+            |cb| cb.wait_until_completed(ON),
+            |buffer| device.read_standalone_buffer(buffer),
+        )
+    }
+
+    fn export_unattached_with(
+        &self,
+        device: &P::Device,
+        mut command_buffer: impl FnMut(&P::CommandQueue) -> RaiseResult<Option<P::CommandBuffer>>,
+        mut commit: impl FnMut(&P::CommandBuffer) -> RaiseResult<()>,
+        mut wait_idle: impl FnMut(),
+        mut wait_completed: impl FnMut(&P::CommandBuffer) -> RaiseResult<()>,
+        mut read_buffer: impl FnMut(&P::Buffer) -> Result<Option<Vec<u8>>, &'static str>,
+    ) -> Result<Vec<(u64, Vec<u8>)>, &'static str> {
+        let need_mem: Vec<P::Buffer> = {
+            let state = self.lock();
+            state
+                .by_block
+                .values()
+                .filter(|c| {
+                    c.pages.is_none() && !c.device.memory_made() && c.shapes.iter().any(|s| s.dirty)
+                })
+                .map(|c| c.device.clone_ref())
+                .collect()
+        };
+        self.make_memory(need_mem, MemoryFor::WriteBack);
+
+        let (dirty_blocks, queue) = {
+            let mut state = self.lock();
+            let dirty_blocks: Vec<u64> = state
+                .by_block
+                .iter()
+                .filter(|(_, c)| c.pages.is_none() && c.shapes.iter().any(|s| s.dirty))
+                .map(|(&b, _)| b)
+                .collect();
+            let queue = if dirty_blocks.is_empty() {
+                None
+            } else {
+                if !state
+                    .make_transfer(device)
+                    .map_err(|_| "snapshot_save: surface cache transfer init failed")?
+                {
+                    return Err("snapshot_save: surface cache transfer queue unavailable");
+                }
+                state
+                    .transfer
+                    .as_ref()
+                    .map(|transfer| transfer.queue.clone_ref())
+            };
+            (dirty_blocks, queue)
+        };
+        if let Some(queue) = queue {
+            let mut submitted = Vec::new();
+            let flushed = (|| {
+                for block in dirty_blocks {
+                    let cb = command_buffer(&queue)
+                        .map_err(|_| "snapshot_save: surface cache command buffer failed")?
+                        .ok_or("snapshot_save: surface cache command buffer unavailable")?;
+                    let mut state = self.lock();
+                    let Some(cache) = state.by_block.get_mut(&block).filter(|cache| {
+                        cache.pages.is_none() && cache.shapes.iter().any(|s| s.dirty)
+                    }) else {
+                        continue;
+                    };
+                    if !cache.copy_through(MemoryFor::WriteBack) {
+                        return Err("snapshot_save: deferred surface cache allocation failed");
+                    }
+                    let (back, recorded) =
+                        shapes::write_back::<P>(&cb, &cache.device, &cache.shapes, |s| s.dirty)
+                            .map_err(|_| "snapshot_save: surface cache shape write_back failed")?;
+                    if !recorded.recorded() || back.is_empty() {
+                        return Err("snapshot_save: surface cache blit encoder unavailable");
+                    }
+                    // Retirement frees the queue slot even while we keep the handle for status.
+                    let commit_failed = "snapshot_save: surface cache command buffer commit failed";
+                    state.unlocked(|| commit(&cb)).map_err(|_| commit_failed)?;
+                    let status = cb.status();
+                    if status.raw() < CommandBufferStatus::COMMITTED.raw()
+                        || status == CommandBufferStatus::ERROR
+                    {
+                        return Err(commit_failed);
+                    }
+                    drop(state);
+                    submitted.push((block, back, cb));
+                }
+                Ok(())
+            })();
+            let mut wait_failed = false;
+            if !submitted.is_empty() {
+                wait_idle();
+                for (_, _, cb) in &submitted {
+                    if wait_completed(cb).is_err() {
+                        wait_failed = true;
+                    }
+                }
+            }
+            flushed?;
+            if wait_failed
+                || submitted
+                    .iter()
+                    .any(|(_, _, cb)| cb.status() != CommandBufferStatus::COMPLETED)
+            {
+                return Err(
+                    "snapshot_save: surface cache command buffer did not complete successfully",
+                );
+            }
+            let mut state = self.lock();
+            let state = &mut *state;
+            for (block, back, _) in &submitted {
+                if let Some(cache) = state.by_block.get_mut(block) {
+                    cache.wrote_shapes(back);
+                    cache.shapes.written_back(back, &mut state.counts.shapes);
+                }
+            }
+        }
+
+        let mut to_read: Vec<(u64, P::Buffer)> = {
+            let state = self.lock();
+            state
+                .by_block
+                .iter()
+                .filter(|(_, c)| c.pages.is_none() && c.device.memory_made())
+                .map(|(&block, c)| (block, c.device.clone_ref()))
+                .collect()
+        };
+        to_read.sort_by_key(|(block, _)| *block);
+
+        let mut out = Vec::with_capacity(to_read.len());
+        for (block, buf) in to_read {
+            match read_buffer(&buf)? {
+                Some(bytes) => out.push((block, bytes)),
+                None => return Err("snapshot_save: unattached surface cache buffer unreadable"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restores GPU buffer contents for deferred unattached IOSurface device caches.
+    pub(crate) fn import_unattached(
+        &self,
+        device: &P::Device,
+        entries: &[(u64, Vec<u8>)],
+    ) -> Result<(), &'static str> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let targets: Vec<(u64, P::Buffer)> = {
+            let state = self.lock();
+            let mut out = Vec::with_capacity(entries.len());
+            for (block, _) in entries {
+                let cache = state
+                    .by_block
+                    .get(block)
+                    .ok_or("snapshot_load: missing unattached surface cache")?;
+                out.push((*block, cache.device.clone_ref()));
+            }
+            out
+        };
+        let need_mem: Vec<P::Buffer> = targets
+            .iter()
+            .filter(|(_, b)| !b.memory_made())
+            .map(|(_, b)| b.clone_ref())
+            .collect();
+        self.make_memory(need_mem, MemoryFor::Fill);
+
+        for ((block, buf), (_, bytes)) in targets.iter().zip(entries.iter()) {
+            if !buf.memory_made() {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to allocate memory for unattached surface cache {block:#x}"
+                );
+                return Err("snapshot_load: surface cache memory allocation failed");
+            }
+            if !device.write_standalone_buffer(buf, bytes) {
+                log::error!(
+                    target: "reims_vgpu::graphics",
+                    "snapshot_load: failed to upload unattached surface cache {block:#x} ({} bytes)",
+                    bytes.len()
+                );
+                return Err("snapshot_load: surface cache upload failed");
+            }
+        }
+
+        let mut state = self.lock();
+        for (block, _) in entries {
+            if let Some(cache) = state.by_block.get_mut(block) {
+                let _ = cache.copy_through(MemoryFor::Fill);
+                cache.written = true;
+                cache.first_fill = None;
+                cache.zeros = false;
+                cache.lacks = false;
+                cache.changed = Changed::All;
+                cache.shapes.mark_owed_all();
+            }
+        }
+        Ok(())
     }
 
     /// `SURFACE_DOWNLOAD` of the block at `block` ([`SurfaceCaches::download`]), after every
@@ -12279,6 +13565,17 @@ impl<P: Platform> Caches<P> {
     pub(crate) fn wait_unmade_block(&self, block: u64) {
         let mut state = self.lock();
         self.wait_unmade(&mut state, &[block]);
+    }
+
+    /// Waits, on the calling thread, with no lock held, for the staged copies' reads of the block
+    /// at `block`'s pages owed and not made yet ([`OwedRead`]): for a `SURFACE_PAGES` that named
+    /// the block, once its cache took the pages it names, so no read of the pages it had is owed
+    /// after this, and before its answer, which lets the guest take those pages back.
+    pub(crate) fn wait_reads(&self, block: u64) {
+        let reads = self.lock().owed_reads.of(block);
+        for read in reads {
+            read.wait(&mut || false);
+        }
     }
 
     /// Waits, on the calling thread, for every copy of a cache into the pages of host addresses
@@ -13061,6 +14358,177 @@ impl SyncLanding {
     }
 }
 
+/// The staged copies' reads of their pages owed under the caches' lock, made once it is let go of
+/// ([`OwedRead`], [`Locked`]).
+struct OwedReads<P: Platform> {
+    /// Each with the index in [`SurfaceCaches::owed_commits`] of the command buffer whose commit
+    /// waits for it, `None` for one in the guest's.
+    owed: Vec<(Option<usize>, OwedRead<P>)>,
+    /// What each read lands once made, by its block, until it is made: what a release's answer,
+    /// and a naming of the block's pages, wait for ([`Self::of`]).
+    by_block: HashMap<u64, Vec<Arc<Landing>>>,
+}
+
+impl<P: Platform> OwedReads<P> {
+    /// Owes `read`, where given, a staged copy's of the block at `block`'s pages: before the
+    /// commit of the command buffer of [`SurfaceCaches::owed_commits`] at `at`, or, `None`, of the
+    /// guest's it was encoded in.
+    fn owe(&mut self, block: u64, at: Option<usize>, read: Option<OwedRead<P>>) {
+        let Some(read) = read else {
+            return;
+        };
+        let reads = self.by_block.entry(block).or_default();
+        reads.retain(|read| !read.landed());
+        reads.push(Arc::clone(&read.made));
+        self.owed.push((at, read));
+    }
+
+    /// The reads of the block at `block`'s pages owed and not made yet, each landing once made.
+    fn of(&mut self, block: u64) -> Vec<Arc<Landing>> {
+        let Entry::Occupied(mut reads) = self.by_block.entry(block) else {
+            return Vec::new();
+        };
+        reads.get_mut().retain(|read| !read.landed());
+        match reads.get().is_empty() {
+            true => {
+                reads.remove();
+                Vec::new()
+            }
+            false => reads.get().clone(),
+        }
+    }
+}
+
+/// A staged copy's read of its cache's pages into its pieces by the host's CPU ([`copy_on`]): a
+/// fill's, a refill's of a buffer that lacks the pages ("Straight fills"), or a straight fill's of
+/// the shapes, from the pages or a deferred block's carried pages. The thread that encoded it
+/// makes it once it lets go of the caches' lock ([`Locked`]), before the copy's command buffer is
+/// committed: a transfer command buffer is handed over in order with the others and committed
+/// only once its reads are made ([`Commits::commit_owed`]), and the guest's, whose blit encoder a
+/// synchronize's refill encodes in ([`Caches::synchronize`]), is committed by that thread after
+/// it lets go of the lock. So no other thread waits under the lock while a large surface's bytes
+/// are read (a full-screen surface's take milliseconds). Nothing else reads, writes or reuses
+/// what the read touches meanwhile: its pieces are the copy's own until its command buffer
+/// completes ([`Staging`]), it holds the pages' mapping, and a make in place over the pages is
+/// refused as `busy` while it is owed ([`SurfaceCaches::hold_busy`]). The pages are the guest's
+/// again only once it is made: a release's answer waits for it ([`SurfaceCaches::released`]), and
+/// so does a `SURFACE_PAGES` that names the block's pages ([`Caches::wait_reads`]). Made as it is
+/// dropped, wherever that is, so nothing waits for it for good; `made` lands then.
+struct OwedRead<P: Platform> {
+    from: ReadFrom,
+    places: Vec<Place>,
+    /// The pieces' buffers, by the index each place names.
+    pieces: Vec<P::Buffer>,
+    /// Where the caches' copies are staged, the clock that times the read ([`FILLS`]).
+    timed: Option<Now>,
+    made: Arc<Landing>,
+}
+
+/// What an [`OwedRead`] reads: a copied cache's pages, or a deferred block's carried pages, each
+/// place of the latter at the byte of the run it is of ([`pack`] of the runs).
+enum ReadFrom {
+    Pages(Arc<CopiedPages>),
+    Carried(Arc<CarriedPages>),
+}
+
+impl<P: Platform> OwedRead<P> {
+    /// The read `from` into `pieces` at `places` ([`pack`]), timed by `timed`.
+    fn new(from: ReadFrom, places: &[Place], pieces: &[Piece<P>], timed: Option<&Now>) -> Self {
+        OwedRead {
+            from,
+            places: places.to_vec(),
+            pieces: pieces.iter().map(|piece| (**piece).clone_ref()).collect(),
+            timed: timed.cloned(),
+            made: Landing::new(),
+        }
+    }
+}
+
+impl<P: Platform> Drop for OwedRead<P> {
+    /// Makes the read, counted with the staged fills' CPU time ([`FILLS`]), and lands `made`, which
+    /// lets what waits for it go on.
+    fn drop(&mut self) {
+        let at = self.timed.as_ref().map(|now| now());
+        let spans: Vec<(Range<u64>, *mut u8)> = (self.places.iter())
+            .map(|place| {
+                let base = self.pieces[place.piece].contents().as_ptr::<u8>();
+                (place.bytes.clone(), base.wrapping_add(place.at.to_usize()))
+            })
+            .collect();
+        match &self.from {
+            // SAFETY: each place's bytes of its piece's Shared bytes, which no GPU work uses until
+            // the copy's command buffer is committed, after this; the pages' mapping is held by
+            // `pages`, and they are named, so wired, until the release's answer, which waits for
+            // this read.
+            ReadFrom::Pages(pages) => unsafe { pages.copy(&spans, false) },
+            ReadFrom::Carried(carried) => {
+                #[cfg(test)]
+                read_holds::reached(carried.runs.first().map(|&(_, host, _)| host.addr()), false);
+                let total: u64 = self
+                    .places
+                    .iter()
+                    .map(|p| p.bytes.end.saturating_sub(p.bytes.start))
+                    .sum();
+                let workers = copy_threads(total);
+                if workers <= 1 {
+                    for (place, &(_, into)) in self.places.iter().zip(&spans) {
+                        let (run, host, _) = carried.runs[place.of];
+                        let bytes = place.bytes.end - place.bytes.start;
+                        // SAFETY: `bytes` of the piece's Shared bytes from the place's offset,
+                        // which no GPU work uses until the copy's command buffer is committed, and
+                        // of the run's from the place's first byte; the carried pages are the
+                        // kext's, wired until their block's pages are named or its release is
+                        // answered, each of which waits for this read.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                host.as_ptr::<u8>()
+                                    .add((place.bytes.start - run).to_usize()),
+                                into,
+                                bytes.to_usize(),
+                            );
+                        }
+                    }
+                } else {
+                    let entries: Vec<DirectCopy> = self
+                        .places
+                        .iter()
+                        .zip(&spans)
+                        .filter_map(|(place, &(_, into))| {
+                            let bytes = place.bytes.end.saturating_sub(place.bytes.start);
+                            if bytes == 0 {
+                                return None;
+                            }
+                            let (run, host, _) = carried.runs[place.of];
+                            // SAFETY: same as the sequential loop above.
+                            let src = unsafe {
+                                host.as_ptr::<u8>()
+                                    .add((place.bytes.start - run).to_usize())
+                            };
+                            Some(DirectCopy {
+                                src: SendPtr(src),
+                                dst: SendPtr(into),
+                                len: bytes.to_usize(),
+                            })
+                        })
+                        .collect();
+                    let chunks = split_direct_chunks(&entries, total, workers);
+                    // SAFETY: `chunks` partitions strictly disjoint staging destinations;
+                    // `try_run_direct` blocks until all participating workers finish.
+                    if !unsafe { CopyPool::global().try_run_direct(&chunks) } {
+                        for chunk in &chunks {
+                            unsafe { copy_direct_chunk(chunk.as_slice()) };
+                        }
+                    }
+                }
+            }
+        }
+        if let (Some(now), Some(at)) = (&self.timed, at) {
+            FILLS.took(now, at);
+        }
+        self.made.land();
+    }
+}
+
 /// A copied cache's Shared pieces for one copy ([`CachePages::Copied`], [`pack`]), which live
 /// until the copy's command buffer completes; for a copy out of the cache, with the pages its
 /// bytes go into then and the surface's bytes it moves into them, each at its place in the
@@ -13127,8 +14595,8 @@ impl<P: Platform> Staging<P> {
     }
 }
 
-/// How many pieces a staged copy out longer than they hold circulates ([`Rounds`]): as many as
-/// the caches keep ([`SPARE_BYTES`], two whole ones).
+/// How many pieces a staged copy out longer than they hold circulates ([`Rounds`]): two of the
+/// four whole ones the caches keep ([`SPARE_BYTES`]) where idle, else made.
 const ROUND_PIECES: usize = 2;
 
 /// The value of a circulating copy's own event once its first [`ROUND_PIECES`] rounds are done
@@ -13391,9 +14859,18 @@ impl<P: Platform> Circulation<P> {
     }
 }
 
-/// The bytes of the staged copies' kept pieces ([`Spares`]): two whole pieces, what the steady
-/// state's repeated copies take, where a copy longer than they hold makes the rest.
-const SPARE_BYTES: u64 = 2 * PIECE;
+/// The bytes of the staged copies' kept pieces ([`Spares`]): four whole pieces, 64 MiB. Each is
+/// made only by a copy that finds none idle, so the caches keep as many as their copies have
+/// held at once, four at most; copies that hold more at once make scratch pieces for the rest,
+/// as a copy longer than they hold does.
+const SPARE_BYTES: u64 = 4 * PIECE;
+
+/// How many whole pieces the caches keep in a test that sets their length
+/// ([`Caches::set_staging_piece`]): two, fewer than the four of [`SPARE_BYTES`], so a test's
+/// copies find none idle once they hold a third piece at once. The tests' counts of kept, made
+/// and scratch pieces are written for two.
+#[cfg(test)]
+const TEST_SPARE_PIECES: u64 = 2;
 
 /// The staged copies' kept pieces (the module doc, "Staged copies"): `cap` bytes of whole pieces,
 /// `piece` bytes each, which circulate. A copy takes an idle one for each piece it needs, of any
@@ -13827,7 +15304,8 @@ impl StagedCodes {
 /// at `block`: by the pages' runs where the cache has them and the platform copies by them, else
 /// through the view, which a refused copy by runs makes now (the module doc; counted in
 /// `counts`); or, for copied pages, through Shared pieces of the copy's own ([`pack`]), which the
-/// host's CPU fills from the pages now for a copy in, and which the caller keeps until the
+/// host's CPU fills from the pages for a copy in, now, or once the caches' lock is let go of
+/// where `read_out` takes the read ([`ReadOut`]), and which the caller keeps until the
 /// command buffer completes, then empties into the pages for a copy out ([`Staging::done`]). A
 /// deferred block's carried pages, its pages not named, are copied in the same way, each run to
 /// its own bytes of the cache, the rest left as it is; nothing is copied out of such a cache.
@@ -13862,7 +15340,7 @@ fn copy<P: Platform>(
     (way, block, straight): (Way, u64, Straight<'_, P>),
     counts: &mut CacheCounts,
     (timed, spares, reserve): (Option<&Now>, &Arc<Spares<P>>, &mut Vec<Piece<P>>),
-    rounds_on: Option<(&P::CommandQueue, &P::CommandQueue)>,
+    (rounds_on, read_out): (RoundsOn<'_, P>, ReadOut<'_, P>),
 ) -> RaiseResult<(Option<Staging<P>>, Encoded)> {
     if way == Way::In && cache.pages.is_some() {
         cache.changed = Changed::All;
@@ -13879,7 +15357,7 @@ fn copy<P: Platform>(
         ways,
         counts,
         staging,
-        (rounds_on, true),
+        (rounds_on, true, read_out),
     )
 }
 
@@ -13889,6 +15367,11 @@ type RoundsOn<'a, P> = Option<(
     &'a <P as Platform>::CommandQueue,
     &'a <P as Platform>::CommandQueue,
 )>;
+
+/// Where given, what a staged fill's read of its pages goes into, for the caller to make with the
+/// caches' lock let go of, before its command buffer's commit ([`OwedRead`]), rather than made by
+/// [`copy_on`] as it encodes the fill.
+type ReadOut<'a, P> = Option<&'a mut Option<OwedRead<P>>>;
 
 /// [`copy`]'s commands, encoded on `blit`, an encoder already open, which the copy ends where
 /// `end` (its own encoder) and leaves open for the caller's commands after it otherwise (the
@@ -13901,7 +15384,7 @@ fn copy_on<P: Platform>(
     (way, block, straight): (Way, u64, Straight<'_, P>),
     counts: &mut CacheCounts,
     (timed, spares, reserve): (Option<&Now>, &Arc<Spares<P>>, &mut Vec<Piece<P>>),
-    (rounds_on, end): (RoundsOn<'_, P>, bool),
+    (rounds_on, end, mut read_out): (RoundsOn<'_, P>, bool, ReadOut<'_, P>),
 ) -> RaiseResult<(Option<Staging<P>>, Encoded)> {
     let mut whole = Encoded::RECORDED;
     let by_runs = match (&cache.pages, way) {
@@ -14040,11 +15523,19 @@ fn copy_on<P: Platform>(
             && let Some(packed) = &packed
             && let Some(pieces) = pieces.take()
         {
-            if way == Way::In {
-                let spans = addresses::<P>(&packed.places, &pieces);
-                // SAFETY: each place's bytes of its new piece's Shared bytes, which no GPU work
-                // uses yet; the pages are named, so wired.
-                unsafe { copied.copy(&spans, false) };
+            match (way, read_out.take()) {
+                // The caller makes the read with the caches' lock let go of, before the commit.
+                (Way::In, Some(out)) => {
+                    let from = ReadFrom::Pages(Arc::clone(copied));
+                    *out = Some(OwedRead::new(from, &packed.places, &pieces, timed));
+                }
+                (Way::In, None) => {
+                    let spans = addresses::<P>(&packed.places, &pieces);
+                    // SAFETY: each place's bytes of its new piece's Shared bytes, which no GPU
+                    // work uses yet; the pages are named, so wired.
+                    unsafe { copied.copy(&spans, false) };
+                }
+                (Way::Out, _) => {}
             }
             // A straight fill's shapes take their bytes from the pieces, the buffer none.
             let into_shapes = straight.filter(|_| way == Way::In);
@@ -14144,21 +15635,33 @@ fn copy_on<P: Platform>(
             && let Some(packed) = &packed
             && let Some(pieces) = pieces.take()
         {
+            // The caller makes the read with the caches' lock let go of, before the commit.
+            let deferred = match read_out.take() {
+                Some(out) => {
+                    let from = ReadFrom::Carried(Arc::clone(carried));
+                    *out = Some(OwedRead::new(from, &packed.places, &pieces, timed));
+                    true
+                }
+                None => false,
+            };
             let mut from = 0u64;
             for place in &packed.places {
                 let (run, host, _) = carried.runs[place.of];
                 let bytes = place.bytes.end - place.bytes.start;
-                // SAFETY: `bytes` of the new piece's Shared bytes from the place's offset, which
-                // no GPU work uses yet, and of the run's from the place's first byte; the carried
-                // pages are the kext's, wired until their block's pages are named, which drops
-                // them from the cache first.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        host.as_ptr::<u8>()
-                            .add((place.bytes.start - run).to_usize()),
-                        (pieces[place.piece].contents().as_ptr::<u8>()).add(place.at.to_usize()),
-                        bytes.to_usize(),
-                    );
+                if !deferred {
+                    // SAFETY: `bytes` of the new piece's Shared bytes from the place's offset,
+                    // which no GPU work uses yet, and of the run's from the place's first byte;
+                    // the carried pages are the kext's, wired until their block's pages are named,
+                    // which drops them from the cache first.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            host.as_ptr::<u8>()
+                                .add((place.bytes.start - run).to_usize()),
+                            (pieces[place.piece].contents().as_ptr::<u8>())
+                                .add(place.at.to_usize()),
+                            bytes.to_usize(),
+                        );
+                    }
                 }
                 let parts = cache.moves([(place.bytes.clone(), place.at)]);
                 let copied = between::<P>(
@@ -14218,14 +15721,15 @@ fn copy_on<P: Platform>(
 /// pieces kept until `cb` completes; counted in `counts`. The buffer then holds the pages as they
 /// are now, not as the straight fill read them. Its memory is made already. Nothing where it
 /// lacks none; where nothing was copied, it lacks them still, refused (the module doc, "Refused
-/// copies").
+/// copies"). A staged copy's read of the pages goes into `read_out` where given, as [`copy`]'s
+/// does.
 fn refill<P: Platform>(
     device: &P::Device,
     cb: &P::CommandBuffer,
     cache: &mut SurfaceCache<P>,
     block: u64,
     counts: &mut CacheCounts,
-    staging: (Option<&Now>, &Arc<Spares<P>>, &mut Vec<Piece<P>>),
+    (timed, spares, reserve, read_out): Restaging<'_, P>,
 ) -> RaiseResult<Encoded> {
     if !cache.lacks {
         return Ok(Encoded::RECORDED);
@@ -14236,8 +15740,8 @@ fn refill<P: Platform>(
         cache,
         (Way::In, block, None),
         counts,
-        staging,
-        None,
+        (timed, spares, reserve),
+        (None, read_out),
     )?;
     if let Some(staged) = staged {
         cb.add_completed_handler(ON, Box::new(move |_: CompletedInfo| staged.done()))?;
@@ -14248,6 +15752,15 @@ fn refill<P: Platform>(
     }
     Ok(whole)
 }
+
+/// What a [`refill`] stages its copy with: the clock that times it, the spares and the pieces
+/// reserved for its block, and where its read of the pages goes ([`ReadOut`]).
+type Restaging<'a, P> = (
+    Option<&'a Now>,
+    &'a Arc<Spares<P>>,
+    &'a mut Vec<Piece<P>>,
+    ReadOut<'a, P>,
+);
 
 /// Where a fill goes straight from the pages into the shapes ([`copy`]), the shapes it fills;
 /// where a copy out goes straight from the shapes into the pages, the dirty shapes it copies
@@ -16356,19 +17869,21 @@ pub(super) mod tests {
 
     /// The transfer queue is made with the first command queue, once, and unshared: a present of
     /// a surface waits for its fill. The read-back queue is made with it, plain, and the queue of
-    /// the long copies' later rounds, unshared. The fills make no queue
+    /// the long copies' later rounds, unshared, each of Metal's default count, where the guest's
+    /// queues are made with theirs. The fills make no queue
     #[test]
     fn the_transfer_queue_is_made_unshared_with_the_first_queue() {
-        use reims_vgpu_vulkan::core::testkit::impls::device::UNSHARED_QUEUE;
+        use reims_vgpu_vulkan::core::testkit::impls::device::{COUNTED_QUEUE, UNSHARED_QUEUE};
         let mut r = cached();
-        let (unshared, plain) = (
+        let (unshared, plain, guests) = (
             r.p.call_log().count(UNSHARED_QUEUE),
             r.p.call_log().count("newCommandQueue"),
+            r.p.call_log().count(COUNTED_QUEUE),
         );
         assert_eq!(
-            (unshared, plain),
-            (2, 3),
-            "made with queue 1, beside queues 1 and 2 and the read-back queue, with the rounds' queue"
+            (unshared, plain, guests),
+            (2, 1, 2),
+            "made with queue 1, the read-back queue, with the rounds' queue, beside queues 1 and 2"
         );
         let mark = r.p.call_log().mark();
         use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, false)]);
@@ -16382,6 +17897,7 @@ pub(super) mod tests {
         );
         assert_eq!(r.p.call_log().count(UNSHARED_QUEUE), unshared);
         assert_eq!(r.p.call_log().count("newCommandQueue"), plain);
+        assert_eq!(r.p.call_log().count(COUNTED_QUEUE), guests);
     }
 
     /// A queue's end event is made with the queue, so its first command buffer that uses a cache
@@ -16796,7 +18312,7 @@ pub(super) mod tests {
     fn a_buffer_using_a_cache_is_answered_at_its_doorbell_where_it_waits_for_no_copy() {
         let mut r = cached();
         let answered = |r: &Rig, message: &[u8]| {
-            let yes = (r.dec.decoders()).answer_at_doorbell(0, message, |_| true);
+            let yes = (r.dec.decoders()).answer_at_doorbell_unwanted(0, message, |_| true);
             // What the answer took, let go of, as a begin would take it.
             let took = r
                 .dec
@@ -17840,13 +19356,98 @@ pub(super) mod tests {
         );
     }
 
+    /// A cache of two planes made for the host's video, a dma-buf as VA-API's or exportable as
+    /// NVDEC's, is made a row of its last plane longer than its bytes, at the plane's pitch, so
+    /// that a tile of its surface's bottom row right of the first column lands in it in place
+    /// ([`video_cache_length`]); the caches' budget counts the cache's own bytes, without the row.
+    #[cfg(unix)]
+    #[test]
+    fn a_two_plane_video_caches_buffer_holds_a_row_of_its_last_plane_past_its_bytes() {
+        use reims_vgpu_graphics::wire::RgfxSurfacePlaneLayout;
+        use reims_vgpu_vulkan::core::testkit::impls::device::{DMA_BUF_BUFFER, EXPORTABLE_BUFFER};
+        // Two planes as CoreVideo lays them from 0x20: `sample` bytes a texel, the chroma
+        // plane's rows after the luma's, interleaved and half as many.
+        let two_planes = |sample: u64| {
+            let mut layout = RgfxSurfacePagesLayout {
+                plane_count: 2,
+                ..Default::default()
+            };
+            layout.planes[0] = RgfxSurfacePlaneLayout {
+                offset: 0x20,
+                bytes_per_row: 256 * sample,
+                row_bytes: 240 * sample,
+                rows: 16,
+            };
+            layout.planes[1] = RgfxSurfacePlaneLayout {
+                offset: 0x20 + 16 * 256 * sample,
+                bytes_per_row: 256 * sample,
+                row_bytes: 240 * sample,
+                rows: 8,
+            };
+            layout
+        };
+        // The length the one buffer `sel` made since `mark` was asked for.
+        let asked = |r: &Rig, mark: u64, sel: &str| {
+            let calls = r.p.call_log().since(mark);
+            let made: Vec<&Call> = calls.iter().filter(|c| c.sel == sel).collect();
+            assert_eq!(made.len(), 1, "one cache made by {sel}");
+            made[0].args[0].clone()
+        };
+        for sample in [1, 2] {
+            let pitch = 256 * sample;
+            // VA-API's, of an asked layout on a GPU that shares the CPU's memory.
+            let mut r = rig(16);
+            let page = r.page;
+            r.dec.set_unified_memory(true);
+            r.dec.set_dma_buf_caches();
+            let world = Arc::clone(r.p.world());
+            world.answer_surface_pages(PagesInPlace::No("off the device's alignment".into()));
+            let mark = r.p.call_log().mark();
+            let layout = Some(two_planes(sample));
+            assert_eq!(
+                r.pages_asking(BLOCK, &[(1, 4)], 4 * page, layout),
+                RGFX_STATUS_CACHE
+            );
+            assert_eq!(
+                r.pages_cached(BLOCK, &[(1, 4)], 4 * page, true),
+                RGFX_STATUS_OK
+            );
+            assert_eq!(
+                asked(&r, mark, DMA_BUF_BUFFER),
+                Arg::U64(4 * page + pitch),
+                "a dma-buf cache of {sample}-byte samples"
+            );
+            assert_eq!(r.dec.caches().live().buffer_bytes, 4 * page, "its bytes");
+            // NVDEC's, of a cached block's pages that carry the layout on a GPU of its own
+            // memory.
+            let mut r = rig(16);
+            let page = r.page;
+            r.dec.set_exportable_caches();
+            let mark = r.p.call_log().mark();
+            let flags = RGFX_SURFACE_PAGES_CACHED;
+            assert_eq!(
+                r.pages_laid_out(BLOCK, 0, &[(1, 4)], 4 * page, flags, layout),
+                RGFX_STATUS_OK
+            );
+            assert_eq!(
+                asked(&r, mark, EXPORTABLE_BUFFER),
+                Arg::U64(4 * page + pitch),
+                "an exportable cache of {sample}-byte samples"
+            );
+            assert_eq!(r.dec.caches().live().buffer_bytes, 4 * page, "its bytes");
+        }
+    }
+
     /// On Windows, where the host's video draws its pictures into Direct3D 11 textures under a
     /// laid-out two-plane cache's planes (`graphics::drawn`), the cache's buffer is the
     /// platform's alone, as a plain laid-out cache's is, in the per-shape form or not: it is made
     /// by the same call as a plain cache's, whose bytes read zero before any write
-    /// (`on_vulkan_a_fresh_cache_reads_zero_before_its_first_write`), and its make zeroes nothing
-    /// on the transfer queue, so a decode's wait for the cache's fill waits for none of the
-    /// make's. The cache still gives the video its identity.
+    /// (`on_vulkan_a_fresh_cache_reads_zero_before_its_first_write`), with the same arguments but
+    /// its length, a row of its last plane longer at that plane's pitch, as a cache of two planes
+    /// made for the host's video is ([`video_cache_length`]) and a plain one, which the host's
+    /// video never writes, is not; and its make zeroes nothing on the transfer queue, so a decode's
+    /// wait for the cache's fill waits for none of the make's. The cache still gives the video its
+    /// identity.
     #[cfg(windows)]
     #[test]
     fn a_drawn_caches_make_zeroes_nothing_as_a_plain_caches() {
@@ -17927,7 +19528,21 @@ pub(super) mod tests {
         for shaped in [false, true] {
             let (plain, plain_zeroed, plain_given, plain_waited) = made(false, shaped);
             let (drawn, drawn_zeroed, drawn_given, drawn_waited) = made(true, shaped);
-            assert_eq!(drawn, plain, "shaped {shaped}: the plain cache's make");
+            // The plain cache's make, its length a row of the last plane longer, at its pitch.
+            let row = layout.planes[1].bytes_per_row;
+            let longer: Vec<(&str, Vec<Arg>)> = (plain.iter())
+                .map(|(sel, args)| {
+                    let mut args = args.clone();
+                    if let Some(Arg::U64(length)) = args.first_mut() {
+                        *length += row;
+                    }
+                    (*sel, args)
+                })
+                .collect();
+            assert_eq!(
+                drawn, longer,
+                "shaped {shaped}: the plain cache's make, a row longer"
+            );
             assert_eq!(
                 (drawn_zeroed, drawn_waited),
                 (0, true),
@@ -19354,6 +20969,16 @@ pub(super) mod tests {
         begin: u16,
         ops: &[(u16, Vec<u8>)],
     ) -> Vec<u8> {
+        encoder_begin(cb_obj_id, writes, (begin, &[]), ops)
+    }
+
+    /// [`encoder_message`] with the begin op's body, a render pass's descriptor among them.
+    pub(crate) fn encoder_begin(
+        cb_obj_id: u64,
+        writes: bool,
+        (begin, body): (u16, &[u8]),
+        ops: &[(u16, Vec<u8>)],
+    ) -> Vec<u8> {
         use reims_vgpu_graphics::ops::RGFX_OP_ENCODER_END;
         use zerocopy::FromBytes as _;
         let op_of = |tag: u16, body: &[u8]| {
@@ -19368,7 +20993,7 @@ pub(super) mod tests {
             v
         };
         let mut message = surfaces_message(1, cb_obj_id, &[(BLOCK, 0, writes)], false);
-        let mut encoded = op_of(begin, &[]);
+        let mut encoded = op_of(begin, body);
         for (tag, body) in ops {
             encoded.extend(op_of(*tag, body.as_slice()));
         }
@@ -20040,14 +21665,11 @@ pub(super) mod tests {
         let mark = r.p.call_log().mark();
         let first = surfaces_message(1, 0x100, &[(BLOCK, 1, false)], false);
         let second = surfaces_message(2, 0x200, &[(other, 1, false)], false);
-        let (encoded, decoded) = std::thread::scope(|scope| {
+        let (encoded, contended, decoded) = std::thread::scope(|scope| {
             let mut filling = r.dec.sender(None, super::super::Sinks::default());
             let device = r.device.clone_ref();
             let one = scope.spawn(move || filling.decode(&device, &first).unwrap());
-            assert!(
-                held.reached(std::time::Duration::from_secs(5)),
-                "the first fill's commit is held"
-            );
+            let reached = held.reached(std::time::Duration::from_secs(5));
             let mut filling = r.dec.sender(None, super::super::Sinks::default());
             let device = r.device.clone_ref();
             let two = scope.spawn(move || filling.decode(&device, &second).unwrap());
@@ -20056,13 +21678,26 @@ pub(super) mod tests {
             let encoded = crate::graphics::tests::eventually(|| {
                 events(&r.p.call_log().since(mark), SIGNAL).len() >= 2
             });
+            // Hold the first until the second has handed over its fill and come to commit it.
+            let commits = &r.dec.surface_caches.commits;
+            let contended =
+                crate::graphics::tests::eventually(|| commits.contended.load(Ordering::Relaxed));
             held.open();
-            (encoded, (one.join().unwrap(), two.join().unwrap()))
+            assert!(reached, "the first fill's commit is held");
+            (
+                encoded,
+                contended,
+                (one.join().unwrap(), two.join().unwrap()),
+            )
         });
         assert_eq!(decoded, (Ok(()), Ok(())));
         assert!(
             encoded,
             "the second fill encoded while the first's commit was held"
+        );
+        assert!(
+            contended,
+            "the second fill reached its commit while the first's was held"
         );
         let calls = r.p.call_log().since(mark);
         let transfer = events(&calls, SIGNAL)[0].0;
@@ -20093,6 +21728,205 @@ pub(super) mod tests {
             RGFX_STATUS_OK
         );
         (r, length)
+    }
+
+    /// What a command buffer whose work is video alone, an encode of [`BLOCK`], reaches.
+    fn encoding() -> Reach {
+        Reach {
+            video: true,
+            named: vec![(BLOCK, true)],
+            ..Reach::default()
+        }
+    }
+
+    /// The CPU's generation of the surface [`BLOCK`]'s cache holds, or will hold once the fills
+    /// asked of it are made.
+    fn held_generation(r: &Rig) -> Option<u64> {
+        r.dec.caches().will_hold(BLOCK).and_then(|(held, _)| held)
+    }
+
+    /// Where the caches' copies are staged, the use of a command buffer whose encodes alone read
+    /// a surface the CPU wrote last, its generation newer than its cache's, reads the surface's
+    /// pages: its begin makes no fill and asks none, and gives the block to its walk, and the
+    /// bytes copied out of the pages for its planes are the CPU's. The cache owes the fill still:
+    /// the next use that reads the cache, of that generation, fills it once, at that generation,
+    /// at once, or behind the encode's command buffer where that is still begun and not
+    /// finished, and the use after it fills nothing (the module doc, "Encodes from the pages")
+    #[test]
+    fn an_encode_of_a_surface_the_cpu_wrote_last_reads_its_pages_and_leaves_one_fill_owed() {
+        for behind in [false, true] {
+            let (mut r, length) = staged_cached();
+            let cache = cache_id(&r);
+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, false)]);
+            r.p.world().complete_all(CompleteOn::Caller);
+            assert_eq!(
+                held_generation(&r),
+                Some(1),
+                "behind {behind}: the first fill's"
+            );
+            let written = ram_bytes(&r, 1, length, Some(0x5a));
+            let caches = &r.dec.surface_caches;
+            let queue = r.device.new_command_queue().unwrap();
+
+            // The encode, of generation 2: no fill made or asked.
+            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let mark = r.p.call_log().mark();
+            let (_, encode) = caches
+                .before(&r.device, &cb, &reading(BLOCK, 2), &encoding())
+                .unwrap();
+            // Let go of before the reader's begin, or behind it (`behind`): taken once, in either.
+            let mut encode = Some(encode.unwrap());
+            let pages_read = encode.as_ref().map(|uses| uses.pages_read().to_vec());
+            assert_eq!(pages_read, Some(vec![BLOCK]), "behind {behind}");
+            assert!(
+                copies(&r.p.call_log().since(mark)).is_empty(),
+                "behind {behind}: no fill"
+            );
+            assert_eq!(held_generation(&r), Some(1), "behind {behind}: owed still");
+            let span = 16..length - 16;
+            let copied = (caches.encode_pages(&r.device, BLOCK, span.clone()))
+                .unwrap()
+                .unwrap();
+            // SAFETY: the buffer's bytes, which no work uses.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    copied.contents().as_ptr::<u8>(),
+                    (span.end - span.start).to_usize(),
+                )
+            };
+            assert_eq!(
+                bytes,
+                &written[span.start.to_usize()..span.end.to_usize()],
+                "behind {behind}: the CPU's bytes"
+            );
+
+            // The next use that reads the cache, of generation 2: one fill, of generation 2.
+            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let mark = r.p.call_log().mark();
+            if !behind {
+                drop(encode.take());
+            }
+            let (_, reader) = caches
+                .before(&r.device, &cb, &reading(BLOCK, 2), &NO_REACH)
+                .unwrap();
+            assert!(
+                reader.as_ref().unwrap().pages_read().is_empty(),
+                "behind {behind}"
+            );
+            if behind {
+                assert!(
+                    copies(&r.p.call_log().since(mark)).is_empty(),
+                    "asked behind the encode's command buffer"
+                );
+                drop(encode.take());
+            }
+            assert!(encode.is_none(), "behind {behind}: let go of");
+            let filled = copies(&r.p.call_log().since(mark));
+            assert_eq!(filled.len(), 1, "behind {behind}: one fill");
+            assert_eq!(filled[0].1, cache, "behind {behind}: into the cache");
+            assert_eq!(held_generation(&r), Some(2), "behind {behind}");
+            drop(reader);
+            r.p.world().complete_all(CompleteOn::Caller);
+
+            // The use after it fills nothing.
+            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let mark = r.p.call_log().mark();
+            let (_, after) = caches
+                .before(&r.device, &cb, &reading(BLOCK, 2), &NO_REACH)
+                .unwrap();
+            assert!(
+                copies(&r.p.call_log().since(mark)).is_empty(),
+                "behind {behind}: no second fill"
+            );
+            assert_eq!(held_generation(&r), Some(2), "behind {behind}");
+            drop(after);
+        }
+    }
+
+    /// A use reads its block's cache, filled first where it needs it, as before, wherever its
+    /// command buffer's encodes alone do not read a surface the CPU wrote last from pages its
+    /// cache copies through the host's CPU: a use of the generation the cache holds, one that
+    /// may write, one of a command buffer with render work, one a decode's video op names, one
+    /// that asks a refill of the generation the cache holds (which the guest asks of one use
+    /// alone), and one where the caches' copies are not staged (the module doc, "Encodes from
+    /// the pages")
+    #[test]
+    fn a_use_reads_its_cache_unless_its_encodes_alone_read_a_surface_the_cpu_wrote_last() {
+        let decoding = || Reach {
+            video: true,
+            named: vec![(BLOCK, false)],
+            ..Reach::default()
+        };
+        let work = || Reach {
+            work: true,
+            ..encoding()
+        };
+        let cases = [
+            ("the generation the cache holds", true, 1, 0, encoding(), 0),
+            (
+                "a use that may write",
+                true,
+                2,
+                RGFX_SURFACE_USE_WRITES,
+                encoding(),
+                1,
+            ),
+            ("render work", true, 2, 0, work(), 1),
+            ("a decode's", true, 2, 0, decoding(), 1),
+            ("a refill", true, 1, RGFX_SURFACE_USE_REFILL, encoding(), 1),
+            ("copies not staged", false, 2, 0, encoding(), 1),
+        ];
+        for (case, staged, generation, flags, reach, fills) in cases {
+            let mut r = if staged { staged_cached().0 } else { cached() };
+            let cache = cache_id(&r);
+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 1, false)]);
+            r.p.world().complete_all(CompleteOn::Caller);
+            let queue = r.device.new_command_queue().unwrap();
+            let cb = queue.command_buffer(ON).unwrap().unwrap();
+            let used = [RgfxOpSurfaceUse {
+                flags,
+                ..reading(BLOCK, generation)[0]
+            }];
+            let mark = r.p.call_log().mark();
+            let (_, uses) = (r.dec.surface_caches)
+                .before(&r.device, &cb, &used, &reach)
+                .unwrap();
+            assert!(uses.as_ref().unwrap().pages_read().is_empty(), "{case}");
+            let filled = copies(&r.p.call_log().since(mark));
+            assert_eq!(filled.len(), fills, "{case}: {filled:?}");
+            assert!(filled.iter().all(|&(_, into)| into == cache), "{case}");
+        }
+    }
+
+    /// An encode's source plane, in a walk whose begin left its block's cache's fill owed, is
+    /// copied out of the surface's pages into a Shared buffer of the host's, its rows from the
+    /// buffer's first byte at their pitch in the surface: the CPU's bytes. In a walk whose begin
+    /// left it none, the plane is read where it lies (the module doc, "Encodes from the pages")
+    #[test]
+    fn an_encodes_plane_whose_fill_its_begin_left_owed_is_copied_out_of_the_pages() {
+        let (mut r, length) = staged_cached();
+        // Texture ids of context 0, and R8 texels.
+        r.dec.hold_resource_ids(0, 1);
+        r8_texels(&r);
+        assert_eq!(r.buffer(10, BLOCK, length), Ok(()));
+        let message = surface_texture(11, 10, 10, (64, 8));
+        assert_eq!(r.dec.decode(&r.device, &message).unwrap(), Ok(()));
+        let written = ram_bytes(&r, 1, length, Some(0x5a));
+        let queue = r.device.new_command_queue().unwrap();
+        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        assert!(
+            r.dec.plane_from_pages(0, 11, &cb).unwrap().is_none(),
+            "none left to the pages"
+        );
+        r.dec.walk_pages.borrow_mut().push(BLOCK);
+        let (copied, pitch) =
+            (r.dec.plane_from_pages(0, 11, &cb).unwrap()).expect("copied out of the pages");
+        assert_eq!(pitch, 128);
+        let length = (7 * 128 + 64usize).min(written.len());
+        // SAFETY: the buffer's bytes, which no work uses.
+        let bytes = unsafe { std::slice::from_raw_parts(copied.contents().as_ptr::<u8>(), length) };
+        assert_eq!(bytes, &written[..length]);
+        r.dec.walk_pages.borrow_mut().clear();
     }
 
     /// Where the caches' copies are staged, a download asked while a writer of the cache is
@@ -20922,6 +22756,95 @@ pub(super) mod tests {
         );
     }
 
+    /// A carrying deferral's first fill reads its carried pages with the caches' lock let go of
+    /// ([`OwedRead`]): while the read is held, another thread takes the lock; its piece then holds
+    /// the carried pages' bytes. The naming of the block's pages, after which the kext lets the
+    /// carried ones go, is answered once the read is made ([`Caches::wait_reads`])
+    #[test]
+    fn a_carrying_deferral_reads_its_carried_pages_with_the_lock_let_go_of() {
+        let mut r = deferring_carrying(8);
+        r.dec.set_staged_surface_copies();
+        let page = r.page;
+        assert_eq!(
+            defer_carrying(&mut r, BLOCK, 2, &[(0, 2), (1, 3)], None),
+            RGFX_STATUS_OK
+        );
+        let cache = cache_id(&r);
+        let ram = ram_bytes(&r, 2, 2 * page, Some(0x5a));
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let mark = r.p.call_log().mark();
+        let (reached, free, ()) = lock_while_read(&caches, ram_at(&r, 2, 2), || {
+            use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 0, false)]);
+        });
+        assert_eq!(
+            (reached, free),
+            (true, true),
+            "(the fill read the carried pages, the lock was free meanwhile)"
+        );
+        assert_eq!(
+            fill_piece(&r, &r.p.call_log().since(mark), cache)[..ram.len()],
+            ram
+        );
+        complete_staged(&r);
+
+        // A second deferral carrying pages 4 and 5, whose pages are named while its fill reads
+        // them.
+        let other = BLOCK + 0x10000;
+        assert_eq!(
+            defer_carrying(&mut r, other, 2, &[(0, 4), (1, 5)], None),
+            RGFX_STATUS_OK
+        );
+        let read = read_holds::hold(ram_at(&r, 4, 2));
+        let message = surfaces_message(1, 0x101, &[(other, 0, false)], false);
+        let named = RgfxSurfacePages {
+            header: RgfxMsgHeader {
+                r#type: reims_vgpu_graphics::wire::RGFX_CMD_SURFACE_PAGES,
+                size: size_of::<RgfxSurfacePages>() as u32,
+                seqno: 0,
+            },
+            context: 0,
+            run_count: 1,
+            block_offset: other,
+            block_size: 0x3000,
+            runs_offset: other + 0x2000,
+            length: 2 * page,
+        };
+        let runs = [RgfxPageRun {
+            address: RAM + 4 * page,
+            length: 2 * page,
+        }];
+        let flags = RGFX_SURFACE_PAGES_CACHED | RGFX_SURFACE_PAGES_ATTACH;
+        let (answered_held, status) = std::thread::scope(|scope| {
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let filling = scope.spawn(move || begin.decode(&device, &message).unwrap());
+            assert!(
+                read.reached(std::time::Duration::from_secs(5)),
+                "the second deferral's fill reads its carried pages"
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let naming = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            scope.spawn(move || {
+                let _ = tx.send(naming.surface_pages(&device, &named, &runs, flags));
+            });
+            let held = rx.recv_timeout(std::time::Duration::from_secs(1));
+            read.open();
+            assert_eq!(filling.join().unwrap(), Ok(()));
+            let answered_held = held.is_ok();
+            let status = held
+                .or_else(|_| rx.recv_timeout(std::time::Duration::from_secs(5)))
+                .expect("the naming is answered once the read is made");
+            (answered_held, status)
+        });
+        assert_eq!(status, RGFX_STATUS_OK);
+        assert!(
+            !answered_held,
+            "the naming was answered while the fill's read of the carried pages was held"
+        );
+        complete_staged(&r);
+    }
+
     /// A carrying deferral that asks with its surface's layout fills its carried page in whole,
     /// as every fill copies every byte in, those beside the rows' texels among them. Its pages,
     /// named at a CPU lock, are taken for the cache, and the download that follows copies each
@@ -21263,7 +23186,7 @@ pub(super) mod tests {
         assert_eq!(cache_id(&r), cache, "the same cache");
         // The view no buffer was made over goes, and its mapping with it on the surface worker
         // (`SurfaceView`'s drop): done before the next mark, which it would land after.
-        r.dec.surface_worker().flush();
+        r.dec.flush_surfaces();
         assert!(
             r.p.call_log()
                 .sels_since(attached)
@@ -21715,6 +23638,641 @@ pub(super) mod tests {
         );
     }
 
+    /// Where the caches' copies are staged, a cache's fill reads its pages into its piece with
+    /// the caches' lock let go of, before its command buffer's commit ([`OwedRead`]): while a
+    /// begin's fill reads them (a full-screen surface's read takes milliseconds; here held until
+    /// the test lets it go), another thread's make in place takes the lock for its fence
+    /// ([`HoldFence`]) and is answered, rather than waiting for the read. Once the read is let go,
+    /// the fill's piece holds the pages' bytes
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test scaffolding: the fence's wait timed on the host
+    fn a_fence_waits_for_no_staged_fill_s_read_of_its_pages() {
+        let mut r = rig(8);
+        r.dec.set_staged_surface_copies();
+        queues(&mut r);
+        let page = r.page;
+        let length = 2 * page;
+        let written = ram_bytes(&r, 1, length, Some(0x11));
+        assert_eq!(
+            r.pages_cached(BLOCK, &[(1, 2)], length, true),
+            RGFX_STATUS_OK
+        );
+        let ram = r.ram.host_addr(RAM).unwrap().addr();
+        let read = read_holds::hold(ram..ram + (8 * page).to_usize());
+        let mark = r.p.call_log().mark();
+        let message = surfaces_message(1, 0x100, &[(BLOCK, 1, false)], false);
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (decoded, in_time, (verdict, took)) = std::thread::scope(|scope| {
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let filling = scope.spawn(move || begin.decode(&device, &message).unwrap());
+            assert!(
+                read.reached(std::time::Duration::from_secs(5)),
+                "the begin's fill reads the pages"
+            );
+            scope.spawn(move || {
+                let mut fence = HoldFence {
+                    caches: &*caches,
+                    block: BLOCK,
+                    word: None,
+                    generation: None,
+                    now: None,
+                    raised_at: None,
+                    before_ns: 0,
+                    open: false,
+                };
+                let start = std::time::Instant::now();
+                let verdict = fence.before();
+                tx.send((verdict, start.elapsed())).unwrap();
+            });
+            let answered = rx.recv_timeout(std::time::Duration::from_secs(2));
+            read.open();
+            let in_time = answered.is_ok();
+            let fenced = answered.or_else(|_| rx.recv()).unwrap();
+            (filling.join().unwrap(), in_time, fenced)
+        });
+        eprintln!("the fence's before() took {took:?} while the fill's read was held");
+        assert!(
+            in_time,
+            "the fence waited {took:?} for the fill's read of the pages, held 2 s"
+        );
+        assert_eq!(
+            verdict,
+            Err(NO_LOCK_HOLD),
+            "answered: the rig's driver took no hold"
+        );
+        assert_eq!(decoded, Ok(()));
+        let cache = cache_id(&r);
+        let filled: Vec<(u64, u64)> = (copies(&r.p.call_log().since(mark)).into_iter())
+            .filter(|&(_, into)| into == cache)
+            .collect();
+        assert_eq!(filled.len(), 1, "{filled:?}");
+        assert_eq!(
+            buffer_bytes(&r, filled[0].0, None)[..written.len()],
+            written,
+            "the pages' bytes, in the fill's staging piece before the GPU copies it"
+        );
+        complete_staged(&r);
+    }
+
+    /// The host addresses of `pages` pages of the rig's RAM from page `first`, as a hold of their
+    /// reads takes them ([`read_holds::hold`]).
+    pub(crate) fn ram_at(r: &Rig, first: u64, pages: u64) -> Range<usize> {
+        let ram = r.ram.host_addr(RAM).unwrap().addr();
+        let page = r.page.to_usize();
+        ram + first.to_usize() * page..ram + (first + pages).to_usize() * page
+    }
+
+    /// `op`, on this thread, while the host's CPU's reads of the pages whose first byte lies in
+    /// `held` are held ([`read_holds`]): whether one of `op`'s reached the hold, and whether
+    /// another thread then took `caches`' lock within 2 s, the read held (a read made with the
+    /// lock let go of, [`OwedRead`]); and what `op` gave, the reads let go after.
+    pub(crate) fn lock_while_read<T>(
+        caches: &Arc<Caches<FakePlatform>>,
+        held: Range<usize>,
+        op: impl FnOnce() -> T,
+    ) -> (bool, bool, T) {
+        let hold = read_holds::hold(held);
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(|| {
+                let reached = hold.reached(std::time::Duration::from_secs(5));
+                let (tx, rx) = std::sync::mpsc::channel();
+                if reached {
+                    let caches = Arc::clone(caches);
+                    scope.spawn(move || {
+                        drop(caches.lock());
+                        let _ = tx.send(());
+                    });
+                }
+                let free = reached && rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+                hold.open();
+                (reached, free)
+            });
+            let out = op();
+            let (reached, free) = watch.join().unwrap();
+            (reached, free, out)
+        })
+    }
+
+    /// The rig of [`a_fence_waits_for_no_staged_fill_s_read_of_its_pages`]: copies staged, queues
+    /// 1 and 2, and [`BLOCK`] cached over pages 1 and 2, whose bytes are set; and those bytes.
+    fn staged_block() -> (Rig, Vec<u8>) {
+        let mut r = rig(8);
+        r.dec.set_staged_surface_copies();
+        queues(&mut r);
+        let length = 2 * r.page;
+        let written = ram_bytes(&r, 1, length, Some(0x11));
+        assert_eq!(
+            r.pages_cached(BLOCK, &[(1, 2)], length, true),
+            RGFX_STATUS_OK
+        );
+        (r, written)
+    }
+
+    /// The bytes of the piece the fill of `cache` in `calls` copied into it from.
+    fn fill_piece(r: &Rig, calls: &[Call], cache: u64) -> Vec<u8> {
+        let filled: Vec<(u64, u64)> = (copies(calls).into_iter())
+            .filter(|&(_, into)| into == cache)
+            .collect();
+        assert_eq!(filled.len(), 1, "{filled:?}");
+        buffer_bytes(r, filled[0].0, None)
+    }
+
+    /// A release of a block whose cache's staged fill has not read its pages yet ([`OwedRead`])
+    /// is answered once the read is made, as the kext gives the pages back at the answer and the
+    /// guest may write them from then on: while a begin's fill reads them (held here), the
+    /// release, which copies nothing, is not answered, and the fill's piece holds the pages'
+    /// bytes from before the release, not what the guest writes into them after its answer
+    #[test]
+    fn a_release_is_answered_after_a_staged_fill_s_read_of_its_pages() {
+        let (r, written) = staged_block();
+        let length = 2 * r.page;
+        let cache = cache_id(&r);
+        let read = read_holds::hold(ram_at(&r, 1, 2));
+        let mark = r.p.call_log().mark();
+        let message = surfaces_message(1, 0x100, &[(BLOCK, 1, false)], false);
+        let (answered_held, decoded) = std::thread::scope(|scope| {
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let filling = scope.spawn(move || begin.decode(&device, &message).unwrap());
+            assert!(
+                read.reached(std::time::Duration::from_secs(5)),
+                "the begin's fill reads the pages"
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let releasing = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            scope.spawn(move || {
+                let done = Box::new(move || {
+                    let _ = tx.send(());
+                });
+                releasing.block_released(&device, BLOCK, 0, || (), done, no_raise());
+            });
+            let answered_held = rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok();
+            // The guest writes the pages it took back at the answer.
+            if answered_held {
+                ram_bytes(&r, 1, length, Some(0x22));
+            }
+            read.open();
+            let answered =
+                answered_held || rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            assert!(answered, "the release is answered once the read is made");
+            (answered_held, filling.join().unwrap())
+        });
+        assert_eq!(decoded, Ok(()));
+        let piece = fill_piece(&r, &r.p.call_log().since(mark), cache);
+        assert_eq!(
+            (answered_held, piece[..written.len()] == written[..]),
+            (false, true),
+            "(answered while the fill's read was held, the fill read the pages' bytes from before \
+             the release)"
+        );
+        complete_staged(&r);
+    }
+
+    /// A `SURFACE_PAGES` that names a block's pages again, over other pages, while its cache's
+    /// staged fill has not read the old ones yet ([`OwedRead`]) is answered once the read is made
+    /// ([`Caches::wait_reads`]), as the guest takes the old pages back at the answer: while a
+    /// begin's fill reads them (held here), the naming is not answered, and the fill's piece holds
+    /// the old pages' bytes from before the naming, not what the guest writes into them after
+    /// its answer
+    #[test]
+    fn a_naming_is_answered_after_a_staged_fill_s_read_of_the_pages_it_had() {
+        use reims_vgpu_graphics::wire::RGFX_CMD_SURFACE_PAGES;
+        let (r, written) = staged_block();
+        let length = 2 * r.page;
+        let cache = cache_id(&r);
+        let read = read_holds::hold(ram_at(&r, 1, 2));
+        let mark = r.p.call_log().mark();
+        let message = surfaces_message(1, 0x100, &[(BLOCK, 1, false)], false);
+        let named = RgfxSurfacePages {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_SURFACE_PAGES,
+                size: size_of::<RgfxSurfacePages>() as u32,
+                seqno: 0,
+            },
+            context: 0,
+            run_count: 1,
+            block_offset: BLOCK,
+            block_size: 0x3000,
+            runs_offset: BLOCK + 0x2000,
+            length,
+        };
+        let runs = [RgfxPageRun {
+            address: RAM + 4 * r.page,
+            length,
+        }];
+        let (answered_held, status, decoded) = std::thread::scope(|scope| {
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let filling = scope.spawn(move || begin.decode(&device, &message).unwrap());
+            assert!(
+                read.reached(std::time::Duration::from_secs(5)),
+                "the begin's fill reads the pages"
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            let naming = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            scope.spawn(move || {
+                let status =
+                    naming.surface_pages(&device, &named, &runs, RGFX_SURFACE_PAGES_CACHED);
+                let _ = tx.send(status);
+            });
+            let held = rx.recv_timeout(std::time::Duration::from_secs(1));
+            // The guest writes the old pages it took back at the answer.
+            if held.is_ok() {
+                ram_bytes(&r, 1, length, Some(0x22));
+            }
+            read.open();
+            let answered_held = held.is_ok();
+            let status = held
+                .or_else(|_| rx.recv_timeout(std::time::Duration::from_secs(5)))
+                .expect("the naming is answered once the read is made");
+            (answered_held, status, filling.join().unwrap())
+        });
+        assert_eq!(decoded, Ok(()));
+        assert_eq!(status, RGFX_STATUS_OK);
+        assert_ne!(cache_id(&r), cache, "a new cache, over the other pages");
+        let piece = fill_piece(&r, &r.p.call_log().since(mark), cache);
+        assert_eq!(
+            (answered_held, piece[..written.len()] == written[..]),
+            (false, true),
+            "(answered while the fill's read was held, the fill read the old pages' bytes from \
+             before the naming)"
+        );
+        complete_staged(&r);
+    }
+
+    /// A lock let go of for work with it let go of ([`Locked::unlocked`]) that encoded no copy
+    /// commits none of another thread's: while a begin's staged fill reads its pages (held
+    /// here), its command buffer handed over and owed until the read is made, another thread's
+    /// lock lets go for its work, which runs at once rather than after the read
+    #[test]
+    fn a_lock_let_go_of_for_work_commits_no_other_thread_s_copies() {
+        let (r, _) = staged_block();
+        let read = read_holds::hold(ram_at(&r, 1, 2));
+        let message = surfaces_message(1, 0x100, &[(BLOCK, 1, false)], false);
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let (in_time, decoded) = std::thread::scope(|scope| {
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let filling = scope.spawn(move || begin.decode(&device, &message).unwrap());
+            assert!(
+                read.reached(std::time::Duration::from_secs(5)),
+                "the begin's fill reads the pages"
+            );
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let mut state = caches.lock();
+                let ran = state.unlocked(|| true);
+                drop(state);
+                let _ = tx.send(ran);
+            });
+            let in_time = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+            read.open();
+            (in_time, filling.join().unwrap())
+        });
+        assert!(
+            in_time,
+            "the work with the lock let go of waited for another thread's read, held 2 s"
+        );
+        assert_eq!(decoded, Ok(()));
+        complete_staged(&r);
+    }
+
+    /// Each way a thread lets go of the caches' lock makes the staged copies' reads it owes
+    /// ([`OwedRead`]) before anything else, so what waits for one (a release's answer, a naming,
+    /// a commit) waits only for that thread's own copy of the pages' bytes, never for good: the
+    /// lock dropped; work with it let go of ([`Locked::unlocked`]), the read made before the work
+    /// runs; and a wait on it, timed or not ([`Locked::wait_for`], [`Locked::wait`]), which makes
+    /// the read and returns rather than parking: a waker here, which wakes a parked wait after 5 s
+    /// so a failure ends, never has to. Each read copies the page's bytes as they were when it was
+    /// owed, and none of the block's is left owed
+    #[test]
+    fn every_let_go_of_the_caches_lock_makes_the_reads_it_owes_first() {
+        let r = rig(8);
+        let caches = Arc::clone(&r.dec.surface_caches);
+        let length = r.page;
+        let page = HostPtr::from_addr(ram_at(&r, 1, 1).start);
+        let spares = Spares::<FakePlatform>::new(0, length);
+        // A read of page 1 owed under `state`, the page's bytes set to `byte` first: its piece,
+        // and what lands as it is made.
+        let owe = |state: &mut Locked<'_, FakePlatform>, byte: u8| {
+            ram_bytes(&r, 1, length, Some(byte));
+            let piece = (spares.make(&r.device, length, None).unwrap()).expect("a scratch piece");
+            let from = CopiedPages::new(&[(page, length)], length, None).expect("the page's run");
+            let places = [Place {
+                bytes: 0..length,
+                piece: 0,
+                at: 0,
+                of: 0,
+            }];
+            let from = ReadFrom::Pages(Arc::new(from));
+            let read = OwedRead::new(from, &places, std::slice::from_ref(&piece), None);
+            let made = Arc::clone(&read.made);
+            state.owed_reads.owe(BLOCK, None, Some(read));
+            (piece, made)
+        };
+        let first_byte = |piece: &Piece<FakePlatform>| {
+            // SAFETY: the piece's first Shared byte, which no GPU work uses.
+            unsafe { *piece.contents().as_ptr::<u8>() }
+        };
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let woke = AtomicBool::new(false);
+        let (made, pieces) = std::thread::scope(|scope| {
+            // Wakes a wait that parked, each 5 s, so a failure ends rather than hangs, and says so.
+            let (waking, woke) = (&caches, &woke);
+            scope.spawn(move || {
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(std::time::Duration::from_secs(5))
+                {
+                    woke.store(true, Ordering::Relaxed);
+                    waking.moved.notify_all();
+                }
+            });
+            let mut state = caches.lock();
+            let (dropped, dropped_made) = owe(&mut state, 0x31);
+            drop(state);
+            let mut state = caches.lock();
+            let (worked, worked_made) = owe(&mut state, 0x32);
+            let made_before_work = state.unlocked(|| worked_made.landed());
+            let (timed, timed_made) = owe(&mut state, 0x33);
+            state.wait_for(&caches.moved, std::time::Duration::from_secs(10));
+            let timed_landed = timed_made.landed();
+            let (waited, waited_made) = owe(&mut state, 0x34);
+            state.wait(&caches.moved);
+            let waited_landed = waited_made.landed();
+            drop(state);
+            let _ = stop.send(());
+            let made = (
+                dropped_made.landed(),
+                made_before_work,
+                timed_landed,
+                waited_landed,
+            );
+            (made, [dropped, worked, timed, waited])
+        });
+        assert_eq!(
+            (made, woke.load(Ordering::Relaxed)),
+            ((true, true, true, true), false),
+            "((made as the lock was dropped, made before the work with it let go of, made at a \
+             timed wait, made at a wait), a wait parked until the waker woke it)"
+        );
+        assert_eq!(
+            pieces.each_ref().map(first_byte),
+            [0x31, 0x32, 0x33, 0x34],
+            "each read copied the page's bytes as they were when it was owed"
+        );
+        assert!(
+            caches.lock().owed_reads.of(BLOCK).is_empty(),
+            "no read of the block is left owed"
+        );
+    }
+
+    /// The transfer queue's command buffers that two threads encode commit in the order encoded,
+    /// whichever thread commits them ([`Commits`]): a begin's staged fill encoded first, its read
+    /// of its pages held here, goes before a second thread's fill of another block, which encodes
+    /// meanwhile, its read made at once, and which then waits for the first's read rather than
+    /// commit past it; the transfer event's values follow the same order. A guard of the order,
+    /// which no change here moved
+    #[test]
+    fn two_threads_fills_commit_in_the_order_encoded() {
+        use reims_vgpu_vulkan::core::platform::ObjId;
+        let (mut r, _) = staged_block();
+        let length = 2 * r.page;
+        let other = BLOCK + 0x10000;
+        assert_eq!(
+            r.pages_cached(other, &[(5, 2)], length, true),
+            RGFX_STATUS_OK
+        );
+        let first = read_holds::hold(ram_at(&r, 1, 2));
+        let second = read_holds::hold(ram_at(&r, 5, 2));
+        let mark = r.p.call_log().mark();
+        let one = surfaces_message(1, 0x100, &[(BLOCK, 1, false)], false);
+        let two = surfaces_message(2, 0x200, &[(other, 1, false)], false);
+        // Every hold is let go before any assertion, so a failure never leaves a thread held.
+        let (reached, early, decoded) = std::thread::scope(|scope| {
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let a = scope.spawn(move || begin.decode(&device, &one).unwrap());
+            let a_reached = first.reached(std::time::Duration::from_secs(5));
+            let mut begin = r.dec.sender(None, super::super::Sinks::default());
+            let device = r.device.clone_ref();
+            let b = scope.spawn(move || begin.decode(&device, &two).unwrap());
+            let b_reached = second.reached(std::time::Duration::from_secs(5));
+            second.open();
+            // The second's read made, its thread commits: not past the first's.
+            let mut early = false;
+            for _ in 0..200 {
+                early |= (r.p.call_log().since(mark).iter()).any(|c| c.sel == "commit");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            first.open();
+            let decoded = (a.join().unwrap(), b.join().unwrap());
+            ((a_reached, b_reached), early, decoded)
+        });
+        assert_eq!(decoded, (Ok(()), Ok(())));
+        let calls = r.p.call_log().since(mark);
+        let mut fills: Vec<ObjId> = Vec::new();
+        for c in calls.iter().filter(|c| c.sel == "blitCommandEncoder") {
+            if !fills.contains(&c.obj) {
+                fills.push(c.obj);
+            }
+        }
+        let committed: Vec<ObjId> = (calls.iter())
+            .filter(|c| c.sel == "commit" && fills.contains(&c.obj))
+            .map(|c| c.obj)
+            .collect();
+        let values: Vec<u64> = (fills.iter())
+            .map(|&cb| {
+                (calls.iter())
+                    .filter(|c| c.obj == cb && c.sel == SIGNAL)
+                    .find_map(|c| c.args[1].as_u64())
+                    .expect("its transfer event's value")
+            })
+            .collect();
+        assert_eq!(fills.len(), 2, "a fill of each block");
+        assert_eq!(
+            (
+                reached,
+                early,
+                committed == fills,
+                values.windows(2).all(|v| v[0] < v[1])
+            ),
+            ((true, true), false, true, true),
+            "((the first fill read its pages, the second encoded and read its own while the first's \
+             read was held), a commit before the first's read was made, committed in the order \
+             encoded, the transfer event's values in that order): {committed:?} {fills:?} \
+             {values:?}"
+        );
+        complete_staged(&r);
+    }
+
+    /// Two presents fill different blocks, each reading its pages once it has handed over its
+    /// fill. The first returns with its fill committed while the second's read is still held.
+    /// Once the second goes on, both fills have been committed once, in transfer event order.
+    #[test]
+    fn a_staged_fill_returns_before_a_later_fills_read_is_made() {
+        let (mut r, length) = staged_cached();
+        let other = BLOCK + 0x10000;
+        assert_eq!(
+            r.pages_cached(other, &[(5, 2)], length, true),
+            RGFX_STATUS_OK
+        );
+        let first = read_holds::hold(ram_at(&r, 1, 2));
+        let second = read_holds::hold(ram_at(&r, 5, 2));
+        let caches = &r.dec.surface_caches;
+        let mark = r.p.call_log().mark();
+        let timeout = std::time::Duration::from_secs(5);
+        let (reached, returned, before) = std::thread::scope(|scope| {
+            let (done, ended) = std::sync::mpsc::channel();
+            let device = &r.device;
+            let a = scope.spawn(move || {
+                let fill = caches.fill_now(device, BLOCK, 1).unwrap();
+                let _ = done.send(());
+                fill
+            });
+            let a_read = first.reached(timeout);
+            let b = scope.spawn(move || caches.fill_now(device, other, 1).unwrap());
+            let b_read = second.reached(timeout);
+            first.open();
+            let returned = ended.recv_timeout(timeout).is_ok();
+            let before = r.p.world().committed();
+            // Let both threads go before any assertion, even if the first waited for the second.
+            second.open();
+            a.join().unwrap().expect("the first fill");
+            b.join().unwrap().expect("the second fill");
+            ((a_read, b_read), returned, before)
+        });
+        assert_eq!(reached, (true, true), "both fills read their pages");
+        assert!(returned, "the first fill waited for the second's read");
+        let calls = r.p.call_log().since(mark);
+        let buffers = |sel| {
+            (calls.iter())
+                .filter(|c| c.sel == sel)
+                .map(|c| c.obj)
+                .collect::<Vec<_>>()
+        };
+        let fills = buffers(SIGNAL);
+        let transfer = events(&calls, SIGNAL);
+        assert_eq!(transfer.len(), 2);
+        assert_eq!(transfer, [(transfer[0].0, 1), (transfer[0].0, 2)]);
+        assert_eq!(before, fills[..1], "the first fill alone");
+        assert_eq!(buffers("commit"), fills, "each fill once, in order");
+        complete_staged(&r);
+    }
+
+    /// Three threads have handed over a copy apiece. The last comes to commit first and makes
+    /// the first's commit. While it waits for the middle one's read, the first can return.
+    #[test]
+    fn a_thread_waiting_for_an_earlier_read_lets_the_commits_before_it_return() {
+        let r = rig(8);
+        let queue = r.device.new_command_queue().unwrap();
+        let buffer = || queue.command_buffer(ON).unwrap().unwrap();
+        let (first, middle, last) = (buffer(), buffer(), buffer());
+        let order = [first.id(), middle.id(), last.id()];
+        let (committing, began) = std::sync::mpsc::channel();
+        first
+            .add_submission_handler(
+                ON,
+                Box::new(move || {
+                    let _ = committing.send(());
+                }),
+            )
+            .unwrap();
+        let commits = &r.dec.surface_caches.commits;
+        let read = Landing::new();
+        let one = commits.owe(vec![(first, vec![])]);
+        let two = commits.owe(vec![(middle, vec![Arc::clone(&read)])]);
+        let three = commits.owe(vec![(last, vec![])]);
+        let timeout = std::time::Duration::from_secs(5);
+        let (begun, returned, before) = std::thread::scope(|scope| {
+            scope.spawn(|| commits.commit_owed(three));
+            let begun = began.recv_timeout(timeout).is_ok();
+            let (done, ended) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                commits.commit_owed(one);
+                let _ = done.send(());
+            });
+            let returned = ended.recv_timeout(timeout).is_ok();
+            let before = r.p.world().committed();
+            read.land();
+            commits.commit_owed(two);
+            (begun, returned, before)
+        });
+        assert!(
+            begun && returned,
+            "the first commit waited for the middle read"
+        );
+        assert_eq!(before, order[..1]);
+        assert_eq!(r.p.world().committed(), order);
+        r.p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// A handler run inside a transfer commit hands over another command buffer. The outer
+    /// commit takes it, even past a refusal, or leaves it behind a later read for the thread
+    /// making that read. No further hand-over is needed in either case.
+    #[test]
+    fn a_transfer_commits_handler_leaves_its_copy_to_the_committing_loop() {
+        for held in [false, true] {
+            let r = rig(8);
+            let queue = r.device.new_command_queue().unwrap();
+            let buffer = || queue.command_buffer(ON).unwrap().unwrap();
+            let (first, refused, next, last) = (buffer(), buffer(), buffer(), buffer());
+            let order = [first.id(), refused.id(), next.id(), last.id()];
+            let caches = Arc::clone(&r.dec.surface_caches);
+            first
+                .add_submission_handler(ON, Box::new(move || caches.lock().owed_commits.push(last)))
+                .unwrap();
+            r.p.faults().on(
+                refused.id(),
+                "MTLCommandBuffer",
+                "commit",
+                Fault::Raise {
+                    name: "NSInternalInconsistencyException".into(),
+                    reason: "refused".into(),
+                },
+            );
+            let commits = &r.dec.surface_caches.commits;
+            let read = Landing::new();
+            let one = commits.owe(vec![(first, vec![]), (refused, vec![])]);
+            let two = commits.owe(vec![(next, vec![Arc::clone(&read)])]);
+            if !held {
+                read.land();
+            }
+            let mark = r.p.call_log().mark();
+            let (done, ended) = std::sync::mpsc::channel();
+            let (returned, before) = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    commits.commit_owed(one);
+                    let _ = done.send(());
+                });
+                let returned = ended
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_ok();
+                let before = r.p.world().committed();
+                if held {
+                    read.land();
+                }
+                (returned, before)
+            });
+            assert!(returned, "the outer commit waited for the later read");
+            let successful = [order[0], order[2], order[3]];
+            assert_eq!(before, successful[..if held { 1 } else { 3 }]);
+            commits.commit_owed(two);
+            let calls = r.p.call_log().since(mark);
+            let made: Vec<_> = calls
+                .iter()
+                .filter(|c| c.sel == "commit")
+                .map(|c| c.obj)
+                .collect();
+            assert_eq!(made, order, "one attempt apiece, in order");
+            assert_eq!(r.p.world().committed(), successful);
+            r.p.world().complete_all(CompleteOn::Caller);
+        }
+    }
+
     /// Where the caches' copies are staged, a download of a cache laid out at the GPU's pitch
     /// moves into the pages only what its GPU copy wrote of its staging buffer, whose other
     /// bytes, made unzeroed or left there by an earlier copy, never reach the guest: each row's
@@ -22008,6 +24566,258 @@ pub(super) mod tests {
         );
         r.p.world().complete_all(CompleteOn::Caller);
         assert!(wait.done());
+    }
+
+    /// A cache filled straight at generation 2, its buffer left lacking the pages. A fill
+    /// takes four pieces, two of them kept. The platform places images where `places`.
+    fn staged_for_shape(places: bool) -> Rig {
+        use crate::platform::ApiPlatform as _;
+        let mut r = rig(8);
+        let page = r.page;
+        r.dec.set_staged_surface_copies();
+        r.dec.surface_caches.set_staging_piece(page / 2);
+        let p = Arc::clone(&r.p);
+        r.dec.set_surface_shapes(
+            Arc::new(move |device, desc, _| p.own_texture(device, desc)),
+            places,
+        );
+        assert_eq!(
+            r.pages_cached(BLOCK, &[(1, 2)], 2 * page, true),
+            RGFX_STATUS_OK
+        );
+        queues(&mut r);
+        use_surfaces(&mut r, 1, 0x100, &[(BLOCK, 2, false)]);
+        complete_staged(&r);
+        assert!(r.dec.caches().lacks(BLOCK));
+        r
+    }
+
+    /// The key of a shape of the whole of [`staged_for_shape`]'s cache.
+    fn whole_shape_key(r: &Rig) -> ShapeKey {
+        ShapeKey {
+            plane: 0,
+            offset: 0,
+            bytes_per_row: 128,
+            width: 32,
+            height: 2 * r.page / 128,
+            texel_bytes: 4,
+            storage: false,
+        }
+    }
+
+    /// A shape of the whole of [`staged_for_shape`]'s cache.
+    fn whole_shape(r: &Rig) -> Option<Held<<FakePlatform as Platform>::Texture>> {
+        let key = whole_shape_key(r);
+        let desc = super::super::surface_shapes::shape_image_desc(80, &key);
+        let ask = InPlaceAsk {
+            usage: 1,
+            generation: Some(2),
+        };
+        r.dec
+            .surface_caches
+            .shape(&*r.p, &r.device, BLOCK, key, (&desc, ask))
+    }
+
+    /// The two kept pieces idle again, none left reserved for the block.
+    fn shape_spares_back(r: &Rig) {
+        let state = r.dec.caches();
+        assert_eq!(state.spares.held(), (vec![r.page / 2; 2], 2));
+        assert!(state.reserved.is_empty() && state.left_over.is_empty());
+    }
+
+    /// The new shape's fill, at its make where `placed`, else at a present of the generation
+    /// the cache holds. The four pieces give it the pages' bytes, in order, and the next use
+    /// waits for the fill on the transfer event.
+    fn staged_shape_fill(placed: bool) {
+        const FILL: &str = "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:\
+                            sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:";
+        let mut r = staged_for_shape(placed);
+        ram_bytes(&r, 1, r.page, Some(0x2d));
+        ram_bytes(&r, 2, r.page, Some(0x53));
+        let written = ram_bytes(&r, 1, 2 * r.page, None);
+        let locked = counted(PIECE_MAKES_LOCKED);
+        let mark = r.p.call_log().mark();
+        let (_, image) = whole_shape(&r).unwrap();
+        let wait = if placed {
+            assert_eq!(r.dec.caches().counts().shapes.placed, 1);
+            None
+        } else {
+            assert!(r.dec.caches().owes_shape_fill(BLOCK));
+            let wait = (r.dec.surface_caches)
+                .fill_now(&r.device, BLOCK, 2)
+                .unwrap()
+                .expect("a wait for the shape");
+            assert!(!wait.done());
+            Some(wait)
+        };
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(scratch_made(&calls), [r.page / 2; 2]);
+        let filled: Vec<u8> = (calls.iter())
+            .filter(|c| c.sel == FILL)
+            .flat_map(|c| {
+                assert_eq!(c.args[5].as_obj(), Some(image.id()));
+                buffer_bytes(&r, c.args[0].as_obj().unwrap().0, None)
+            })
+            .collect();
+        assert!(filled == written, "the pages, by piece");
+        let transfer = events(&calls, SIGNAL);
+        assert_eq!(
+            transfer,
+            [(r.dec.caches().transfer.as_ref().unwrap().event.id().0, 2)]
+        );
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 2, 0x101, &[(BLOCK, 2, false)]);
+        assert_eq!(events(&r.p.call_log().since(mark), WAIT), transfer);
+        complete_staged(&r);
+        assert!(wait.is_none_or(|w| w.done()));
+        shape_spares_back(&r);
+        assert_eq!(
+            counted(PIECE_MAKES_LOCKED) - locked,
+            0,
+            "none made under the lock"
+        );
+    }
+
+    #[test]
+    fn a_presents_shape_fill_makes_its_pieces_with_the_caches_lock_let_go_of() {
+        staged_shape_fill(false);
+    }
+
+    #[test]
+    fn a_placed_shape_makes_its_pieces_with_the_caches_lock_let_go_of() {
+        staged_shape_fill(true);
+    }
+
+    /// A use by a command buffer whose work is video alone has a dirty shape written back
+    /// even where no video op names the block. The buffer takes the pages first, its pieces
+    /// made with the lock let go of as for a fill the shape owes.
+    #[test]
+    fn a_video_uses_write_back_makes_its_pieces_with_the_caches_lock_let_go_of() {
+        let r = staged_for_shape(true);
+        let (shape, _) = whole_shape(&r).unwrap();
+        complete_staged(&r);
+        r.dec.caches().shapes_written(&[], &[(BLOCK, shape)]);
+        assert!(!r.dec.caches().owes_shape_fill(BLOCK));
+        let queue = r.device.new_command_queue().unwrap();
+        let cb = queue.command_buffer(ON).unwrap().unwrap();
+        let reach = Reach {
+            video: true,
+            ..Reach::default()
+        };
+        let locked = counted(PIECE_MAKES_LOCKED);
+        let mark = r.p.call_log().mark();
+        let caches = &r.dec.surface_caches;
+        let (_, uses) = caches
+            .before(&r.device, &cb, &reading(BLOCK, 2), &reach)
+            .unwrap();
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(copies(&calls).len(), 4, "the pages into the buffer first");
+        assert_eq!(scratch_made(&calls), [r.page / 2; 2]);
+        caches
+            .finish(&r.device, 1, None, &cb, uses.unwrap(), || cb.commit(ON))
+            .unwrap();
+        complete_staged(&r);
+        shape_spares_back(&r);
+        assert_eq!(
+            counted(PIECE_MAKES_LOCKED) - locked,
+            0,
+            "none made under the lock"
+        );
+    }
+
+    /// A cache that took the shape while its placed image was made answers its own
+    /// image without making any pieces for a second fill.
+    #[test]
+    fn a_placed_shape_already_in_the_cache_makes_no_pieces() {
+        use crate::platform::ApiPlatform as _;
+        let r = staged_for_shape(true);
+        let key = whole_shape_key(&r);
+        let desc = super::super::surface_shapes::shape_image_desc(80, &key);
+        let image = r.p.own_texture(&r.device, &desc).unwrap();
+        let (_, first) = whole_shape(&r).unwrap();
+        complete_staged(&r);
+        let mark = r.p.call_log().mark();
+        let found = r
+            .dec
+            .surface_caches
+            .placed_shape(&r.device, BLOCK, key, image);
+        assert_eq!(found.unwrap().unwrap().1.id(), first.id());
+        assert!(scratch_made(&r.p.call_log().since(mark)).is_empty());
+        shape_spares_back(&r);
+    }
+
+    /// A block named again over other pages while a present's shape fill or a placed
+    /// shape's first fill makes its pieces takes neither the fill nor its pieces. The
+    /// new cache takes the platform's own image, still owing its fill; the present looks at
+    /// the new cache again and fills it, as it holds no generation the present shows.
+    #[test]
+    fn a_shape_fill_whose_cache_went_while_its_pieces_were_made_gives_them_back() {
+        use reims_vgpu_vulkan::core::testkit::Step;
+        for placed in [false, true] {
+            let r = staged_for_shape(placed);
+            let shape = (!placed).then(|| whole_shape(&r).unwrap());
+            let caches = &r.dec.surface_caches;
+            let made = HeldCall::new();
+            r.p.script().push(SCRATCH_BUFFER, Step::Hold(made.clone()));
+            let mark = r.p.call_log().mark();
+            let device = r.device.clone_ref();
+            let length = 2 * r.page;
+            let other = r.ram.host_addr(RAM + 3 * r.page).unwrap();
+            let at = other.addr().to_u64();
+            let runs = std::iter::once(at..at + length).collect();
+            let mut filled = None;
+            std::thread::scope(|scope| {
+                let naming = scope.spawn(|| {
+                    let free = made.reached(std::time::Duration::from_secs(5))
+                        && caches.try_lock().is_some();
+                    let pages = [(other, length)];
+                    let layout = CacheLayout::Unknown;
+                    let named = free
+                        && (caches
+                            .make_copied(&device, BLOCK, length, 0x2000, &pages, runs, 0, layout))
+                        .unwrap_or(false);
+                    made.open();
+                    assert!(named, "named again while the make was held");
+                });
+                if shape.is_some() {
+                    filled = caches.fill_now(&r.device, BLOCK, 2).unwrap();
+                    assert!(filled.is_some(), "the new cache's fill");
+                } else {
+                    let (reference, _) = whole_shape(&r).expect("the new cache's shape");
+                    let st = caches.lock();
+                    let shapes = &st.by_block[&BLOCK].shapes;
+                    assert!(
+                        shapes
+                            .iter()
+                            .any(|s| s.id() == reference.id() && s.cleared && s.owed)
+                    );
+                }
+                naming.join().unwrap();
+            });
+            assert_eq!(
+                events(&r.p.call_log().since(mark), SIGNAL).len(),
+                usize::from(filled.is_some()),
+                "the new cache's fill alone"
+            );
+            complete_staged(&r);
+            assert!(filled.is_none_or(|w| w.done()));
+            shape_spares_back(&r);
+        }
+    }
+
+    /// A fill refused its command buffer gives its pieces back. The placed image goes and
+    /// the platform's own image still owes its fill.
+    #[test]
+    fn a_placed_shape_refused_its_fill_gives_the_pieces_back() {
+        use reims_vgpu_vulkan::core::testkit::Step;
+        let r = staged_for_shape(true);
+        r.p.script().push("commandBuffer", Step::Nil);
+        let mark = r.p.call_log().mark();
+        let _shape = whole_shape(&r).unwrap();
+        assert_eq!(scratch_made(&r.p.call_log().since(mark)), [r.page / 2; 2]);
+        assert_eq!(r.dec.caches().counts().shapes.unplaced_unfilled, 1);
+        assert!(r.dec.caches().owes_shape_fill(BLOCK));
+        shape_spares_back(&r);
     }
 
     /// Where the caches' copies are staged, a download whose copy lacks pieces the spares do not
@@ -22885,6 +25695,218 @@ pub(super) mod tests {
         give_back(vec![aside]);
     }
 
+    /// A begin whose fills together need more pieces than are idle keeps the whole ones for
+    /// the longest fills, even where the shorter ones come first in block order.
+    #[test]
+    fn a_reservation_takes_the_idle_pieces_for_the_longest_fills() {
+        let mut r = rig(260);
+        r.dec.set_staged_surface_copies();
+        let page = r.page;
+        let piece = 8 * PIECE_GRANULE;
+        let pages = piece / page;
+        r.dec.surface_caches.set_staging_piece(piece);
+        queues(&mut r);
+        let spares = Arc::clone(&r.dec.caches().spares);
+        give_back(
+            spares
+                .pieces(&r.device, &[piece, piece], true, None)
+                .unwrap()
+                .unwrap(),
+        );
+        let mut uses = Vec::new();
+        for (block, start, pages) in [
+            (BLOCK, 1, 1),
+            (BLOCK + 0x10000, 2, 1),
+            (BLOCK + 0x20000, 3, pages),
+            (BLOCK + 0x30000, 3 + pages, pages),
+        ] {
+            assert_eq!(
+                r.pages_cached(block, &[(start, pages)], pages * page, true),
+                RGFX_STATUS_OK
+            );
+            uses.push((block, 0, true));
+        }
+        let locked = counted(PIECE_MAKES_LOCKED);
+        let mark = r.p.call_log().mark();
+        use_surfaces(&mut r, 1, 0x100, &uses);
+        let calls = r.p.call_log().since(mark);
+        assert_eq!(
+            scratch_made(&calls),
+            vec![PIECE_GRANULE, PIECE_GRANULE],
+            "only the two short fills"
+        );
+        assert_eq!(
+            counted(PIECE_MAKES_LOCKED),
+            locked,
+            "none made under the lock"
+        );
+        complete_staged(&r);
+        assert_eq!(spares.held(), (vec![piece, piece], 2));
+    }
+
+    /// A length too long for a kept piece competes for none. Of a block's own pieces the
+    /// shorter that serves a length goes first, leaving the longer for a later length.
+    #[test]
+    fn a_reservation_uses_the_shortest_reserved_piece_before_an_idle_one() {
+        let r = rig(8);
+        r.dec.set_staged_surface_copies();
+        let page = r.page;
+        let piece = 4 * page;
+        r.dec.surface_caches.set_staging_piece(piece);
+        let spares = Arc::clone(&r.dec.caches().spares);
+        let mut pieces = spares
+            .pieces(&r.device, &[piece, piece, page], true, None)
+            .unwrap()
+            .unwrap();
+        give_back(vec![pieces.remove(0)]);
+        let mut state = r.dec.caches();
+        state.reserved.insert(BLOCK, pieces);
+        let lacking = state.reserve_pieces(vec![
+            (BLOCK, vec![page, piece], true),
+            (BLOCK + 1, vec![piece + page, page], false),
+            (BLOCK + 2, vec![piece], true),
+            (BLOCK + 3, vec![2 * page], true),
+        ]);
+        assert_eq!(
+            lacking,
+            vec![
+                (BLOCK + 1, vec![piece + page, page], false),
+                (BLOCK + 3, vec![2 * page], true)
+            ]
+        );
+        assert_eq!(state.reserved[&(BLOCK + 2)].len(), 1);
+    }
+
+    /// What a reservation of [`reserved_with_idle`] did, its lengths in pages.
+    #[derive(Debug, PartialEq)]
+    struct Reserved {
+        /// The lengths left to make, by block.
+        left: Vec<(u64, Vec<u64>)>,
+        /// The pieces reserved for each block that holds any: their lengths.
+        reserved: Vec<(u64, Vec<u64>)>,
+        /// The idle kept pieces' lengths, and how many are kept in all.
+        held: (Vec<u64>, usize),
+        /// How many pieces were counted as taken ([`PIECES_TAKEN`]), of them as kept ones
+        /// ([`PIECES_SPARED`]), and how many kept ones dropped ([`SPARES_DROPPED`]).
+        counted: [u64; 3],
+    }
+
+    /// [`SurfaceCaches::reserve_pieces`] of `wants`, by block, their lengths in pages, where the
+    /// copies are timed and pieces are 4 pages long: of the two kept pieces, `idle` are idle and
+    /// the rest held by a copy.
+    fn reserved_with_idle(idle: usize, wants: &[(u64, &[u64])]) -> Reserved {
+        let r = rig(8);
+        r.dec.set_staged_surface_copies();
+        let page = r.page;
+        r.dec.surface_caches.set_staging_piece(4 * page);
+        let spares = Arc::clone(&r.dec.caches().spares);
+        let mut kept = spares
+            .pieces(&r.device, &[4 * page; 2], true, None)
+            .unwrap()
+            .unwrap();
+        give_back(kept.split_off(2 - idle));
+        let codes = [PIECES_TAKEN, PIECES_SPARED, SPARES_DROPPED.0];
+        let counts = || codes.map(counted);
+        let was = counts();
+        let mut state = r.dec.caches();
+        let wants = (wants.iter())
+            .map(|&(block, lens)| (block, lens.iter().map(|l| l * page).collect(), true))
+            .collect();
+        let left = state.reserve_pieces(wants);
+        let now = counts();
+        let in_pages = |lens: Vec<u64>| lens.into_iter().map(|l| l / page).collect::<Vec<u64>>();
+        let mut reserved = Vec::new();
+        for (&block, pieces) in &state.reserved {
+            let lens = pieces.iter().map(|p| p.length()).collect();
+            reserved.push((block, in_pages(lens)));
+        }
+        reserved.sort_unstable();
+        let (lengths, all) = spares.held();
+        let taken = std::mem::take(&mut state.reserved);
+        drop(state);
+        give_back(taken.into_values().flatten().collect());
+        give_back(kept);
+        Reserved {
+            left: (left.into_iter())
+                .map(|(block, lens, _)| (block, in_pages(lens)))
+                .collect(),
+            reserved,
+            held: (in_pages(lengths), all),
+            counted: [0, 1, 2].map(|i| now[i] - was[i]),
+        }
+    }
+
+    /// A reservation takes an idle kept piece only for a length it serves, no more than there
+    /// are lengths a kept piece holds: each reserved whole for its length's block and counted
+    /// once as a kept piece taken, none dropped. Where they fall short the longest lengths take
+    /// them, of equal ones the first in block order, a length of the piece's own among them; a
+    /// length longer than the piece takes none.
+    #[test]
+    fn a_reservation_takes_an_idle_piece_only_for_a_length_it_serves() {
+        let (b0, b1, b2) = (BLOCK, BLOCK + 1, BLOCK + 2);
+        let held = |idle: usize| (vec![4; idle], 2);
+        // A length too long for a piece, with both idle: none taken.
+        assert_eq!(
+            reserved_with_idle(2, &[(b0, &[5])]),
+            Reserved {
+                left: vec![(b0, vec![5])],
+                reserved: vec![],
+                held: held(2),
+                counted: [0, 0, 0],
+            }
+        );
+        // One length for two idle pieces: one taken, one left idle.
+        assert_eq!(
+            reserved_with_idle(2, &[(b0, &[1])]),
+            Reserved {
+                left: vec![],
+                reserved: vec![(b0, vec![4])],
+                held: held(1),
+                counted: [1, 1, 0],
+            }
+        );
+        // As many lengths as idle pieces: each served, in its own block.
+        assert_eq!(
+            reserved_with_idle(2, &[(b0, &[1]), (b1, &[4])]),
+            Reserved {
+                left: vec![],
+                reserved: vec![(b0, vec![4]), (b1, vec![4])],
+                held: held(0),
+                counted: [2, 2, 0],
+            }
+        );
+        // One idle piece for two equal longest lengths: the first block's takes it.
+        assert_eq!(
+            reserved_with_idle(1, &[(b0, &[1, 2]), (b1, &[2]), (b2, &[5])]),
+            Reserved {
+                left: vec![(b0, vec![1]), (b1, vec![2]), (b2, vec![5])],
+                reserved: vec![(b0, vec![4])],
+                held: held(0),
+                counted: [1, 1, 0],
+            }
+        );
+        // Two idle pieces for five lengths: the two of the piece's own length take them.
+        assert_eq!(
+            reserved_with_idle(2, &[(b0, &[1, 4]), (b1, &[4, 1]), (b2, &[3])]),
+            Reserved {
+                left: vec![(b0, vec![1]), (b1, vec![1]), (b2, vec![3])],
+                reserved: vec![(b0, vec![4]), (b1, vec![4])],
+                held: held(0),
+                counted: [2, 2, 0],
+            }
+        );
+        // None idle: every length left to make.
+        assert_eq!(
+            reserved_with_idle(0, &[(b0, &[1]), (b1, &[2])]),
+            Reserved {
+                left: vec![(b0, vec![1]), (b1, vec![2])],
+                reserved: vec![],
+                held: held(0),
+                counted: [0, 0, 0],
+            }
+        );
+    }
+
     /// Where the caches' copies are staged, a download of a cache laid out at the GPU's pitch
     /// whose rows cross its pieces' ends moves each part of a row its piece holds into that
     /// row's own bytes of the pages: each row's texels, cut at the pieces' ends, land in the
@@ -23528,7 +26550,7 @@ pub(super) mod tests {
     /// A refused move in place logs one line a kind, its why with its image's pixel format, size
     /// and usage, through the library's logger, which writes each: two kinds of one why are two
     /// lines, the same kind again (another block's) none, and past the first
-    /// [`MOVE_KINDS_LOGGED`] kinds nothing more (docs/conventions.md); every move is counted
+    /// [`REFUSED_KINDS_LOGGED`] kinds nothing more (docs/conventions.md); every move is counted
     /// apart ([`SurfaceCaches::refuse_move`])
     #[test]
     fn a_refused_move_in_place_logs_each_kind_of_its_why_once() {
@@ -23546,7 +26568,7 @@ pub(super) mod tests {
         note_refused_move(0x2000, code, "dma-buf", (115, 48, 48, 0x5));
         let retarget = "rt-shape-moved-in-place-refused-retarget";
         note_refused_move(0x3000, retarget, "retarget", (53, 512, 512, 0x3));
-        for n in 0..MOVE_KINDS_LOGGED as u64 {
+        for n in 0..REFUSED_KINDS_LOGGED as u64 {
             note_refused_move(0x4000, code, "dma-buf", (80, 64 + n, 8, 0x1));
         }
         logging::clear_hook();
@@ -23554,7 +26576,7 @@ pub(super) mod tests {
             .filter(|line| line.contains("was not moved there"))
             .cloned()
             .collect();
-        assert_eq!(refused.len(), MOVE_KINDS_LOGGED, "{refused:?}");
+        assert_eq!(refused.len(), REFUSED_KINDS_LOGGED, "{refused:?}");
         let kinds = [
             "pixel format 115, 48 by 48, of usage 0x5",
             "pixel format 115, 35 by 35, of usage 0x5",
@@ -23567,11 +26589,326 @@ pub(super) mod tests {
         assert!(refused[2].contains("(retarget)") && refused[2].contains(retarget));
         let last = format!(
             "pixel format 80, {} by 8,",
-            64 + MOVE_KINDS_LOGGED as u64 - 4
+            64 + REFUSED_KINDS_LOGGED as u64 - 4
         );
         assert!(
-            refused[MOVE_KINDS_LOGGED - 1].contains(&last),
+            refused[REFUSED_KINDS_LOGGED - 1].contains(&last),
             "{refused:?}"
+        );
+    }
+
+    /// A shape not made in place logs one line a kind, its why with its image's pixel format,
+    /// size and usage, as a refused move does: two kinds of one why are two lines, the same kind
+    /// again (another block's) none, and a move refused of a kind already logged in place is
+    /// still logged, the kinds of each kept apart ([`SurfaceCaches::refuse_in_place`])
+    #[test]
+    fn a_shape_not_made_in_place_logs_each_kind_of_its_why_once() {
+        use reims_vgpu_vulkan::core::logging;
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        assert!(logging::set_hook(
+            log::LevelFilter::Info,
+            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
+        ));
+        let code = in_place_refused_code("host-memory");
+        note_refused_in_place(0x1000, code, "host-memory", (70, 18, 18, 0x7));
+        note_refused_in_place(0x1000, code, "host-memory", (70, 36, 18, 0x7));
+        note_refused_in_place(0x2000, code, "host-memory", (70, 18, 18, 0x7));
+        let dma_buf = in_place_refused_code("dma-buf");
+        note_refused_in_place(0x3000, dma_buf, "dma-buf", (115, 48, 48, 0x5));
+        let moved = "rt-shape-moved-in-place-refused-host-memory";
+        note_refused_move(0x1000, moved, "host-memory", (70, 18, 18, 0x7));
+        logging::clear_hook();
+        let lines = lines.lock();
+        let refused: Vec<&String> = (lines.iter())
+            .filter(|line| line.contains("was not made in place over its pages"))
+            .collect();
+        let kinds = [
+            "pixel format 70, 18 by 18, of usage 0x7",
+            "pixel format 70, 36 by 18, of usage 0x7",
+            "pixel format 115, 48 by 48, of usage 0x5",
+        ];
+        assert_eq!(refused.len(), kinds.len(), "{refused:?}");
+        for (line, kind) in refused.iter().zip(kinds) {
+            assert!(line.contains(kind), "{line} is not of {kind}");
+        }
+        assert!(refused[0].contains("(host-memory)") && refused[0].contains(code));
+        assert!(refused[2].contains("(dma-buf)") && refused[2].contains(dma_buf));
+        let moves = (lines.iter()).filter(|line| line.contains("was not moved there"));
+        assert_eq!(moves.count(), 1, "{lines:?}");
+    }
+
+    #[test]
+    fn copied_pages_copy_preserves_bytes_across_fragmented_runs_and_large_parallel_chunks() {
+        // Test 1: Fragmented 4 KiB page runs with non-contiguous padding gaps (both fill & download).
+        let run_len = 4096usize;
+        let run_count = 6usize;
+        let total_surface = (run_len * run_count) as u64;
+        // Allocate each run separately so they are unlikely to coalesce into one contiguous range.
+        let mut backing: Vec<Vec<u8>> = (0..run_count)
+            .map(|r| {
+                (0..run_len)
+                    .map(|i| ((r * 37 + i * 13 + 7) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let runs: Vec<(HostPtr, u64)> = backing
+            .iter_mut()
+            .map(|b| (HostPtr::from_ptr(b.as_mut_ptr()), b.len() as u64))
+            .collect();
+        let pages = CopiedPages::new(&runs, total_surface, None).expect("copied pages");
+
+        // Partial offset row spans (skipping the first run completely via prefix_ends lookup).
+        let row_offsets = [5000u64..6200, 9000..15000, 20000..23500];
+        let span_total: usize = row_offsets.iter().map(|r| (r.end - r.start) as usize).sum();
+        let mut staging = vec![0u8; span_total];
+        let mut cursor = 0usize;
+        let mut spans: Vec<(Range<u64>, *mut u8)> = Vec::new();
+        for r in &row_offsets {
+            let len = (r.end - r.start) as usize;
+            // SAFETY: disjoint non-overlapping slices within `staging`.
+            spans.push((r.clone(), unsafe { staging.as_mut_ptr().add(cursor) }));
+            cursor += len;
+        }
+        unsafe { pages.copy(&spans, false) };
+
+        let expected_at = |offset: u64| -> u8 {
+            let run = (offset as usize) / run_len;
+            let idx = (offset as usize) % run_len;
+            ((run * 37 + idx * 13 + 7) & 0xff) as u8
+        };
+        let mut check_off = 0usize;
+        for r in &row_offsets {
+            for off in r.start..r.end {
+                assert_eq!(
+                    staging[check_off],
+                    expected_at(off),
+                    "fill mismatch at {off}"
+                );
+                check_off += 1;
+            }
+        }
+
+        // Now invert staged bytes and copy back (`into = true`), leaving unspanned gap bytes untouched.
+        for b in &mut staging {
+            *b ^= 0xA5;
+        }
+        unsafe { pages.copy(&spans, true) };
+        let mut flat: Vec<u8> = backing.iter().flatten().copied().collect();
+        for offset in 0..total_surface {
+            let in_span = row_offsets.iter().any(|r| r.contains(&offset));
+            let want = if in_span {
+                expected_at(offset) ^ 0xA5
+            } else {
+                expected_at(offset)
+            };
+            assert_eq!(flat[offset as usize], want, "download mismatch at {offset}");
+        }
+        let _ = &mut flat;
+
+        // Test 2: Parallel copy path (>= PARALLEL_COPY_BYTES) across fragmented runs + single large span.
+        let chunk_run = 64 * 1024usize;
+        let large_runs = 24usize; // 1.5 MiB > PARALLEL_COPY_BYTES
+        let mut large_backing: Vec<Vec<u8>> = (0..large_runs)
+            .map(|r| {
+                (0..chunk_run)
+                    .map(|i| ((r * 19 + i * 3 + 11) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let large_ptrs: Vec<(HostPtr, u64)> = large_backing
+            .iter_mut()
+            .map(|b| (HostPtr::from_ptr(b.as_mut_ptr()), b.len() as u64))
+            .collect();
+        let large_len = (chunk_run * large_runs) as u64;
+        let large_pages = CopiedPages::new(&large_ptrs, large_len, None).expect("large pages");
+        let mut large_stage = vec![0u8; large_len as usize];
+        let large_span = [(0..large_len, large_stage.as_mut_ptr())];
+        unsafe { large_pages.copy(&large_span, false) };
+        for r in 0..large_runs {
+            assert_eq!(
+                &large_stage[r * chunk_run..(r + 1) * chunk_run],
+                large_backing[r].as_slice(),
+                "parallel fill mismatch in run {r}"
+            );
+        }
+        for b in &mut large_stage {
+            *b = b.wrapping_add(1);
+        }
+        unsafe { large_pages.copy(&large_span, true) };
+        for (r, row) in large_backing.iter().enumerate().take(large_runs) {
+            for (i, &got) in row.iter().enumerate().take(chunk_run) {
+                let want = (((r * 19 + i * 3 + 11) & 0xff) as u8).wrapping_add(1);
+                assert_eq!(got, want, "parallel download mismatch at {r}:{i}");
+            }
+        }
+
+        // Test 3: Repeated multi-generation pool dispatches and concurrent callers (`try_lock`
+        // inline fallback path) produce exact results with zero missed wakeups or corruption.
+        std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for tid in 0..4usize {
+                handles.push(scope.spawn(move || {
+                    let run_sz = 64 * 1024usize;
+                    let n_runs = 16usize; // 1 MiB >= PARALLEL_COPY_BYTES
+                    let total = (run_sz * n_runs) as u64;
+                    let mut backing: Vec<Vec<u8>> = (0..n_runs)
+                        .map(|r| {
+                            (0..run_sz)
+                                .map(|i| ((tid * 53 + r * 17 + i * 5 + 3) & 0xff) as u8)
+                                .collect()
+                        })
+                        .collect();
+                    let ptrs: Vec<(HostPtr, u64)> = backing
+                        .iter_mut()
+                        .map(|b| (HostPtr::from_ptr(b.as_mut_ptr()), b.len() as u64))
+                        .collect();
+                    let pages = CopiedPages::new(&ptrs, total, None).expect("concurrent pages");
+                    let mut stage = vec![0u8; total as usize];
+                    let span = [(0..total, stage.as_mut_ptr())];
+                    for round in 0..16u8 {
+                        unsafe { pages.copy(&span, false) };
+                        for r in 0..n_runs {
+                            assert_eq!(&stage[r * run_sz..(r + 1) * run_sz], backing[r].as_slice());
+                        }
+                        for b in &mut stage {
+                            *b = b.wrapping_add(1);
+                        }
+                        unsafe { pages.copy(&span, true) };
+                        let delta = round.wrapping_add(1);
+                        for (r, row) in backing.iter().enumerate().take(n_runs) {
+                            for (i, &got) in row.iter().enumerate().take(run_sz) {
+                                let want = (((tid * 53 + r * 17 + i * 5 + 3) & 0xff) as u8)
+                                    .wrapping_add(delta);
+                                assert_eq!(got, want);
+                            }
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().expect("caller thread succeeded");
+            }
+        });
+    }
+
+    #[test]
+    fn direct_copy_chunks_preserve_sparse_carried_runs_across_pool_workers() {
+        let run_sizes = [
+            300 * 1024usize,
+            700 * 1024usize,
+            512 * 1024usize,
+            256 * 1024usize,
+        ];
+        let mut sources: Vec<Vec<u8>> = run_sizes
+            .iter()
+            .enumerate()
+            .map(|(r, &len)| {
+                (0..len)
+                    .map(|i| ((r * 41 + i * 7 + 13) & 0xff) as u8)
+                    .collect()
+            })
+            .collect();
+        let total: usize = run_sizes.iter().sum();
+        let mut dst = vec![0u8; total];
+        let mut off = 0usize;
+        let entries: Vec<DirectCopy> = sources
+            .iter_mut()
+            .map(|src| {
+                let len = src.len();
+                let entry = DirectCopy {
+                    src: SendPtr(src.as_mut_ptr()),
+                    // SAFETY: disjoint non-overlapping slices within `dst`.
+                    dst: SendPtr(unsafe { dst.as_mut_ptr().add(off) }),
+                    len,
+                };
+                off += len;
+                entry
+            })
+            .collect();
+        let chunks = split_direct_chunks(&entries, total as u64, PARALLEL_COPY_MAX_THREADS);
+        assert!(chunks.len() >= 2, "expected multiple parallel chunks");
+        // SAFETY: `chunks` partitions strictly disjoint destinations and valid sources.
+        let ran = unsafe { CopyPool::global().try_run_direct(&chunks) };
+        if !ran {
+            for chunk in &chunks {
+                unsafe { copy_direct_chunk(chunk.as_slice()) };
+            }
+        }
+        let mut cursor = 0usize;
+        for (r, src) in sources.iter().enumerate() {
+            assert_eq!(
+                &dst[cursor..cursor + src.len()],
+                src.as_slice(),
+                "sparse carried run {r} mismatch"
+            );
+            cursor += src.len();
+        }
+    }
+
+    /// Four chunks of one 4 KiB copy each, of `src` into `dst`, the same bytes of each.
+    fn four_chunks(src: &[u8], dst: &mut [u8]) -> Vec<Vec<DirectCopy>> {
+        const LEN: usize = 4096;
+        assert!(src.len() >= 4 * LEN && dst.len() >= 4 * LEN);
+        (0..4)
+            .map(|k| {
+                vec![DirectCopy {
+                    src: SendPtr(src.as_ptr().cast_mut().wrapping_add(k * LEN)),
+                    dst: SendPtr(dst.as_mut_ptr().wrapping_add(k * LEN)),
+                    len: LEN,
+                }]
+            })
+            .collect()
+    }
+
+    /// A panic in a page-copy worker's copy ends that worker alone, and the copy's caller
+    /// panics: a later copy across the pool finishes, on the workers left or on its caller.
+    /// Each chunk of the first copy panics, so the caller's own panics at once, and each of the
+    /// pool's three workers takes one of the other three and panics.
+    #[test]
+    fn a_page_copy_workers_panic_leaves_later_copies_to_finish() {
+        let timeout = std::time::Duration::from_secs(10);
+        let doomed = vec![0u8; 4 * 4096];
+        let mut into = vec![0u8; 4 * 4096];
+        let armed = doomed.as_ptr().addr()..doomed.as_ptr().addr() + doomed.len();
+        copy_panics::arm(armed.clone());
+        let chunks = four_chunks(&doomed, &mut into);
+        let panicked = std::thread::scope(|scope| {
+            let copy = scope.spawn(|| {
+                // Another test's copy may hold the pool: try again until it is free.
+                for _ in 0..10_000 {
+                    // SAFETY: each chunk's bytes of `doomed` into the same bytes of `into`.
+                    if unsafe { CopyPool::global().try_run_direct(&chunks) } {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            copy.join().is_err()
+        });
+        copy_panics::disarm(&armed);
+        assert!(panicked, "the copy's caller panicked");
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("a later page copy".into())
+            .spawn(move || {
+                let src: Vec<u8> = (0..4 * 4096).map(|i| ((i * 7 + 3) & 0xff) as u8).collect();
+                let mut dst = vec![0u8; src.len()];
+                let chunks = four_chunks(&src, &mut dst);
+                // SAFETY: each chunk's bytes of `src` into the same bytes of `dst`.
+                if !unsafe { CopyPool::global().try_run_direct(&chunks) } {
+                    for chunk in &chunks {
+                        unsafe { copy_direct_chunk(chunk.as_slice()) };
+                    }
+                }
+                let _ = done.send(dst == src);
+            })
+            .unwrap();
+        assert_eq!(
+            finished.recv_timeout(timeout),
+            Ok(true),
+            "the later copy finished, its bytes copied"
         );
     }
 }

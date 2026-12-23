@@ -113,6 +113,7 @@ fn a_panic_in_a_callback_of_the_first_export_ends_in_the_hook() {
             cursor_move_at: None,
             pool_add: None,
             pool_remove: None,
+            scanout_written: None,
         };
         let config = crate::graphics::RvgGraphicsDeviceConfig {
             struct_size: crate::sized::size_u32::<crate::graphics::RvgGraphicsDeviceConfig>(),
@@ -130,6 +131,7 @@ fn a_panic_in_a_callback_of_the_first_export_ends_in_the_hook() {
             headless_mode_width: 0,
             headless_mode_height: 0,
             headless_modes: std::ptr::null(),
+            connected_displays: 0,
         };
         // SAFETY: a live config; a NULL out-pointer, which the create refuses.
         let _ =

@@ -1954,7 +1954,7 @@ impl<P: Platform> VaGuestDecoder<P> {
             Ok(route) => route,
             Err(why) => return Ok(Err(why.clone())),
         };
-        let planes = match GuestTarget::new(&output.layout, output.memory) {
+        let planes = match gather_target(&output.layout, output.memory) {
             Ok(target) => target.planes(),
             Err(why) => return Ok(Err(why)),
         };
@@ -1974,6 +1974,19 @@ impl<P: Platform> VaGuestDecoder<P> {
     }
 }
 
+/// The target the GPU's gather writes a 4:4:4 picture into (`xyuv`): `layout` over `memory`, each
+/// plane bounded by its last row's samples ([`GuestTarget::of_copies`]), as the gather's kernel
+/// writes each row's samples alone, in whole words its own bound keeps inside the surface
+/// (`gather::gathers`). So a tile right of the surface's first column in its bottom row, whose
+/// chroma's whole last row runs past the surface, is gathered as any picture.
+#[cfg(unix)]
+fn gather_target<'a>(
+    layout: &SurfaceLayout,
+    memory: &'a dyn DeviceMemory,
+) -> Result<GuestTarget<'a>, String> {
+    GuestTarget::of_copies(layout, memory)
+}
+
 /// How the driver's work that `error` failed ended: stopped, for every error but a stall, whose
 /// work past its deadline may still write (the VA crate's `wait`), what the landing's thread kept
 /// of it from `since` on.
@@ -1985,14 +1998,28 @@ fn work_ended(error: &reims_vgpu_video::vaapi::Error, since: KeptMark) -> Failed
     }
 }
 
-/// What a VideoToolbox decoder sees of `error`: a stream that does not decode as bad data, one the
-/// driver cannot decode as unsupported, and the rest as the decoder's malfunction.
+/// What a VideoToolbox decoder sees of `error`: a picture that predicts from a reference the
+/// decoder does not hold, of any codec (and in an HEVC stream one after a picture that did not
+/// decode, before the next IRAP picture), as a missing reference; a leading picture the stream's
+/// random access skips as skipped; any other stream that does not decode as bad data; one the
+/// driver cannot decode as unsupported; and the rest as the decoder's malfunction.
 fn video_error(error: reims_vgpu_video::vaapi::Error) -> VideoError {
+    use reims_vgpu_video::codec::{av1, h264, hevc, vp9};
     use reims_vgpu_video::vaapi::Error;
     match error {
-        Error::Bitstream(_) | Error::HevcBitstream(_) | Error::Av1Bitstream(_) => {
-            VideoError::BadData(error.to_string())
+        Error::Bitstream(h264::Error::MissingReference)
+        | Error::HevcBitstream(hevc::Error::MissingReference | hevc::Error::Unrecovered)
+        | Error::Vp9Bitstream(vp9::Error::MissingReference)
+        | Error::Av1Bitstream(av1::Error::MissingReference) => {
+            VideoError::MissingReference(error.to_string())
         }
+        Error::HevcBitstream(hevc::Error::SkippedLeadingPicture) => {
+            VideoError::SkippedLeadingPicture(error.to_string())
+        }
+        Error::Bitstream(_)
+        | Error::HevcBitstream(_)
+        | Error::Vp9Bitstream(_)
+        | Error::Av1Bitstream(_) => VideoError::BadData(error.to_string()),
         Error::Unsupported(why) => VideoError::Unsupported(why),
         error => VideoError::Malfunction(error.to_string()),
     }

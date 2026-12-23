@@ -40,21 +40,53 @@ NVIDIA parser is used: the codec module parses every stream, as for VA-API.
 - **Checked against NVIDIA's headers.** `src/nvidia/layout.rs`'s test
   (`cargo test -p reims-vgpu-video nvidia::layout -- --ignored`) writes a C
   program from the binding's tables, builds it against ffnvcodec-headers
-  13.1.15.0 in `/usr/include/ffnvcodec`, and compares what C sees with
-  what Rust declares: every struct's size and offsets, every bit-field,
-  constant, GUID and function signature. It last passed on 2026-10-24,
-  with `CUVIDRECONFIGUREDECODERINFO` and `cuvidReconfigureDecoder` among
-  its checks. The C bit-fields are words in Rust, with each field's shift
+  13.1.15.0 in `/usr/include/ffnvcodec` (or the set `CPATH` names), and
+  compares what C sees with what Rust declares: every struct's size and
+  offsets, every bit-field, constant, GUID and function signature. It last
+  passed on 2026-12-13, on the hosts of an RTX 2080 and of the RTX 5080
+  Laptop GPU (potluck jobs m3-max-98848 and m3-max-98849), with
+  `CUVIDRECONFIGUREDECODERINFO` and `cuvidReconfigureDecoder` among its
+  checks. The C bit-fields are words in Rust, with each field's shift
   and width (`nvdec::ffi::bits`), in GCC's x86-64 order, which the test
-  checks too.
-- **NVENC API 13.1.** `NvEncodeAPIGetMaxSupportedVersion` answers 13.1;
-  every versioned struct is declared at 13.1, and NVENC refuses a wrong
-  size or version.
+  checks too. The header's NVENC minor version must be the one the binding
+  names as checked (`CHECKED_HEADER_NVENCAPI_MINOR_VERSION`, 1), and the
+  NVENC struct versions are the header's macros at the version sessions
+  ask (13.0, below).
+- **NVENC API 13.0.** Sessions ask API 13.0, and the driver's NVENC must
+  answer at least that (`NvEncodeAPIGetMaxSupportedVersion`), or the
+  module refuses it before a session opens. Video Codec SDK 13.0's headers
+  name driver 570.0 or newer, on Linux and on Windows (ffnvcodec-headers
+  13.0.19.0's README), where 13.1's name 610.0 (13.1.15.0's README). A
+  user reports that a 595 driver answers 13.0 (issue 276; no driver below
+  610 has run here), and the RTX 5080 Laptop GPU's 615.71.09 and an RTX
+  2080's 620.85.02 answer 13.1 (`nvidia-probe`, 2026-12-13).
+  Every struct the binding declares has the same size, offsets and struct
+  version number in 13.0.19.0's `nvEncodeAPI.h` as in 13.1.15.0's; 13.1
+  names two places 13.0 reserves, which the module leaves zero
+  (`NV_ENC_PIC_PARAMS::diffPicNumHint`, 13.0's `reserved4`, and
+  `NV_ENC_CONFIG_HEVC`'s `enableRefPicListModification` bit). NVENC refuses
+  a wrong size or version.
 - **Threads.** The decoder is made with `cudaVideoCreate_PreferCUVID` and
   no `vidLock`: each call on a decoder holds that decoder's mutex with the
   GPU's primary context pushed, so a guest's copy on one thread and its
   decodes on another do not race. Each push is popped by a guard on the
   thread that pushed it, which cannot leave that thread (`cuda::Current`).
+  A copy out holds the mutex for each of its calls alone (the decode's
+  status, the reconfiguration and map, the unmap), and for its copies only
+  where they go into pageable memory on the call thread; while the GPU runs
+  its copies the next picture's `cuvidDecodePicture` goes to NVDEC. The
+  decoder has one output surface (`ulNumOutputSurfaces` 1), which a copy
+  holds from its reconfiguration and map to its unmap, so no two of its
+  pictures are mapped at once and it is reconfigured only while none is;
+  and the picture being copied keeps its decode surface until its unmap,
+  so no later decode is given it. The rule the code follows: a decode may
+  go to NVDEC while another picture of the decoder is mapped, with no more
+  pictures mapped at once than `ulNumOutputSurfaces` and no mapped
+  picture's surface given to a later decode before its unmap (NVIDIA's
+  NVDEC Video Decoder API Programming Guide, version 13.0, sections 4.2.2,
+  4.2.4 and 4.4). ffnvcodec 13.1.15.0's headers say only that
+  `ulNumOutputSurfaces` is the "Maximum number of output surfaces
+  simultaneously mapped".
 - **Handles.** Each is released once, on every path, a panic's unwinding
   included: a mapped picture is unmapped by a guard (`MappedFrame`,
   `nvdec/decoder.rs`), and an NVENC buffer's lock undone by one (`Locked`,
@@ -142,7 +174,12 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
     per-shape form, at the memory's first use), the others as any buffer, and
     the picture is copied within the GPU into the cache's
     memory, imported once a cache (`src/nvidia/external.rs`) and let go of as the
-    cache goes.
+    cache goes. On a Windows host too, that import is what makes the caches
+    exportable (`set_exportable_caches`, at the device's make in reims-vgpu's
+    `graphics.rs`); a Windows device whose video is VA-API's, which answers
+    neither that nor dma-buf writes there, makes its caches of two planes
+    drawn, over Direct3D 11 textures, so no Windows cache off an NVIDIA GPU
+    asks for an exported surface.
   - **Into the output's pages**, where its planes lie in pages a device
     reaches in place (the surface's view of the guest's RAM, or a copy block
     of the device's region): their view is registered with CUDA once a
@@ -159,6 +196,14 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
   `video_host::STALL_HOLD` (10 s), and the process dies past it. A stall of
   the copies into the output's registered pages is held the same way before
   the session signals the failure (`video_host`'s `hold_stalled_landing`).
+  No documented call stops the copies, so the death stays
+  ([bugs.md](bugs.md), D38). A decode that ran past its deadline before its
+  map and copies were made writes NVDEC's own decode surface alone, and a
+  read back's copies write the decoder's own staging memory: that work is
+  kept as any, writes nothing the landing lent
+  (`UnfinishedPicture::writes_lent`), and holds nothing, so the picture fails
+  at once and the process lives, up to `device_wait::UNHELD_MOST` (2) such
+  works kept at once, past which one is held as before.
   For HEVC
   the guest's video driver's schedule of the picture waits for that verdict
   and fails
@@ -187,9 +232,9 @@ where it is NVIDIA's and CUDA opens it (`graphics/video_choice.rs`).
   has `AnnexBDecoder::SPARE_PICTURES` (2) beyond its references and the
   picture being decoded, and the session holds no more pictures unlanded than
   that. Pictures land on the session's landing thread, in decode order, while
-  the next is decoded: a copy out holds the decoder's handle only for its map,
-  copies and unmap, and each ask after its decode's status, so NVDEC decodes
-  the next picture meanwhile (`nvdec::decoder`).
+  the next is decoded: a copy out holds the decoder's handle only for each of
+  its calls ("The binding", Threads), so NVDEC decodes the next picture
+  meanwhile, while its copies run too (`nvdec::decoder`).
 
 ## The decoders
 
@@ -378,6 +423,14 @@ H.264 or HEVC access units out, in decode order.
   lookahead off (below); `frameIntervalP` the B-frames plus 1, B-frames
   never references; NVENC decides each picture's type (`enablePTD`) by its
   GOP length, and an IDR picture is forced where the caller asks for one.
+  Frames in coding order (`EncodeParams::coding_order`, each at its place,
+  its `frameIdx`) turn NVENC's decision off: the session plans each picture
+  as the VA crate's encoder does (`CodingOrder`, [vaapi.md](vaapi.md),
+  "Shape"), and sets its type, its order count (`displayPOCSyntax`, twice
+  the place for H.264) and whether it is a reference (`refPicFlag`), with
+  `frameIntervalP` 2 where the profile has B slices. H.264 Baseline is
+  coded at POC type 2, whose order counts follow the coding order
+  ([bugs.md](bugs.md), B103).
   NVENC writes its own parameter sets, before each IDR picture, and slice
   headers, and keeps its own references. The VBV holds the time asked at
   the peak rate; the VUI's colour and range are the caller's.
@@ -457,11 +510,16 @@ unmapped, freed or destroyed until it has.
     (`src/nvidia/nvdec.rs`): NVDEC's capabilities kept from the first ask,
     which the device's arm makes as it opens, for its sessions' decoders;
   - `layouts_match_nvidia_headers` (`src/nvidia/layout.rs`): the binding against
-    ffnvcodec-headers 13.1.15.0 in `/usr/include/ffnvcodec`, built with the
-    host's C compiler ("The binding");
+    ffnvcodec-headers 13.1.15.0 in `/usr/include/ffnvcodec`, or in the
+    directory `CPATH` names, built with the host's C compiler ("The binding");
   - `access_units_decode_in_place_and_land_by_the_gpu_as_they_read_back`
     (`src/nvidia/annex_b/tests.rs`): whole access units decoded in place, each
     picture written by the GPU equal to its read back;
+  - `a_decode_reaches_nvdec_while_the_picture_before_it_is_copied` and
+    `a_decoder_maps_one_picture_at_a_time` (`src/nvidia/annex_b/tests.rs`): a
+    picture's decode returns while the picture before it is mapped and its
+    copies run, into another surface, and no more than one picture of a
+    decoder is mapped at once ("The binding", Threads);
   - `libvpx_streams_decode_to_libvpx_frames` and
     `a_stream_that_starts_after_its_key_frame_decodes_from_the_key_frame`
     (`src/nvidia/annex_b/vp9_tests.rs`): the codec module's two libvpx
@@ -497,3 +555,5 @@ The module has no conformance suite of its own: the `vaapi` module's
 - NVENC runs without lookahead ([bugs.md](bugs.md), D12).
 - The smallest frames are NVDEC's and NVENC's own ([bugs.md](bugs.md),
   D14).
+- NVDEC and NVENC on Windows hosts are not measured on a lab card
+  ([bugs.md](bugs.md), T19).

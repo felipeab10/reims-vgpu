@@ -195,14 +195,14 @@
 // Op `QUEUE_BARRIER` ([`RgfxOpQueueBarrier`]), where the host offers
 // [`RGFX_FEATURE_QUEUE_BARRIER`](crate::wire::RGFX_FEATURE_QUEUE_BARRIER):
 // `barrierAfterQueueStages:beforeStages:` on the open render, compute or blit encoder, at the
-// point the op stands. No host offers the feature yet, and a host without it faults the buffer at
-// the op, as at any tag it does not know.
+// point the op stands, a parallel pass's on its one render encoder. With none of the three open,
+// it faults the buffer, and so does a host without the feature, as at any tag it does not know.
 #define RGFX_OP_QUEUE_BARRIER 10
 
 // Op `SCHEDULED_WANTED` (no body), where the guest took
 // [`RGFX_FEATURE_QUIET_SCHEDULED`](crate::wire::RGFX_FEATURE_QUIET_SCHEDULED): on a quiet queue,
 // the command buffer's `CB_SCHEDULED` raises the ring's vector. Anywhere in the stream, once, as
-// [`RGFX_OP_SUBMITTED`]. No host offers the feature yet.
+// [`RGFX_OP_SUBMITTED`].
 #define RGFX_OP_SCHEDULED_WANTED 11
 
 // Op `SURFACE_ORDER` (as many [`RgfxSurfaceOrderWait`]s as its `len` holds, none among them),
@@ -1031,6 +1031,27 @@
 // limit (VideoToolbox's `DataRateLimits`), not the rate control's peak alone.
 #define RGFX_VIDEO_ENCODE_HARD_LIMIT (1 << 0)
 
+// [`RgfxVideoEncodeSettings::flags`]: the guest sends frames in the order it codes them, each
+// at its own `frame_index`, its place in display order, which may come before the place of a
+// frame sent ahead of it: one frame ahead at most, as a B picture's encoder sends its reference
+// before it. The host codes each frame as it comes, at its place: a reference where the place
+// is past every place since the last keyframe, and a picture no other predicts from where it
+// is not; and its SPS says that one frame may come out of display order. Without it, each
+// frame's place is past the last one's. Taken from a host whose
+// [`RgfxVideoEncodeCaps::flags`](crate::wire::RgfxVideoEncodeCaps) has
+// [`RGFX_VIDEO_ENCODE_CAP_REORDERED`](crate::wire::RGFX_VIDEO_ENCODE_CAP_REORDERED) for the
+// codec.
+#define RGFX_VIDEO_ENCODE_REORDERED (1 << 1)
+
+// H.264 in display order with explicit reference pictures. Requires
+// [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`](crate::wire::RGFX_VIDEO_ENCODE_CAP_INTERACTIVE).
+// A change of this flag starts a new sequence. Incompatible with reordering.
+#define RGFX_VIDEO_ENCODE_INTERACTIVE (1 << 2)
+
+// In an interactive stream, code a P picture that no later picture references.
+// This may change every frame. A keyframe always starts a new reference chain.
+#define RGFX_VIDEO_ENCODE_NON_REFERENCE (1 << 3)
+
 // [`RgfxVideoEncodeSettings::entropy`]: H.264's CAVLC.
 #define RGFX_VIDEO_ENTROPY_CAVLC 1
 
@@ -1099,6 +1120,12 @@
 // every read answers 0: the page holds no register a process could reset or reconfigure the
 // device with.
 #define RGFX_PCI_BAR_DOORBELLS 4
+
+// The BAR of the scanouts of displays 1 and up: 32-bit and prefetchable, over host memory the
+// guest maps write-back, [`RGFX_SCANOUTS_SPAN`] bytes, on a device that offers
+// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] and on no other. Its byte `x` is region offset
+// [`RGFX_SCANOUTS_OFFSET`]` + x` in every message (the feature's doc).
+#define RGFX_PCI_BAR_SCANOUTS 5
 
 // The bytes of one doorbell page: 16 KiB, the largest page a guest maps (an arm64 guest's), so
 // a process's mapping of its page reaches no other page.
@@ -1174,8 +1201,11 @@
 // `FEATURES_LO` bit 3, `QUIET_SCHEDULED`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_LO`]: on a queue created with [`RGFX_QUEUE_QUIET_SCHEDULED`], a
 // `CB_SCHEDULED` raises the ring's vector only where its buffer holds
-// [`RGFX_OP_SCHEDULED_WANTED`](crate::ops::RGFX_OP_SCHEDULED_WANTED) or the ring's `raise_all` is
-// nonzero. No host offers it yet.
+// [`RGFX_OP_SCHEDULED_WANTED`](crate::ops::RGFX_OP_SCHEDULED_WANTED), a
+// [`RGFX_CMD_SCHEDULED_ASK`] names its buffer, or the ring's `raise_all` is nonzero; an ask that
+// comes once the record is posted raises the vector then, where the guest armed the ring and has
+// not taken every record, and posts nothing more. Any other `CB_SCHEDULED` of the queue leaves
+// the ring's `armed` as it was.
 #define RGFX_FEATURE_QUIET_SCHEDULED (1 << 3)
 
 // `FEATURES_LO` bit 4, `CONSUMED_DOORBELL`, which the guest takes through
@@ -1185,8 +1215,9 @@
 // it yet.
 #define RGFX_FEATURE_CONSUMED_DOORBELL (1 << 4)
 
-// `FEATURES_LO` bit 5, `QUEUE_BARRIER`: the host decodes
-// [`RGFX_OP_QUEUE_BARRIER`](crate::ops::RGFX_OP_QUEUE_BARRIER). No host offers it yet.
+// `FEATURES_LO` bit 5, `QUEUE_BARRIER`, which the guest takes through
+// [`RGFX_REG_DRIVER_FEATURES_LO`]: the host decodes
+// [`RGFX_OP_QUEUE_BARRIER`](crate::ops::RGFX_OP_QUEUE_BARRIER). Every host offers it.
 #define RGFX_FEATURE_QUEUE_BARRIER (1 << 5)
 
 // `FEATURES_LO` bit 6, `CB_PARTS`: a queue's ring carries [`RGFX_CMD_COMMAND_BUFFER_PART`], and
@@ -1449,7 +1480,8 @@
 // `FEATURES_HI` bit 4, feature bit 36, `TEXTURE_DID_MODIFY_DATA`, which the guest takes through
 // [`RGFX_REG_DRIVER_FEATURES_HI`]: ring 0 carries [`RGFX_CMD_TEXTURE_DID_MODIFY_DATA`], a
 // texture's `didModifyData` (SPI), which a mipmapped texture over a buffer's bytes needs to take
-// them again. Every host offers it.
+// them again; where the guest also took [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], that and a level-0
+// `replaceRegion:` of every tiled texture. Every host offers it.
 #define RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA 68719476736
 
 // `FEATURES_HI` bit 5, feature bit 37, `DISPLAY_POWER`, which the guest takes through
@@ -1846,23 +1878,26 @@
 // it, and a host then says nothing of the bundle.
 #define RGFX_REG_GUEST_BUNDLE 84
 
-// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take,
-// but those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]): a guest that sees one of the others may send the messages
-// it names, and the host carries out nothing else for a guest that does, so a guest that never
-// reads it gets the wire it had before. It reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`],
-// [`RGFX_FEATURE_EXT_SURFACE_HOLD`] and [`RGFX_FEATURE_EXT_DISPLAY_RATE`] where the host offers
-// them; 0 from a host older than it, as at any offset a host does not know. A write
-// is ignored. Bit 1 is offered by no host: hosts built before the hold word left the block's
-// header offered `SURFACE_HOLD` there, with the word in the header, and kexts built before it
-// take it; a write of it takes nothing, so such a kext and this host, or this kext and such a
-// host, take no hold.
+// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take, but
+// those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
+// [`RGFX_FEATURE_EXT_QUEUE_COUNT`], [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`]): a guest that sees one
+// of the others may send the messages it names, and the host carries out nothing else for a guest
+// that does, so a guest that never reads it gets the wire it had before. It reads
+// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`], [`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
+// [`RGFX_FEATURE_EXT_QUEUE_COUNT`] and [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`] where the host offers
+// them; 0 from a host older than it, as at any offset a host does not know. A write is ignored.
+// Bit 1 is offered by no host: hosts built before the hold word left the block's header offered
+// `SURFACE_HOLD` there, with the word in the header, and kexts built before it take it; a write of
+// it takes nothing, so such a kext and this host, or this kext and such a host, take no hold.
 #define RGFX_REG_FEATURES_EXT 88
 
 // `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
 // `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]). A write takes the
-// bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_STOP_REQUEST`],
+// [`RGFX_FEATURE_EXT_QUEUE_COUNT`], [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`]). A write takes the bits
+// written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
 // As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
 // ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
 // before it) gets the wire it had before; a host older than it reads 0 there and ignores a
@@ -1899,12 +1934,13 @@
 //   are back. A read-only lock waits for nothing.
 // - **Answered creates over pages.** A [`RGFX_CMD_TEXTURE_FROM_BUFFER`] or
 //   [`RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER`] over a buffer a [`RGFX_CMD_BUFFER_OVER_PAGES`]
-//   made (the host's refusal of it among them) is answered by an [`RGFX_EVT_COMPLETE`] of
-//   [`RGFX_STATUS_OK`] once carried out, the texture made or refused, and the guest's create
-//   waits for that answer, so the creating thread writes the buffer only after the make. Every
-//   such create is answered: the host answers a pages block before it imports the block's
-//   pages, and on Linux the import alone finds whether it goes by the pages' pointer, the kind
-//   of import a make copies out and back.
+//   made (the host's refusal of it among them) is answered by an [`RGFX_EVT_COMPLETE`] once
+//   carried out: [`RGFX_STATUS_OK`] where the texture was made, [`RGFX_STATUS_REFUSED`] where
+//   it was not (the guest's create answers nil then, as Metal answers a texture it does not
+//   make). The guest's create waits for that answer, so the creating thread writes the buffer
+//   only after the make. Every such create is answered: the host answers a pages block before
+//   it imports the block's pages, and on Linux the import alone finds whether it goes by the
+//   pages' pointer, the kind of import a make copies out and back.
 //
 // A guest that does not take it gets no image made so over a cached surface's pages, and no
 // answer. The host offers it where its GPU's memory is its own. The x86-64 and arm64e kexts
@@ -1941,6 +1977,73 @@
 // display runs at that rate, as before. Every host offers it; the x86-64 and arm64e kexts take
 // it.
 #define RGFX_FEATURE_EXT_DISPLAY_RATE (1 << 3)
+
+// `FEATURES_EXT` bit 4, feature bit 68, `DISPLAY_CONNECT`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. The host offers it on a device whose displays are plugged in
+// and out while it runs (`RvgGraphicsDeviceConfig`'s `connected_displays`), for an x86-64 guest
+// alone. Where the guest took it beside [`RGFX_FEATURE_MULTI_DISPLAY`]:
+// - **Connected or not.** The guest sees every display of the device, ids 0 to count - 1, from
+//   its start to its end, each connected or not: `DISPLAYS` lists each, its
+//   [`RgfxDisplayEntry`]'s `connected` 1 or 0, and a display not connected keeps the modes it
+//   was last told (those it would offer, where it never was). When the host plugs a display in
+//   or out, it tells the guest with `DISPLAY_CHANGED` of it, and the guest asks `GET_DISPLAYS`
+//   again. Display 0 is always connected. A command naming a display not connected is carried
+//   out as for a connected one, since the guest may send it before it learns of the change.
+// - **The scanouts' BAR.** Display 0's scanout room is the whole of [`RGFX_SCANOUT_SPAN`] at
+//   [`RGFX_ALLOCATIONS_OFFSET`], as on a device of one display, and display `i` of 1 and up
+//   scans out in BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): its room is [`RGFX_SCANOUTS_ROOM`] bytes at
+//   region offset `RGFX_SCANOUTS_OFFSET + (i - 1) * RGFX_SCANOUTS_ROOM`. Every message names a
+//   byte of BAR 5 by region offset, its byte `x` as [`RGFX_SCANOUTS_OFFSET`]` + x`: a
+//   `SET_SCANOUT` of such a display, and the grant of its scanout's span to a context
+//   ([`RGFX_CMD_BLOCK_GRANT`]). So no room changes as displays are plugged in and out, and the
+//   accelerator kext's blocks keep the room they have on a device of one display.
+//
+// A guest that does not take it, on a device that offers it, sees display 0 alone, connected,
+// with the whole scanout span as its room, as on a device of one display, whatever it took of
+// `MULTI_DISPLAY`; the host refuses every offset from [`RGFX_SCANOUTS_OFFSET`] it names, as past
+// BAR 2's end. A reset clears the take. The x86-64 kext takes it where BAR 5 maps
+// [`RGFX_SCANOUTS_SPAN`] bytes; the arm64e kext never does.
+#define RGFX_FEATURE_EXT_DISPLAY_CONNECT (1 << 4)
+
+// `FEATURES_EXT` bit 5, feature bit 69, `STOP_REQUEST`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, the host may ask the guest to shut
+// down with [`RGFX_EVT_STOP_REQUEST`] on the control completion ring. The guest's driver then
+// publishes, once a boot, a service of its own that a launchd job of the guest matches, which
+// runs macOS's own `/sbin/shutdown -h now`: the kernel shuts nothing down itself. The host posts
+// a request at the next refresh of display 0 after its user asked for one, once; a reset clears
+// the take and drops a request not yet posted, so no request reaches the guest's next boot. A
+// guest that does not take it is never asked. Every host offers it; the x86-64 kext takes it,
+// and the arm64e kext does not.
+#define RGFX_FEATURE_EXT_STOP_REQUEST (1 << 5)
+
+// `FEATURES_EXT` bit 6, feature bit 70, `QUEUE_COUNT`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, a `QUEUE_CREATE` may carry its
+// queue's `maxCommandBufferCount` ([`RGFX_QUEUE_COUNT`] in its tail, the count in
+// [`RgfxQueueCreateFlags::max_command_buffer_count`]), and the host's queue then holds that many
+// of the guest's command buffers made and not completed, besides those it makes on the queue
+// itself; it holds 64 of them for a create that carries none, as Metal's `newCommandQueue` does.
+// So no command buffer the guest's queue may hold waits for room at its begin on the host, which
+// would hold up the queue's later commits where Metal's commit never waits
+// (docs/graphics-kext/dgpu-oracle.md, Q49). Every host offers it; both kexts take it.
+#define RGFX_FEATURE_EXT_QUEUE_COUNT (1 << 6)
+
+// `FEATURES_EXT` bit 7, feature bit 71, `TEXTURE_CREATOR`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+// - **The creator.** A [`RGFX_CMD_TEXTURE_FROM_BUFFER`] carries an
+//   [`RgfxTextureFromBufferCreator`] at [`RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET`]: which of the
+//   guest's creators made the texture (an `RGFX_TEXTURE_CREATOR_*`), the storage mode its
+//   descriptor asked, and whether the buffer is a heap's.
+// - **Every tiled texture's changes.** The guest sends [`RGFX_CMD_TEXTURE_DID_MODIFY_DATA`] for
+//   a `didModifyData` and a level-0 `replaceRegion:` of every texture
+//   [`RGFX_TEXTURE_CREATOR_TILED`] made, of one level too, where it took
+//   [`RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA`], each with an [`RgfxTextureDidModifyDataCause`] at
+//   [`RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET`]: which call it is, and the texture's creator.
+//
+// The host carries out each message as it would without them: the records name what the guest
+// did, and the host counts them. A guest that does not take it sends neither record, and sends
+// `TEXTURE_DID_MODIFY_DATA` for a texture of more than one level alone, as before. Every host
+// offers it; both kexts take it.
+#define RGFX_FEATURE_EXT_TEXTURE_CREATOR (1 << 7)
 
 // A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 // and the accelerator registered for it.
@@ -2239,6 +2342,10 @@
 // hidden cursor goes.
 #define RGFX_EVT_POINTER_LOOK 263
 
+// Event `STOP_REQUEST` ([`RgfxStopRequest`]), sent only to a guest that took
+// [`RGFX_FEATURE_EXT_STOP_REQUEST`]: the host asks the guest to shut down.
+#define RGFX_EVT_STOP_REQUEST 264
+
 // `COMPLETE`'s status: the command was done.
 #define RGFX_STATUS_OK 0
 
@@ -2302,6 +2409,22 @@
 // their scanouts out.
 #define RGFX_SCANOUT_STRIDE_ALIGN 256
 
+// Where BAR 5, the scanouts of displays 1 and up ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), lies in
+// the region's offsets: right past BAR 2's 1 GiB (`device::REGION_SIZE`), so that a message
+// names any byte the device shows by one offset.
+#define RGFX_SCANOUTS_OFFSET 1073741824
+
+// The size of BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): 256 MiB, which x86-64 macOS guests place below
+// 4 GiB beside BAR 2 (measured on 11.7.11 and 26.7.2 under OVMF: at 0x8000_0000, BAR 2 at
+// 0x4000_0000).
+#define RGFX_SCANOUTS_SPAN 268435456
+
+// Each scanout room of displays 1 and up in BAR 5 ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]):
+// [`RGFX_SCANOUTS_SPAN`] split among the three, rounded down to a multiple of
+// [`RGFX_SCANOUT_ROOM_ALIGN`], 85.3 MiB each, whatever the device's count: 6016 x 3384 fits,
+// and 7680 x 4320 does not.
+#define RGFX_SCANOUTS_ROOM 89456640
+
 // Device-level object lifecycle (ring 0, which the accelerator kext posts for
 // the guest's processes). Creates with a guest-picked id or address are
 // fire-and-forget; pipeline creates are answered with reflection on the
@@ -2337,7 +2460,9 @@
 // increment (carries the texture descriptor schema).
 #define RGFX_CMD_TEXTURE_CREATE 519
 
-// Command `TEXTURE_FROM_BUFFER`: a texture over a buffer. Struct later.
+// Command `TEXTURE_FROM_BUFFER` ([`RgfxTextureFromBuffer`]): a texture over a buffer, with the
+// creator that made it ([`RgfxTextureFromBufferCreator`]) where the guest took
+// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`].
 #define RGFX_CMD_TEXTURE_FROM_BUFFER 520
 
 // Command `TEXTURE_FROM_IOSURFACE` ([`RgfxTextureFromIOSurface`]): a texture
@@ -2544,8 +2669,11 @@
 // holds a copy of them, every level made from them, taken at its first use; it takes them again
 // at its first use in a command buffer of the context begun after this, on any queue, and a CPU
 // write before that use is in the copy. Any other texture reads the bytes as they lie, and the
-// message changes nothing for it. Not answered; a texture the host does not hold is refused. A
-// host without the feature refuses the message as one it does not know.
+// message changes nothing for it. Where the guest took [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], it
+// sends one for every texture the tiled creator made, of one level too, and for a level-0
+// `replaceRegion:` of one, with an [`RgfxTextureDidModifyDataCause`] at
+// [`RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET`]. Not answered; a texture the host does not hold
+// is refused. A host without the feature refuses the message as one it does not know.
 #define RGFX_CMD_TEXTURE_DID_MODIFY_DATA 562
 
 // Command `RATE_MAP_CREATE` ([`RgfxRateMapCreate`]), where the guest took
@@ -2637,16 +2765,17 @@
 // answer gave it plus the span's offset in the block, else the guest's own pick. Not answered.
 #define RGFX_CMD_HEAP_OVER_POOL 572
 
-// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]), where the guest took
-// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]: the GPU address of buffer `obj_id`, one a
-// `BUFFER_OVER_PAGES` of the sender's made, answered by an [`RgfxPagesAnswer`], an
-// [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`] and the address the buffer lies at, which
-// its `gpuAddress` answers; [`RGFX_STATUS_REFUSED`] and 0 for a buffer whose create the host
-// refused; [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no buffer over a pages block of
-// the sender's (another context's object among them); [`RGFX_STATUS_INVALID_ARGUMENT`] and 0
-// for a message too short. Carried out after the sender's messages before it, the buffer's
-// create among them, which waits for its block's view's address: the answer comes once the
-// buffer lies there. Makes nothing.
+// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of buffer
+// `obj_id`, a no-copy buffer a `BUFFER_OVER_PAGES` (where the guest took
+// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]) or a `BUFFER_OVER_HOST_MEMORY` of the sender's made,
+// answered by an [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`]
+// and the address the buffer lies at, which a pages buffer's `gpuAddress` answers, and which the
+// host picked for a region buffer whose create named none; [`RGFX_STATUS_REFUSED`] and 0 for a
+// buffer whose create the host refused; [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no
+// such buffer of the sender's (another context's object among them);
+// [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a message too short. Carried out after the sender's
+// messages before it, the buffer's create among them, which for a pages buffer waits for its
+// block's view's address: the answer comes once the buffer lies there. Makes nothing.
 #define RGFX_CMD_PAGES_BUFFER_ADDRESS 573
 
 // Command `SHARED_TEXTURE_CREATE` ([`RgfxSharedTextureCreate`]), where the host offers
@@ -3191,6 +3320,11 @@
 // WindowServer's, and never for a process that asks for it. Bit 2 is reserved.
 #define RGFX_QUEUE_UNSHARED (1 << 3)
 
+// [`RgfxQueueCreateFlags::flags`]: the tail's [`RgfxQueueCreateFlags::max_command_buffer_count`]
+// is the queue's `maxCommandBufferCount` ([`RGFX_FEATURE_EXT_QUEUE_COUNT`]). The kext sets it for
+// every queue where it took the feature.
+#define RGFX_QUEUE_COUNT (1 << 4)
+
 // [`RgfxBlockRelease::flags`]: the block's IOSurface had no client left, no process holding it,
 // as the release was posted. The host copies the block's device cache into the pages all the
 // same, and only counts it: a surface with no client can still be looked up again, from a mach
@@ -3425,6 +3559,21 @@
 // [`RgfxIcbSlotRun`] `kind`: compute slots ([`crate::icb::RgfxIcbComputeSlot`]).
 #define RGFX_ICB_SLOTS_COMPUTE 2
 
+// Where a `TEXTURE_DID_MODIFY_DATA` message's [`RgfxTextureDidModifyDataCause`] starts: right
+// after its [`RgfxTextureDidModifyData`]. A message whose `size` is at least
+// `RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET + size_of::<RgfxTextureDidModifyDataCause>()`
+// carries it, one of `RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET` none, and a size between the two
+// is malformed. The guest sends it with every such message where it took
+// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], and none otherwise.
+#define RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET 24
+
+// An [`RgfxTextureDidModifyDataCause`]'s `cause`: the guest called the texture's `didModifyData`.
+#define RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA 1
+
+// An [`RgfxTextureDidModifyDataCause`]'s `cause`: a `replaceRegion:` of the texture's level 0,
+// which the guest wrote into the buffer's bytes.
+#define RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION 2
+
 // [`RgfxBufferEscaped::kind`]: the app read the buffer's `gpuAddress`, or that of a texture over
 // it (SPI), which answers the buffer's address.
 #define RGFX_BUFFER_ESCAPED_GPU_ADDRESS 0
@@ -3530,6 +3679,31 @@
 
 // [`RgfxArgumentMemberRecord::layout`]: no layout.
 #define RGFX_ARGUMENT_NO_LAYOUT 4294967295
+
+// Where a `TEXTURE_FROM_BUFFER` message's [`RgfxTextureFromBufferCreator`] starts: right after
+// its [`RgfxTextureFromBuffer`]. The guest sends it with every such message where it took
+// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], and none otherwise.
+#define RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET 104
+
+// An [`RgfxTextureFromBufferCreator`]'s `creator`: the buffer's public
+// `newTextureWithDescriptor:offset:bytesPerRow:`.
+#define RGFX_TEXTURE_CREATOR_PUBLIC 1
+
+// An [`RgfxTextureFromBufferCreator`]'s `creator`: a tiled texture, the buffer's
+// `newTiledTextureWithDescriptor:offset:bytesPerRow:` (SPI) or the device's
+// `newTiledTextureWithBytesNoCopy:` forms (SPI), which make it over a buffer of the caller's
+// bytes. On the x86 Macs a mipmapped one takes the buffer's bytes at its first use on the GPU and
+// is a copy of them from then on, which a `didModifyData` or a level-0 `replaceRegion:` takes
+// again (docs/graphics-kext/dgpu-oracle.md, Q11).
+#define RGFX_TEXTURE_CREATOR_TILED 2
+
+// An [`RgfxTextureFromBufferCreator`]'s `creator`: the texture of a display's scanout over its
+// framebuffer (`newTextureWithSurface:buffer:`, SPI).
+#define RGFX_TEXTURE_CREATOR_SURFACE 3
+
+// An [`RgfxTextureFromBufferCreator`]'s `flags` bit: the buffer is a heap's
+// (`newBufferWithLength:options:` of an `MTLHeap`).
+#define RGFX_TEXTURE_CREATOR_IN_HEAP (1 << 0)
 
 // Where a `TEXTURE_FROM_IOSURFACE` message's [`RgfxSurfaceFacts`] start: right
 // after its [`RgfxTextureFromIOSurface`].
@@ -3679,6 +3853,14 @@
 // ([`RGFX_VIDEO_ENCODE_IN_PLACE`](crate::ops::video::RGFX_VIDEO_ENCODE_IN_PLACE)), a session of
 // no B pictures.
 #define RGFX_VIDEO_ENCODE_CAP_IN_PLACE (1 << 0)
+
+// [`RgfxVideoEncodeCaps::flags`]: the host takes frames in the order the guest codes them
+// ([`RGFX_VIDEO_ENCODE_REORDERED`](crate::ops::video::RGFX_VIDEO_ENCODE_REORDERED)).
+#define RGFX_VIDEO_ENCODE_CAP_REORDERED (1 << 1)
+
+// H.264 in display order where the guest selects which pictures may be references
+// ([`RGFX_VIDEO_ENCODE_INTERACTIVE`](crate::ops::video::RGFX_VIDEO_ENCODE_INTERACTIVE)).
+#define RGFX_VIDEO_ENCODE_CAP_INTERACTIVE (1 << 2)
 
 // A pipeline reflection reply's status: the pipeline was created.
 #define RGFX_PIPELINE_OK 0
@@ -7454,7 +7636,7 @@ typedef struct {
 typedef struct {
   // [`RGFX_CMD_PAGES_BUFFER_ADDRESS`].
   RgfxMsgHeader header;
-  // The buffer, one a `BUFFER_OVER_PAGES` of the sender's made.
+  // The buffer, one a `BUFFER_OVER_PAGES` or a `BUFFER_OVER_HOST_MEMORY` of the sender's made.
   uint64_t obj_id;
 } RgfxPagesBufferAddress;
 
@@ -7715,14 +7897,17 @@ typedef struct {
 
 // The modes a `QUEUE_CREATE` asks for its queue, after the [`RgfxQueueCreate`] at
 // [`RGFX_QUEUE_CREATE_FLAGS_OFFSET`]. A flag whose feature the guest did not take
-// ([`RGFX_REG_DRIVER_FEATURES_LO`]), or one the host does not carry out, refuses the create with
-// [`RGFX_STATUS_INVALID_ARGUMENT`]; the host carries out [`RGFX_QUEUE_UNSHARED`] alone.
+// ([`RGFX_REG_DRIVER_FEATURES_LO`], [`RGFX_REG_DRIVER_FEATURES_EXT`]), or one the host does not
+// carry out, refuses the create with [`RGFX_STATUS_INVALID_ARGUMENT`]; the host carries out
+// [`RGFX_QUEUE_UNSHARED`] and [`RGFX_QUEUE_COUNT`].
 typedef struct {
-  // `RGFX_QUEUE_*`: [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_CONSUMED_DOORBELL`] and
-  // [`RGFX_QUEUE_UNSHARED`].
+  // `RGFX_QUEUE_*`: [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_CONSUMED_DOORBELL`],
+  // [`RGFX_QUEUE_UNSHARED`] and [`RGFX_QUEUE_COUNT`].
   uint32_t flags;
-  // Zero.
-  uint32_t reserved_04;
+  // With [`RGFX_QUEUE_COUNT`]: the queue's `maxCommandBufferCount`, as the bundle holds its
+  // command buffers to it (64 for a queue made with 0, as Metal's `newCommandQueue`), any count of
+  // 32 bits but 0, which refuses the create with [`RGFX_STATUS_INVALID_ARGUMENT`]. Zero without it.
+  uint32_t max_command_buffer_count;
 } RgfxQueueCreateFlags;
 
 // `RATE_MAP_ANSWER`: a `RATE_MAP_QUERY`'s answer. `status` is [`RGFX_STATUS_OK`] with the
@@ -8567,6 +8752,13 @@ typedef struct {
   uint64_t align;
 } RgfxSizeAndAlign;
 
+// `STOP_REQUEST`: the host asks the guest to shut down ([`RGFX_FEATURE_EXT_STOP_REQUEST`]). The
+// header is the whole message.
+typedef struct {
+  // [`RGFX_EVT_STOP_REQUEST`], `seqno` 0.
+  RgfxMsgHeader header;
+} RgfxStopRequest;
+
 // `SURFACE_DOWNLOAD`: the device cache of the IOSurface whose cached block is at
 // `block_offset`, copied into the surface's pages.
 typedef struct {
@@ -8750,12 +8942,30 @@ typedef struct {
   uint64_t obj_id;
 } RgfxTextureDidModifyData;
 
+// What made the guest send a `TEXTURE_DID_MODIFY_DATA`, after the [`RgfxTextureDidModifyData`] at
+// [`RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET`]: the call, and the creator of the texture. The
+// host carries the message out as it would without it, and counts it.
+typedef struct {
+  // [`RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA`] or [`RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION`].
+  uint32_t cause;
+  // The texture's creator, as its [`RgfxTextureFromBufferCreator`] named it: an
+  // `RGFX_TEXTURE_CREATOR_*`.
+  uint32_t creator;
+} RgfxTextureDidModifyDataCause;
+
 // `TEXTURE_FROM_BUFFER`: a texture of shape `desc` over the buffer
 // `buffer_obj_id` from `offset`, each row `bytes_per_row` apart, with the
 // guest-picked `resource_id`. A `desc` of more than one level, a 2D texture
 // of Metal's `newTiledTextureWithDescriptor:offset:bytesPerRow:`, holds a
 // copy of those bytes, every level made from them, taken at its first use
 // and again after [`RGFX_CMD_TEXTURE_DID_MODIFY_DATA`].
+//
+// The texture's creator ([`RgfxTextureFromBufferCreator`]) may follow the
+// struct, at [`RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET`]: a message whose
+// `size` is at least `RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET +
+// size_of::<RgfxTextureFromBufferCreator>()` carries it, one of
+// `RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET` none, and a size between the two
+// is malformed.
 typedef struct {
   // [`RGFX_CMD_TEXTURE_FROM_BUFFER`].
   RgfxMsgHeader header;
@@ -8772,6 +8982,21 @@ typedef struct {
   // The texture's shape.
   RgfxTextureDescriptor desc;
 } RgfxTextureFromBuffer;
+
+// Which of the guest's creators made a `TEXTURE_FROM_BUFFER`'s texture, after the
+// [`RgfxTextureFromBuffer`] at [`RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET`], with what the
+// message's own fields do not say: the storage mode the guest's descriptor asked, which the tiled
+// creator sets to the buffer's in `desc`, and whether the buffer is a heap's. The host makes the
+// texture as it would without it, and counts it.
+typedef struct {
+  // An `RGFX_TEXTURE_CREATOR_*`.
+  uint32_t creator;
+  // The `MTLStorageMode` the guest's descriptor asked: 0 Shared, 1 Managed, 2 Private, 3
+  // Memoryless.
+  uint16_t descriptor_storage_mode;
+  // [`RGFX_TEXTURE_CREATOR_IN_HEAP`], or 0.
+  uint16_t flags;
+} RgfxTextureFromBufferCreator;
 
 // `TEXTURE_FROM_IOSURFACE`: a texture of shape `desc` over plane `plane` of
 // the IOSurface `iosurface_id` (its global `IOSurfaceID`). The texture lies
@@ -8973,8 +9198,9 @@ typedef struct {
   // The most consecutive B pictures an encode takes
   // ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
   uint32_t max_b_frames;
-  // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`]. Zero from a host older
-  // than these.
+  // `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`],
+  // [`RGFX_VIDEO_ENCODE_CAP_REORDERED`], [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`].
+  // Zero from a host older than these.
   uint32_t flags;
   // Zero.
   uint32_t reserved_0c;
@@ -9042,9 +9268,10 @@ typedef struct {
 } RgfxVideoEncodeResult;
 
 // An encode session's settings, after an [`RgfxVideoOpEncode`] whose `settings_size` says so.
-// A change of the size, format, profile, level, entropy, B-frames, keyframe interval or colour
-// starts a new sequence: the next access unit is a keyframe with its parameter sets. The
-// bitrates, QPs, quality and frame rate apply from the next frame, with no keyframe.
+// A change of the size, format, profile, level, entropy, B-frames, keyframe interval, colour or
+// [`RGFX_VIDEO_ENCODE_REORDERED`] starts a new sequence: the next access unit is a keyframe with
+// its parameter sets. The bitrates, QPs, quality and frame rate apply from the next frame, with
+// no keyframe.
 typedef struct {
   // The coded picture's width, the sources' size: even.
   uint32_t width;
@@ -9091,7 +9318,9 @@ typedef struct {
   // The speed and quality trade, 0 the fastest to 100 the best, which the host maps onto its
   // API's presets.
   uint32_t quality;
-  // `RGFX_VIDEO_ENCODE_*` settings bits: [`RGFX_VIDEO_ENCODE_HARD_LIMIT`].
+  // `RGFX_VIDEO_ENCODE_*` settings bits: [`RGFX_VIDEO_ENCODE_HARD_LIMIT`],
+  // [`RGFX_VIDEO_ENCODE_REORDERED`], [`RGFX_VIDEO_ENCODE_INTERACTIVE`],
+  // [`RGFX_VIDEO_ENCODE_NON_REFERENCE`].
   uint32_t flags;
   // The VUI's `colour_primaries` (ITU-T H.273), in the SPS the host packs.
   uint8_t color_primaries;

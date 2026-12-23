@@ -42,6 +42,7 @@ use crate::core::host::HostPtr;
 use crate::core::platform::Handle;
 use crate::core::platform::blit::ResourceRef;
 use crate::core::platform::types::NsErrorText;
+use crate::core::platform::values::NilCause;
 use crate::core::raise::RaiseResult;
 
 /// The identity of a resource argument.
@@ -126,6 +127,25 @@ impl<K: Kind> Fk<K> {
         let step = self.call(sel, args);
         let w = self.world().clone();
         step.create(policy, sel, || init(&w).map(|c| self.adopt(c)))
+    }
+
+    /// [`Fk::make`], with what a nil was for: memory's where the script answers
+    /// [`Step::OutOfMemory`], any other's otherwise.
+    pub fn make_or_cause<C: Kind>(
+        &self,
+        policy: Policy,
+        sel: &'static str,
+        args: Vec<Arg>,
+        init: impl FnOnce(&Arc<World>) -> Option<Fk<C>>,
+    ) -> RaiseResult<Result<Fk<C>, NilCause>> {
+        let step = self.call(sel, args);
+        let nil = match step {
+            Step::OutOfMemory => NilCause::Memory,
+            _ => NilCause::Other,
+        };
+        let w = self.world().clone();
+        let made = step.create(policy, sel, || init(&w).map(|c| self.adopt(c)))?;
+        Ok(made.ok_or(nil))
     }
 
     /// A creator the Vulkan platform refuses where `refused`: nil once its call is logged and its
@@ -653,6 +673,7 @@ mod tests {
                 length: 64,
                 options: vec![OptionSet::ResourceOptions(0)],
                 pinned_gpu_address: None,
+                pin_block: None,
                 contents: Some(bytes),
                 no_copy: true,
                 deallocator: Some(watch.buffer_deallocator()),
@@ -676,6 +697,7 @@ mod tests {
             heap_type: 1,
             options: vec![OptionSet::ResourceOptions(0)],
             pinned_gpu_address: None,
+            pin_block: None,
         };
         let watch = DeallocatorWatch::new();
         p.script().push("newHeapWithDescriptor:", Step::Nil);
@@ -999,6 +1021,7 @@ mod tests {
             heap_type: 1,
             options: vec![OptionSet::ResourceOptions(0)],
             pinned_gpu_address: None,
+            pin_block: None,
         };
         let heap = p.device().new_heap(&desc).unwrap().heap.unwrap();
         // 64 x 64 texels of 4 bytes: 16 KiB, one block of the fake's.
@@ -1042,6 +1065,7 @@ mod tests {
                 heap_type,
                 options: vec![OptionSet::ResourceOptions(2 << 4)],
                 pinned_gpu_address: None,
+                pin_block: None,
             };
             p.device().new_heap(&desc).unwrap().heap.unwrap()
         };
@@ -1265,6 +1289,7 @@ mod tests {
                 heap_type: 1,
                 options: vec![OptionSet::ResourceOptions(0)],
                 pinned_gpu_address: None,
+                pin_block: None,
             };
             d.new_heap(&desc).unwrap().heap.unwrap()
         };
@@ -1369,7 +1394,9 @@ mod tests {
     /// rows a whole number of texels apart and at least a row, from an offset of whole texels,
     /// every texel inside the buffer (RGBA8Unorm's of 4 bytes); one of another shape, off the
     /// texels or past the buffer is nil, and its call is still sent. The tiled form takes more
-    /// than one level by the same rows
+    /// than one level by the same rows, but of a block-compressed, depth or stencil format
+    /// (`BC1_RGBA`, `Depth32Float`, `Stencil8`) is nil at any level count, as the runtime refuses
+    /// it (`Refusal::BufferTextureFormat`).
     #[test]
     fn a_texture_over_a_buffer_off_its_texels_or_past_the_buffer_is_nil() {
         const SEL: &str = "newTextureWithDescriptor:offset:bytesPerRow:";
@@ -1421,9 +1448,22 @@ mod tests {
             2 + refused.len(),
             "every make sent"
         );
-        let levels = p.texture_descriptor(&levels);
-        assert!(b.new_tiled_texture(&levels, 0, 256).unwrap().is_some());
-        assert!(b.new_tiled_texture(&levels, 0x100, 256).unwrap().is_none());
+        let tiled = |desc: &TextureDesc, offset: u64| {
+            let td = p.texture_descriptor(desc);
+            (b.new_tiled_texture(&td, offset, 256).unwrap()).is_some()
+        };
+        assert!(tiled(&levels, 0));
+        assert!(!tiled(&levels, 0x100));
+        for pixel_format in [130, 252, 253] {
+            for mipmap_level_count in [1, 2] {
+                let desc = TextureDesc {
+                    pixel_format,
+                    mipmap_level_count,
+                    ..plain
+                };
+                assert!(!tiled(&desc, 0), "{desc:?}");
+            }
+        }
     }
 
     /// A compute command after `endEncoding`, a dispatch with no pipeline state set or with nil

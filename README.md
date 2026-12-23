@@ -6,10 +6,15 @@
 > platforms and GPU drivers, so how well it runs can still depend on your host and its GPU.
 > [docs/known-issues.md](docs/known-issues.md) lists what we know is wrong right now.
 
-reims-vgpu is a virtual GPU for macOS VMs. It gives x86-64 macOS running in QEMU on Linux or
-Windows accelerated graphics, on your GPU's Vulkan driver. The guest drives it with macOS drivers
-of our own, which `reims-ctl` puts in the VM's OpenCore image, so there's nothing to install in the
-guest yourself.
+reims-vgpu is a virtual GPU for macOS VMs. It gives macOS running in QEMU accelerated graphics, on
+your GPU's Vulkan driver, on x86-64 and arm64 hosts alike:
+
+- **x86-64 hosts**, Linux and Windows, run x86-64 macOS, and arm64 macOS with the CPU emulated.
+- **arm64 hosts**, Apple silicon Macs (under HVF) and arm64 Linux (under KVM), run arm64 macOS.
+
+The guest drives it with macOS drivers of our own, which `reims-ctl` adds to the VM for you (an
+x86-64 VM's OpenCore image carries them, and Ambrosia, our arm64 firmware, adds them as an arm64
+VM starts), so there's nothing to install in the guest yourself.
 
 Alongside the GPU, we ship a QEMU build that uses it, and `reims-ctl`, a small tool that creates
 and runs macOS VMs for you.
@@ -17,6 +22,10 @@ and runs macOS VMs for you.
 ![reims-vgpu running an x86_64 macOS 26 Tahoe guest desktop on a Linux host](assets/readme/reims-vgpu-macos-x86-desktop.png)
 
 *x86_64 macOS 26 Tahoe guest on a Linux host.*
+
+![reims-vgpu running an x86_64 macOS 27 guest desktop, with About This Mac open, on a Windows host](assets/readme/reims-vgpu-macos-27-x86-desktop-about-this-mac.png)
+
+*x86_64 macOS 27 guest on a Windows host with a Radeon 780M, from a contributor's run.*
 
 ![reims-vgpu running an arm64 macOS 26 Tahoe guest desktop on an Apple Silicon host](assets/readme/reims-vgpu-macos-arm64-desktop.png)
 
@@ -29,11 +38,16 @@ from Apple and sets the VM up for you, or uses a disk that already has macOS on 
 
 x86-64 macOS needs an x86-64 Linux host or an x86-64 Windows PC. Our drivers load on macOS 26.4
 and later for now; we've tested macOS 26 on an RTX 5080 laptop GPU and a Radeon 780M on Linux, and
-on an Intel UHD 630 on Windows 11.
+on an Intel UHD 630 on Windows 11. A contributor has also booted x86-64 macOS 27 to its desktop on a
+Windows host with a Radeon 780M; we haven't run it ourselves yet.
 
 On Linux, a VM on our virtual GPU needs Linux 7.2 or later. Before 7.2, the kernel hands an AMD
 GPU the wrong pages of the guest's memory, which can overwrite it. `reims-ctl` won't start one on
 an older kernel, and `reims-ctl doctor` shows the kernel it found.
+
+If your host's CPU gives VMs no AES instructions (AES-NI turned off in its firmware settings, or a
+host that is itself a VM), macOS does its encryption in software and uses more CPU; `reims-ctl`
+tells you at each start.
 
 arm64 macOS 14 to 27 runs on QEMU too, with Ambrosia, our own arm64 firmware, and the same virtual
 GPU. On an Apple silicon Mac it runs under HVF, macOS's hypervisor, and on arm64 Linux under KVM. An
@@ -91,6 +105,9 @@ newer than Linux's. The guest's H.264 and HEVC video decodes on your GPU there t
 driver for Direct3D 12, which the install adds from MSYS2. Encoding doesn't use your GPU on Windows
 yet, whichever GPU you have, so the guest encodes video in software there.
 
+Prebuilt archives are on the [releases page](https://github.com/steelbrain/reims-vgpu/releases),
+but building from source with `scripts/install-ctl.sh` is still the supported way to install.
+
 ### Set up a VM
 
 1. **Host prep.** You need KVM (`/dev/kvm`) and a Vulkan driver; `reims-ctl gpus` lists the GPUs a
@@ -117,7 +134,9 @@ yet, whichever GPU you have, so the guest encodes video in software there.
    reims-ctl create mac --macos 26.6.2 --offline --start   # one exact release, 13 to 20 GB
    ```
 
-   The VM boots into macOS Recovery. Open Disk Utility, erase the VM's disk (the largest QEMU
+   The VM boots into macOS Recovery, which first asks which language to use, as a Mac does
+   (`--prev-lang en-US:0` at create picks one for it). Open Disk Utility, erase the VM's disk
+   (the largest QEMU
    HARDDISK Media, about 137 GB on a new VM; the others are the installer and OpenCore's) as APFS,
    and pick Reinstall macOS; with the offline installer, run
    `sh /Volumes/Installer/install-macos.sh` in Terminal instead. Once macOS is installed,
@@ -145,11 +164,10 @@ yet, whichever GPU you have, so the guest encodes video in software there.
    ```
 
    Apple offers only the current macOS to download, so an older one needs an IPSW you have. The
-   download is kept for your next VM. The VM's first boot makes macOS's Data volume and then
-   resets the VM, which won't start again until you finish it: stop it and run
-   `reims-restore finish-eacs` with the VM's folder. If it says the VM needs one more first boot,
-   start it, and after that boot stop it and finish again. Once it finishes, the next start goes
-   to Setup Assistant.
+   download is kept for your next VM. The VM's first start makes macOS's Data volume (about two
+   minutes on an Apple silicon Mac, far longer on an x86-64 host), then restarts the VM on its
+   own to finish it. Keep `reims-ctl start` (or the interface) open until then;
+   if it's closed first, `reims-ctl start` finishes the VM the next time.
 
 ### Day to day
 
@@ -157,13 +175,14 @@ yet, whichever GPU you have, so the guest encodes video in software there.
 displays opens in a window), stop it (the guest shuts down, or is powered off after a timeout),
 edit its CPUs, memory, displays (up to four), resolution, borderless windows, GPU, audio and
 logs, change its installer, print the exact QEMU command it runs, and zip its logs with the
-host's details into Downloads for a bug report.
+host's details into Downloads for a bug report. A VM asking for more vCPUs than the host has gets
+the host's count.
 
 ```sh
 reims-ctl list                  # the VMs and whether they run
 reims-ctl resume mac            # free space first: a VM pauses when this host's disk fills up
 reims-ctl set mac --memory 12G --resolution 1920x1080   # applies at the next start
-reims-ctl command mac           # the QEMU command it runs, as a shell script
+reims-ctl command mac           # a shell script that starts it as start does, with the QEMU command it runs
 reims-ctl report mac            # logs, settings, the host's details and its vulkaninfo, zipped, for a bug report
 reims-ctl update                # pull the checkout and install again
 reims-ctl update --channel development   # switch to the development branch first (stable is master)
@@ -248,6 +267,12 @@ display, comma-separated, so `reims-ctl set mac --resolution 2560x1440,1920x1080
 displays a size each. The guest follows each window as you resize it. The guest's Displays settings also list a few smaller sizes of the window's shape: pick
 one and the window keeps its size, showing the guest's picture scaled up to fill it.
 [docs/api.md](docs/api.md) section 2 lists every setting and variable.
+
+A display can also keep a shape instead of a size: `reims-ctl set mac --resolution 16:9` opens
+its window at 1920x1080 (smaller if your screen is), and wherever you drag its edges, it ends
+exactly 16:9, in whole steps of 32x18 pixels, so the guest's picture fills it edge to edge.
+Sizes and shapes mix, one per display: `--resolution 16:9,2560x1440`. In full screen or
+maximized, you get the largest 16:9 picture that fits, centred between black bars.
 
 ## What's here
 

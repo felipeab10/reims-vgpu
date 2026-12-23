@@ -24,7 +24,14 @@
 //!   for the device ([`RtDevice::loss`]); every other command buffer rt ends at the loss or after
 //!   (in flight after it, held, not yet submitted or committed later) is a victim, so where none
 //!   was in flight every one is. A command buffer rt ended without running (its device quiesced,
-//!   its queue abandoned) is `Internal` (1) too. Each command buffer's answer is made as it
+//!   its queue abandoned) is `Internal` (1) too. One rt failed for a command that used a texture
+//!   of `Memoryless` storage as Metal fails it (rt's `InvalidResource`: a blit that reads or
+//!   writes one, mipmaps of one past its first level, a draw or a dispatch whose function uses a
+//!   texture slot that holds one, a `useResource:` of one, a pass that resolves into one) is
+//!   `InvalidResource` (9), as Metal's is (metal2vulkan's probes `memoryless_uses.m` and
+//!   `memoryless_bind.m`, an M3 Max under macOS 27.0.1). One rt ended because the submission of
+//!   a part of it ran out of memory twice, its device kept (rt's `OutOfMemory`), is
+//!   `OutOfMemory` (8), the code Metal names for it. Each command buffer's answer is made as it
 //!   completes, by a completed handler its commit adds ahead of core's ([`Failure`]), and kept:
 //!   its handlers and `error` read the same one.
 //! - **A lost device's line.** rt writes nothing at a loss, and nothing makes the device again:
@@ -34,17 +41,30 @@
 //!   ends with the device lost: rt's own call, or a window swapchain's that met the loss first,
 //!   which the swapchain reports to rt, rt's `Device::report_loss`), and how many of its command
 //!   buffers were committed and not complete then, the one failing among them ([`DeviceLoss`]).
-//!   Where rt named the call, the fault's lines follow it (`super::fault`): the driver's report
-//!   of the fault (rt's `DeviceLoss::fault`, or that rt read none), and each address it names
-//!   placed among the decoders' live objects and the blocks the host sees, with the nearest below
-//!   and above where none holds it, and among the tables' objects' ranges released before the
-//!   loss. Two lines follow, whether rt named the call or not: the command buffers committed and
+//!   A line right after it says when the loss came against the GPU's last completion rt saw
+//!   (rt's `Device::loss_timing`, set with `Device::loss`): how long before the loss the
+//!   completion thread last saw the device's work complete, and how many command buffers were in
+//!   flight then, or that it saw none complete; how long the failing call was inside the driver,
+//!   where rt timed it (its submit thread's `vkQueueSubmit2`, its completion thread's wait), and,
+//!   for a failing `vkQueueSubmit2`, whether one of rt's frees ran beside it; rt's frees in flight
+//!   at the loss; and the ranges rt freed in the second before the loss, as a fault report names
+//!   them (or that rt gave no time of the loss, which it gives for every loss it knows). Where rt
+//!   named the call, the fault's lines follow
+//!   (`super::fault`): the driver's report of the fault (rt's `DeviceLoss::fault`, or that rt
+//!   read none, then rt's record of the last command buffers, read from the device), and each
+//!   address it names placed among the decoders' live objects and the blocks the host sees, with
+//!   the nearest below and above where none holds it, and among the tables' objects' ranges
+//!   released before the loss. Two lines
+//!   follow, whether rt named the call or not: the command buffers committed and
 //!   not complete, the oldest committed first, each with its context, its commit's time and its
 //!   encoders' kinds, and, for one of the host's own, what its encoders render into and bind and
 //!   what its blits read and write, by the guest's ids and the host's roles (a window
 //!   swapchain's image, the scanout's import, ...); and what the oldest's encoders name: its
 //!   render passes' attachments, the heaps and resources they declare and the buffers they bind
-//!   (`super::fault`'s docs, "The command buffers in flight"). Each commit adds its command buffer
+//!   (`super::fault`'s docs, "The command buffers in flight"). Then, where the library set one
+//!   ([`at_loss`]), a line of what the GPU's other users in the process answer, given the
+//!   device's DXGI adapter: on Windows, why each Direct3D device the library's video holds on
+//!   that adapter was removed, read there and nowhere else. Each commit adds its command buffer
 //!   to its device's list before rt has it, and its first completed handler takes it off; a
 //!   window swapchain's clear at its retire, which the swapchain commits on rt itself, is listed
 //!   from before its commit until the swapchain's wait for it returns ([`DeviceLoss::listing`]).
@@ -74,11 +94,15 @@
 //! - **Copies of host pages** (`super::copied`): its encoders note each copy they set or declare
 //!   an object over, as Metal makes resident only those, and its commit adds its process's
 //!   escaped copies, which the caller names before any encoder (`reaches_escaped`) and its parts
-//!   take from it, and declares each escaped one to rt as a use that can write it, in an encoder
-//!   of rt's of its own with no dispatch, since no binding names it (`super::copied`'s docs,
-//!   "Declared to rt"); its commit copies the CPU's writes into those before rt is handed the
-//!   command buffer, and where a use of one can write it its first completed handler merges the
-//!   GPU's writes back into their pages, before core's completion-seen handlers.
+//!   take from it, when its commands may reach unbound memory (`rt::CommandBuffer::reads_unbound`
+//!   or `writes_unbound`), declaring each escaped one to rt (`declare_read_block` when only
+//!   `reads_unbound` holds, or `use_heap` in an encoder of rt's of its own with no dispatch when
+//!   `writes_unbound` holds; `super::copied`'s docs, "Declared to rt"); before copying in,
+//!   `refine_writes` demotes copies whose block `rt.wrote_block` proves no command wrote to
+//!   read-only when `!writes_unbound`. Its commit copies the CPU's writes into those before rt is
+//!   handed the command buffer, and where a use of one can still write it its first completed
+//!   handler merges the GPU's writes back into their pages, before core's completion-seen
+//!   handlers.
 //! - **Handed on** ([`hand_on`]): the completed handlers of a command buffer whose first merges a
 //!   copy back do not run on rt's completion thread, which retires every queue's work and would
 //!   wait for the merge, but on the platform's queue of handlers handed on
@@ -94,8 +118,9 @@
 //!   committed before the release, by the device's commit order (`super::texture`'s
 //!   `OwnIndices`), which its first completed handler advances as it takes it off the device's
 //!   command buffers in flight (`super::fault`'s `Flights`).
-//! - **Tiled textures** (`super::tiled`): its encoders note each tiled texture they use whose
-//!   bytes are to take, and its commit takes them first, in a command buffer committed ahead of it.
+//! - **Tiled textures the platform takes itself** (`super::tiled`): its encoders note each such
+//!   texture they use whose bytes are to take, and its commit takes them first, in a command
+//!   buffer committed ahead of it.
 //! - **A signal as it is scheduled** (`encodeSignalEventScheduled:value:`) sets the shared
 //!   event's value in the scheduled handler, as Metal signals it once the command buffer is
 //!   scheduled, in its order among the scheduled handlers.
@@ -110,7 +135,14 @@
 //!   or command predication, so no other reason holds; and it notes no way Metal's GPU fails a
 //!   command buffer from an encoder on, so `commit_part` never answers [`PartCut::Fails`] and
 //!   `fold`, the Vulkan platform's with nothing noted, lets the later part go. The guest buffer's
-//!   status, error, GPU times and handlers are core's, from its parts.
+//!   status, error, GPU times and handlers are core's, from its parts. Each part's entry in its
+//!   device's command buffers in flight says which part it is, by its number among the parts
+//!   committed, and how many there are, or have been so far while the last is to come
+//!   (`super::fault::CbParts`): a `split` or `commit_part` commits a part that is not the last.
+//! - **Its tag**: each commit gives rt's command buffer the guest's command buffer's object id
+//!   as its tag, by which rt's record of its queue's last command buffers names it
+//!   (`super::fault`'s docs, "rt's record of the last command buffers"); one of the host's own
+//!   keeps rt's 0.
 //! - **Protection options** other than 0 are unbuilt ([`Unbuilt::Protection`]): rt protects no
 //!   work, and the command buffer runs as one without them.
 //! - **The trace** (`core::trace`), where it is on: each command buffer's completion writes the
@@ -174,6 +206,22 @@ const ERROR_TIMEOUT: i64 = 2;
 /// "A lost device's line").
 const DEVICE_LOST: &str = "rt-device-lost";
 
+/// What [`at_loss`] sets: the line a device's loss adds after its own, of the lost device's DXGI
+/// adapter's LUID.
+type LossLine = fn(Option<[u8; 8]>) -> String;
+
+/// The line a device's loss adds after its own, given the device's DXGI adapter's LUID
+/// ([`at_loss`]); none where the library set none.
+static AT_LOSS: OnceLock<LossLine> = OnceLock::new();
+
+/// Sets the line a device's first loss writes after its own (the module's docs, "A lost device's
+/// line"): what `line` answers, a whole line with its newline, given the lost device's DXGI
+/// adapter's LUID (`HostGpu::luid`). The first set holds for the process. On Windows the
+/// library's video sets it, to say why each Direct3D device it holds on that adapter was removed.
+pub fn at_loss(line: fn(Option<[u8; 8]>) -> String) {
+    let _ = AT_LOSS.set(line);
+}
+
 /// The degradation code of a command buffer rt ends as in flight at its device's loss, counted
 /// once however many of its parts it ends so (the module's docs, "A lost device's line").
 const DEVICE_LOST_IN_FLIGHT: &str = "rt-device-lost-in-flight";
@@ -185,6 +233,9 @@ const IN_FLIGHT_NAMED: usize = 8;
 
 /// `MTLCommandBufferErrorOutOfMemory`.
 const ERROR_OUT_OF_MEMORY: i64 = 8;
+
+/// `MTLCommandBufferErrorInvalidResource`.
+const ERROR_INVALID_RESOURCE: i64 = 9;
 
 /// A handler as rt runs it.
 type Handler = Box<dyn FnOnce(&rt::CommandBuffer) + Send>;
@@ -447,6 +498,9 @@ fn hand_on(
     settle: Arc<SettleMark>,
 ) -> impl FnOnce(&rt::CommandBuffer) + Send + 'static {
     move |made: &rt::CommandBuffer| {
+        // rt's completion thread posts the guest's completions and raises its interrupt from the
+        // handlers it runs: on the guest's wake path (`crate::os::ask_wake_slice`).
+        crate::os::ask_wake_slice();
         // When it entered, and the GPU's idle before it and its end, for the decoder's handlers'
         // trip, and its record on the card (`core::trip`).
         let entered = crate::core::trip::stamp();
@@ -481,6 +535,9 @@ fn hand_on(
             SerialQueue::new(&crate::os::OsThreads::new(), "reims-vgpu.rt-handed-on")
         });
         queue.exec_async(move || {
+            // The handlers handed on post the guest's completions and raise its interrupt: on
+            // the guest's wake path (`crate::os::ask_wake_slice`), from whichever worker runs them.
+            crate::os::ask_wake_slice();
             let Some(step) = crate::exit_gate::step() else {
                 crate::exit_gate::stay()
             };
@@ -522,8 +579,8 @@ pub struct RtCommandBuffer {
     kept: Kept,
     /// Its error as Metal's, made as it completes ([`Failure`]).
     failure: Arc<Failure>,
-    /// Its process's escaped copies (`super::copied`), which each of its commits syncs, as do
-    /// its parts', where the caller named them (`reaches_escaped`).
+    /// Its process's escaped copies (`super::copied`), which each of its commits (and its parts')
+    /// that may reach unbound memory syncs, where the caller named them (`reaches_escaped`).
     escapes: OnceLock<EscapedCopies>,
     /// Whether its completed handlers, handed on, have run ([`hand_on`]).
     handed: Arc<Handed>,
@@ -531,6 +588,12 @@ pub struct RtCommandBuffer {
     /// from was (`super::fault::Flights::resets`): its completion merges nothing back into the
     /// guest's pages once another came (`super::copied`'s docs, "Not after a reset").
     resets: u64,
+    /// Its command buffer's parts, which each part cut from it shares, for its entry in its
+    /// device's command buffers in flight (`super::fault::CbParts`): each commit counts one.
+    parts: Arc<super::fault::CbParts>,
+    /// Whether its commit is a cut's (`split`, `commit_part`), its part not its command buffer's
+    /// last.
+    cut: AtomicBool,
 }
 
 /// A command buffer's error as Metal's (the module's docs, "What a completed handler learns"):
@@ -541,8 +604,8 @@ struct Failure {
     error: OnceLock<NsErrorText>,
     /// Its device's loss ([`RtDevice::loss`]).
     loss: Arc<DeviceLoss>,
-    /// rt's cause of its device's loss (rt's `Device::loss`), which the loss's line names.
-    cause: Box<dyn Fn() -> Option<rt::DeviceLoss> + Send + Sync>,
+    /// What rt says of its device's loss ([`LossCause`]), which the loss's lines name.
+    cause: Box<dyn Fn() -> LossCause + Send + Sync>,
     /// The guest's names for its work, which its line names where rt ends it as in flight at the
     /// loss, as its caller named them, or the command buffer it was cut from held them
     /// (`names_work`).
@@ -576,6 +639,18 @@ impl Failure {
     }
 }
 
+/// What rt says of a device's loss, which the loss's lines name (the module's docs, "A lost
+/// device's line"), each `None` before the loss.
+#[derive(Default)]
+struct LossCause {
+    /// Its cause: the Vulkan call it came at, what that returned, and the fault's report (rt's
+    /// `Device::loss`).
+    loss: Option<rt::DeviceLoss>,
+    /// When it came against the last completion of the device's work rt saw (rt's
+    /// `Device::loss_timing`).
+    timing: Option<rt::LossTiming>,
+}
+
 /// A device's loss as its command buffers see it (the module's docs, "What a completed handler
 /// learns" and "A lost device's line"), which each of them keeps.
 pub struct DeviceLoss {
@@ -598,6 +673,9 @@ pub struct DeviceLoss {
     /// (`super::fault`'s docs, "The command buffers in flight"), by their commit order, which the
     /// platform's own indices given back wait on (`super::texture`'s `OwnIndices`).
     flights: Arc<super::fault::Flights>,
+    /// Its GPU's DXGI adapter's LUID (`HostGpu::luid`), which [`at_loss`]'s line is given; `None`
+    /// where the device names none.
+    luid: Option<[u8; 8]>,
 }
 
 impl DeviceLoss {
@@ -617,7 +695,14 @@ impl DeviceLoss {
             open: AtomicI64::new(0),
             watch,
             flights: Arc::default(),
+            luid: None,
         }
+    }
+
+    /// The loss of a device on the DXGI adapter of `luid` (`HostGpu::luid`), which [`at_loss`]'s
+    /// line is given.
+    pub fn on_adapter(self, luid: Option<[u8; 8]>) -> DeviceLoss {
+        DeviceLoss { luid, ..self }
     }
 
     /// What its fault is placed among (`super::fault`).
@@ -696,9 +781,9 @@ impl DeviceLoss {
     }
 
     /// A command buffer failed with the device lost: counted, and the first writes the loss's
-    /// line, with rt's cause, which `cause` reads, and the lines that follow it (the module's
-    /// docs, "A lost device's line").
-    fn lost(&self, cause: &dyn Fn() -> Option<rt::DeviceLoss>) {
+    /// line, with what rt says of it, which `cause` reads ([`LossCause`]), and the lines that
+    /// follow it (the module's docs, "A lost device's line").
+    fn lost(&self, cause: &dyn Fn() -> LossCause) {
         crate::answer::count_kind(DEVICE_LOST);
         if self.said.swap(true, Ordering::SeqCst) {
             return;
@@ -706,8 +791,8 @@ impl DeviceLoss {
         // The loss's time, as the host has it (`super::fault`'s docs).
         let when = super::fault::wall_now();
         let open = self.open.load(Ordering::SeqCst).max(0);
-        let cause = cause();
-        let at = match &cause {
+        let LossCause { loss, timing } = cause();
+        let at = match &loss {
             Some(rt::DeviceLoss { call, result, .. }) => format!(" at {call} ({result:?})"),
             None => " with no call rt named".to_owned(),
         };
@@ -717,15 +802,28 @@ impl DeviceLoss {
              makes the device again ({DEVICE_LOST})\n",
             self.gpu
         ));
+        // When the loss came against the GPU's last completion rt saw.
+        let timing = match timing {
+            Some(timing) => timing.to_string(),
+            None => "rt gave no time of the loss".to_owned(),
+        };
+        say_lost(&format!(
+            "reims-vgpu: the rt platform's device on {} at its loss: {timing}\n",
+            self.gpu
+        ));
         // The driver's report of the fault, its addresses placed (`super::fault`).
-        if let Some(cause) = &cause {
-            for line in self.watch.lines(&self.gpu, cause.fault.as_deref(), when) {
+        if let Some(loss) = &loss {
+            for line in self.watch.lines(&self.gpu, loss.fault.as_deref(), when) {
                 say_lost(&line);
             }
         }
         // The command buffers committed and not complete (`super::fault`).
         for line in self.flights.lines(&self.gpu, when) {
             say_lost(&line);
+        }
+        // What the GPU's other users answer, read here alone (`at_loss`).
+        if let Some(line) = AT_LOSS.get() {
+            say_lost(&line(self.luid));
         }
     }
 }
@@ -809,7 +907,10 @@ impl RtCommandBuffer {
         let failure = Arc::new(Failure {
             error: OnceLock::new(),
             loss: Arc::clone(device.loss()),
-            cause: Box::new(move || rt_device.loss()),
+            cause: Box::new(move || LossCause {
+                loss: rt_device.loss(),
+                timing: rt_device.loss_timing(),
+            }),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
         });
@@ -824,6 +925,8 @@ impl RtCommandBuffer {
             escapes: OnceLock::new(),
             handed: Arc::default(),
             resets,
+            parts: Arc::default(),
+            cut: AtomicBool::new(false),
         }
     }
 
@@ -921,6 +1024,7 @@ impl RtCommandBuffer {
                 let mut part =
                     RtCommandBuffer::new(made, self.queue.clone(), self.device.clone_ref());
                 part.resets = self.resets;
+                part.parts = Arc::clone(&self.parts);
                 if let Some(escapes) = self.escapes.get() {
                     let _ = part.escapes.set(escapes.clone());
                 }
@@ -1018,11 +1122,11 @@ impl Kept {
         self.1.add(texture, how);
         self.2.used(texture);
         let writes = match how {
-            Use::Sampled => texture.shader_writes(),
+            Use::DispatchSlot | Use::DrawSlot => texture.shader_writes(),
             Use::Blitted => false,
             Use::Rendered | Use::BlittedInto => true,
         };
-        self.4.add(texture.copied(), writes);
+        self.4.texture(texture, writes);
     }
 
     /// Fails the command buffer with `Internal` (1), unless it was failed already: a dispatch of
@@ -1168,15 +1272,17 @@ fn status(status: rt::CommandBufferStatus) -> CommandBufferStatus {
 }
 
 /// rt's error as Metal's `NSError` (the module's docs): `Timeout` for the first command buffer
-/// lost in flight on the device whose loss is `loss`, `Internal` for any other; a command buffer
-/// that fails with its device lost tells `loss`, with rt's cause, which `cause` reads
-/// ([`DeviceLoss::lost`]), and one lost in flight the guest's names for its work, `work`, where
-/// its caller named them, or its number on the device's list of command buffers in flight,
-/// `flight`, 0 for none ([`DeviceLoss::lost_in_flight`]).
+/// lost in flight on the device whose loss is `loss`, `InvalidResource` for one a command failed
+/// that used a texture of `Memoryless` storage, `OutOfMemory` for one rt ended because its
+/// submission ran out of memory, its device kept, `Internal` for any other; a command buffer
+/// that fails with its device lost tells `loss`, with what rt says of it, which `cause` reads
+/// ([`LossCause`], [`DeviceLoss::lost`]), and one lost in flight the guest's names for its work,
+/// `work`, where its caller named them, or its number on the device's list of command buffers in
+/// flight, `flight`, 0 for none ([`DeviceLoss::lost_in_flight`]).
 fn ns_error(
     error: rt::CommandBufferError,
     loss: &DeviceLoss,
-    cause: &dyn Fn() -> Option<rt::DeviceLoss>,
+    cause: &dyn Fn() -> LossCause,
     work: Option<&WorkNames>,
     flight: u64,
 ) -> NsErrorText {
@@ -1192,6 +1298,8 @@ fn ns_error(
         {
             ERROR_TIMEOUT
         }
+        rt::CommandBufferError::InvalidResource => ERROR_INVALID_RESOURCE,
+        rt::CommandBufferError::OutOfMemory => ERROR_OUT_OF_MEMORY,
         _ => ERROR_INTERNAL,
     };
     NsErrorText {
@@ -1279,16 +1387,17 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         recorded_answer
     }
 
-    /// Hands rt the held handlers (the module's docs), then commits, its process's escaped copies
-    /// declared to rt first, the copies of host pages it used and those escaped ones copied in
-    /// and, those a use of which can write them, merged back first of the completed handlers
-    /// (`super::copied`), which are then handed on ([`hand_on`]), then the bytes of the tiled
-    /// textures it used taken (`super::tiled`). A second commit is Metal's refusal, counted; a
-    /// commit rt refuses is counted, and its handlers never run, as is one whose escaped copies'
-    /// declaration rt refuses. In a process that records, the recorder writes the memory it reaches
-    /// that changed before rt has it ([`crate::recorder::before_commit`]), and takes what its GPU
-    /// work wrote after the merge of the host pages it copied, before core's handlers can tell
-    /// the guest ([`crate::recorder::completion_seen`]).
+    /// Hands rt the held handlers (the module's docs), then commits, declaring its process's
+    /// escaped copies to rt first when its commands may reach unbound memory, refining writes
+    /// against `rt.wrote_block`, copying in the copies of host pages it used and any synced
+    /// escaped ones, and merging back those a use of which can write them first of the completed
+    /// handlers (`super::copied`), which are then handed on ([`hand_on`]), then the bytes of the
+    /// tiled textures it used taken (`super::tiled`). A second commit is Metal's refusal, counted;
+    /// a commit rt refuses is counted, and its handlers never run, as is one whose escaped copies'
+    /// declaration rt refuses. In a process that records, the recorder writes the memory it
+    /// reaches that changed before rt has it ([`crate::recorder::before_commit`]), and takes what
+    /// its GPU work wrote after the merge of the host pages it copied, before core's handlers can
+    /// tell the guest ([`crate::recorder::completion_seen`]).
     fn commit(&self, on: OnFault) -> RaiseResult<()> {
         let recorded_call = crate::recorder::rec_call!("commit", self);
         let recorded_answer = crate::recorder::run(|| -> RaiseResult<()> {
@@ -1339,11 +1448,19 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                     failure.completed(made.error());
                 }),
             );
+            let (reads_unbound, writes_unbound) =
+                (self.rt.reads_unbound(), self.rt.writes_unbound());
             let escaped = match self.escapes.get() {
-                Some(escapes) => self.kept.copies().escaped(escapes),
-                None => Vec::new(),
+                Some(escapes) if reads_unbound || writes_unbound => {
+                    self.kept.copies().escaped(escapes, writes_unbound)
+                }
+                _ => Vec::new(),
             };
-            let copies = self.kept.copies().take();
+            let mut copies = self.kept.copies().take();
+            // The ranges named to the device copies of the Managed buffers its uses name, which
+            // rt takes at this commit (`super::copied`'s docs, "Named to a device copy").
+            let taken = super::copied::take_named(&mut copies);
+            super::copied::refine_writes(&mut copies, &self.rt, writes_unbound);
             let merges = super::copied::writes(&copies);
             let flights = Arc::clone(&self.failure.loss.flights);
             if let Some(merge) = super::copied::merging(&copies, flights, self.resets) {
@@ -1363,7 +1480,15 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
             };
             let committed = || -> Result<(), rt::Error> {
                 if !submission.is_empty() {
-                    self.rt.add_scheduled_handler(run(submission))?;
+                    let handlers = run(submission);
+                    // rt's submit thread posts onto the guest's queues and raises its interrupt
+                    // from the handlers it runs: on the guest's wake path
+                    // (`crate::os::ask_wake_slice`).
+                    let asking = move |made: &rt::CommandBuffer| {
+                        crate::os::ask_wake_slice();
+                        handlers(made);
+                    };
+                    self.rt.add_scheduled_handler(asking)?;
                 }
                 let handed = Arc::clone(&self.handed);
                 let card = crate::core::trip::card();
@@ -1376,13 +1501,19 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                     card.clone(),
                     settles,
                 ))?;
-                super::copied::declare(&self.rt, &escaped)?;
+                super::copied::declare(&self.rt, &escaped, writes_unbound)?;
                 super::copied::copy_in(&copies);
                 self.kept.takes().take(&self.device);
                 // Not complete until its first completed handler runs, which a refusal never runs.
                 let loss = &self.failure.loss;
+                let work = self.failure.work.get();
+                let part = super::fault::PartOf {
+                    at: self.parts.committed(!self.cut.load(Ordering::Relaxed)),
+                    parts: Arc::clone(&self.parts),
+                };
                 let number = loss.flights.add(super::fault::Flight {
-                    cb: self.failure.work.get().map(|work| work.cb()),
+                    cb: work.map(|work| work.cb()),
+                    part: Some(part),
                     by: super::fault::CommittedBy::Platform,
                     committed: super::fault::wall_now(),
                     encoders,
@@ -1390,6 +1521,12 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 self.failure.flight.store(number, Ordering::SeqCst);
                 settle.number.store(number, Ordering::SeqCst);
                 loss.open.fetch_add(1, Ordering::SeqCst);
+                // rt's record of its queue's last command buffers, which rt reads at its commit,
+                // names it by the guest's command buffer (`super::fault`'s docs, "rt's record of
+                // the last command buffers").
+                if let Some(work) = work {
+                    self.rt.set_tag(work.cb());
+                }
                 let called = crate::core::trip::stamp();
                 if let Some(card) = &card {
                     card.commits();
@@ -1413,8 +1550,13 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 }
                 committed
             };
-            if let Err(error) = committed() {
-                rt_refused(sel, &error);
+            match committed() {
+                Ok(()) => {}
+                Err(error) => {
+                    // rt's ranges are named still, for its next commit that names each buffer.
+                    taken.give_back();
+                    rt_refused(sel, &error);
+                }
             }
             Ok(())
         });
@@ -1550,7 +1692,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 };
                 Ok(match self.rt.render_command_encoder(&pass) {
                     Ok(encoder) => {
-                        super::precision::noted(sel, pass.precision_note());
+                        super::precision::noted(sel, pass.precision_notes());
                         let (mark, kept) = (self.opened(), self.kept.clone());
                         let targets = render_pass_descriptor.targets();
                         for target in &targets {
@@ -1715,6 +1857,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
                 let Some(next) = self.next_part() else {
                     return Ok(None);
                 };
+                self.cut.store(true, Ordering::Relaxed);
                 self.commit(on)?;
                 Ok(Some(next))
             },
@@ -1748,6 +1891,7 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
             if let Some(reason) = self.kept_whole_by() {
                 return Ok(PartCut::Whole(reason));
             }
+            self.cut.store(true, Ordering::Relaxed);
             self.commit(on)?;
             Ok(PartCut::Cut)
         });
@@ -1772,8 +1916,9 @@ impl CommandBuffer<RtPlatform> for RtObj<RtCommandBuffer> {
         crate::recorder::rec_done!(recorded_call, ());
     }
 
-    /// Keeps `escapes`, its process's escaped copies, which each of its commits syncs, and each
-    /// part's cut from it (`super::copied`, the module's docs); the first named alone is kept.
+    /// Keeps `escapes`, its process's escaped copies, which each commit of it or of a part cut
+    /// from it syncs when its commands may reach unbound memory (`super::copied`, the module's
+    /// docs); the first named alone is kept.
     fn reaches_escaped(&self, escapes: &EscapedCopies) {
         let _ = self.escapes.set(escapes.clone());
     }
@@ -1808,15 +1953,17 @@ mod tests {
     /// rt's errors are Metal's, in Metal's command buffer domain, as Metal answers its GPU's
     /// recovery: of a lost device's work, the first command buffer lost in flight the hang,
     /// `Timeout` (2), once for the device, and every other its victim, `Internal` (1), as is a
-    /// command buffer ended unrun; each command buffer keeps the answer of its first read. rt's
-    /// statuses are Metal's values.
+    /// command buffer ended unrun; one a command failed that used a memoryless texture
+    /// `InvalidResource` (9), and one rt ended because its submission ran out of memory
+    /// `OutOfMemory` (8), neither of which takes anything of the device's hang; each command
+    /// buffer keeps the answer of its first read. rt's statuses are Metal's values.
     #[test]
     fn rt_s_errors_and_statuses_are_metal_s() {
-        use rt::CommandBufferError::{DeviceLost, NotRun};
+        use rt::CommandBufferError::{DeviceLost, InvalidResource, NotRun, OutOfMemory};
         let codes = |errors: &[rt::CommandBufferError]| {
             let loss = DeviceLoss::new("a GPU".to_owned());
             (errors.iter())
-                .map(|&e| ns_error(e, &loss, &|| None, None, 0))
+                .map(|&e| ns_error(e, &loss, &LossCause::default, None, 0))
                 .inspect(|e| assert_eq!(e.domain, ERROR_DOMAIN))
                 .map(|e| e.code)
                 .collect::<Vec<_>>()
@@ -1826,12 +1973,15 @@ mod tests {
         assert_eq!(codes(&[in_flight, in_flight, held]), [2, 1, 1]);
         assert_eq!(codes(&[held, NotRun, in_flight, in_flight]), [1, 1, 2, 1]);
         assert_eq!(codes(&[NotRun, held]), [1, 1]);
+        let codes_of_invalid = codes(&[InvalidResource, in_flight, InvalidResource, in_flight]);
+        assert_eq!(codes_of_invalid, [9, 2, 9, 1]);
+        assert_eq!(codes(&[OutOfMemory, in_flight, OutOfMemory]), [8, 2, 8]);
         // A command buffer keeps its answer; the device's next one lost in flight is a victim.
         let loss = Arc::new(DeviceLoss::new("a GPU".to_owned()));
         let failure = |loss: &Arc<DeviceLoss>| Failure {
             error: OnceLock::new(),
             loss: Arc::clone(loss),
-            cause: Box::new(|| None),
+            cause: Box::new(LossCause::default),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
         };
@@ -1856,9 +2006,10 @@ mod tests {
     /// naming its GPU, the Vulkan call rt names as its loss and what it returned, and how many of
     /// its command buffers were committed and not complete then, the failing one among them; each
     /// command buffer that fails so is counted, once however often its error is read (the
-    /// module's docs, "A lost device's line"). The fault's lines follow it, here the one that rt
-    /// read no report (`super::fault`). Where rt names no call, the line says so, and no fault's
-    /// line follows.
+    /// module's docs, "A lost device's line"). The line right after it says when the loss came,
+    /// here that rt gave no time of it, and the fault's lines follow, here the one that rt read
+    /// no report (`super::fault`). Where rt names no call, the line says so, and no fault's line
+    /// follows.
     #[test]
     fn a_lost_device_writes_one_line_and_counts_each_command_buffer() {
         use rt::CommandBufferError::{DeviceLost, NotRun};
@@ -1868,12 +2019,13 @@ mod tests {
         let failure = || Failure {
             error: OnceLock::new(),
             loss: Arc::clone(&loss),
-            cause: Box::new(|| {
-                Some(rt::DeviceLoss {
+            cause: Box::new(|| LossCause {
+                loss: Some(rt::DeviceLoss {
                     call: "vkQueueSubmit2",
                     result: ash::vk::Result::ERROR_DEVICE_LOST,
                     fault: None,
-                })
+                }),
+                timing: None,
             }),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
@@ -1900,6 +2052,13 @@ mod tests {
             ]
         );
         assert_eq!(
+            said_lost(" on A GPU (1234:5678) at its loss: "),
+            [
+                "reims-vgpu: the rt platform's device on A GPU (1234:5678) at its loss: rt gave no \
+                 time of the loss\n"
+            ]
+        );
+        assert_eq!(
             said_lost(" on A GPU (1234:5678) faulted: "),
             [
                 "reims-vgpu: the rt platform's device on A GPU (1234:5678) faulted: rt read no \
@@ -1915,7 +2074,7 @@ mod tests {
         let unnamed = Failure {
             error: OnceLock::new(),
             loss: Arc::clone(&other),
-            cause: Box::new(|| None),
+            cause: Box::new(LossCause::default),
             work: OnceLock::new(),
             flight: AtomicU64::new(0),
         };
@@ -1956,7 +2115,7 @@ mod tests {
             let failure = Failure {
                 error: OnceLock::new(),
                 loss: Arc::clone(&loss),
-                cause: Box::new(|| None),
+                cause: Box::new(LossCause::default),
                 work: OnceLock::new(),
                 flight: AtomicU64::new(0),
             };
@@ -1998,6 +2157,7 @@ mod tests {
         let frame = failure(None);
         let listed = loss.flights.add(Flight {
             cb: None,
+            part: None,
             by: CommittedBy::Platform,
             committed: 0,
             encoders: vec![clear, blit],
@@ -2051,7 +2211,8 @@ mod tests {
     /// swapchain reports one its own Vulkan call meets first) is the device's: it is lost, a
     /// command buffer committed after it ends with Metal's `MTLCommandBufferErrorInternal` (1),
     /// its status an error, as its completed handler is told, and the device's line names the
-    /// reported call and result (the module's docs, "A lost device's line").
+    /// reported call and result, the line right after it rt's timing of the loss (rt's
+    /// `Device::loss_timing`; the module's docs, "A lost device's line").
     #[test]
     fn a_loss_reported_to_rt_is_the_device_s_and_its_line_names_the_call_on_vulkan() {
         let platform = RtPlatform::new();
@@ -2086,6 +2247,89 @@ mod tests {
         assert_eq!((told.0, answered(told.1)), failed);
         let lines = said_lost(reported);
         assert_eq!(lines.len(), 1, "{lines:?}");
+        let timing = device
+            .rt()
+            .loss_timing()
+            .expect("rt's timing of the loss it was told");
+        let said = SAID_LOST.lock().clone();
+        let at = said.iter().position(|line| line.contains(reported));
+        let next = said
+            .get(at.expect("the loss's line") + 1)
+            .expect("a line after the loss's");
+        assert!(
+            next.ends_with(&format!(" at its loss: {timing}\n")),
+            "{next:?}"
+        );
+    }
+
+    /// On the GPU the test holds, a command buffer whose blit reads a texture of `Memoryless`
+    /// storage, which rt fails as Metal fails it (rt's `CommandBufferError::InvalidResource`),
+    /// ends with Metal's `MTLCommandBufferErrorInvalidResource` (9), its status an error, as its
+    /// completed handler is told. The blit's encode answers as recorded, as Metal's call takes it,
+    /// and no refusal is counted.
+    #[test]
+    fn a_memoryless_texture_s_blit_fails_its_command_buffer_as_invalid_resource_on_vulkan() {
+        use crate::core::platform::types::{MtlOrigin, MtlSize};
+        use crate::core::platform::values::TextureDesc;
+
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let desc = TextureDesc {
+            pixel_format: 70,
+            width: 4,
+            height: 4,
+            usage: 0x4,
+            // MTLResourceStorageModeMemoryless.
+            resource_options: Some(0x30),
+            ..TextureDesc::default()
+        };
+        let made = device.new_texture(on, &platform.texture_descriptor(&desc));
+        let memoryless = made.expect("never a raise").expect("a memoryless texture");
+        let out = device.new_buffer_of_length(on, 64, 0);
+        let out = out.expect("never a raise").expect("a buffer");
+        let refusals = RtRefusal::ALL.map(|kind| counted(kind.code()));
+        let made = queue.command_buffer(on).expect("never a raise");
+        let made = made.expect("a command buffer");
+        let told = Arc::new(Mutex::new(None));
+        let tell = Arc::clone(&told);
+        let see: CompletedHandler = Box::new(move |info: CompletedInfo| {
+            *tell.lock() = Some((info.status, info.error));
+        });
+        assert_eq!(made.add_completed_handler(on, see), Ok(()));
+        let blit = made.blit_encoder(on).expect("never a raise");
+        let blit = blit.expect("a blit encoder");
+        let copy = BlitCmd::CopyTextureToBuffer {
+            source_texture: &memoryless,
+            source_slice: 0,
+            source_level: 0,
+            source_origin: MtlOrigin::default(),
+            source_size: MtlSize::new(4, 4, 1),
+            destination_buffer: &out,
+            destination_offset: 0,
+            destination_bytes_per_row: 16,
+            destination_bytes_per_image: 64,
+        };
+        assert_eq!(
+            blit.encode(on, copy),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(
+            blit.encode(on, BlitCmd::EndEncoding),
+            Ok(crate::core::platform::Encoded::RECORDED)
+        );
+        assert_eq!(made.commit(on), Ok(()));
+        assert_eq!(made.wait_until_completed(on), Ok(()));
+        let answered = |e: Option<NsErrorText>| e.map(|e| (e.domain, e.code));
+        let failed = (
+            CommandBufferStatus::ERROR,
+            Some((ERROR_DOMAIN.to_owned(), ERROR_INVALID_RESOURCE)),
+        );
+        assert_eq!((made.status(), answered(made.error())), failed);
+        let told = told.lock().take().expect("the completed handler ran");
+        assert_eq!((told.0, answered(told.1)), failed);
+        assert_eq!(RtRefusal::ALL.map(|kind| counted(kind.code())), refusals);
     }
 
     /// On the GPU the test holds, the device's settle waits for a command buffer committed before
@@ -2475,6 +2719,45 @@ mod tests {
         assert_eq!((made.status(), answered(made.error())), failed);
     }
 
+    /// On the GPU the test holds: rt's submit and completion threads run a command buffer's
+    /// scheduled and completed handlers, which post onto the guest's queues and raise its
+    /// interrupt, so each runs them with the wake slice (`crate::os::ask_wake_slice`), under the
+    /// name rt gives it, which the slice's lines know it by. A rename of rt's threads, a handler
+    /// moved off them, or one run before the thread asked shows here.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rt_s_submit_and_completion_threads_run_handlers_with_the_wake_slice_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = queue.command_buffer(on).expect("never a raise");
+        let made = made.expect("a command buffer");
+        type Ran = Arc<Mutex<Vec<(&'static str, Option<String>, u64)>>>;
+        let ran: Ran = Arc::new(Mutex::new(Vec::new()));
+        let note = |ran: &Ran, handler: &'static str| {
+            let name = std::thread::current().name().map(str::to_owned);
+            ran.lock().push((handler, name, crate::os::own_slice()));
+        };
+        let (on_submit, on_complete) = (Arc::clone(&ran), Arc::clone(&ran));
+        let scheduled: ScheduledHandler = Box::new(move || note(&on_submit, "scheduled"));
+        let completed: CompletedHandler =
+            Box::new(move |_: CompletedInfo| note(&on_complete, "completed"));
+        assert_eq!(made.add_scheduled_handler(on, scheduled), Ok(()));
+        assert_eq!(made.add_completed_handler(on, completed), Ok(()));
+        assert_eq!(made.commit(on), Ok(()));
+        assert_eq!(made.wait_until_completed(on), Ok(()));
+        let wake = crate::os::WAKE_SLICE_NS;
+        let thread = |name: &str| Some(name.to_owned());
+        assert_eq!(
+            *ran.lock(),
+            [
+                ("scheduled", thread("m2v-submit"), wake),
+                ("completed", thread("m2v-complete"), wake),
+            ]
+        );
+    }
+
     /// Command buffers on the GPU the test holds: handlers in core's order whatever the order
     /// added, each completed handler told the status and GPU times; a handler added after the
     /// commit, and a second commit, refused and counted; kept whole once committed, and while it
@@ -2696,6 +2979,11 @@ mod tests {
         assert_eq!(third.wait_until_completed(on), Ok(()));
         let statuses = [&first, &second, &third].map(|part| part.status());
         assert_eq!(statuses, [completed; 3]);
+        // The parts share their command buffer's count, which names each part in a loss's lines
+        // (`super::fault::PartOf`): three committed, the third by `commit`, the last.
+        let shared = [&second, &third].map(|part| Arc::ptr_eq(&part.parts, &first.parts));
+        assert_eq!(shared, [true; 2]);
+        assert_eq!(first.parts.read(), (3, true));
         // SAFETY: a Shared buffer's contents are mapped, 48 bytes long.
         let bytes = unsafe { std::slice::from_raw_parts(buffer.contents().as_ptr::<u8>(), 48) };
         assert_eq!(bytes, [0x5a; 48]);
@@ -2706,6 +2994,8 @@ mod tests {
         assert_eq!(let_go.commit_part(on), Ok(PartCut::Cut));
         assert_eq!(let_go.wait_until_completed(on), Ok(()));
         assert_eq!(let_go.status(), completed);
+        // A part cut and none after it: one committed, its last to come.
+        assert_eq!(let_go.parts.read(), (1, false));
 
         // Protection options.
         let protected = made();
@@ -2730,6 +3020,46 @@ mod tests {
         assert_eq!(protected.commit(on), Ok(()));
         assert_eq!(protected.wait_until_completed(on), Ok(()));
         assert_eq!(protected.status(), completed);
+    }
+
+    /// On the GPU the test holds, with no fault: each commit gives rt's command buffer the
+    /// guest's command buffer's object id as its tag (the module's docs, "Its tag"), each part
+    /// cut from it too, and rt's record of its queue's last command buffers names both parts by
+    /// it; one its caller named no work for keeps rt's 0.
+    #[test]
+    fn a_commit_tags_rt_s_command_buffer_with_the_guest_s_id_on_vulkan() {
+        let platform = RtPlatform::new();
+        let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+        let on = OnFault::Return;
+        let queue = device.new_command_queue().expect("a command queue");
+        let made = || {
+            let made = queue.command_buffer(on).expect("never a raise");
+            made.expect("a command buffer")
+        };
+        let id = 0x500_0000_0021;
+        // The guest's, in two parts: the first committed by `split`, the second by `commit`.
+        let first = made();
+        first.names_work(&Arc::new(WorkNames::new(id)));
+        assert_eq!(first.rt().tag(), 0, "tagged before its commit");
+        let second = first.split(on).expect("never a raise");
+        let second = second.expect("the next part");
+        assert_eq!(
+            second.rt().tag(),
+            0,
+            "the next part tagged before its commit"
+        );
+        assert_eq!(second.commit(on), Ok(()));
+        assert_eq!(second.wait_until_completed(on), Ok(()));
+        assert_eq!([&first, &second].map(|part| part.rt().tag()), [id; 2]);
+        // The host's own.
+        let host = made();
+        assert_eq!(host.commit(on), Ok(()));
+        assert_eq!(host.wait_until_completed(on), Ok(()));
+        assert_eq!(host.rt().tag(), 0);
+        // rt's record, read from the device as a loss with no fault report reads it.
+        let recent = device.rt().recent_command_buffers();
+        let tagged = recent.iter().filter(|recent| recent.tag == id).count();
+        assert_eq!(tagged, 2, "{recent:?}");
     }
 
     /// On the GPU the test holds, work committed on any command queue once a command buffer was

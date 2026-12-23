@@ -402,9 +402,9 @@ pub(crate) struct LibraryJob<P: Platform> {
     pub(crate) obj_id: u64,
     /// The create's seqno, which its `COMPLETE` carries.
     pub(crate) seqno: u64,
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     /// The key the guest sent with the bytes.
-    guest_key: Option<LibraryKey>,
+    pub(crate) guest_key: Option<LibraryKey>,
     slot: Arc<LibrarySlot<P>>,
     /// The device's resets when it was prepared.
     resets: u64,
@@ -710,6 +710,29 @@ impl<P: Platform> GraphicsDecoder<P> {
         })
     }
 
+    /// Prepares a [`LibraryJob`] directly from snapshotted library bytes for silent replay.
+    pub(crate) fn prepare_library_bytes(
+        &self,
+        obj_id: u64,
+        bytes: Vec<u8>,
+        guest_key: Option<LibraryKey>,
+    ) -> LibraryJob<P> {
+        let slot = LibrarySlot::new();
+        let resets = {
+            let mut libraries = self.shared.libraries.lock();
+            libraries.making.insert(obj_id, Arc::clone(&slot));
+            libraries.resets
+        };
+        LibraryJob {
+            obj_id,
+            seqno: 0,
+            bytes,
+            guest_key,
+            slot,
+            resets,
+        }
+    }
+
     /// One `LIBRARY_FROM_REGION` chunk: its bytes are copied out once (so the platform parses
     /// memory the guest cannot change under it), its ack is written so the guest may reuse the
     /// block, and the library's whole bytes are handed back once the chunks reach its length. A
@@ -757,15 +780,20 @@ impl<P: Platform> GraphicsDecoder<P> {
         {
             return Err(DecodeError::Malformed);
         }
-        // At most twice what came, and never past the stated length, which the check above
-        // holds the chunk within.
-        let came = bytes.len() + chunk.len();
-        if came > bytes.capacity() {
-            let stated = usize::try_from(m.total_length).unwrap_or(usize::MAX);
-            let grown = came.max(bytes.len().saturating_mul(2)).min(stated);
-            bytes.reserve_exact(grown - bytes.len());
+        if bytes.is_empty() {
+            // The first chunk is already an owned snapshot, independent of the reused block.
+            bytes = chunk;
+        } else {
+            // At most twice what came, and never past the stated length, which the check above
+            // holds the chunk within.
+            let came = bytes.len() + chunk.len();
+            if came > bytes.capacity() {
+                let stated = usize::try_from(m.total_length).unwrap_or(usize::MAX);
+                let grown = came.max(bytes.len().saturating_mul(2)).min(stated);
+                bytes.reserve_exact(grown - bytes.len());
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        bytes.extend_from_slice(&chunk);
         if (bytes.len() as u64) < m.total_length {
             chunks.insert(m.obj_id, bytes);
             return Ok(None);
@@ -1098,5 +1126,16 @@ pub(crate) mod tests {
             whole.capacity()
         );
         assert_eq!(kept(31), None);
+
+        // A new first chunk replaces an incomplete library, even when it is also the last.
+        assert_eq!(dec.take_library_chunk(&chunk(32, 0, 64, total)), Ok(None));
+        let whole = dec
+            .take_library_chunk(&chunk(32, 0, 100, 100))
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept(32), None);
+        assert!(region.write(staging, &[0; 100]));
+        assert_eq!(whole, air);
+        assert!(whole.capacity() <= 100);
     }
 }

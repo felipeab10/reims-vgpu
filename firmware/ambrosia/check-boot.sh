@@ -106,8 +106,10 @@
 #              written in this run. Its detail is the host's last count of IOSurface device
 #              caches (made, deferred, carrying pages, refused) and the kext's own count lines
 #              this boot (counted, not counted). Zero deferred while caches were made, no count
-#              line, or no count that counted is printed as a finding under the verdict, not a
-#              failure.
+#              line while caches were made, or no count that counted is printed as a finding
+#              under the verdict, not a failure. Where the host's log has no count of its
+#              caches, which it logs only once one is made, the kext's lack of a count line is
+#              not applicable, and the detail says so.
 #   ax-matrix  WindowServer set the display's accessibility matrix: this boot's log has no "not able
 #              to set accessibility matrix" line (ReimsGraphics' colour filter, its set_parameter).
 #   icc        WindowServer's ICC chain took (ReimsGraphics' set_block, RgfxMobileICC.hpp): this
@@ -120,8 +122,18 @@
 #              AMFI refuses a signature it rejects, through RgfxGate's signature hook, with the
 #              guest up: a copy of /usr/bin/true signed ad hoc with com.apple.rootless.install, an
 #              entitlement only Apple's signatures may carry, is killed (exit 137), and 5 s later
-#              kern.bootsessionuuid is the login's. It runs last of the guest's checks, after
-#              every read of this boot's log, as a failure can take the guest down.
+#              kern.bootsessionuuid is the login's. It runs last of the guest's checks before the
+#              power-off, after every read of this boot's log, as a failure can take the guest down.
+#   poweroff   the guest powers itself off, last, after the screendump: its `sudo shutdown -h now`
+#              over SSH, then QMP's SHUTDOWN event with the reason guest-shutdown (the guest's PSCI
+#              SYSTEM_OFF) within 60 s of it under HVF and KVM, 300 s under TCG, after which QEMU
+#              exits; QEMU is stopped only after this. A run ended by QMP's quit alone would pass a
+#              guest that never powers off (docs/lessons.md). The 60 s are over 5 times the slowest
+#              power-off measured of our own guests, x86-64 macOS's `shutdown -h now` in 6 to 11 s
+#              (docs/qemu.md, docs/lessons.md); an arm64 guest's on Ambrosia has not been measured.
+#              A failure names the wait and QMP's status at its end ("guest did not power off
+#              within 60 s of its shutdown (QMP status: running)"), the events before it, as a
+#              reboot's RESET, and the shutdown command's exit. check-boot-test.py tests it.
 #   screen     the display at the end, as QMP's screendump has it (screen.png, else screen.ppm), is
 #              not one colour or nearly so: its commonest colour covers at most 90% of it, and it
 #              has at least 1024 distinct colours. A desktop composited empty is one colour while
@@ -134,8 +146,8 @@
 #   no-fatal   no `reims-vgpu: fatal` line in QEMU's log or the serial log.
 #
 # OUT keeps serial.log, qemu.log, screen.png (QMP's screendump of the display at the end, before
-# QEMU is stopped), guest.log (what the guest's commands printed, Graft's state on the registry
-# root among them) and verdict.txt.
+# the guest's power-off), guest.log (what the guest's commands printed, Graft's state on the
+# registry root among them, and its shutdown's output) and verdict.txt.
 # Exit 0 when every check passed, 1 when one failed, 2 when the boot could not be set up.
 set -uo pipefail
 
@@ -190,6 +202,9 @@ else
   accel_name=HVF accel=(-accel hvf,kernel-irqchip=on) limit=90 desktop_wait=60 slow=1
   machine= mem=(-m "$ram")
 fi
+
+# The power-off's bound (the header's poweroff).
+poweroff_wait=$((60 * slow))
 
 [[ -n $firmware && -f $firmware ]] || die "no Ambrosia image: give its target/ambrosia.bin with -f"
 [[ -n $qemu && -x $qemu ]] || die "no QEMU: give our qemu-system-aarch64 with -q, or set QEMU"
@@ -279,6 +294,112 @@ run({"execute": "qmp_capabilities"})
 r = run(json.loads(sys.argv[2]))
 print(json.dumps(r))
 sys.exit(0 if "return" in r else 1)
+PY
+}
+# The guest's own power-off (the header's poweroff): runs CMD, the guest's shutdown, once a QMP
+# connection is open, as QEMU sends its events only to a connection made before them, then waits
+# up to SECONDS from CMD's start for QMP's SHUTDOWN event with the reason guest-shutdown. Prints
+# what it found, one line, and returns 0 where the guest powered off. CMD's output goes to stderr,
+# and CMD is ended at the bound where it still runs.
+#   poweroff_guest SECONDS CMD...
+poweroff_guest() {
+  python3 -I - "$qmp_sock" "$@" << 'PY'
+import json, select, socket, subprocess, sys, time
+
+path, bound, cmd = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+got, seen = b"", []
+
+
+def message(s, until):
+    # QEMU's next QMP message by time.monotonic() UNTIL: a dict, None at the stream's end, or
+    # "late".
+    global got
+    while True:
+        line, sep, rest = got.partition(b"\n")
+        if sep:
+            got = rest
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict):
+                return msg
+            continue
+        left = until - time.monotonic()
+        if left <= 0:
+            return "late"
+        if select.select([s], [], [], min(left, 1))[0]:
+            try:
+                data = s.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                return None
+            got += data
+
+
+def ask(s, execute, until):
+    # A QMP command's answer by UNTIL, as message() gives it; the events before it go to seen.
+    s.sendall((json.dumps({"execute": execute}) + "\n").encode())
+    while True:
+        msg = message(s, until)
+        if not isinstance(msg, dict) or "return" in msg or "error" in msg:
+            return msg
+        if "event" in msg:
+            seen.append(msg["event"])
+
+
+def end(ok, line):
+    print(line, flush=True)
+    sys.exit(0 if ok else 1)
+
+
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(30)
+try:
+    s.connect(path)
+    s.settimeout(None)
+except OSError as e:
+    end(False, f"not run: QMP did not answer before the shutdown ({e})")
+until = time.monotonic() + 30
+hello = message(s, until)
+if not (isinstance(hello, dict) and "QMP" in hello
+        and isinstance(ask(s, "qmp_capabilities", until), dict)):
+    end(False, "not run: QMP did not answer before the shutdown")
+t0 = time.monotonic()
+p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=sys.stderr, stderr=sys.stderr)
+ok = line = None
+while line is None:
+    msg = message(s, t0 + bound)
+    at = time.monotonic() - t0
+    if msg == "late":
+        st = ask(s, "query-status", time.monotonic() + 10)
+        status = (st["return"].get("status", "unknown")
+                  if isinstance(st, dict) and isinstance(st.get("return"), dict) else "unread")
+        line = f"guest did not power off within {bound:.0f} s of its shutdown (QMP status: {status})"
+    elif msg is None:
+        line = f"QEMU ended {at:.1f} s after the guest's shutdown with no SHUTDOWN event"
+    elif msg.get("event") == "SHUTDOWN":
+        reason = (msg.get("data") or {}).get("reason", "unknown")
+        ok = reason == "guest-shutdown"
+        line = (f"the guest powered off {at:.1f} s after its shutdown (QMP's SHUTDOWN, reason"
+                f" {reason}; limit {bound:.0f} s)" if ok else
+                f"QEMU shut down {at:.1f} s after the guest's shutdown for {reason}, not the"
+                f" guest's power-off")
+    elif "event" in msg:
+        seen.append(msg["event"])
+ran = p.poll()
+if ran is None:
+    p.terminate()
+    try:
+        p.wait(5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+if not ok:
+    line += f"; events before it: {', '.join(seen)}" if seen else ""
+    line += "; its command still ran" if ran is None else f"; its command exited {ran}"
+end(ok, line)
 PY
 }
 
@@ -381,7 +502,7 @@ qpid=$!
 # --- the checks ---------------------------------------------------------------------------------
 
 names=(firmware console ssh sip boot-args kexts windowserver-metal metal-app sole-holder bundle-install amfi-map
-  page-count ax-matrix icc amfi-refuse screen no-fatal)
+  page-count ax-matrix icc amfi-refuse poweroff screen no-fatal)
 # What a check reports beside its verdict, printed under it: neither a pass nor a failure.
 findings=()
 # The guest's kern.bootsessionuuid at the login and after the Metal work, the panic reports
@@ -612,7 +733,7 @@ if [[ -n $ssh_s ]]; then
   ws_now=$(G 20 'pgrep -x WindowServer | head -1') || ws_now=
   ws_now=${ws_now//[^0-9]/}
   if [[ -n $ws_now ]]; then
-    mapped=$(G 60 "echo '$GUEST_PASS' | sudo -S -p '' lsof -p $ws_now 2>/dev/null | grep -c -E 'GPUBundles/reims-graphics\\.bundle/|/System/Library/Caches/ai\\.aneesiqbal\\.reims-graphics/'")
+    mapped=$(G 60 "echo '$GUEST_PASS' | sudo -S -p '' lsof -p $ws_now 2>/dev/null | grep -c -E 'GPUBundles/reims-graphics\\.bundle/|/System/Library/CoreServices/CoreTypes\\.bundle/Contents/Library/ai\\.aneesiqbal\\.reims-graphics/'")
     mapped=${mapped//[^0-9]/}
   else
     mapped=
@@ -709,19 +830,30 @@ if [[ -n $ssh_s ]]; then
   fi
 elif [[ $(state firmware) == FAIL ]]; then
   for n in ssh sip boot-args kexts windowserver-metal metal-app sole-holder bundle-install amfi-map page-count ax-matrix icc \
-    amfi-refuse; do
+    amfi-refuse poweroff; do
     verdict "$n" FAIL "not run: the firmware check failed"
   done
 else
   verdict ssh FAIL "no SSH login in $limit s"
   for n in sip boot-args kexts windowserver-metal metal-app sole-holder bundle-install amfi-map page-count ax-matrix icc \
-    amfi-refuse; do
+    amfi-refuse poweroff; do
     verdict "$n" FAIL "not run: no SSH login"
   done
 fi
 # What the display shows at the end: the desktop, or the console's log and the kernel's progress.
 qmp "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"$out/screen.png\", \"format\": \"png\"}}" > /dev/null 2>&1 ||
   qmp "{\"execute\": \"screendump\", \"arguments\": {\"filename\": \"$out/screen.ppm\"}}" > /dev/null 2>&1
+# The guest's own power-off, last (the header's poweroff), over the shared SSH connection; QEMU is
+# stopped only after it, by its exit where the guest powered off.
+if [[ -n $ssh_s ]]; then
+  echo "\$ sudo shutdown -h now (the power-off, within $poweroff_wait s)" >> "$out/guest.log"
+  if off=$(poweroff_guest "$poweroff_wait" "${GUEST_ENV[@]}" sshpass -p "$GUEST_PASS" ssh -n -p "$port" "${SOPTS[@]}" \
+    "$GUEST_USER@127.0.0.1" "echo '$GUEST_PASS' | sudo -S -p '' shutdown -h now" 2>> "$out/guest.log"); then
+    verdict poweroff PASS "$off"
+  else
+    verdict poweroff FAIL "$off"
+  fi
+fi
 stop_qemu
 
 # The screendump's colours: "DISTINCT SHARE", how many distinct colours it has and the share of
@@ -818,11 +950,15 @@ if [[ -n $ssh_s ]]; then
 
   # The page count: the host's last count of its IOSurface device caches (logged only once one
   # is made, at most once a minute, so up to a minute behind the boot's end), and the kext's count
-  # lines, read in the guest after its Metal work.
-  caches=$(grep -o 'IOSurface device caches: .*' "$out/qemu.log" | tail -1)
+  # lines, read in the guest after its Metal work. The count is told from the caches' budget,
+  # which the host logs as the device starts, by its "made;". With no count, or one of none made,
+  # no cache was made, and the kext's count lines are not applicable.
+  caches=$(grep -o 'IOSurface device caches: [0-9]* made;.*' "$out/qemu.log" | tail -1)
   cc=($(echo "$caches" | perl -ne 'my ($m) = /device caches: (\d+) made;/;
     print "$m $1 $2 $3 $4\n" if defined $m && /; (\d+) deferred \((\d+) carrying pages\), (\d+) refused, (\d+) refused as they might lie in place/'))
   made=${cc[0]:-0} deferred=${cc[1]:-0}
+  none_made=0
+  [[ -z $caches || ${cc[0]:-} == 0 ]] && none_made=1
   n_counted=$(echo "$kc" | grep -c ': counted,')
   n_not=$(echo "$kc" | grep -c ': not counted,')
   notes=$(echo "$kc" | grep -o -E 'an IOSurface.s memory (is a [A-Za-z0-9_]+, not a buffer the kernel allocated|could not be mapped to count its pages)' | sort -u | tr '\n' ';' | sed 's/;$//; s/;/; /g')
@@ -838,11 +974,13 @@ if [[ -n $ssh_s ]]; then
     pc+=("host: ${cc[0]} device caches made, ${cc[1]} deferred (${cc[2]} carrying pages), ${cc[3]} refused (${cc[4]} as they might lie in place)")
   elif [[ -n $caches ]]; then pc+=("host: a device caches line in an unknown form: ${caches:0:160}")
   else pc+=("host: no device cache made"); fi
-  if ((kc_read)); then pc+=("kext: $n_counted counts counted, $n_not not counted${notes:+; $notes} ($kc_ours lines of our kexts in dmesg)")
+  if ((kc_read && none_made && n_counted + n_not == 0)); then
+    pc+=("kext: no count line, not applicable: the host made no IOSurface device cache ($kc_ours lines of our kexts in dmesg)")
+  elif ((kc_read)); then pc+=("kext: $n_counted counts counted, $n_not not counted${notes:+; $notes} ($kc_ours lines of our kexts in dmesg)")
   else pc+=("kext: its count lines unread, the kernel's message buffer gave no line of our kexts"); fi
   verdict page-count "$( ((pok)) && echo PASS || echo FAIL)" "$(IFS='|'; echo "${pc[*]}" | sed 's/|/; /g')"
   ((made > 0 && deferred == 0)) && findings+=("page-count: zero deferred while the host made $made device caches")
-  ((kc_read && n_counted + n_not == 0)) && findings+=("page-count: the kext logged no count of an IOSurface's pages this boot: the count's path did not run")
+  ((kc_read && !none_made && n_counted + n_not == 0)) && findings+=("page-count: the kext logged no count of an IOSurface's pages this boot: the count's path did not run")
   ((n_counted == 0 && n_not > 0)) && findings+=("page-count: every count the kext logged was refused ($n_not not counted)")
   [[ -n $notes ]] && findings+=("page-count: the kext refused counts: $notes")
 fi

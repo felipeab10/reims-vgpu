@@ -65,11 +65,12 @@ use super::video_host::OutOfUse;
 const GATHER_KERNEL: &str = "videoGather444";
 
 /// The code of a 4:4:4 picture the GPU wrote into a surface's two planes (the module doc),
-/// counted per picture by [`Gatherer::gather`].
+/// counted per picture by [`Gatherer::gather`]. One GPU pass a picture that a Mac does not make.
 pub(crate) const GATHERED_CODE: &str = "video-pictures-gpu-gathered";
 
 /// The code of a pass that ended in an error once its wait returned (the module doc), its picture
-/// failing: counted per pass by [`Gatherer::gather`], its first of each kind logged.
+/// failing: counted per pass by [`Gatherer::gather`], its first of each kind logged. A failure
+/// path.
 pub(crate) const FAILED_CODE: &str = "video-gpu-gathers-failed";
 
 /// The threads of a dispatch's threadgroup, along a row.
@@ -143,6 +144,7 @@ impl Planar {
     /// An XYUV picture's components in a buffer of `length` bytes, its one plane of rows `pitch`
     /// apart from the buffer's first byte: each pixel four bytes, Cr, Cb, Y and one that holds
     /// nothing, in that order (the VA crate's `PackedTarget`).
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn xyuv(pitch: u64, length: u64) -> Self {
         Self {
             planes: [2, 1, 0],
@@ -314,15 +316,15 @@ impl<P: Platform> Gatherer<P> {
     /// Fails the next gather's wait, once its pass is done, as a failed wait would: the test's
     /// stand-in for a wait the platform answers with an error, its pass perhaps still running.
     /// Its callers' tests, the Linux arms', are its only users.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn fail_next_wait(&mut self) {
         self.fail_waits += 1;
     }
 
     /// Fails the next gather's pass, once it is done, as one whose wait returned and which ended
     /// in an error would: the test's stand-in for a pass the GPU failed and is done with. Its
-    /// callers' tests, the Linux arms', are its only users.
-    #[cfg(all(test, target_os = "linux"))]
+    /// callers' tests, the Linux and Windows NVIDIA arms', are its only users.
+    #[cfg(all(test, any(target_os = "linux", windows)))]
     pub(crate) fn fail_next_pass(&mut self) {
         self.fail_passes += 1;
     }

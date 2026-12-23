@@ -834,7 +834,6 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
 		rgfxLogDeathLine(@"RGFX: texture type %llu ends the process, as Metal's creators do", ull(type));
 		abort();
 	}
-	NSString *typeName = rgfxTextureTypeName(type);
 	const bool apple = rgfxAppleGPU(device);
 	const bool oneD = type == MTLTextureType1D || type == MTLTextureType1DArray;
 	const bool threeD = type == MTLTextureType3D;
@@ -921,15 +920,15 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
 	if (oneD && height != 1)
 		[rules appendFormat:@"MTLTextureDescriptor requests a height of %llu but the texture type "
 		                    @"%@ requires that height is 1\n",
-		                    ull(height), typeName];
+		                    ull(height), rgfxTextureTypeName(type)];
 	if (!threeD && depth != 1)
 		[rules appendFormat:@"MTLTextureDescriptor requests a depth of %llu but the texture type "
 		                    @"%@ requires that depth is 1\n",
-		                    ull(depth), typeName];
+		                    ull(depth), rgfxTextureTypeName(type)];
 	if (!arrayed && arrayLength != 1)
 		[rules appendFormat:@"MTLTextureDescriptor requests an arrayLength of %llu, but %@ "
 		                    @"requires that arrayLength is 1\n",
-		                    ull(arrayLength), typeName];
+		                    ull(arrayLength), rgfxTextureTypeName(type)];
 	// A cube array's elements are six slices each: 341 of them fill the 2048.
 	const uint64_t maxElements = type == MTLTextureTypeCubeArray ? 341 : 2048;
 	if (arrayed && (arrayLength == 0 || arrayLength > maxElements))
@@ -939,7 +938,7 @@ void rgfxEndAtInvalidTextureDescriptor(MTLTextureDescriptor *descriptor, id<MTLD
 	if (!multisample && oneD && levels != 1)
 		[rules appendFormat:@"MTLTextureDescriptor requests a mipmapLevelCount of %llu but the "
 		                    @"texture type %@ requires that mipmapLevelCount is 1\n",
-		                    ull(levels), typeName];
+		                    ull(levels), rgfxTextureTypeName(type)];
 	else if (!multisample && subsampled && levels > 1)
 		[rules appendFormat:@"MTLTextureDescriptor requests %llu mipmap levels, but the "
 		                    @"MTLPixelFormat422 pixel format does not support mipmaps.\n",
@@ -1237,10 +1236,12 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	// A Managed texture the host keeps in two copies on a GPU that shares the CPU's memory: its
 	// getBytes: reads the GPU's copy on the device (rgfxManagedGetBytes:).
 	BOOL _managedReadsGpuCopy;
-	// The buffer a texture made over one lies in (kept), its offset and bytes per row.
+	// The buffer a texture made over one lies in (kept), its offset and bytes per row, and the
+	// guest's creator that made it (an RGFX_TEXTURE_CREATOR_*; 0 for a texture over no buffer).
 	id<MTLBuffer> _buffer;
 	uint64_t _bufferOffset;
 	uint64_t _bufferBytesPerRow;
+	uint32_t _creator;
 	// A view's texture (kept), and the level and slice of it the view starts at; nil and 0 for
 	// a texture that is no view.
 	RgfxTexture *_parent;
@@ -1251,6 +1252,7 @@ bool rgfxTexturePastLength(MTLTextureDescriptor *d, uint64_t maxLength)
 	BOOL _allowGPUOptimizedContents;
 	MTLTextureCompressionType _compressionType;
 	BOOL _framebufferOnly; // the descriptor's private framebufferOnly (RgfxMetalPrivate.h)
+	BOOL _isDrawable;      // the descriptor's private isDrawable (RgfxMetalPrivate.h)
 	uint64_t _number;      // uniqueIdentifier
 	// A shared texture's (sharedTextureWithDescriptor:, textureFromSharedHandle:): the kext's
 	// calls, borrowed from the device as the serializer is; its token, made at its first handle,
@@ -1300,7 +1302,9 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		                                 serializer:serializer];
 		if (cpu == nil)
 			return nil;
-		bytes = static_cast<uint8_t *>([cpu contents]);
+		// Read without a message: -contents would park the copy in the caller's autorelease pool
+		// (RgfxBufferContents); the texture holds `cpu`.
+		bytes = static_cast<uint8_t *>(RgfxBufferContents(cpu));
 	} else {
 		RgfxRegion::Block copy = region->allocate(layout->size());
 		if (!copy.ok) {
@@ -1347,10 +1351,67 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	return t;
 }
 
++ (BOOL)rgfxManagedCopyHolds:(MTLTextureDescriptor *)descriptor
+{
+	if (descriptor == nil)
+		return NO;
+	RgfxTextureDescriptor desc = rgfxTextureDescriptorFromMTL(descriptor);
+	RgfxFormatBlock block = {};
+	RgfxManagedLayout layout;
+	return rgfxPixelFormatBlock(desc.pixel_format, &block) && layout.init(desc, block);
+}
+
++ (instancetype)textureWithManagedDescriptor:(MTLTextureDescriptor *)descriptor
+                                      region:(RgfxRegion *)region
+                                       slabs:(RgfxSlabs *)slabs
+                                      device:(id<MTLDevice>)device
+                                  serializer:(RgfxSerializer *)serializer
+                                 copyRefused:(BOOL *)copyRefused
+{
+	if (copyRefused != nullptr)
+		*copyRefused = NO;
+	// The format and shape decide, before any memory is asked for: one a CPU copy holds is made
+	// with its copy or not at all, as Metal's Managed texture has its copy or is not made.
+	if ([RgfxTexture rgfxManagedCopyHolds:descriptor]) {
+		RgfxTexture *managed = [RgfxTexture managedTextureWithDescriptor:descriptor
+		                                                          region:region
+		                                                           slabs:slabs
+		                                                          device:device
+		                                                      serializer:serializer];
+		if (managed == nil && copyRefused != nullptr)
+			*copyRefused = YES;
+		return managed;
+	}
+	return [RgfxTexture textureWithDescriptor:descriptor
+	                                     heap:RGFX_OBJ_NONE
+	                               heapOffset:0
+	                                   device:device
+	                               serializer:serializer];
+}
+
 + (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                buffer:(RgfxResource<MTLBuffer> *)buffer
                                offset:(uint64_t)offset
                           bytesPerRow:(uint64_t)bytesPerRow
+                               device:(id<MTLDevice>)device
+                           serializer:(RgfxSerializer *)serializer
+{
+	return [self textureWithDescriptor:descriptor
+	                            buffer:buffer
+	                            offset:offset
+	                       bytesPerRow:bytesPerRow
+	                           creator:RGFX_TEXTURE_CREATOR_PUBLIC
+	                      askedStorage:descriptor.storageMode
+	                            device:device
+	                        serializer:serializer];
+}
+
++ (instancetype)textureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                               buffer:(RgfxResource<MTLBuffer> *)buffer
+                               offset:(uint64_t)offset
+                          bytesPerRow:(uint64_t)bytesPerRow
+                              creator:(uint32_t)creator
+                         askedStorage:(MTLStorageMode)askedStorage
                                device:(id<MTLDevice>)device
                            serializer:(RgfxSerializer *)serializer
 {
@@ -1360,6 +1421,8 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	                           bytesPerRow:bytesPerRow
 	                                linear:NO
 	                         bytesPerImage:0
+	                               creator:creator
+	                          askedStorage:askedStorage
 	                                device:device
 	                            serializer:serializer];
 }
@@ -1378,17 +1441,23 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	                           bytesPerRow:bytesPerRow
 	                                linear:YES
 	                         bytesPerImage:bytesPerImage
+	                               creator:RGFX_TEXTURE_CREATOR_PUBLIC
+	                          askedStorage:descriptor.storageMode
 	                                device:device
 	                            serializer:serializer];
 }
 
-// A texture over `buffer`, made by the linear form's message where `linear` says so.
+// A texture over `buffer`, made by the linear form's message where `linear` says so, which names
+// no creator; else by TEXTURE_FROM_BUFFER, which names `creator`, the storage the descriptor
+// asked, `askedStorage`, and whether `buffer` is a heap's, where the kext took TEXTURE_CREATOR.
 + (instancetype)rgfxTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                    buffer:(RgfxResource<MTLBuffer> *)buffer
                                    offset:(uint64_t)offset
                               bytesPerRow:(uint64_t)bytesPerRow
                                    linear:(BOOL)linear
                             bytesPerImage:(uint64_t)bytesPerImage
+                                  creator:(uint32_t)creator
+                             askedStorage:(MTLStorageMode)askedStorage
                                    device:(id<MTLDevice>)device
                                serializer:(RgfxSerializer *)serializer
 {
@@ -1402,16 +1471,37 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	// tryPostAnswered).
 	const bool answered =
 	    [buffer isKindOfClass:[RgfxBuffer class]] && [(RgfxBuffer *)buffer rgfxOverPagesItself];
+	RgfxTextureFromBufferCreator named = {};
+	named.creator = creator;
+	named.descriptor_storage_mode = static_cast<uint16_t>(askedStorage);
+	named.flags = [buffer heap] != nil ? RGFX_TEXTURE_CREATOR_IN_HEAP : 0;
 	RgfxCreated created =
 	    linear ? serializer->createLinearTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow,
 	                                                       bytesPerImage, desc, answered)
 	           : serializer->createTextureFromBuffer([buffer rgfxObjId], offset, bytesPerRow, desc,
-	                                                 answered);
+	                                                 named, answered);
 	if (created.resource_id == 0) {
 		return nil;
 	}
 	if (serializer->refused(created))
 		return nil; // the device never got it
+	// An answered create the device did not carry out (its platform refused the texture): nil,
+	// as Metal answers a texture it does not make, logged once. The id's destroy drops what the
+	// device keeps of it, and the resource id goes back once that destroy has gone.
+	if (answered && created.status == RGFX_STATUS_REFUSED) {
+		static std::atomic<bool> logged{false};
+		if (!logged.exchange(true)) {
+			rgfxLogLine(@"RGFX: a texture over pages buffer 0x%llx (%llu x %llu, format %u, "
+			            @"%llu bytes a row) the device refused: answered nil",
+			            (unsigned long long)[buffer rgfxObjId], (unsigned long long)desc.width,
+			            (unsigned long long)desc.height, (unsigned)desc.pixel_format,
+			            (unsigned long long)bytesPerRow);
+		}
+		const uint64_t resourceId = created.resource_id;
+		serializer->destroy(created.obj_id,
+		                    [serializer, resourceId] { serializer->releaseResourceId(resourceId); });
+		return nil;
+	}
 	RgfxTexture *t = [[RgfxTexture alloc] initWithObjId:created.obj_id
 	                                         gpuAddress:0
 	                                         resourceId:created.resource_id
@@ -1431,6 +1521,7 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 		}
 		t->_bufferOffset = offset;
 		t->_bufferBytesPerRow = bytesPerRow;
+		t->_creator = creator;
 		[t rgfxTakeDescriptor:descriptor];
 	}
 	return t;
@@ -1443,10 +1534,11 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 
 // The bytes the texture takes: its buffer's, for one made over a buffer (measured on the M3 Max
 // under macOS 27.0.1: a texture of four rows over buffers of 5000, 65536 and 200000 bytes
-// answers 5000, 65536 and 212992, each buffer's allocatedSize); the size its Automatic heap
-// placed it by, for one made there (measured on the M3 Max under macOS 27: a texture's
-// heapTextureSizeAndAlignWithDescriptor: size); else every level of every slice and sample, in
-// its format's blocks (0 for a format not sized here).
+// answers 5000, 65536 and 212992, each buffer's allocatedSize); none for a Memoryless one made in
+// a heap, of either type (measured on the M3 Max under macOS 27.0.1, metal2vulkan's probe
+// memoryless_load_heap.m); the size its Automatic heap placed it by, for one made there (measured
+// on the M3 Max under macOS 27: a texture's heapTextureSizeAndAlignWithDescriptor: size); else
+// every level of every slice and sample, in its format's blocks (0 for a format not sized here).
 - (NSUInteger)allocatedSize
 {
 	if (_parent != nil) {
@@ -1454,6 +1546,9 @@ std::atomic<uint64_t> g_lastTextureNumber{0};
 	}
 	if (_buffer != nil) {
 		return _buffer.allocatedSize;
+	}
+	if (self.storageMode == MTLStorageModeMemoryless && [super heap] != nil) {
+		return 0; // it takes none of its heap
 	}
 	if (self.rgfxHeapRangeSize != 0) {
 		return static_cast<NSUInteger>(self.rgfxHeapRangeSize); // its Automatic heap's size of it
@@ -1646,6 +1741,8 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 		_compressionType = descriptor.compressionType;
 	_framebufferOnly = [descriptor respondsToSelector:@selector(framebufferOnly)] &&
 	                   [(id<RgfxMetalTextureDescriptor>)descriptor framebufferOnly];
+	_isDrawable = [descriptor respondsToSelector:@selector(isDrawable)] &&
+	              [(id<RgfxMetalTextureDescriptor>)descriptor isDrawable];
 }
 
 - (void)dealloc
@@ -1955,6 +2052,8 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 		view->_allowGPUOptimizedContents = _allowGPUOptimizedContents;
 		view->_compressionType = _compressionType;
 		view->_framebufferOnly = _framebufferOnly;
+		// A view of a drawable's texture is a drawable's, as Metal's are (isDrawable).
+		view->_isDrawable = _isDrawable;
 	}
 	return view;
 }
@@ -2417,10 +2516,114 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	return (_bufferBytesPerRow * rows + 127) / 128 * 128;
 }
 
+// rgfxCopyRegionByBlit:'s copy where the Shared pool refused its staging buffer of `staging`
+// bytes: through `device`'s reserve (RgfxCopyReserving), held for the whole call, in slices of at
+// most its size, one image at a time, each the most whole rows of blocks it holds, or, where one
+// row is more than it holds, the most whole blocks of a row; each slice a blit on `queue` the
+// call waits for before the next, so one is in flight at a time and the bytes arrive in the
+// order the caller's rows give them. No slice takes memory: the reserve was made as the device
+// started (RgfxCopyReserve). Slow only there: a commit and a wait a slice. NO where a slice's
+// command buffer is not made or the device fails its blit, logged once, as the one blit's are.
+- (BOOL)rgfxCopyRegionInSlices:(MTLRegion)region
+                   mipmapLevel:(NSUInteger)level
+                         slice:(NSUInteger)slice
+                         shape:(RgfxCopyShape)shape
+                         bytes:(uint8_t *)caller
+                   bytesPerRow:(uint64_t)bytesPerRow
+                    imageBytes:(uint64_t)imageBytes
+                       toBytes:(BOOL)toBytes
+                       staging:(uint64_t)staging
+                        device:(id<RgfxCopyReserving>)device
+                         queue:(id<MTLCommandQueue>)queue
+{
+	const RgfxBlockShape b = rgfxBlockShapeOf(self.pixelFormat);
+	const uint64_t rowBlocks = shape.rowBytes / b.bytes;
+	enum Failed { kNone, kNoCommandBuffer, kBlitFailed };
+	auto copySlices = [&](id<MTLBuffer> reserve, uint8_t *held, uint64_t size) -> Failed {
+		// The blocks of a row a slice takes, and its rows.
+		const uint64_t cols = std::min<uint64_t>(rowBlocks, size / b.bytes);
+		const uint64_t rows = cols < rowBlocks ? 1 : std::max<uint64_t>(1, size / shape.rowBytes);
+		for (uint64_t z = 0; z < shape.images; z++) {
+			for (uint64_t r0 = 0; r0 < shape.rows; r0 += rows) {
+				for (uint64_t c0 = 0; c0 < rowBlocks; c0 += cols) {
+					const uint64_t n = std::min(rows, shape.rows - r0);
+					const uint64_t m = std::min(cols, rowBlocks - c0);
+					const uint64_t pieceRow = m * b.bytes;
+					// Its texels: whole blocks, but at the region's right and bottom edges, whose
+					// last blocks the region may cut.
+					MTLRegion piece = region;
+					piece.origin.x += c0 * b.width;
+					piece.origin.y += r0 * b.height;
+					piece.origin.z += z;
+					piece.size.width =
+					    std::min<NSUInteger>(m * b.width, region.size.width - c0 * b.width);
+					piece.size.height =
+					    std::min<NSUInteger>(n * b.height, region.size.height - r0 * b.height);
+					piece.size.depth = 1;
+					uint8_t *at = caller + z * imageBytes + r0 * bytesPerRow + c0 * b.bytes;
+					if (!toBytes) {
+						for (uint64_t r = 0; r < n; r++)
+							std::memcpy(held + r * pieceRow, at + r * bytesPerRow, pieceRow);
+					}
+					id<MTLCommandBuffer> cb = [queue commandBuffer];
+					id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+					if (blit == nil)
+						return kNoCommandBuffer;
+					if (toBytes) {
+						[blit copyFromTexture:self
+						                 sourceSlice:slice
+						                 sourceLevel:level
+						                sourceOrigin:piece.origin
+						                  sourceSize:piece.size
+						                    toBuffer:reserve
+						           destinationOffset:0
+						      destinationBytesPerRow:pieceRow
+						    destinationBytesPerImage:pieceRow * n];
+					} else {
+						[blit copyFromBuffer:reserve
+						           sourceOffset:0
+						      sourceBytesPerRow:pieceRow
+						    sourceBytesPerImage:pieceRow * n
+						             sourceSize:piece.size
+						              toTexture:self
+						       destinationSlice:slice
+						       destinationLevel:level
+						      destinationOrigin:piece.origin];
+					}
+					[blit endEncoding];
+					[cb commit];
+					[cb waitUntilCompleted];
+					if (cb.status != MTLCommandBufferStatusCompleted)
+						return kBlitFailed;
+					if (toBytes) {
+						for (uint64_t r = 0; r < n; r++)
+							std::memcpy(at + r * bytesPerRow, held + r * pieceRow, pieceRow);
+					}
+				}
+			}
+		}
+		return kNone;
+	};
+	__block Failed failed = kNone;
+	[device rgfxUseCopyReserveFor:staging
+	                         body:^(id<MTLBuffer> reserve, uint8_t *held, uint64_t size) {
+		                         failed = copySlices(reserve, held, size);
+	                         }];
+	if (failed == kNoCommandBuffer) {
+		static std::atomic<bool> logged{false};
+		rgfxNoteCopyRefused(logged, @"no command buffer for a slice of a CPU copy", self);
+	} else if (failed == kBlitFailed) {
+		static std::atomic<bool> logged{false};
+		rgfxNoteCopyRefused(logged, @"the device failed a slice of a CPU copy's blit", self);
+	}
+	return failed == kNone;
+}
+
 // Copies `region` (of shape `shape`) of `level` and `slice` between the texture and the
 // caller's `caller`, rows `bytesPerRow` apart and images `imageBytes` apart, through a staging
 // buffer of the region's rows, packed, by a blit on the device's copy queue that the call waits
-// for: out of the texture when `toBytes`, else into it. NO where no staging buffer or command
+// for: out of the texture when `toBytes`, else into it. Where the Shared pool refuses the staging
+// buffer, through the device's reserve in slices (rgfxCopyRegionInSlices:). NO where no command
 // buffer is made or the device fails the blit, each logged once, having copied nothing out.
 - (BOOL)rgfxCopyRegionByBlit:(MTLRegion)region
                  mipmapLevel:(NSUInteger)level
@@ -2443,9 +2646,28 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 	id<MTLDevice> device = self.device;
 	id<MTLCommandQueue> queue = rgfxCopyQueue(device);
 	uint64_t stageImage = shape.rowBytes * shape.rows;
-	id<MTLBuffer> stage = [device newBufferWithLength:stageImage * shape.images
-	                                          options:MTLResourceStorageModeShared];
-	uint8_t *staged = static_cast<uint8_t *>([stage contents]);
+	// Held to the end of the call, past its last use (the blit), as the copy out reads its bytes
+	// after; read without a message, which would park it in the caller's autorelease pool
+	// (RgfxBufferContents).
+	NS_VALID_UNTIL_END_OF_SCOPE id<MTLBuffer> stage =
+	    [device newBufferWithLength:stageImage * shape.images options:MTLResourceStorageModeShared];
+	uint8_t *staged = static_cast<uint8_t *>(RgfxBufferContents(stage));
+	// A staging buffer the Shared pool refused: the copy goes through the device's reserve, in
+	// slices, and its bytes arrive (rgfxCopyRegionInSlices:).
+	if (staged == nullptr && queue != nil &&
+	    [(id)device respondsToSelector:@selector(rgfxUseCopyReserveFor:body:)]) {
+		return [self rgfxCopyRegionInSlices:region
+		                        mipmapLevel:level
+		                              slice:slice
+		                              shape:shape
+		                              bytes:caller
+		                        bytesPerRow:bytesPerRow
+		                         imageBytes:imageBytes
+		                            toBytes:toBytes
+		                            staging:stageImage * shape.images
+		                             device:(id<RgfxCopyReserving>)device
+		                              queue:queue];
+	}
 	id<MTLCommandBuffer> cb = [queue commandBuffer];
 	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
 	if (staged == nullptr || blit == nil) {
@@ -2624,9 +2846,12 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
 		// texture's level 0 read and write the buffer's bytes, not the copy, and the next GPU
 		// use after a replaceRegion: of level 0 reads every level made from the new bytes,
 		// where a CPU write of the bytes alone is not taken (measured on the AMD 5300M and the
-		// Intel 630 under macOS 26.7.1, docs/graphics-kext/dgpu-oracle.md, Q11).
-		if (!toBytes && _desc.mipmap_level_count > 1 && _serializer != nullptr)
-			_serializer->textureDidModifyData([self rgfxObjId]);
+		// Intel 630 under macOS 26.7.1, docs/graphics-kext/dgpu-oracle.md, Q11). Where the kext
+		// took TEXTURE_CREATOR, a tiled texture of one level tells it too
+		// (rgfxTellsModifiedData).
+		if (!toBytes && [self rgfxTellsModifiedData])
+			_serializer->textureDidModifyData([self rgfxObjId],
+			                                  {RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION, _creator});
 		return;
 	}
 
@@ -2789,13 +3014,19 @@ RGFX_RESOURCE_SPI
 	return 0;
 }
 
-// The device's textures are no drawable's, and are shown unrotated: Metal answers NO and 0 for
-// every texture an app makes (private, shared, IOSurface and views).
+// A texture answers the private isDrawable of the descriptor it was made from
+// (rgfxTakeDescriptor:), which a CAMetalLayer sets on its drawables' descriptors: YES for a
+// drawable's texture, NO for every texture an app makes (private, shared, IOSurface); and a view,
+// which is made from no descriptor, answers its texture's. Metal answers the same for a drawable's
+// texture, an app's, and their views (RgfxMetalPrivate.h). CoreImage reads it of the texture it
+// renders to, and takes a texture that answers NO as one whose rows run from the picture's bottom.
 - (BOOL)isDrawable
 {
-	return NO;
+	return _isDrawable;
 }
 
+// The device's textures are shown unrotated: Metal answers 0 for every texture an app makes
+// (private, shared, IOSurface and views).
 - (NSUInteger)rotation
 {
 	return 0;
@@ -2812,7 +3043,10 @@ RGFX_RESOURCE_SPI
 // no-copy one's block first taking the app's bytes); a view's is its texture's. Any other texture
 // has nothing to tell: one over a Shared buffer is the buffer's bytes, which the host reads in
 // place, one over an IOSurface takes the surface's bytes at a commit once a CPU has written them
-// under a lock (RgfxIOSurface.h), and no other texture's memory is the CPU's to write.
+// under a lock (RgfxIOSurface.h), and no other texture's memory is the CPU's to write. Where the
+// kext took TEXTURE_CREATOR, a tiled texture of one level tells the host too
+// (rgfxTellsModifiedData), which changes nothing for it there and is counted, before its buffer's
+// didModifyRange:.
 - (void)didModifyData
 {
 	if (_parent != nil) {
@@ -2822,12 +3056,25 @@ RGFX_RESOURCE_SPI
 	id<MTLBuffer> buffer = _buffer;
 	if (buffer == nil)
 		return;
-	if (_desc.mipmap_level_count > 1) {
-		if (_serializer != nullptr)
-			_serializer->textureDidModifyData([self rgfxObjId]);
+	if ([self rgfxTellsModifiedData])
+		_serializer->textureDidModifyData([self rgfxObjId],
+		                                  {RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA, _creator});
+	if (_desc.mipmap_level_count > 1)
 		return;
-	}
 	[buffer didModifyRange:NSMakeRange(0, buffer.length)];
+}
+
+// Whether a CPU change of the bytes the texture lies over is told to the host
+// (TEXTURE_DID_MODIFY_DATA): a mipmapped texture over a buffer's is, as its copy takes them again
+// (didModifyData, above); and where the kext took TEXTURE_CREATOR (RgfxSerializer::
+// carriesTextureCreator), so is every tiled texture's, of one level too, which the host counts by
+// its creator and cause. NO without a serializer.
+- (BOOL)rgfxTellsModifiedData
+{
+	if (_serializer == nullptr || _buffer == nil)
+		return NO;
+	return _desc.mipmap_level_count > 1 ||
+	       (_creator == RGFX_TEXTURE_CREATOR_TILED && _serializer->carriesTextureCreator());
 }
 
 // Whether the GPU keeps the texture's contents losslessly compressed, by the rule Metal's follows

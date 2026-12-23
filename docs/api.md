@@ -4,10 +4,22 @@ This is the library's API, as a host uses it:
 - the C API (`crates/reims-vgpu-c`), whose header cbindgen generates from the crate;
 - the Rust API it wraps (`crates/reims-vgpu`).
 
-Its one object is the reims-graphics device (PCI 1234:5247), the GPU our guest drivers (`guest/`)
-drive. QEMU's `reims-graphics-pci` (`vendor/qemu/hw/display/reims-graphics-pci.c`) is its host, in
-C ([qemu.md](qemu.md), "The reims-graphics device"). The device's wire protocol, what the guest
-sees, is [graphics-kext/design.md](graphics-kext/design.md).
+Its objects are three devices:
+- the reims-graphics device (PCI 1234:5247), the GPU our guest drivers (`guest/`) drive. QEMU's
+  `reims-graphics-pci` (`vendor/qemu/hw/display/reims-graphics-pci.c`) is its host, in C
+  ([qemu.md](qemu.md), "The reims-graphics device"). The device's wire protocol, what the guest
+  sees, is [graphics-kext/design.md](graphics-kext/design.md);
+- the Wi-Fi chip model (`rvg_wireless_device_*`), a PCIe Wi-Fi chip for the guest's own Wi-Fi
+  driver, which binds it but does not yet start it, with the chip's firmware side answered by the
+  library (`crates/reims-vgpu-wireless`). QEMU's `reims-wlan-pci`
+  (`vendor/qemu/hw/net/reims-wlan-pci.c`) is its host;
+- the Bluetooth controller model (`rvg_bluetooth_device_*`), a controller behind a serial port
+  that the guest's own Bluetooth stack drives over H4, with the controller's answers given by the
+  library (`crates/reims-vgpu-wireless`'s `bluetooth` module). Where the host gives
+  `bytes_waiting` and the Bluetooth sharing arbiter runs (`crates/reims-vgpu-bt-arbiter`), the
+  model links to it, and the guest's LE reaches the host's own adapter through it. QEMU's
+  `reims-bt-uart` (`vendor/qemu/hw/char/reims-bt-uart.c`), the serial port and its ACPI nodes,
+  is its host.
 
 The header, `crates/reims-vgpu-c/include/reims_vgpu.h`, is the reference. Sections 1 and 5 state
 the rules, and the header repeats each rule where it applies. The C API has no Objective-C types,
@@ -25,6 +37,8 @@ library's `reims-vgpu.ui` on Linux and Windows.
 | platform | `reims-vgpu-vulkan` | core's `Platform`: `RtPlatform`, over metal2vulkan-runtime, on the host's Vulkan driver on Linux and Windows, and on macOS on Mesa's KosmicKrisp |
 | window | `reims-vgpu-window` | a display's own window (AppKit's or SDL3's on macOS, SDL3's on Linux and Windows), its input and the host's screens; it knows nothing of devices |
 | device | `reims-vgpu-graphics` | the wire: the records, rings and registers the guest and the host share, and the C header the guest's kexts and the option ROM compile |
+| Wi-Fi device | `reims-vgpu-wireless` | the Wi-Fi chip model: its registers, its RAM, the rings it shares with the guest's driver and its firmware side's answers; it has no threads and no Rust API layer, and the C API wraps it directly |
+| Bluetooth device | `reims-vgpu-wireless`'s `bluetooth` | the Bluetooth controller model: the H4 line's framing and the controller's answers to the commands on it, and its link to the Bluetooth sharing arbiter, whose thread is its one thread and calls its one callback, `bytes_waiting`; it has no Rust API layer, and the C API wraps it directly |
 | Rust API | `reims-vgpu` | the graphics device over the platform: its rings, decoder, display and window, and owned Rust types for its config and callbacks |
 | C API | `reims-vgpu-c` | a thin FFI layer over the Rust API; cbindgen writes `include/reims_vgpu.h` from it |
 
@@ -38,6 +52,8 @@ every call to the host are the device's, and a window's are the window's.
 | object | made by | released by | its end |
 |---|---|---|---|
 | `RvgGraphicsDevice` | `rvg_graphics_device_create` | `rvg_graphics_device_release` | its windows close and its threads end at its release, waited for by nothing but the release of the process's last device ("The process's exit"); its region stays mapped until both threads and the window's GPU work have let it go |
+| `RvgWirelessDevice` | `rvg_wireless_device_create` | `rvg_wireless_device_release` | it has no threads: the release ends it, and its table's `destroy` runs on the releasing thread before the release returns |
+| `RvgBluetoothDevice` | `rvg_bluetooth_device_create` | `rvg_bluetooth_device_release` | the release lets its link to the arbiter go and waits for the link's thread, which ends at once, then runs its table's `destroy` on the releasing thread before it returns |
 
 - **One reference.** The host owns exactly one reference to a device; there is no retain.
 - **NULL.** A release of NULL does nothing. Elsewhere a NULL handle is `RVG_ERR_INVALID_ARGUMENT`
@@ -55,8 +71,13 @@ Every struct the host fills in, and every struct the library hands out, starts w
   - a `struct_size` above the library's is accepted when every byte past the library's size is
     zero, and is `RVG_ERR_UNSUPPORTED` otherwise. A host built against a newer header then works
     with an older library as long as it leaves the new fields at zero.
-  - `RvgWindowConfig` and `RvgWindowCallbacks` are at their first version.
-    `RvgGraphicsDeviceConfig` is at its eighth: the second added `guest_arch`, and a host built
+  - `RvgWindowCallbacks` is at its first version. `RvgWindowConfig` is at its second: it added
+    `ratio_width` and `ratio_height`, the shape the window keeps, in the first version's padding
+    after `mode_height`, so its size is unchanged, and a host built before them, which zeroes the
+    struct, has windows that resize freely. A ratio whose step is more than
+    `RVG_WINDOW_RATIO_STEP_MAX` (256) pixels either way is `RVG_ERR_INVALID_ARGUMENT` at
+    `rvg_graphics_device_create`.
+    `RvgGraphicsDeviceConfig` is at its ninth: the second added `guest_arch`, and a host built
     before it, whose `struct_size` ends before that field, serves an x86-64 guest; the third added
     `doorbell_pages`, and a host built before it maps no doorbell pages; the fourth added
     `display_count` and `display_windows`, and a host built before it makes a device of one
@@ -65,7 +86,8 @@ Every struct the host fills in, and every struct the library hands out, starts w
     pool of the GPU's own memory; the seventh added `headless_mode_width` and
     `headless_mode_height`, and a device without a window from a host built before it offers
     1920 x 1080; the eighth added `headless_modes`, and a device without a window from a host
-    built before it offers every display the same mode. `RvgGraphicsCallbacks` is at its fifth: the second added
+    built before it offers every display the same mode; the ninth added `connected_displays`,
+    and a host built before it makes a device whose displays are plugged in throughout. `RvgGraphicsCallbacks` is at its fifth: the second added
     `route_doorbell`, and a host built before it routes no doorbell; the third added
     `route_doorbell_page`, and a host built before it routes none on a doorbell page; the fourth
     added `cursor_glyph_at`, `cursor_show_at` and `cursor_move_at`, and a host built before it is
@@ -88,7 +110,7 @@ unknown status as a failure.
 | value | name | when |
 |---|---|---|
 | 0 | `RVG_OK` | |
-| 1 | `RVG_ERR_INVALID_ARGUMENT` | a NULL handle, config or out-pointer where one is needed; a `struct_size` too small; a memory map whose ranges are NULL but counted, overlap, or run past the address space; a refused memory file; a `guest_arch` that is none of `RVG_GUEST_ARCH_*`; a `doorbell_pages` other than 0 or 1; a `display_count` past `RVG_GRAPHICS_DISPLAYS_MAX`, or `display_windows` not given exactly where `window` is (one for each display from 1), or holding NULL; a pool range not in whole 2 MiB, past the address space, overlapping the memory map, or given without `pool_add` and `pool_remove`; a `pool_host_memory` other than 0 or 1, or 1 with a pool on a platform that makes no pool blocks of host memory (macOS, Windows); a doorbell that is not open, or a second one; `read_display`'s destination missing or too short; `read_display_at`'s display at or past the device's count; a pool call on a device without a pool, an address the device asked no add at, a second `pool_added` of one piece, or a `pool_grow` of 0 bytes |
+| 1 | `RVG_ERR_INVALID_ARGUMENT` | a NULL handle, config or out-pointer where one is needed; a `struct_size` too small; a memory map whose ranges are NULL but counted, overlap, or run past the address space; a refused memory file; a `guest_arch` that is none of `RVG_GUEST_ARCH_*`; a `doorbell_pages` other than 0 or 1; a `display_count` past `RVG_GRAPHICS_DISPLAYS_MAX`, or `display_windows` not given exactly where `window` is (one for each display from 1), or holding NULL; a pool range not in whole 2 MiB, past the address space, overlapping the memory map, or given without `pool_add` and `pool_remove`; a `pool_host_memory` other than 0 or 1, or 1 with a pool on a platform that makes no pool blocks of host memory (macOS, Windows); a doorbell that is not open, or a second one; `read_display`'s destination missing or too short; `read_display_at`'s display at or past the device's count; a pool call on a device without a pool, an address the device asked no add at, a second `pool_added` of one piece, or a `pool_grow` of 0 bytes; a `connected_displays` without bit 0, with a bit at or past the count, on a device of one display or an arm64 guest's; a window config whose ratio steps by more than `RVG_WINDOW_RATIO_STEP_MAX` pixels either way; `set_display_connected` on a device without a connected state, of a display at or past the count, of display 0 out, with a `connected` other than 0 or 1, or plugging a display in while the guest has not taken `DISPLAY_CONNECT` |
 | 2 | `RVG_ERR_UNSUPPORTED` | a larger `struct_size` with non-zero bytes the library does not know |
 | 3 | `RVG_ERR_METAL` | the platform refused the display's texture or its draw (`rvg_graphics_device_read_display`) |
 | 4 | `RVG_ERR_GPU` | the call's GPU work ended with an error |
@@ -123,15 +145,22 @@ hot-unplug, and their RAM is a shared mapping, which KSM does not merge.
   and `route_doorbell_page` there to drop the routes a reset ends, and
   `rvg_graphics_device_mmio_write_taking` calls `route_doorbell_page` there to drop the routes
   on a doorbell page of its old context's queues, where a `DOORBELL_PAGE_BIND` write binds it to
-  another context (section 5). A refused create runs its
+  another context (section 5). `rvg_graphics_device_quiesce` and
+  `rvg_graphics_device_snapshot_save` may call `raise_interrupt` on the calling thread, for an
+  answer they post as they take what the guest has published, and
+  `rvg_graphics_device_snapshot_load` calls `pool_add` there for each pool piece it takes again,
+  and `route_doorbell` and `route_doorbell_page` for each command queue it makes again
+  (section 4). A refused create runs its
   tables' destroys, and the release runs the window table's and, where it drops the last of its
   closures, the device table's ("Callback tables and their destroys"); no other function calls
   back.
 - **Waiting.** No function waits for the display thread or the main thread, and none but the release
-  of the process's last graphics device, `rvg_quiesce_for_exit` and a reset (below) waits for the
+  of the process's last graphics device, `rvg_quiesce_for_exit`, a reset (below),
+  `rvg_graphics_device_quiesce` and `rvg_graphics_device_snapshot_save` waits for the
   device's threads: the release waits for them at most 5 s, the quiesce at most its bound ("The
-  process's exit"), and a reset for its queue walks within 30 s. A STATUS write of 0 and
-  `rvg_graphics_device_reset` wait for the command the device's control thread is taking, and for a
+  process's exit"), a reset for its queue walks within 30 s, and the device's quiesce and save
+  for the guest's work under way to end, at most 5 s, then refused (section 4). A STATUS write of 0
+  and `rvg_graphics_device_reset` wait for the command the device's control thread is taking, and for a
   take of a queue's ring or a post onto one under way, none of which waits for anything of the
   host's. Then they wait, within 30 s, for each walk of a queue's command buffer begun before them
   to end, its work committed, on the device's threads, which call back nothing but
@@ -256,14 +285,26 @@ an exit handler, so the handler calls none: it runs the same exit work and ends 
 `_exit(EXIT_FAILURE)`, and the library writes no degradation counts. After the cleanup's true
 answer it does nothing. QEMU's trace event `reims_graphics_end` names each end through `_exit`.
 
+### The time on each line
+
+Every line the library writes on stderr starts with its time and a space: the host's wall clock
+in UTC, to the microsecond, `2026-12-14T20:32:06.123456Z ` (the Vulkan crate's `core::logging`,
+`write_stderr`). QEMU's `-msg timestamp=on`, which reims-ctl's starts pass, puts the same form
+before QEMU's own lines (GLib's, which leaves out the fraction at a whole second), so the two
+interleave in one log and set beside the host's own records of the same moments, such as the
+display driver resets of a Windows host that `reims-ctl report` collects. The lines this section
+names are shown without their time. A hook that takes the library's log lines in place of stderr
+(core's `logging::set_hook`) gets a line's level, target and message, with no time. The time is a
+diagnostic, and always on.
+
 ### The degradation counts
 
 The library writes its degradation counts on stderr, one line of every kind it counted since the
 process began ([conventions.md](conventions.md), "Each degradation is logged once per boot, then
 counted"), at each reset of a device and at the process's exit, again every minute where the
-counts changed since it last wrote them (on a thread of its own, which the process's first device
-starts; a host killed or crashed then has counts at most a minute old in its log), and when the
-host asks:
+counts changed since it last wrote them (on a thread of its own, which runs while any of the
+process's devices lives; a host killed or crashed then has counts at most a minute old in its log),
+and when the host asks:
 `rvg_write_counts`, on any thread, writes them before it returns, where the line changed since the
 library last wrote it. It takes no handle, since the counts are the process's, and waits for no
 thread of the library's. QEMU calls it, under the BQL, when its device's `x-write-counts` property
@@ -288,14 +329,23 @@ Each display's window writes one line on stderr, in one write, once it is known 
   show the window with no bound of its own (KWin shows no X window while every screen is off), and
   the library's UI thread with it, so the window's later work, and every other display's, waits
   too, until it opens. At the process's exit the quiesce waits its 5 s for that opening, then the
-  exit goes on.
+  exit goes on;
+- `reims-vgpu: no window: display <n>'s window could not open: SDL could not make it: <SDL's
+  error>` where SDL refused to make the window: its opening returns at once, and no line follows
+  that it has not opened.
 
 And on Linux, where the GPU presents to none of the session's window systems (the Wayland
 compositor, and the X server where it does not present to the compositor; each asked once, before
 the first window opens, of a window made for the question and never shown, as the swapchain asks
 of a window's surface), no window opens, and the process writes
 `reims-vgpu: no window: this GPU cannot show a window on this desktop: ...` once
-(`reims-vgpu-window`'s `winsys`). Where the GPU does not present to the compositor's window,
+(`reims-vgpu-window`'s `winsys`). Where the session has neither a Wayland compositor nor an X
+server, no window opens either, and the process writes
+`reims-vgpu: no window: there is no desktop here to show a window on: ...` once: SDL's own pick
+there, its KMS/DRM driver, would open a window that stays empty. On Linux and Windows, where SDL's own
+start of its video fails, no window opens, and the process writes
+`reims-vgpu: no window: SDL's video did not start, so no window opens: <SDL's error>` once; no
+window's line follows that it has not opened. Where the GPU does not present to the compositor's window,
 each no-window line ends with `; the desktop is drawn on DRM node <major>:<minor>`, the GPU the
 compositor composites on as its dma-buf feedback names it, which can show a window there.
 Where the GPU presents to the compositor, SDL picks the window system as it does on its own
@@ -334,12 +384,29 @@ QEMU holds the BQL around the reset, so the guest is held meanwhile. reims-ctl's
 the lines from QEMU's log, and says while a VM's reset waits for the GPU. A reset that ends the
 process writes its fatal line in place of the second (section 1, "Deaths").
 
+### The stop request
+
+`rvg_graphics_device_request_stop` asks the guest to shut down, where its driver took the wire's
+`STOP_REQUEST` since the device's last reset: it answers 1, and the device posts the request to
+the guest once, at display 0's next refresh after the driver's start; otherwise it answers 0 and
+posts nothing (the option ROM, a kext built before the bit, the arm64e kext). The x86-64 kext
+then has a launchd job of the guest's run macOS's own `/sbin/shutdown -h now`
+(docs/graphics-kext/design.md, "The stop request"). A reset before the post drops the request,
+so none reaches the guest's next boot. QEMU calls it for its device's `x-stop-request` property,
+a write-only boolean whose set to true fails where the call answers 0; `reims-ctl stop` sets it
+beside the power button, a third of its timeout in.
+
 ### The guest's Shared pool
 
 A host names the guest physical addresses it can give the guest's Shared pool
 (`pool_physical_address`, `pool_physical_length`), 2 MiB-aligned and with no RAM under them, 0 and 0
 for none. The device takes from their start as many as the memory heaps of its GPU device hold,
-every heap summed, rounded up to 2 MiB. Its Shared blocks come from the heap of the first memory
+every heap summed, at most the guest's RAM that `memory_map` holds (the heaps alone without one),
+rounded up to 2 MiB: each block is host-visible memory, the host's RAM on every GPU, which a driver
+may hand out past what the host can spare (on an RTX 2080, 23.7 GiB to an 8 GiB guest with no
+refusal, until the host's OOM killer ended the VM), so past the guest's RAM a take of the pool is
+refused, where a Mac would page (docs/accuracy-ledger.md, "The guest's host-memory bound"). Its Shared blocks come from
+the heap of the first memory
 type with `HOST_VISIBLE` and `HOST_CACHED` that a buffer of the device's usage can use, the first
 with `HOST_COHERENT` too where there is one, but a heap's size is how the driver accounts for
 memory, not the most it allocates: on an AMD
@@ -350,7 +417,8 @@ runtime takes Shared blocks until the driver refuses one. The bound is the heaps
 budget moves with what other processes hold, and RAM is bounded at each block's take. Where the
 heaps hold more than the addresses given, the range stops at their end and the device logs a warning
 once; where the GPU answers no heap, the guest has no pool. The device logs the range it took, the
-addresses it was given and the heaps' total once, at its creation; a device with no pool, whether
+addresses it was given, the heaps' total and the guest's RAM once, at its creation; a device with
+no pool, whether
 it was given no addresses, its GPU answers no heap or a Windows host has an arm64 guest, logs one
 warning there instead, which says why (`pool: the guest has no Shared pool: ...`).
 `rvg_graphics_device_pool_range` answers the range it took, 0 and 0 for none, and the host reserves
@@ -394,6 +462,87 @@ gives the device the addresses from the end of the RAM, rounded up to 1 GiB, to 
 guest's physical address space (40 bits under HVF where the host gives 40), in whole GiB, and
 reserves nothing.
 
+### Displays plugged in and out
+
+A device made with `connected_displays` (x86-64 guests, two displays or more) has a connected
+state, which the host changes while it runs with `rvg_graphics_device_set_display_connected`:
+QEMU's `connected` property of `reims-graphics-pci`, a mask, whose set changes it display by
+display. A guest whose driver takes the wire's `DISPLAY_CONNECT` sees every display from its
+start, each connected or not, and is told each change; one that does not sees display 0 alone
+(docs/graphics-kext/design.md, "Multiple displays"). A plug while the guest has not taken the
+bit, before its driver starts or with a driver that does not take display changes, is refused
+and opens no window; QEMU's read-only `display-changes` property answers whether the guest has
+taken it, and `reims-ctl displays` reads it before a plug. Display 0's window opens at the
+device's creation, and those of the other displays plugged in at the guest's take of the bit,
+inside the write that takes it, so a guest that never takes it shows display 0's window alone.
+
+Displays 1 and up scan out in BAR 5 (`RVG_GRAPHICS_PCI_BAR_SCANOUTS`), 256 MiB of memory right
+past the region's (`rvg_graphics_device_scanouts`), which the host gives the device at its
+creation and maps into the BAR only while `rvg_graphics_device_scanouts_open` answers 1. The
+library opens the scanouts as the guest's `DRIVER_FEATURES_EXT` write that takes the bit returns,
+and closes them as its write without the bit, a `STATUS` write of 0 or a reset returns. QEMU
+reads the answer after each of those calls, on the vCPU's thread, and maps or unmaps the BAR's
+memory there, taking the BQL for it, so the mapping is in place before the guest's write
+retires, and a guest that never takes the bit never has BAR 5 mapped. The memory is not given
+back at a close: on Windows it is reserved at the creation and committed at the first open (a
+failed commit leaves the bit untaken, and the guest drives display 0 alone), and on Linux it is
+the region's memfd, touched on demand; either stays to the device's release, so a vCPU that
+reaches the old mapping between a close and its unmap reads memory still the device's.
+
+### The scanout's watch
+
+A display's window draws the guest's scanout again at a refresh only where the host's dirty log
+of the scanout's pages says the guest wrote them since it last drew the scanout, and at most 60
+times a second whatever the refresh rate: the device asks
+`scanout_written` with the scanout's BAR (`RVG_GRAPHICS_PCI_BAR_REGION`, or
+`RVG_GRAPHICS_PCI_BAR_SCANOUTS` for display 1 and up on a device with a connected state), offset
+and length at each refresh while the window shows the scanout. The guest's scanout shows there
+at boot, until the guest's accelerator first presents (the firmware's and the kernel's
+framebuffer), and for the whole session where WindowServer composites in software (x86-64
+Recovery and the installer, a boot before the guest's bundle is installed);
+without the log the window would read the whole scanout at every refresh, 29.7 MB at 3648 x
+2038, which on a discrete GPU is a copy of the scanout into its own memory each time.
+- **A watch runs only while the window shows the scanout.** The first ask starts it, and the host
+  its log, and answers true; the device ends it (`length` 0) once the window shows a presented
+  surface, the display's panel goes off or the guest blanks its scanout, and the host stops its
+  log there, so an accelerated desktop's refreshes keep none. A display with no window keeps no
+  watch. The host ends every watch as it releases the device.
+- **True where the host cannot tell.** A host whose hypervisor tracks no writes (QEMU under WHPX,
+  whose log marks every page written) answers true at every ask, and its window draws the
+  scanout at every refresh up to 60 times a second (below), as a host without the function does
+  (a table built before it, whose `struct_size` ends before it): on a discrete GPU at 3840 x
+  2160, about 2 GB a second of copies until the guest's first present, where a 240 Hz screen's
+  refreshes made about 7.6 GB a second of them before. False is only a log that saw no write.
+- **At most 60 redraws a second.** A refresh draws the scanout again only where no refresh of its
+  sixtieth of a second, on the clock the display's `VBLANK`s are stamped on, drew it: a screen at
+  or above 60 Hz draws a scanout written at every refresh 60 times a second, one below it at
+  every refresh. The device still asks at every refresh, and a write it found in a sixtieth that
+  drew stays owed to the next, so the write shows at most a sixtieth late and none is lost. A
+  guest that writes its scanout faster than that before its first present (an installer or
+  Recovery that WindowServer composites in software, on a screen above 60 Hz) is shown 60 times
+  a second on every host. The guest sees none of it: its frames, its `VBLANK`s, their counts and
+  their stamps are as before (`reims-vgpu-graphics`'s `device::tests::redraws`).
+- **The refresh thread, non-blocking.** The display's refresh thread asks, with no lock of the
+  library's held, and posts the display's `VBLANK` after it, so the answer must come at once. QEMU
+  reads its log under the BQL on its main loop: the callback answers with what the main loop's
+  last take found, and queues the next take, so a write shows one refresh later than a log taken
+  in the call would show it.
+- **QEMU's log.** `reims-graphics-pci` keeps `DIRTY_MEMORY_VGA` logging on a BAR's memory
+  (`memory_region_set_log`) while a watch over it runs, and takes the log of each BAR once a take,
+  over every watched span there (`memory_region_snapshot_and_clear_dirty`, which clears 64 target
+  pages around the range it is given), as QEMU's VGA does, in whole pages of the host's size (HVF
+  write-protects the cleared range and asserts on any other). A span counts as written at the
+  take after it is new, after the log starts and after the BAR moves or is mapped, where the log
+  may have missed a write (HVF maps a new range writable). Each log's stop logs one line per BAR:
+  how long it ran, its takes, the host pages they found written, and the BAR's page count, which
+  bounds what the log's start costs under HVF. The stop reads nothing of the log: a walk of the
+  BAR's bitmap there held the main loop 1.5 ms on the 1 GiB BAR 2 as the desktop's first presented
+  surface showed (measured under KVM). While a watch runs,
+  KVM write-protects each page the take cleared, and the guest's next write to it faults once in
+  the kernel; HVF write-protects all of the BAR at the start and exits to QEMU at the first write
+  of each page, then again at a written scanout page after each take; TCG takes the first store
+  to each such page through its slow path.
+
 ## 2. The C header
 
 The header has every function, type, callback typedef and constant, with the thread and
@@ -403,11 +552,13 @@ Objective-C.
 
 | group | items |
 |---|---|
-| constants | the status codes; the PCI facts (`RVG_GRAPHICS_PCI_VENDOR_ID` 0x1234, `_DEVICE_ID` 0x5247, `_CLASS` 0x380, `RVG_GRAPHICS_PCI_BAR_REGISTERS` 0, `RVG_GRAPHICS_REGISTERS_SIZE` 4096, `RVG_GRAPHICS_MSIX_OFFSET` 2048, `RVG_GRAPHICS_MSIX_VECTORS` 1, `RVG_GRAPHICS_PCI_BAR_REGION` 2, `RVG_GRAPHICS_PCI_BAR_DOORBELLS` 4, `RVG_GRAPHICS_DOORBELLS_SIZE` 4 MiB, `RVG_GRAPHICS_DOORBELL_PAGE_SIZE` 16 KiB, `RVG_GRAPHICS_DOORBELL_PAGES` 256); `RVG_GRAPHICS_DISPLAYS_MAX` 4; the doorbell (`RVG_GRAPHICS_REG_DOORBELL`, `RVG_GRAPHICS_DOORBELL_CONTROL`); `RVG_GRAPHICS_ALLOCATIONS_OFFSET`; `RVG_GUEST_ARCH_X86_64` 0 and `RVG_GUEST_ARCH_ARM64` 1; `RVG_WINDOW_BUTTON_*`, `RVG_WINDOW_SCROLL_PHASE_*`, `RVG_WINDOW_SCROLL_MOMENTUM_*` |
+| constants | the status codes; the PCI facts (`RVG_GRAPHICS_PCI_VENDOR_ID` 0x1234, `_DEVICE_ID` 0x5247, `_CLASS` 0x380, `RVG_GRAPHICS_PCI_BAR_REGISTERS` 0, `RVG_GRAPHICS_REGISTERS_SIZE` 4096, `RVG_GRAPHICS_MSIX_OFFSET` 2048, `RVG_GRAPHICS_MSIX_VECTORS` 1, `RVG_GRAPHICS_PCI_BAR_REGION` 2, `RVG_GRAPHICS_PCI_BAR_DOORBELLS` 4, `RVG_GRAPHICS_DOORBELLS_SIZE` 4 MiB, `RVG_GRAPHICS_DOORBELL_PAGE_SIZE` 16 KiB, `RVG_GRAPHICS_DOORBELL_PAGES` 256); `RVG_GRAPHICS_DISPLAYS_MAX` 4; the doorbell (`RVG_GRAPHICS_REG_DOORBELL`, `RVG_GRAPHICS_DOORBELL_CONTROL`); `RVG_GRAPHICS_ALLOCATIONS_OFFSET`; `RVG_GUEST_ARCH_X86_64` 0 and `RVG_GUEST_ARCH_ARM64` 1; `RVG_WINDOW_BUTTON_*`, `RVG_WINDOW_SCROLL_PHASE_*`, `RVG_WINDOW_SCROLL_MOMENTUM_*`; `RVG_WINDOW_RATIO_STEP_MAX` 256 |
 | status | `rvg_status_message` |
 | the process's exit | `rvg_quiesce_for_exit` |
 | the process's degradation counts | `rvg_write_counts` |
-| the device | `RvgGraphicsDeviceConfig`, `RvgGuestArch`, `RvgGraphicsCallbacks` and its function types, `RvgCursorGlyph`, `RvgDisplayCoord`, `RvgMemoryMap`, `RvgMemoryRange`, `RvgMemoryRangeFile`; `rvg_graphics_device_create`, `_release`, `_region`, `_mmio_read`, `_mmio_write_taking`, `_doorbell_write`, `_set_doorbell`, `_reset`, `_read_display`, `_cursor_position`, `_read_display_at`, `_cursor_position_at`, `_pool_added`, `_pool_removed`, `_pool_grow`, `_pool_range` |
+| the Wi-Fi device | `RVG_WIRELESS_PCI_VENDOR_ID` 0x14e4, `RVG_WIRELESS_PCI_CLASS` 0x28000, `RVG_WIRELESS_PCI_BAR_REGISTERS` 0, `RVG_WIRELESS_REGISTERS_SIZE` 32 KiB, `RVG_WIRELESS_PCI_BAR_MEMORY` 2, `RVG_WIRELESS_MEMORY_SIZE` 4 MiB, `RVG_WIRELESS_CONFIG_WINDOW_A` 0x80 and `_B` 0x70, `RVG_WIRELESS_CONFIG_METHOD_ARGC` 0xe8, `_ARGS` 0xec, `_RET` 0xf8, `_NAME` 0xfc and `_MAX_ARGS` 3; `RvgWirelessDeviceConfig`, `RvgWirelessCallbacks` and its function types; `rvg_wireless_device_create`, `_release`, `_mmio_read`, `_mmio_write`, `_config_write`, `_reset`, `_write_counts` |
+| the Bluetooth device | `RVG_BLUETOOTH_PCI_VENDOR_ID` 0x8086, `_PCI_DEVICE_ID` 0x6a8, `_PCI_CLASS` 0x78000, `RVG_BLUETOOTH_CONFIG_METHOD_ARGC` 0xe8, `_ARGS` 0xec, `_RET` 0xf8, `_NAME` 0xfc and `_MAX_ARGS` 3, `RVG_BLUETOOTH_MAX_PENDING` 64 KiB; `RvgBluetoothDeviceConfig`, `RvgBluetoothCallbacks`, `RvgBluetoothBytesWaitingFn`; `rvg_bluetooth_device_create`, `_release`, `_write`, `_read`, `_pending`, `_config_write`, `_reset`, `_write_counts` |
+| the device | `RvgGraphicsDeviceConfig`, `RvgGuestArch`, `RvgGraphicsCallbacks` and its function types, `RvgCursorGlyph`, `RvgDisplayCoord`, `RvgMemoryMap`, `RvgMemoryRange`, `RvgMemoryRangeFile`; `rvg_graphics_device_create`, `_release`, `_region`, `_mmio_read`, `_mmio_write_taking`, `_doorbell_write`, `_set_doorbell`, `_reset`, `_read_display`, `_cursor_position`, `_read_display_at`, `_cursor_position_at`, `_pool_added`, `_pool_removed`, `_pool_grow`, `_pool_range`, `_scanouts`, `_scanouts_open`, `_set_display_connected` |
 | its windows | `RvgWindowConfig`, `RvgWindowCallbacks`, `RvgWindowPointerFn`, `RvgWindowWheelFn`, `RvgWindowKeyFn`, `RvgWindowCloseFn`, `RvgWindowScrollFn`, `RvgWindowScroll`; no function of their own: `RvgGraphicsDeviceConfig.window` carries display 0's, and `display_windows` those of displays 1 and up |
 
 ### Windows forms
@@ -510,6 +661,7 @@ returns. The library logs through the `log` crate; a Rust host installs its own 
 | `rvg_graphics_device_doorbell_write` | `raise_interrupt`, for a doorbell answered on the calling thread | the queues' table, held elsewhere |
 | `rvg_graphics_device_set_doorbell` | never | nothing |
 | `rvg_graphics_device_reset` | `route_doorbell` and `route_doorbell_page`, dropping routes | the command the control thread is taking, and a ring's take or post under way; then the queue walks begun before it (30 s at most), the GPU work committed before it, while it completes (each command buffer within 30 s of the one before, 10 min at most), and the decoder's locks those waits take (30 s at most), past which the process ends; inside `raise_interrupt`, the one reset without that wait, none of that, so that work may write the guest's memory after it returns, and QEMU's `raise_interrupt` never resets the device (section 1, "Waiting"). QEMU calls it in its reset of the device, under the BQL, so that is the BQL's hold: the time the queue walks begun before the reset take to end and the GPU takes to finish what the guest committed before it, and, on a GPU no driver recovered, 30 s with none of it completing at worst; 10 min at most while it completes. 30 s is past every driver's watchdog: amdgpu ends a job at 2 s (`lockup_timeout`'s default), and i915's last resort, its heartbeat's reset of the engine, comes at most 25 s after work hangs (a pulse at the next 2.5 s tick, raised one level a tick to the highest three ticks later, then twice the engine's 7.5 s preempt timeout, read from `intel_engine_heartbeat.c`) |
+| `rvg_graphics_device_request_stop` | never | nothing |
 | `rvg_graphics_device_read_display` | never | its draw on the GPU |
 | `rvg_graphics_device_cursor_position` | never | nothing |
 | `rvg_graphics_device_read_display_at` | never | its draw on the GPU |
@@ -518,6 +670,30 @@ returns. The library logs through the `log` crate; a Rust host installs its own 
 | `rvg_graphics_device_pool_removed` | never | nothing |
 | `rvg_graphics_device_pool_grow` | never | nothing |
 | `rvg_graphics_device_pool_range` | never | nothing |
+| `rvg_graphics_device_scanouts` | never | nothing |
+| `rvg_graphics_device_scanouts_open` | never | nothing |
+| `rvg_graphics_device_set_display_connected` | never | nothing: a window it opens or closes does so on the windows' own thread |
+| `rvg_graphics_device_snapshot_check` | never | the locks of the state it reads: the guest's contexts' object tables, the surface views', the Shared pool's and the Private blocks' |
+| `rvg_graphics_device_quiesce` | `raise_interrupt`, on the calling thread, for an answer it posts as it takes what the guest has published | the guest's work under way on the device's threads, 5 s at most, then refused; the Shared pool's takes, 5 s at most, then refused; the compiles, the device's workers, the surface caches' writes into the guest's memory and the GPU's work, until they end |
+| `rvg_graphics_device_unquiesce` | never | nothing |
+| `rvg_graphics_device_snapshot_save` | as `rvg_graphics_device_quiesce` | as `rvg_graphics_device_quiesce`, then the Private blocks' takes, 5 s at most, then refused, and the GPU's reads of the blocks' bytes and values |
+| `rvg_graphics_snapshot_free` | never | nothing |
+| `rvg_graphics_device_snapshot_load` | `pool_add`, on the calling thread, for each pool piece it takes again, and `route_doorbell` and `route_doorbell_page` there, routing the command queues it makes again | the GPU's work, until it ends |
+| `rvg_wireless_device_create` | a refusal's destroy | nothing |
+| `rvg_wireless_device_release` | the table's `destroy`, on the calling thread | nothing |
+| `rvg_wireless_device_mmio_read` | never | the device's lock |
+| `rvg_wireless_device_mmio_write` | `dma_read`, `dma_write` and `set_interrupt`, on the calling thread: a doorbell write's ring work, a write of the chip's RAM that frees room for the completions waiting for it, and any write that changes the interrupt's level run there | the device's lock, and the host's callbacks |
+| `rvg_wireless_device_config_write` | never | the device's lock |
+| `rvg_wireless_device_reset` | `set_interrupt`, on the calling thread, where the interrupt was asserted | the device's lock, and the host's callback |
+| `rvg_wireless_device_write_counts` | never | the device's lock |
+| `rvg_bluetooth_device_create` | a refusal's destroy | the connect to the arbiter's socket, where the host gives `bytes_waiting`: at once, or as long as the arbiter's listen queue is full |
+| `rvg_bluetooth_device_release` | the table's `destroy`, on the calling thread | the device's lock, and the link's thread, which ends once its link is shut |
+| `rvg_bluetooth_device_write` | never | the device's lock; while linked, the arbiter's taking of the guest's packets, 1 s at most, past which the link is let go and the device answers alone |
+| `rvg_bluetooth_device_read` | never | the device's lock |
+| `rvg_bluetooth_device_pending` | never | the device's lock |
+| `rvg_bluetooth_device_config_write` | never | the device's lock; a call of BTRS lets the link go, waits for its thread with the lock let go, and links again, as the create does |
+| `rvg_bluetooth_device_reset` | never | the device's lock; it lets the link go, waits for its thread with the lock let go, and links again, as the create does |
+| `rvg_bluetooth_device_write_counts` | never | the device's lock |
 
 ## 5. Callbacks and threads
 
@@ -525,13 +701,16 @@ returns. The library logs through the `log` crate; a Rust host installs its own 
 
 | callback | thread | serialized with | order |
 |---|---|---|---|
-| `raise_interrupt` | the thread that posts the event it raises for: the device's control thread, `reims-vgpu.graphics-control`; one of ring 0's threads, `reims-vgpu.graphics-ring0-<i>`, which carry out a guest process's control messages, its presents and a block's pages and downloads, each on its lane; a display's refresh thread, `reims-vgpu.graphics-refresh` (display 0's) and, on a device of several displays, `reims-vgpu.graphics-refresh-<i>`; a command queue's service thread, `reims-vgpu.graphics-queue-<id>`, or one of its lane's threads, which walk and commit its command buffers, `reims-vgpu.graphics-lane-<id>`; a pipeline compile's thread, `reims-vgpu.graphics-compile-<n>`; a thread that makes IOSurfaces' and pages blocks' views, `reims-vgpu.graphics-surfaces-<i>`, and, for a pages block's view made after its answer, `reims-vgpu.graphics-views-<i>`; a thread that makes indirect command buffers, `reims-vgpu.icb-create-<i>`; a thread that lets go of a closed process's objects and answers its close, `reims-vgpu.graphics-closes-<i>`; a thread that moves a staged copy of a surface's device cache into its pages and answers what waited for it, `reims-vgpu.graphics-into-pages-<i>`; the thread that paces releases' copies of their surfaces' device caches into their pages, which answers a `BLOCK_RELEASE` as its turn comes, `reims-vgpu.graphics-release-pace`; the thread that tries again the `EVENT_SIGNALLED` to a shared event's other holders that their rings had no room for, `reims-vgpu.graphics-shared-events`; a take worker of the guest's Shared pool or of its Private blocks, which answers a `POOL_TAKE` or a `PRIVATE_TAKE`, `reims-vgpu.graphics-pool-take` and `reims-vgpu.graphics-private-take`; the windows' UI thread, which tells the guest of the host's pointer and scrolling (`POINTER_OVER`, `POINTER_MOTION` and `SCROLL`): on macOS the process's main thread, on Linux and Windows `reims-vgpu.ui`; a video session's picture landing thread, which posts a decode's completion as the decode is done, `reims-vgpu.graphics-video-land`; or the platform's thread that runs a command buffer's scheduled or completed handler; or the host's own, inside `rvg_graphics_device_mmio_write_taking` or `rvg_graphics_device_doorbell_write`. Never inside another call of the host's | nothing: they may call at once | each after the completion ring's message it raises for is published |
-| `route_doorbell`, `route_doorbell_page` (the route of a queue whose process has a doorbell page, at that page's doorbell in BAR 4) | one of ring 0's threads, `reims-vgpu.graphics-ring0-<i>`, or the control thread, `reims-vgpu.graphics-control`, as a command queue is made, destroyed or its process closed, with no lock of the library's held, where it may wait for a lock the host holds while it calls the device (QEMU's BQL), since no function the host calls under it waits for a thread inside the callback but the release of the process's last device, at most 5 s; dropping a route, also the host's own inside `rvg_graphics_device_mmio_write_taking` (a STATUS write of 0, or a `DOORBELL_PAGE_BIND` write that binds a page to another context) or `rvg_graphics_device_reset`, where it must not wait for a lock the host holds around that call | nothing: they may call at once | a queue's route before its create is answered, and its drop once its queue has ended and before its destroy, its process's close or the reset is answered; a dropped route takes no write once the call returns |
+| `raise_interrupt` | the thread that posts the event it raises for: the device's control thread, `reims-vgpu.graphics-control`; one of ring 0's threads, `reims-vgpu.graphics-ring0-<i>`, which carry out a guest process's control messages, its presents and a block's pages and downloads, each on its lane; a display's refresh thread, `reims-vgpu.graphics-refresh` (display 0's) and, on a device of several displays, `reims-vgpu.graphics-refresh-<i>`; a command queue's service thread, `reims-vgpu.graphics-queue-<id>`, or one of its lane's threads, which walk and commit its command buffers, `reims-vgpu.graphics-lane-<id>`; a pipeline compile's thread, `reims-vgpu.graphics-compile-<n>`; a thread that makes IOSurfaces' and pages blocks' views, `reims-vgpu.graphics-surfaces-<i>`, and, for a pages block's view made after its answer, `reims-vgpu.graphics-views-<i>`; a thread that makes indirect command buffers, `reims-vgpu.icb-create-<i>`; a thread that lets go of a closed process's objects and answers its close, `reims-vgpu.graphics-closes-<i>`; a thread that moves a staged copy of a surface's device cache into its pages and answers what waited for it, `reims-vgpu.graphics-into-pages-<i>`; the thread that paces releases' copies of their surfaces' device caches into their pages, which answers a `BLOCK_RELEASE` as its turn comes, `reims-vgpu.graphics-release-pace`; the thread that tries again the `EVENT_SIGNALLED` to a shared event's other holders that their rings had no room for, `reims-vgpu.graphics-shared-events`; a take worker of the guest's Shared pool or of its Private blocks, which answers a `POOL_TAKE` or a `PRIVATE_TAKE`, `reims-vgpu.graphics-pool-take` and `reims-vgpu.graphics-private-take`; the windows' UI thread, which tells the guest of the host's pointer and scrolling (`POINTER_OVER`, `POINTER_MOTION` and `SCROLL`): on macOS the process's main thread, on Linux and Windows `reims-vgpu.ui`; a video session's picture landing thread, which posts a decode's completion as the decode is done, `reims-vgpu.graphics-video-land`; or the platform's thread that runs a command buffer's scheduled or completed handler; or the host's own, inside `rvg_graphics_device_mmio_write_taking`, `rvg_graphics_device_doorbell_write`, `rvg_graphics_device_quiesce` or `rvg_graphics_device_snapshot_save`. Never inside another call of the host's | nothing: they may call at once | each after the completion ring's message it raises for is published |
+| `route_doorbell`, `route_doorbell_page` (the route of a queue whose process has a doorbell page, at that page's doorbell in BAR 4) | routing a queue, the queue's own thread, `reims-vgpu.graphics-queue-<id>`, once the host has the queue's create, or the host's own inside `rvg_graphics_device_snapshot_load`, for the queues it makes again; dropping a route, one of ring 0's threads, `reims-vgpu.graphics-ring0-<i>`, or the control thread, `reims-vgpu.graphics-control`, as a command queue is made, destroyed or its process closed, or the queue's own thread, for the route it asked for where its queue ended or its page was bound to another context meanwhile; each with no lock of the library's held that a function the host calls waits for, where it may wait for a lock the host holds while it calls the device (QEMU's BQL), since no function the host calls under it waits for a thread inside the callback but the release of the process's last device, `rvg_graphics_device_quiesce` and `rvg_graphics_device_snapshot_save`, each at most 5 s, the quiesce and the save then refused (section 4); dropping a route, also the host's own inside `rvg_graphics_device_mmio_write_taking` (a STATUS write of 0, or a `DOORBELL_PAGE_BIND` write that binds a page to another context) or `rvg_graphics_device_reset`, where it must not wait for a lock the host holds around that call | nothing: they may call at once | a queue's route once the host has its create, before or after the create is answered; its drop once its queue has ended and before its destroy or its process's close is answered, and before the reset or the bind that ended it returns but for a route the queue's thread asked for then and the host took after, which that thread drops once the host has taken it; a dropped route takes no write once the call returns |
 | `cursor_glyph`, `cursor_show`, `cursor_move` (display 0's), and `cursor_glyph_at`, `cursor_show_at`, `cursor_move_at` (each display's from 1, named) | the display thread: one serial worker for the whole process (after 5 s idle it exits, and the next callback starts a new one) | every display callback of the process: one at a time | the order the device's control thread took the guest's cursor and display power commands, of every display, and its resets |
-| `pool_add` | the device's pool thread, `reims-vgpu.graphics-pool`, with no lock of the library's held; never inside a call of the host's; it must not wait for a lock the host holds while it calls the device (QEMU queues the add for its main loop) | one at a time | the order the device places the pieces, each before its `pool_remove`; not called once the release has closed the pool, at its start; a call the pool thread began before that may still be running, and the release waits for it; the host answers each with `rvg_graphics_device_pool_added` once the guest's address space has it |
+| `pool_add` | the device's pool thread, `reims-vgpu.graphics-pool`, with no lock of the library's held; never inside a call of the host's but `rvg_graphics_device_snapshot_load`, which calls it on the calling thread for each piece it takes again; it must not wait for a lock the host holds while it calls the device (QEMU queues the add for its main loop) | one at a time | the order the device places the pieces, each before its `pool_remove`; not called once the release has closed the pool, at its start; a call the pool thread began before that may still be running, and the release waits for it; the host answers each with `rvg_graphics_device_pool_added` once the guest's address space has it |
 | `pool_remove` | the device's pool thread, `reims-vgpu.graphics-pool`, before it gives the piece's block back to its block source, with no lock of the library's held; never inside a call of the host's; it must not wait for a lock the host holds while it calls the device | nothing | once a piece, after its `pool_add`; not called once the release has closed the pool, at its start; a call the pool thread began before that may still be running, and the release waits for it; the host answers with `rvg_graphics_device_pool_removed` once the piece is out of the guest's address space and no thread of its own touches it, and the device gives the block back, which the source may free, only then |
+| `scanout_written` | a display's refresh thread, `reims-vgpu.graphics-refresh` (display 0's) and `reims-vgpu.graphics-refresh-<i>` (display i's from 1), at a refresh while the display's window shows its scanout, with no lock of the library's held; never inside a call of the host's; it must not block, since the display's `VBLANK` follows it (QEMU answers from its main loop's last take of the log, and queues the next) | nothing: the displays' threads may call at once, each for its own display | one ask a refresh, each watch's asks after its start and before its end (`length` 0); none once the release has ended the device's threads ("The scanout's watch", section 1) |
 | a window's `pointer`, `wheel`, `key`, `close`, `scroll` | on macOS the process's main thread, where AppKit runs; on Linux and Windows the library's thread `reims-vgpu.ui`; never inside a call of the host's | every window callback of the process: one at a time | the order the events arrived; `wheel` and `scroll` are not called for scrolling the guest's own devices take (an x86-64 guest whose kext has its mouse up, from its start to its next reset), which the device sends the guest instead, at 10 points a line where the window reports lines (Linux, Windows) |
-| `destroy` (each table) | the device's: once its threads have ended, after their last callback, possibly on one of them after the release has returned; the window's: once the release has closed the window, on the releasing thread or, while a window callback runs, the window's thread once it returns; either, on the caller's thread, in a refused create | nothing | once, after every call of its table |
+| `bytes_waiting` (the Bluetooth device's) | the device's link thread, `reims-vgpu.bluetooth-arbiter`, while the device is linked to the Bluetooth sharing arbiter, after it queued bytes from the arbiter for the guest; never inside a call of the host's, and with no lock of the library's held that a function of the device takes. It calls none of the device's functions, and waits for no lock the host holds while it calls them: the device's power-on (`rvg_bluetooth_device_reset`, and a call of BTRS through `rvg_bluetooth_device_config_write`) and its release wait for the link's thread. QEMU's schedules a bottom half, which reads the bytes on its main loop, and calls nothing else | nothing: one link's thread at a time per device | after the bytes it tells of are queued; none once the release has let the link go |
+| `dma_read`, `dma_write`, `set_interrupt` (the Wi-Fi device's) | the host's own thread, inside `rvg_wireless_device_mmio_write`, and for `set_interrupt` also inside `rvg_wireless_device_reset`, with the device's lock held: in QEMU the vCPU thread that wrote the register, under the BQL, and for a reset the thread that resets the machine, under the BQL. The device has no thread of its own, so they never arrive outside those calls. They must not call any `rvg_wireless_device_*` function of the same device | the device's lock: one at a time per device | the order of the guest's ring items and doorbells; each completion's `dma_write` before the `set_interrupt` that tells the guest of it |
+| `destroy` (each table) | the Wi-Fi device's and the Bluetooth device's: inside their release, on the releasing thread, the Bluetooth device's after its link's thread ended, or in a refused create; the graphics device's: once its threads have ended, after their last callback, possibly on one of them after the release has returned; the window's: once the release has closed the window, on the releasing thread or, while a window callback runs, the window's thread once it returns; either, on the caller's thread, in a refused create | nothing | once, after every call of its table |
 
 Threads are named `reims-vgpu.<role>`: those above, `reims-vgpu.display` (the display thread),
 `reims-vgpu.window` (a window's drawing thread), `reims-vgpu.ui` (on Linux and Windows, the thread
@@ -544,7 +723,11 @@ A queue's worker, the display thread among them, has core's `WORKER_STACK`, 512 
 
 The device's callbacks may wait for a lock the host holds while it calls the device (QEMU's BQL): no
 function of the device waits for its threads, but the release of the process's last device, which
-waits for them at most 5 s (section 1, "The process's exit"), and the library calls them with no
+waits for them at most 5 s (section 1, "The process's exit"), and `rvg_graphics_device_quiesce`
+and `rvg_graphics_device_snapshot_save`, which wait at most 5 s for the guest's work under way on
+them, then refuse (section 4), so a callback that waits for a lock the host holds around those
+two holds the quiesce or the save up to its bound and has it refused; and
+the library calls them with no
 lock held that one of its functions waits for, directly or through a thread of the library's. The
 exception is `raise_interrupt` on every thread, around a STATUS write of 0 and
 `rvg_graphics_device_reset`: they wait for the platform's threads that run command buffers'

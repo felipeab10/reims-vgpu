@@ -18,14 +18,18 @@
  * to an upload chunk of the command buffer's in the device region (RgfxUploads.h), bound as a
  * buffer at their offset there.
  *
- * QUEUE BARRIERS. barrierAfterQueueStages:beforeStages: has no op of its own either: it waits
- * for every encoder made before it on the queue, through the queue's eight barrier fences
- * (RgfxBarrierSlot). Every encoder takes the next fence in turn, waits at its start for the
- * encoder that last took it, and updates it at its end, so the fence each encoder updated last
- * is done only once every earlier encoder of that fence is. A barrier then waits for the other
- * seven, which covers every encoder before it: over-synchronising, as the barrier may (all
- * stages, all resources). The order is the order the encoders were made in, which is the
- * queue's where its command buffers are committed in the order they were encoded.
+ * QUEUE BARRIERS. barrierAfterQueueStages:beforeStages: is RGFX_OP_QUEUE_BARRIER, with its raw
+ * stages, at each call, where the device's word holds RGFX_FEATURE_QUEUE_BARRIER
+ * (RgfxQueueBarrierDevice): the host carries it out on the encoder at its place, and the queue
+ * keeps no fences for it. Where the word does not hold it (a host before the feature), the
+ * barrier waits for every encoder made before it on the queue, through the queue's eight
+ * barrier fences (RgfxBarrierSlot). Every encoder takes the next fence in turn, waits at its
+ * start for the encoder that last took it, and updates it at its end, so the fence each encoder
+ * updated last is done only once every earlier encoder of that fence is. A barrier then waits for
+ * the other seven, which covers every encoder before it: over-synchronising, as the barrier may
+ * (all stages, all resources). The order is the order the encoders were made in, which is the
+ * queue's where its command buffers are committed in the order they were encoded. A queue takes
+ * one form as it is made, for its life.
  *
  * The render SPI-only ops with no public selector (provoking-vertex, alpha-test ref, line width,
  * point size, viewport-transform, primitive-restart, depth/stencil "cleared", resolve textures,
@@ -72,7 +76,14 @@
 #include <mach/mach_time.h>
 #include <mutex>
 #include <os/lock.h>
+#include <time.h>
 #include <vector>
+
+// The GPU time of the process's command buffers completed and not yet handed to the kext, in
+// nanoseconds: each completion adds its buffer's (rgfxNoteGPUTimes:), and the completion thread's
+// wait hands the sum over (rgfxKextWaitCompletions, RgfxMetalDevice.mm), where the kext takes it
+// (kRgfxKextFeatureGpuTime). Defined here, with the wrappers the unit tests link too.
+std::atomic<uint64_t> gRgfxGpuNsPending{0};
 
 #include "RgfxCommitOrder.hpp"
 #include "RgfxCompletionThread.hpp"
@@ -83,10 +94,15 @@
 #include "RgfxReplyReader.hpp"
 #include "RgfxRingWriter.hpp"
 #include "RgfxSerializer.hpp"
+#include "RgfxSubmittedWaits.hpp"
 #include "reims_graphics_wire.h"
 #include "RgfxLog.hpp"
 
 namespace {
+
+// The process's counts of the command buffers' waits for their submission in the kext
+// (RgfxCmdBuffer's rgfxWaitSubmittedInKext, RgfxSubmittedWaits.hpp).
+RgfxSubmittedWaits g_submittedWaits;
 
 // The guest's host time in seconds, the clock CACurrentMediaTime reads (mach_absolute_time).
 CFTimeInterval rgfxHostTime()
@@ -181,7 +197,11 @@ void rgfxNoteShadowUse(RgfxEncoder *enc, __unsafe_unretained id obj, bool writes
 struct RgfxKept {
 	os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 	std::vector<id> objects;
-	// The objects counted in flight at begin, the first of `objects`; whether begin and land ran.
+	// The resources among `objects`, in the order kept, as their naming found them (rgfxKeep):
+	// begin and land count them with no class lookup. `objects` holds them.
+	std::vector<__unsafe_unretained RgfxResource *> resources;
+	// The resources counted in flight at begin, the first of `resources`; whether begin and land
+	// ran.
 	size_t inFlight = 0;
 	bool begun = false;
 	bool landed = false;
@@ -192,11 +212,9 @@ struct RgfxKept {
 	{
 		os_unfair_lock_lock(&lock);
 		if (!begun && !landed) {
-			for (__unsafe_unretained id object : objects) {
-				if (RgfxIsResource(object))
-					RgfxInFlightBegin((RgfxResource *)object);
-			}
-			inFlight = objects.size();
+			for (__unsafe_unretained RgfxResource *r : resources)
+				RgfxInFlightBegin(r);
+			inFlight = resources.size();
 			begun = true;
 		}
 		os_unfair_lock_unlock(&lock);
@@ -208,10 +226,8 @@ struct RgfxKept {
 	{
 		os_unfair_lock_lock(&lock);
 		if (begun && !landed) {
-			for (size_t i = 0; i < inFlight; i++) {
-				if (RgfxIsResource(objects[i]))
-					RgfxInFlightEnd((RgfxResource *)objects[i]);
-			}
+			for (size_t i = 0; i < inFlight; i++)
+				RgfxInFlightEnd(resources[i]);
 		}
 		landed = true;
 		os_unfair_lock_unlock(&lock);
@@ -224,17 +240,20 @@ struct RgfxKept {
 		std::vector<id> gone;
 		os_unfair_lock_lock(&lock);
 		gone.swap(objects);
+		resources.clear();
 		os_unfair_lock_unlock(&lock);
 	}
 };
 
 /// The keeper of a command buffer with retained references (RgfxEncoder::setKeeper): `context`
-/// is the buffer's RgfxKept.
-void rgfxKeep(void *context, const void *object)
+/// is the buffer's RgfxKept; `resource` says whether `object` is an RgfxResource.
+void rgfxKeep(void *context, const void *object, bool resource)
 {
 	RgfxKept *kept = static_cast<RgfxKept *>(context);
 	os_unfair_lock_lock(&kept->lock);
 	kept->objects.push_back((__bridge id)object);
+	if (resource)
+		kept->resources.push_back((__bridge RgfxResource *)object);
 	os_unfair_lock_unlock(&kept->lock);
 }
 
@@ -272,7 +291,7 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
 		return id; // kept, and over no copy (RgfxEncoder::namedNote)
 	if (!RgfxIsResource(obj)) {
 		if (enc != nullptr && obj != nil)
-			enc->keep((__bridge const void *)obj);
+			enc->keep((__bridge const void *)obj, false);
 		return 0;
 	}
 	__unsafe_unretained RgfxResource *r = (RgfxResource *)obj;
@@ -291,7 +310,7 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
 		const uint64_t stamp = enc->keepStamp();
 		if (__atomic_load_n(&r->_rgfxKeptBy, __ATOMIC_RELAXED) != stamp) {
 			__atomic_store_n(&r->_rgfxKeptBy, stamp, __ATOMIC_RELAXED);
-			enc->keep((__bridge const void *)obj);
+			enc->keep((__bridge const void *)obj, true);
 		}
 		// With no copy of app memory alive, this one has none, and never will: a resource's
 		// copy is made with it.
@@ -666,12 +685,14 @@ constexpr NSUInteger kRgfxDefaultGpuPriority = 1;
 constexpr NSUInteger kRgfxDefaultBackgroundGpuPriority = 2;
 
 /// An encoder's place among its queue's barrier fences: the fences, the one it takes, and how
-/// many of them encoders before it took. All fences 0 where the queue has none (no route).
+/// many of them encoders before it took. All fences 0 where the queue has none (no route, or
+/// barriers written as their op).
 struct RgfxBarrierSlot {
 	RgfxObjId fences[kRgfxBarrierFences] = {};
 	uint32_t slot = 0;    // the fence the encoder updates at its end
 	uint32_t earlier = 0; // the fences earlier encoders took: 0..earlier-1, all once past eight
 	bool waitOwn = false; // an earlier encoder took the encoder's fence: wait for it first
+	bool op = false;      // a barrier is RGFX_OP_QUEUE_BARRIER, and there are no fences
 };
 
 @interface RgfxCommandQueue ()
@@ -711,9 +732,10 @@ struct RgfxBarrierSlot {
 - (void)rgfxNotePresents;
 /// Whether a buffer of the queue has presented a drawable (rgfxNotePresents).
 - (BOOL)rgfxPresents;
-/// Before a buffer of the queue goes on its ring: the buffers of the process's other queues it
-/// is to be committed after (RgfxCommitOrder::name), none where the queue takes no part.
-- (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder;
+/// Copy this post's waits on other queues into the encoder.
+- (void)rgfxPrependCommitOrder:(RgfxEncoder *)encoder;
+/// The post failed before the host could see those waits.
+- (void)rgfxCancelCommitOrder;
 /// A buffer of the queue went on its ring at `seqno` (RgfxCommitOrder::posted).
 - (void)rgfxNotePosted:(uint64_t)seqno;
 /// The group finish waits on: a buffer committed with a reader enters it, and leaves it once it
@@ -781,9 +803,11 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	// first such buffer, over the queue's region.
 	std::shared_ptr<RgfxBodyPool> _bodyPool;
 	// The barrier fences (QUEUE BARRIERS), made with the queue and never changed, and the encoders
-	// made, counted by any thread.
+	// made, counted by any thread; none where its barriers are their op (`_barrierOps`, set as it
+	// is made and never changed).
 	NSArray<RgfxFence *> *_barrierFences;
 	std::atomic<uint64_t> _encodersMade;
+	BOOL _barrierOps;
 	uint64_t _traceId; // globalTraceObjectID
 	// rgfxMessageReserve's bytes. Command buffers commit on any thread; a lost update only
 	// sizes one message's first allocation.
@@ -807,6 +831,9 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	std::shared_ptr<RgfxCommitOrder> _commitOrder;
 	size_t _commitSlot;
 	RgfxCommitNamed _commitNamed;
+	// Only the front post uses these, through its success or failure. A handler that commits
+	// on this queue leaves its buffer behind that post (rgfxPostReady).
+	std::vector<RgfxSurfaceOrderWait> _commitWaits;
 	// What Metal's base queue keeps for its SPI (MTLCommandQueueSPI, below): what its descriptor
 	// named (rgfxTakeDescriptor:), its switches, and the statistics' and counters' settings.
 	NSUInteger _qosLevel;
@@ -855,10 +882,14 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	// The ring offsets and the completion-ring size are the region allocator's
 	// (RgfxRegion::allocateRingPair); the submission ring's size is the ring we hold,
 	// and the queue's own objId is picked by the create. The priority/vector are the
-	// host's scheduling knobs, 0 (normal) here.
+	// host's scheduling knobs, 0 (normal) here. The count of command buffers it holds made and
+	// not completed, Metal's 64 for a queue made with 0, goes with the create, so the host's
+	// queue holds as many (the kext's rgfxQueueTail), the largest count of 32 bits at most.
+	const NSUInteger held = maxCount != 0 ? maxCount : 64;
+	const uint32_t count = static_cast<uint32_t>(std::min<NSUInteger>(held, UINT32_MAX));
 	RgfxCreated created = serializer->createQueue(submitOffset, completeOffset,
 	                                              submitRing->dataSize(), completeDataSize,
-	                                              /*priority*/ 0, /*vector*/ 0);
+	                                              /*priority*/ 0, /*vector*/ 0, count);
 	// One the device never opened (the kext refuses a context's queues past its limit) is no
 	// queue: nothing would take its ring, and a wait for a buffer committed to it would never
 	// return. nil, as Metal's newCommandQueue answers where it can make none.
@@ -868,10 +899,11 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	                                                       device:device
 	                                                   serializer:serializer];
 	if (q != nil) {
+		q.quiet = (created.queueFlags & RGFX_QUEUE_QUIET_SCHEDULED) != 0;
 		q->_traceId = RgfxNextTraceObjectId();
 		q->_submitRing = submitRing;
 		q->_ids = ids;
-		q->_maxCount = maxCount != 0 ? maxCount : 64;
+		q->_maxCount = held;
 		q->_slots = dispatch_semaphore_create(static_cast<long>(q->_maxCount));
 		// Its command buffers' handlers run on a serial queue of its own, as Metal's do where no
 		// completion queue is set: Metal's has this label and user-interactive QoS, one queue's
@@ -884,9 +916,12 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 		    "com.Metal.CompletionQueueDispatch",
 		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE,
 		                                            0));
-		// Its barrier fences (QUEUE BARRIERS), made with it, so every encoder takes one.
+		// Its barriers are their op where the device took QUEUE_BARRIER; else its barrier fences
+		// (QUEUE BARRIERS), made with it, so every encoder takes one.
+		q->_barrierOps = [(id)device respondsToSelector:@selector(rgfxTakesQueueBarriers)] &&
+		                 [(id<RgfxQueueBarrierDevice>)device rgfxTakesQueueBarriers];
 		NSMutableArray<RgfxFence *> *fences = [NSMutableArray array];
-		for (uint32_t i = 0; i < kRgfxBarrierFences; i++) {
+		for (uint32_t i = 0; i < kRgfxBarrierFences && !q->_barrierOps; i++) {
 			RgfxFence *f = [RgfxFence fenceWithDevice:device serializer:serializer];
 			if (f == nil)
 				break;
@@ -937,12 +972,19 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	_commitOrder = std::move(order);
 }
 
-- (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder
+- (void)rgfxPrependCommitOrder:(RgfxEncoder *)encoder
 {
-	std::vector<RgfxSurfaceOrderWait> waits;
-	if (_commitOrder != nullptr)
-		_commitOrder->name(_commitSlot, _commitNamed, waits);
-	return waits;
+	if (_commitOrder == nullptr)
+		return;
+	_commitWaits.clear();
+	_commitOrder->name(_commitSlot, _commitNamed, _commitWaits);
+	encoder->prependCommitOrder(_commitWaits.data(), _commitWaits.size());
+}
+
+- (void)rgfxCancelCommitOrder
+{
+	if (!_commitWaits.empty())
+		_commitNamed.unposted(_commitWaits);
 }
 
 - (void)rgfxNotePosted:(uint64_t)seqno
@@ -1079,10 +1121,14 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 	return _uploadPool;
 }
 
-// No lock: the fences never change after the queue is made, and the count is atomic.
+// No lock: the fences and the form never change after the queue is made, and the count is atomic.
 - (RgfxBarrierSlot)rgfxTakeBarrierSlot
 {
 	RgfxBarrierSlot b;
+	if (_barrierOps) {
+		b.op = true;
+		return b;
+	}
 	if (_barrierFences.count != kRgfxBarrierFences)
 		return b;
 	for (uint32_t i = 0; i < kRgfxBarrierFences; i++)
@@ -1735,6 +1781,7 @@ static void rgfxRaiseAtNilSet(BOOL adding)
 - (void)rgfxAskScheduled;
 - (void)rgfxPostScheduledAsk;
 - (void)rgfxWaitFor:(dispatch_group_t)group reached:(const std::atomic<bool> *)reached;
+- (void)rgfxWaitSubmittedInKext;
 - (void)rgfxFailUnposted:(NSInteger)code;
 - (void)rgfxLetRegionWorkGo;
 - (void)rgfxTakeStopped;
@@ -1847,6 +1894,9 @@ enum RgfxStage : unsigned {
 	BOOL _waitsSubmitted;
 	// It asks the host for its submission (RGFX_OP_SUBMITTED), so its post expects CB_SUBMITTED.
 	BOOL _asksSubmitted;
+	// It had a scheduled handler or waiter at its commit: on a quiet queue it asks the host to
+	// raise its CB_SCHEDULED (RGFX_OP_SCHEDULED_WANTED).
+	BOOL _wantsScheduled;
 	// Its queue's submission ring, which its message and a waiting thread's ask of its scheduling
 	// go on; and where that ask is (kRgfxAsk*: a thread waits, the message is on the ring), so the
 	// one of the two that comes second posts it, once (rgfxAskScheduled).
@@ -1922,6 +1972,10 @@ enum RgfxStage : unsigned {
 	std::atomic<bool> _scheduledRan;
 	std::atomic<bool> _submittedLeft;
 	std::atomic<bool> _scheduledLeft;
+	// Its message is on its queue's ring (rgfxPost, set with `_seqno` written): from here its
+	// fate comes only as records on its completion ring or the kext's close of the process's
+	// completions, so a wait for its submission may sleep in the kext (rgfxWaitSubmittedInKext).
+	std::atomic<bool> _onRing;
 	// The queue's slot this buffer holds (rgfxHoldSlot:), and whether it still does.
 	dispatch_semaphore_t _slots;
 	std::atomic<bool> _slotHeld;
@@ -2002,6 +2056,8 @@ enum RgfxStage : unsigned {
 	// some found no chunk, noted as they go back (rgfxHostDone:).
 	std::shared_ptr<RgfxUploadArena> _uploads;
 	bool _uploadsFailed;
+	// It failed here, on no ring (rgfxFailUnposted:): the host ran none of it.
+	bool _failedUnposted;
 	uint64_t _traceId; // globalTraceObjectID
 	// What Metal's base command buffer keeps for its SPI (MTLCommandBufferSPI, below): the
 	// private data and its offset, a logging buffer it does not retain, the profiling and
@@ -2408,6 +2464,9 @@ enum RgfxStage : unsigned {
 		// and runs nothing of the app's: it runs where it is seen too, whatever its completion
 		// runs, so a buffer with only a completed handler pays the completion queue's wake once.
 		_schedulesWhereSeen = _scheduledHandlers.count == 0;
+		// On a quiet queue, one whose scheduling runs something of the app's asks the host to
+		// raise its CB_SCHEDULED (RGFX_OP_SCHEDULED_WANTED).
+		_wantsScheduled = _scheduledHandlers.count != 0 || _scheduledWaiters.count != 0;
 	}
 	// Committed before the host can see it, so a completion never finds an older status.
 	_status.store(MTLCommandBufferStatusCommitted);
@@ -2450,6 +2509,10 @@ enum RgfxStage : unsigned {
 		// So does every buffer of a queue that presents, so the host schedules it at its take
 		// where it waits for nothing, as Metal schedules it at its commit (PRESENT HOLD).
 		_asksSubmitted = (_waitsSubmitted || [queue rgfxPresents]) && queue.asksSubmitted;
+		// Before the ask for its submission, which the host answers at the doorbell only where
+		// it is the stream's last op.
+		if (_wantsScheduled && queue.quiet)
+			_encoder->appendScheduledWanted();
 		if (_asksSubmitted)
 			_encoder->appendSubmitted();
 	}
@@ -2546,8 +2609,7 @@ enum RgfxStage : unsigned {
 	// The buffers of the process's other queues put on their rings since this queue last named
 	// them, which the host commits this one after, as Metal orders a tracked resource across
 	// queues by commit (RgfxCommitOrder.hpp); read before this one goes on its ring.
-	const std::vector<RgfxSurfaceOrderWait> commitOrder = [queue rgfxNameCommitOrder];
-	_encoder->prependCommitOrder(commitOrder.data(), commitOrder.size());
+	[queue rgfxPrependCommitOrder:_encoder];
 
 	// Post the command buffer on the queue's submission ring, waiting for room; one too
 	// large for the ring lies in a block of the queue's pool, which the ring names, held until
@@ -2618,8 +2680,12 @@ enum RgfxStage : unsigned {
 			_reader->forget(expectedAt);
 	}
 	// On its ring: the posts of other queues from here name it (RgfxCommitOrder::posted).
-	if (posted)
+	if (posted) {
 		[queue rgfxNotePosted:_seqno];
+		_onRing.store(true, std::memory_order_release);
+	} else {
+		[queue rgfxCancelCommitOrder];
+	}
 	if (posted) {
 		{
 			std::lock_guard<std::mutex> g(_namedLock);
@@ -2706,6 +2772,7 @@ enum RgfxStage : unsigned {
 	failed.status = RGFX_CB_INTERNAL;
 	failed.error_code = static_cast<uint32_t>(code);
 	RgfxCmdBuffer *strongSelf = self;
+	_failedUnposted = true;
 	[self rgfxHostDone:&failed];
 	[_queue rgfxDeliver:^{
 		@autoreleasepool {
@@ -2745,6 +2812,8 @@ enum RgfxStage : unsigned {
 // The NSError Metal gives a command buffer that failed with `code`, an `MTLCommandBufferError`.
 // Each description is the one Metal gave on the M3 Max (macOS 27.0.1), naming the IOGPU error
 // behind the code: Apple's x86-64 guest stack gives the same for a hang and for revoked access.
+// InvalidResource's on an x86-64 guest is the AMD 5300M's, which names IOAccelerator's error
+// (docs/graphics-kext/dgpu-oracle.md, an encoder made with another open).
 // Metal puts that IOGPU error under it (`NSUnderlyingError`, `IOGPUCommandQueueErrorDomain`,
 // its own description none): measured for InvalidResource, whose IOGPU code is 9 as its own
 // is, so only it carries one. Internal's is a recovery's victim, the one failure Metal was seen
@@ -2775,7 +2844,12 @@ static NSError *rgfxCommandBufferError(NSInteger code)
 	    {MTLCommandBufferErrorOutOfMemory,
 	     "Insufficient Memory (00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)", false},
 	    {MTLCommandBufferErrorInvalidResource,
-	     "Invalid Resource (00000009:kIOGPUCommandBufferCallbackErrorInvalidResource)", true},
+#if defined(__x86_64__)
+	     "Invalid Resource (00000009:kIOAccelCommandBufferCallbackErrorInvalidResource)",
+#else
+	     "Invalid Resource (00000009:kIOGPUCommandBufferCallbackErrorInvalidResource)",
+#endif
+	     true},
 	};
 	for (const Known &k : known) {
 		if (k.code != code)
@@ -2919,6 +2993,16 @@ static NSError *rgfxInvalidInputError()
 		[self rgfxNameAccesses];
 }
 
+// Whether the host ran the buffer whose completion is `msg`, and so its signals of plain events:
+// completed, or failed only to tell the app of an object whose create the host refused, with
+// InvalidResource, or with OutOfMemory's code under Internal (the host's `cb_status`).
+static bool rgfxHostRanSignals(const RgfxCbComplete *msg)
+{
+	return msg->status == RGFX_CB_OK || msg->status == RGFX_CB_INVALID_RESOURCE ||
+	       (msg->status == RGFX_CB_INTERNAL &&
+	        msg->error_code == static_cast<uint32_t>(MTLCommandBufferErrorOutOfMemory));
+}
+
 - (void)rgfxHostDone:(const RgfxCbComplete *)msg
 {
 	// Failed at the device's stop (RgfxReplyReader::stop), or taken as it stopped.
@@ -2934,8 +3018,12 @@ static NSError *rgfxInvalidInputError()
 		std::lock_guard<std::mutex> g(_namedLock);
 		rgfxIOSurfaceNoteFinished(_namedWrites, _namedReads, [_queue rgfxObjId], _seqno);
 	}
-	// The plain events it signalled are at their values, where it ran.
-	if (msg->status == RGFX_CB_OK) {
+	// The plain events it signalled are at their values, where the host ran it: completed, or
+	// failed only to tell the app it named an object whose create the host refused, the rest of
+	// its work and its signals carried out (docs/graphics-kext/design.md, "Guest input the host
+	// refuses"), with InvalidResource, or OutOfMemory's code under Internal. Not one failed here,
+	// unposted, nor one its reader's stop failed with Internal's code.
+	if (!_failedUnposted && rgfxHostRanSignals(msg)) {
 		for (const auto &signal : _plainSignals)
 			[signal.first rgfxNoteSignalled:signal.second];
 	}
@@ -2950,7 +3038,10 @@ static NSError *rgfxInvalidInputError()
 	}
 	// A buffer that writes only surfaces in place has its results in their pages now that the
 	// device has completed it: its writes retire here, so a CPU lock waiting for them goes on
-	// at once, not behind the queue's earlier handlers. One with a copy to write back, behind
+	// at once, not behind the queue's earlier handlers. The retire is also that lock's wake: the
+	// host raises no vector for a completion that comes while this thread still takes earlier
+	// records, and without the retire the lock would wait for the kext's 20 ms backstop
+	// (RgfxAcceleratorLocks.cpp, kBackstopMs). One with a copy to write back, behind
 	// one, or not yet named (its post's naming still to come) writes its copies back and retires
 	// on the queue's write-back queue, in the ring's order, and its delivery waits for that: not
 	// behind the queue's earlier handlers either, so a handler that locks a surface a later
@@ -3173,6 +3264,9 @@ static NSError *rgfxInvalidInputError()
 	_kernelEnd.compare_exchange_strong(unset, end);
 	CFTimeInterval start = end;
 	if (msg->gpu_start_ns != 0 && msg->gpu_end_ns >= msg->gpu_start_ns) {
+		// The process's GPU time, which the completion thread's wait hands to the kext
+		// (gRgfxGpuNsPending, RgfxMetalDevice.mm).
+		gRgfxGpuNsPending.fetch_add(msg->gpu_end_ns - msg->gpu_start_ns, std::memory_order_relaxed);
 		start = end - static_cast<CFTimeInterval>(msg->gpu_end_ns - msg->gpu_start_ns) / 1e9;
 		start = std::max(start, _kernelEnd.load());
 	}
@@ -3244,9 +3338,14 @@ static NSError *rgfxInvalidInputError()
 // posts the record at the ask where the buffer waits for nothing, not once its platform has
 // submitted the buffer's work, which took 1.3 to 1.5 ms of each of the GPU process's waits during
 // a window's resize on a 780M host (11-09).
+//
+// On a quiet queue (RgfxCommandQueue's quiet) the host raises a buffer's CB_SCHEDULED only where
+// it is asked for, so every waiter asks, a buffer that asked for its submission too: the host
+// then raises the record once posted, or at the ask where it is posted already.
 - (void)rgfxAskScheduled
 {
-	if (_reader == nullptr || _asksSubmitted || !_queue.asksScheduled || _scheduledReached.load())
+	if (_reader == nullptr || (_asksSubmitted && !_queue.quiet) || !_queue.asksScheduled ||
+	    _scheduledReached.load())
 		return;
 	const uint32_t prior = _scheduledAsk.fetch_or(kRgfxAskWanted, std::memory_order_acq_rel);
 	if ((prior & (kRgfxAskWanted | kRgfxAskPosted)) == kRgfxAskPosted)
@@ -3288,6 +3387,10 @@ static NSError *rgfxInvalidInputError()
 	if (_reader == nullptr || group == nil) {
 		return;
 	}
+	// The buffer's submission, which the host answers with a record of its own: looked for here
+	// first, from the kext's wait (rgfxWaitSubmittedInKext).
+	if (reached == &_submittedReached && _asksSubmitted)
+		[self rgfxWaitSubmittedInKext];
 	auto done = [self, reached] { return reached != nullptr ? reached->load() : [self rgfxFinished]; };
 	while (!done()) {
 		if (_reader->driven()) {
@@ -3301,6 +3404,82 @@ static NSError *rgfxInvalidInputError()
 	}
 	// There, perhaps on the completion queue that is still running the handlers.
 	dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+}
+
+// The wait for the buffer's submission, where the completion thread drives its ring, from the
+// kext's wait as the thread's own (RgfxReplyReader::KextWait): asleep there beside the thread,
+// both are woken by the vector the host raises for the buffer's record, and this one looks for
+// the record on the ring (RgfxReplyReader::lookSubmitted). Found there, the buffer is submitted
+// from here (rgfxReachSubmitted, whose work runs once whichever thread comes first), and the
+// record stays for the completion thread, whose take of it in ring order finds the buffer
+// submitted, as for a record found at the post (rgfxPost). So the wait returns at its own
+// record, not behind the completion thread's run and the records it takes first. It sleeps
+// only beside the thread asleep at the count it knows, every ring armed and drained, as read
+// before its look (rgfxWaitSubmitted): any record from there wakes both, and none goes to the
+// thread unseen; and only for a buffer on its ring,
+// whose fate comes as records or the kext's close. While the reader is driven nothing else takes
+// its records: every other pump of a ring is of an undriven reader (rgfxWaitFor, finish,
+// rgfxTakeSlot, the waits for room, a shared event's wait), and a reader leaves driven only at
+// its thread's end, after the kext's close (which wakes every waiter at the count) or where the
+// thread never ran. Otherwise, and where the record was taken already (its handler has run or
+// runs on the thread that took it), where no thread drives the reader, and where the kext's wait
+// ends for good (the device's stop: the completion thread stops the reader), it returns to the
+// group's wait, as before.
+- (void)rgfxWaitSubmittedInKext
+{
+	// Not yet on its ring (its post waits for a buffer enqueued before it, and goes on the thread
+	// that commits that one, rgfxPostReady): that post may fail it with no record and no wake
+	// (rgfxFailUnposted), so the wait is the group's.
+	if (!_onRing.load(std::memory_order_acquire) || !_reader->driven())
+		return;
+	const RgfxReplyReader::KextWait kext = _reader->kextWait();
+	if (kext.wait == nullptr || kext.asleepAt == nullptr)
+		return;
+	// The loop reads where the thread sleeps before each look, never after it
+	// (rgfxWaitSubmitted): read after, it can sleep with the buffer submitted already.
+	RgfxReplyReader *const reader = _reader;
+	const std::atomic<bool> &reached = _submittedReached;
+	const uint64_t seqno = _seqno;
+	const RgfxSubmittedWaitEnd end = rgfxWaitSubmitted(
+	    *kext.asleepAt, RgfxCompletionThread::kAwake,
+	    [&] { return reached.load(std::memory_order_acquire) || !reader->driven(); },
+	    [&] {
+		    switch (reader->lookSubmitted(seqno)) {
+		    case RgfxReplyReader::kSubmittedOnRing:
+			    return RgfxSubmittedSeen::kOnRing;
+		    case RgfxReplyReader::kSubmittedTaken:
+			    return RgfxSubmittedSeen::kTaken;
+		    case RgfxReplyReader::kSubmittedToCome:
+			    break;
+		    }
+		    return RgfxSubmittedSeen::kToCome;
+	    },
+	    [&](uint64_t last, uint64_t *now) {
+		    switch (kext.wait(kext.context, last, now)) {
+		    case RgfxCompletionThread::kWoke:
+			    return RgfxSubmittedWoke::kWoke;
+		    case RgfxCompletionThread::kRetry:
+			    return RgfxSubmittedWoke::kRetry;
+		    case RgfxCompletionThread::kStop:
+			    break;
+		    }
+		    return RgfxSubmittedWoke::kStop;
+	    });
+	if (end.found)
+		[self rgfxReachSubmitted];
+	const uint64_t wakes = end.wakes;
+	const bool found = end.found;
+	RgfxSubmittedWaitCounts c;
+	if (g_submittedWaits.note(wakes, found, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &c)) {
+		struct timespec at = {};
+		clock_gettime(CLOCK_REALTIME, &at);
+		rgfxLogLine(@"RGFX submitted waits at %lld.%03ld s: %llu waits, %llu wakes in the kext (%.2f "
+		            @"a wait), %llu found their record themselves",
+		            static_cast<long long>(at.tv_sec), at.tv_nsec / 1000000,
+		            (unsigned long long)c.waits, (unsigned long long)c.wakes,
+		            c.waits != 0 ? static_cast<double>(c.wakes) / static_cast<double>(c.waits) : 0.0,
+		            (unsigned long long)c.found);
+	}
 }
 
 // The event of a command buffer's event op, which the buffer keeps while it runs: its id, or 0
@@ -3429,9 +3608,15 @@ static NSError *rgfxInvalidInputError()
 {
 	return _retained;
 }
+// On a quiet queue, a committed buffer whose CB_SCHEDULED is on its ring, not yet taken, reads
+// Scheduled: the record raised nothing, and reaches the process at the next that does.
 - (MTLCommandBufferStatus)status
 {
-	return _status.load();
+	const MTLCommandBufferStatus status = _status.load();
+	if (status == MTLCommandBufferStatusCommitted && _queue.quiet && _reader != nullptr &&
+	    _reader->holdsScheduled(_seqno))
+		return MTLCommandBufferStatusScheduled;
+	return status;
 }
 - (NSError *)error
 {
@@ -3756,12 +3941,22 @@ static NSError *rgfxInvalidInputError()
 {
 	if (block == nil)
 		return;
+	bool waits = false;
+	bool committed = false;
 	{
 		std::lock_guard<std::mutex> hold(_handlersLock);
 		if (!_scheduledWaitersDone) {
 			[_scheduledWaiters addObject:[block copy]];
-			return;
+			waits = true;
+			committed = _committed;
 		}
+	}
+	// Committed already, it is asked for as a waiting thread asks (rgfxAskScheduled); before its
+	// commit, the commit asks with its op (RGFX_OP_SCHEDULED_WANTED, on a quiet queue).
+	if (waits) {
+		if (committed)
+			[self rgfxAskScheduled];
+		return;
 	}
 	block(self);
 }
@@ -5062,10 +5257,17 @@ RGFX_LOG_UNRECOGNIZED
 	if (mapping != nil)
 		RGFX_UNSUPPORTED("color attachment mapping (no op on the wire)");
 }
-// Waits for every encoder made before this one on the queue (QUEUE BARRIERS), whatever the
-// stages: once is enough, as no earlier encoder is added after.
+// The op at each call where the queue's barriers are their op; else waits for every encoder made
+// before this one on the queue (QUEUE BARRIERS), whatever the stages: once is enough, as no earlier
+// encoder is added after. A parallel pass's sub-encoder writes the op into its segment, at its
+// place among its commands.
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
 {
+	if (_barrier.op) {
+		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
+		                   static_cast<uint64_t>(beforeStages));
+		return;
+	}
 	if (_barrierWaited)
 		return;
 	_barrierWaited = YES;
@@ -6189,9 +6391,15 @@ RGFX_LOG_UNRECOGNIZED
 {
 	RGFX_UNSUPPORTED("counter sampling");
 }
-// Waits for every encoder made before this one on the queue (QUEUE BARRIERS).
+// The op at each call where the queue's barriers are their op; else waits for every encoder made
+// before this one on the queue (QUEUE BARRIERS).
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
 {
+	if (_barrier.op) {
+		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
+		                   static_cast<uint64_t>(beforeStages));
+		return;
+	}
 	if (_barrierWaited)
 		return;
 	_barrierWaited = YES;
@@ -6685,9 +6893,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 {
 	RGFX_UNSUPPORTED("tensors");
 }
-// Waits for every encoder made before this one on the queue (QUEUE BARRIERS).
+// The op at each call where the queue's barriers are their op; else waits for every encoder made
+// before this one on the queue (QUEUE BARRIERS).
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
 {
+	if (_barrier.op) {
+		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
+		                   static_cast<uint64_t>(beforeStages));
+		return;
+	}
 	if (_barrierWaited)
 		return;
 	_barrierWaited = YES;
@@ -7003,9 +7217,16 @@ RGFX_LOG_UNRECOGNIZED
 {
 	_enc->renderSetDepthStoreActionOptions(static_cast<uint64_t>(storeActionOptions));
 }
-// Waits for every encoder made before this pass on the queue (QUEUE BARRIERS).
+// The op at each call where the queue's barriers are their op, in the pass's own stream, before
+// every sub-encoder's commands; else waits for every encoder made before this pass on the queue
+// (QUEUE BARRIERS).
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages
 {
+	if (_barrier.op) {
+		_enc->queueBarrier(static_cast<uint64_t>(afterQueueStages),
+		                   static_cast<uint64_t>(beforeStages));
+		return;
+	}
 	if (_barrierWaited)
 		return;
 	_barrierWaited = YES;

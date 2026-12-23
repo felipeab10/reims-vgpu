@@ -16,7 +16,9 @@
 #import "RgfxBuffer.h"
 #import "RgfxInterop.h"
 #import "RgfxIOSurface.h"
+#import "RgfxSharedEvent.h"
 #import "RgfxTexture.h"
+#import "RgfxUploads.h"
 #import "RgfxUnsupported.h"
 
 #include <IOKit/IOKitLib.h>
@@ -54,6 +56,9 @@
 #include "../../kext/src/RgfxUserClientABI.hpp"
 #include "RgfxDoorbellPage.hpp"
 
+// The process's GPU time not yet handed to the kext (RgfxCommandObjects.mm).
+extern std::atomic<uint64_t> gRgfxGpuNsPending;
+
 namespace {
 // The largest object-lifecycle message the kext takes (ReimsGraphics::kLifecycleMessageMax):
 // half the control ring.
@@ -74,6 +79,15 @@ struct RgfxKextLink {
 	// The serializer, whose writes waiting go nowhere once the device stopped
 	// (rgfxKextWaitCompletions); null until it is made.
 	RgfxSerializer *serializer = nullptr;
+	// Whether the kext takes the process's GPU time with the completion thread's wait
+	// (kRgfxKextFeatureGpuTime, which it offers on macOS 26 and later alone).
+	bool gpuTime = false;
+	// Whether the kext takes a queue's count with its create (kRgfxKextFeatureQueueCount).
+	bool queueCount = false;
+	// Whether each queue asks to be quiet (RGFX_QUEUE_QUIET_SCHEDULED): where the device's word
+	// holds QUIET_SCHEDULED, and SCHEDULED_ASK, by which a thread that waits for a quiet record
+	// has it raise.
+	bool quiet = false;
 };
 
 // The connection of the link at `context`, for a call into the kext, once the destroys the
@@ -434,8 +448,12 @@ RgfxCompletionThread::WaitResult rgfxKextWaitCompletions(void *context, uint64_t
 {
 	io_connect_t conn = rgfxKextConn(context);
 	uint32_t outCount = 1;
-	kern_return_t kr =
-	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, &last, 1, now, &outCount);
+	// The GPU time completed since the last wait goes with it where the kext takes it. The kext
+	// charges it before it sleeps, so a wait a signal breaks has charged it too.
+	const bool gpuTime = static_cast<RgfxKextLink *>(context)->gpuTime;
+	const uint64_t in[2] = {last, gpuTime ? gRgfxGpuNsPending.exchange(0) : 0};
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, in,
+	                                             gpuTime ? 2 : 1, now, &outCount);
 	if (kr == KERN_SUCCESS)
 		return RgfxCompletionThread::kWoke;
 	if (kr == kIOReturnAborted)
@@ -454,6 +472,22 @@ RgfxCompletionThread::WaitResult rgfxKextWaitCompletions(void *context, uint64_t
 	if (RgfxSerializer *serializer = static_cast<RgfxKextLink *>(context)->serializer)
 		serializer->stopWaitingWrites();
 	return RgfxCompletionThread::kStop;
+}
+
+// A waiting thread's wait in the kext (RgfxReplyReader::setKextWait), for a command buffer's
+// submission: as the completion thread's, but it hands over no GPU time, which the completion
+// thread's wait charges to the thread that makes it, and does none of the stop's work, which the
+// completion thread does as its own wait ends the same way.
+RgfxCompletionThread::WaitResult rgfxKextWaitCompletionsAsWaiter(void *context, uint64_t last,
+                                                                 uint64_t *now)
+{
+	io_connect_t conn = rgfxKextConn(context);
+	uint32_t outCount = 1;
+	kern_return_t kr =
+	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodWaitCompletions, &last, 1, now, &outCount);
+	if (kr == KERN_SUCCESS)
+		return RgfxCompletionThread::kWoke;
+	return kr == kIOReturnAborted ? RgfxCompletionThread::kRetry : RgfxCompletionThread::kStop;
 }
 
 void rgfxKextRelease(void *context, uint64_t offset)
@@ -790,17 +824,27 @@ void rgfxKextQueueCloser(void *context, RgfxObjId objId)
 }
 
 // The serializer's queue opener: the kext posts the queue's create on the control ring and
-// returns once the device has its rings.
-bool rgfxKextQueueOpener(void *context, const RgfxQueueCreate &q)
+// returns once the device has its rings. The flags wanted, RGFX_QUEUE_QUIET_SCHEDULED where the
+// link's queues are quiet, go as the seventh input, and the kext answers a second output, the
+// flags granted, written to `granted`; where the kext takes it (kRgfxKextFeatureQueueCount), the
+// queue's count goes as the eighth, which it carries where the device took QUEUE_COUNT. With
+// neither, six inputs, as a kext before the flags takes them.
+bool rgfxKextQueueOpener(void *context, const RgfxQueueCreate &q, uint32_t maxCommandBufferCount,
+                         uint32_t *granted)
 {
 	io_connect_t conn = rgfxKextConn(context);
-	uint64_t in[6] = {q.obj_id, q.submit_offset, q.complete_offset, q.submit_data_size,
-	                  q.complete_data_size, q.priority};
-	uint64_t status = ~0ull;
-	uint32_t outCount = 1;
-	kern_return_t kr =
-	    IOConnectCallScalarMethod(conn, kRgfxAccelMethodQueueCreate, in, 6, &status, &outCount);
-	return kr == KERN_SUCCESS && status == RGFX_STATUS_OK;
+	const auto *link = static_cast<RgfxKextLink *>(context);
+	const bool counted = link->queueCount;
+	const uint32_t wanted = link->quiet ? RGFX_QUEUE_QUIET_SCHEDULED : 0;
+	const bool flagged = counted || wanted != 0;
+	uint64_t in[8] = {q.obj_id, q.submit_offset, q.complete_offset, q.submit_data_size,
+	                  q.complete_data_size, q.priority, wanted, maxCommandBufferCount};
+	uint64_t out[2] = {~0ull, 0};
+	uint32_t outCount = flagged ? 2 : 1;
+	kern_return_t kr = IOConnectCallScalarMethod(conn, kRgfxAccelMethodQueueCreate, in,
+	                                             counted ? 8 : flagged ? 7 : 6, out, &outCount);
+	*granted = flagged && kr == KERN_SUCCESS ? static_cast<uint32_t>(out[1]) : 0;
+	return kr == KERN_SUCCESS && out[0] == RGFX_STATUS_OK;
 }
 } // namespace
 
@@ -808,7 +852,7 @@ bool rgfxKextQueueOpener(void *context, const RgfxQueueCreate &q)
 // ring id to the device, which (once BAR 0's registers are mapped) writes it to the
 // DOORBELL register. `context` is the device, valid for each ring writer's life (the
 // device owns them).
-@interface RgfxMetalDevice ()
+@interface RgfxMetalDevice () <RgfxCopyReserving>
 - (void)rgfxRingDoorbell:(uint32_t)ringId;
 - (uint64_t)rgfxListenQueue;
 @end
@@ -836,12 +880,72 @@ struct RgfxEventShareLink {
 	RgfxKextLink *kext = nullptr;
 	uint64_t context = 0;
 	__weak RgfxMetalDevice *device = nil;
+	// Whether the kext names events by token (kRgfxKextFeatureSharedEventTokens): each event's
+	// port is then its token's (RgfxShareEventByToken), which crosses to other processes, where
+	// a connection's send right is immovable (rgfxKextShareEvent's own).
+	bool tokens = false;
 };
 
-// A shared event's port (kRgfxSharedEventUserClientType): a connection of the kext's opened for
-// the event, which names it for other processes (kRgfxSharedEventMethodExport), its values from
-// them going to the device's listen queue. The connection's send right, which the event holds;
-// MACH_PORT_NULL, nothing left open, where the kext or the device refused it.
+// The kext's calls of a token-named shared event (RgfxEventTokenCalls) on the device's own
+// connection: the export of the process's event `event` (kRgfxAccelMethodSharedEventTokenExport)
+// and the import of a new one (kRgfxAccelMethodSharedEventTokenImport), each by the token
+// `surfaceId` in the process's context, the event's values from other processes going to its
+// listen queue `listen`. A refusal, or an answer of other counts, is logged once per answer.
+kern_return_t rgfxKextExportEventToken(void *context, uint64_t event, uint64_t listen,
+                                       uint32_t surfaceId, uint64_t *status)
+{
+	RgfxEventShareLink *link = static_cast<RgfxEventShareLink *>(context);
+	const uint64_t in[kRgfxEventTokenIns] = {link->context, event, listen, surfaceId};
+	uint32_t outCount = kRgfxEventTokenExportOuts;
+	kern_return_t kr =
+	    IOConnectCallScalarMethod(rgfxKextConn(link->kext), kRgfxAccelMethodSharedEventTokenExport,
+	                              in, kRgfxEventTokenIns, status, &outCount);
+	if (kr == KERN_SUCCESS && outCount != kRgfxEventTokenExportOuts)
+		kr = kIOReturnUnderrun;
+	if (kr != KERN_SUCCESS || *status != RGFX_STATUS_OK) {
+		static char site;
+		if (rgfxLogFirst(&site, (static_cast<uint64_t>(kr) << 32) ^ *status))
+			os_log_error(rgfxLog(), "RGFX: shared event 0x%llx: no token (kr=0x%x status %llu)",
+			             (unsigned long long)event, kr, (unsigned long long)*status);
+	}
+	return kr;
+}
+
+kern_return_t rgfxKextImportEventToken(void *context, uint64_t event, uint64_t listen,
+                                       uint32_t surfaceId, uint64_t *status, uint64_t *value)
+{
+	RgfxEventShareLink *link = static_cast<RgfxEventShareLink *>(context);
+	const uint64_t in[kRgfxEventTokenIns] = {link->context, event, listen, surfaceId};
+	uint64_t out[kRgfxEventTokenImportOuts] = {~0ull, 0};
+	uint32_t outCount = kRgfxEventTokenImportOuts;
+	kern_return_t kr =
+	    IOConnectCallScalarMethod(rgfxKextConn(link->kext), kRgfxAccelMethodSharedEventTokenImport,
+	                              in, kRgfxEventTokenIns, out, &outCount);
+	if (kr == KERN_SUCCESS && outCount != kRgfxEventTokenImportOuts)
+		kr = kIOReturnUnderrun;
+	*status = out[0];
+	*value = out[1];
+	return kr;
+}
+
+uint64_t rgfxKextEventListenQueue(void *context)
+{
+	RgfxMetalDevice *device = static_cast<RgfxEventShareLink *>(context)->device;
+	return [device rgfxListenQueue];
+}
+
+RgfxEventTokenCalls rgfxKextEventTokenCalls(RgfxEventShareLink *link)
+{
+	return {link, &rgfxKextExportEventToken, &rgfxKextImportEventToken, &rgfxKextEventListenQueue};
+}
+
+// A shared event's port: its token's where the kext names events by token
+// (RgfxShareEventByToken, the token held for the event), else (kRgfxSharedEventUserClientType) a connection of the kext's
+// opened for the event, which names it for other processes (kRgfxSharedEventMethodExport), its
+// values from them going to the device's listen queue. The connection's send right, which the
+// event holds, is immovable: a Mach message that carries it to another process, XPC's among them,
+// ends the sender with EXC_GUARD (kGUARD_EXC_IMMOVABLE). MACH_PORT_NULL, nothing left open, where
+// the kext or the device refused it.
 uint32_t rgfxKextShareEvent(void *context, RgfxObjId event)
 {
 	RgfxEventShareLink *link = static_cast<RgfxEventShareLink *>(context);
@@ -849,6 +953,10 @@ uint32_t rgfxKextShareEvent(void *context, RgfxObjId event)
 	const uint64_t listen = [device rgfxListenQueue];
 	if (listen == 0)
 		return MACH_PORT_NULL;
+	if (link->tokens) {
+		const RgfxEventTokenCalls calls = rgfxKextEventTokenCalls(link);
+		return RgfxShareEventByToken(&calls, event, listen);
+	}
 	io_connect_t port = IO_OBJECT_NULL;
 	kern_return_t kr =
 	    IOServiceOpen(link->accelerator, mach_task_self(), kRgfxSharedEventUserClientType, &port);
@@ -926,8 +1034,9 @@ uint32_t rgfxKextImportTexture(void *context, uint64_t texture, uint64_t resourc
 }
 
 // The process's new shared event `event` made of the one the port another process's event (or
-// this one's) gave names (kRgfxSharedEventMethodImport), its values from the other holders going
-// to the device's listen queue: the event's value in `*value`. False where the port is no shared
+// this one's) gave names (kRgfxSharedEventMethodImport, or a token's import where the port is no
+// connection of the kext's and the kext names events by token: RgfxTakeEventByToken), its values from the other holders going to
+// the device's listen queue: the event's value in `*value`. False where the port is no shared
 // event's port, or the kext or the device made nothing.
 bool rgfxKextTakeEvent(void *context, uint32_t port, RgfxObjId event, uint64_t *value)
 {
@@ -936,9 +1045,12 @@ bool rgfxKextTakeEvent(void *context, uint32_t port, RgfxObjId event, uint64_t *
 	// Whether the port is a shared event's port of the kext's, asked of the device's connection
 	// (RgfxAcceleratorUserClient::connectClient): the kernel looks the port up and sends it
 	// nothing, so a send right of another process's own port answers nil at once, as Metal's,
-	// where the import's call made on it would kill the process (oracle_events connect).
-	if (IOConnectAddClient(link->connection, port) != KERN_SUCCESS)
-		return false;
+	// where the import's call made on it would kill the process (oracle_events connect). A port
+	// that is none is a token's where the kext names events by token.
+	if (IOConnectAddClient(link->connection, port) != KERN_SUCCESS) {
+		const RgfxEventTokenCalls calls = rgfxKextEventTokenCalls(link);
+		return RgfxTakeEventByToken(link->tokens ? &calls : nullptr, port, event, value);
+	}
 	const uint64_t listen = [device rgfxListenQueue];
 	if (listen == 0)
 		return false;
@@ -1081,6 +1193,8 @@ id rgfxTargetDeviceArchitecture()
 	id<MTLCommandQueue> _listenQueue;
 	// The bytes its resources take in this process (currentAllocatedSize), made with it.
 	std::shared_ptr<RgfxAllocationCount> _allocationCount;
+	// The reserve for the CPU's copies whose staging buffer is refused, made as it starts.
+	std::unique_ptr<RgfxCopyReserve> _copyReserve;
 }
 
 RGFX_LOG_UNRECOGNIZED
@@ -1331,6 +1445,9 @@ RGFX_LOG_UNRECOGNIZED
 		_controlRing->setAnswered(&rgfxKextSubmitAnswered);
 	_serializer = new RgfxSerializer(*_controlRing, _ids);
 	_link.serializer = _serializer;
+	_link.queueCount = (_caps.kextFeatures() & kRgfxKextFeatureQueueCount) != 0;
+	_link.quiet = (_caps.features() & RGFX_FEATURE_QUIET_SCHEDULED) != 0 &&
+	              (_caps.features() & RGFX_FEATURE_SCHEDULED_ASK) != 0;
 	_serializer->setQueueOpener(&rgfxKextQueueOpener, connContext);
 	_serializer->setQueueCloser(&rgfxKextQueueCloser, connContext);
 	_serializer->setAsker(&rgfxKextAsk, connContext);
@@ -1338,6 +1455,10 @@ RGFX_LOG_UNRECOGNIZED
 	                                          0);
 	_serializer->setCarriesTextureDidModifyData(
 	    (_caps.features() & RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA) != 0);
+	// Textures over buffers name their creator, and every tiled one's changes are told, where the
+	// kext took TEXTURE_CREATOR (RgfxSerializer::carriesTextureCreator).
+	_serializer->setCarriesTextureCreator((_caps.kextFeatures() & kRgfxKextFeatureTextureCreator) !=
+	                                      0);
 	_serializer->setCarriesBufferEscaped((_caps.features() & RGFX_FEATURE_BUFFER_ESCAPED) != 0);
 	_serializer->setCarriesRateMaps((_caps.features() & RGFX_FEATURE_RATE_MAPS) != 0);
 	_serializer->setSharesPipelines(_controlRing->shares());
@@ -1354,7 +1475,8 @@ RGFX_LOG_UNRECOGNIZED
 	                           (_caps.features() & later) == later);
 	// Shared events cross processes through the kext's ports where the kext makes them and the
 	// host took the feature that names their events (RgfxUserClientABI.hpp,
-	// kRgfxSharedEventUserClientType).
+	// kRgfxSharedEventUserClientType), by their tokens where the kext names events by token
+	// (kRgfxKextFeatureSharedEventTokens).
 	if ((_caps.kextFeatures() & kRgfxKextFeatureSharedEvents) != 0 &&
 	    (_caps.features() & RGFX_FEATURE_SHARED_EVENT_NAMES) != 0) {
 		_shareLink.accelerator = port;
@@ -1362,6 +1484,7 @@ RGFX_LOG_UNRECOGNIZED
 		_shareLink.kext = &_link;
 		_shareLink.context = ctx[0];
 		_shareLink.device = self;
+		_shareLink.tokens = (_caps.kextFeatures() & kRgfxKextFeatureSharedEventTokens) != 0;
 		_serializer->setEventSharer(&rgfxKextShareEvent, &rgfxKextTakeEvent, &_shareLink);
 	}
 	// Shared textures cross processes by their tokens through the kext, where it offers the
@@ -1422,14 +1545,33 @@ RGFX_LOG_UNRECOGNIZED
 		             "RGFX: no slab thread; creates zero and frees let slabs go themselves");
 	// A block the kext has no room for is asked again once the slabs the process keeps went.
 	_region->setReclaim(&rgfxRegionReclaim, _slabs.get());
-	// The queues' completions, taken as the kext wakes the thread for them.
-	_completions = std::make_unique<RgfxCompletionThread>(&rgfxKextWaitCompletions, connContext);
+	// The queues' completions, taken as the kext wakes the thread for them; the GPU time goes with
+	// each wait where the kext takes it (kRgfxKextFeatureGpuTime).
+	_link.gpuTime = (_caps.kextFeatures() & kRgfxKextFeatureGpuTime) != 0;
+	_completions = std::make_unique<RgfxCompletionThread>(&rgfxKextWaitCompletions, connContext,
+	                                                      &rgfxKextWaitCompletionsAsWaiter);
 	if (!_completions->start()) {
 		os_log_error(rgfxLog(), "RGFX: no completion thread; waiters take the rings");
 		RgfxResourceWaitsStop();
 		_completions.reset();
 	}
+	// The reserve for the CPU's copies whose staging buffer the Shared pool refuses, made now,
+	// where it takes nothing from a full pool, and asked of the host (RgfxCopyReserve).
+	_copyReserve = std::make_unique<RgfxCopyReserve>(_region, _serializer, self, _slabs.get(),
+	                                                 _poolSource.get());
 	return self;
+}
+
+// RgfxCopyReserving: the copy runs holding the reserve (RgfxCopyReserve::use), which ends the
+// process where the reserve was refused at the start and again now.
+- (void)rgfxUseCopyReserveFor:(uint64_t)staging
+                         body:(NS_NOESCAPE void (^)(id<MTLBuffer> buffer, uint8_t *bytes,
+                                                     uint64_t size))body
+{
+	// Made by every start that answers a device (each other start answers nil).
+	_copyReserve->use(staging, [&](id<MTLBuffer> buffer, uint8_t *bytes, uint64_t size) {
+		body(buffer, bytes, size);
+	});
 }
 
 // The queue whose completion ring takes the values other processes give this process's shared
@@ -1564,6 +1706,8 @@ RGFX_LOG_UNRECOGNIZED
 	                                   buffer:span
 	                                   offset:0
 	                              bytesPerRow:rowBytes
+	                                  creator:RGFX_TEXTURE_CREATOR_SURFACE
+	                             askedStorage:d.storageMode
 	                                   device:self
 	                               serializer:[self serializer]];
 }
@@ -2287,6 +2431,13 @@ static NSString *rgfxHostNameOf(const RgfxCaps &caps)
 - (BOOL)rgfxMakesMeshPipelines
 {
 	return (_caps.features() & RGFX_FEATURE_MESH_PIPELINES) != 0;
+}
+
+// Whether the host carries out queue barriers as their op (RgfxQueueBarrierDevice): its
+// QUEUE_BARRIER feature taken.
+- (BOOL)rgfxTakesQueueBarriers
+{
+	return (_caps.features() & RGFX_FEATURE_QUEUE_BARRIER) != 0;
 }
 
 - (BOOL)rgfxMakesOpenCLModePipelines

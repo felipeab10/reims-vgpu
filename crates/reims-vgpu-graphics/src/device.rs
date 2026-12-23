@@ -30,8 +30,12 @@
 //! `reims-vgpu.graphics-refresh` runs at the display's refresh rate (`Shared::refresh_period_ns`:
 //! its screen's, [`Screen::mode`], or the lower one the guest set where it took
 //! `RGFX_FEATURE_EXT_DISPLAY_RATE` and the display offers it): at each
-//! refresh it has the screen show the scanout again while the guest has one
-//! ([`Screen::present`]), sends `VBLANK` while the guest has it on, stamped with the refresh's
+//! refresh it has the screen show the scanout again ([`Screen::present`]) where the guest has
+//! one, the screen shows it ([`Screen::shows_scanout`]) and the host's dirty log of its pages says
+//! the guest wrote it since the scanout last showed ([`Host::scanout_written`], a watch the
+//! refreshes keep only while the screen shows the scanout), at most
+//! [`SCANOUT_REDRAWS_A_SECOND`] times a second ([`ScanoutWatch`]), sends `VBLANK` while the guest
+//! has it on, whatever the log said and whether the scanout showed, stamped with the refresh's
 //! time on its grid (`RefreshGrid`) as a panel's hardware stamps its vblank (dropping one the
 //! completion ring has no room for), sends
 //! `DISPLAY_CHANGED` once the display's modes are not those the guest was last told (its size,
@@ -40,7 +44,18 @@
 //! display first shows at it. A device of several displays has a refresh thread for each, on a
 //! grid of its own at its own screen's rate (`reims-vgpu.graphics-refresh-<i>` for display `i`
 //! from 1), whose events name the display, and go only to a guest that took
-//! `RGFX_FEATURE_MULTI_DISPLAY` (`crate::display`'s module doc, "Several displays").
+//! `RGFX_FEATURE_MULTI_DISPLAY` (`crate::display`'s module doc, "Several displays"). On a
+//! device whose displays have a connected state, a display unplugged sends no `VBLANK`, and its
+//! thread refreshes it only while a refresh owes something (a `DISPLAY_CHANGED` the guest is to
+//! be told, a present's answer the host gives there): otherwise it waits with no timer until a
+//! plug, a present of the display, or the device's end wakes it (`Shared::wait_unplugged`).
+//! A display plugged in with nothing a refresh would give (`VBLANK` off, no change to tell, no
+//! present since its last refresh or answer the host holds, no scanout its screen shows, nothing
+//! a refresh retries) waits with no timer too, as an idle desktop's display does between the
+//! guest's short spans of `VBLANK`: its grid's ticks pass meanwhile, counted at its next refresh,
+//! which lands on the grid's first tick after the wake (`Shared::wait_idle`). What ends that
+//! wait wakes it: the guest's display commands, a present, its screen ([`ScreenWake`]), a plug,
+//! the driver's features and start, and the host's pointer and stop request.
 //!
 //! **Per-queue rings.** A `QUEUE_CREATE` on ring 0, where its ring parameters are valid (each
 //! ring whole in one block its process holds, among them), makes the
@@ -79,8 +94,11 @@
 //! drops the process's objects, [`Host::context_closed`]), a reset and the device's end, end a
 //! queue's service.
 //!
-//! **The host's calls.** No call of the host's into the device waits for its threads, and no
-//! callback of the host's runs inside one but [`Device::mmio_write_taking`]'s: each runs on a
+//! **The host's calls.** No call of the host's into the device waits for its threads but
+//! [`Device::quiesce`], for a save of the VM, which waits for them within 5 s and refuses past
+//! that ([`QuiesceRefused`]), and no callback of the host's runs inside one but
+//! [`Device::mmio_write_taking`]'s and `quiesce`'s, which takes the guest's messages on the
+//! calling thread and may raise there: each runs on a
 //! thread of the device's, or, for [`Host::raise_interrupt`], on the thread that posts its event,
 //! with no lock held that a call of the device's waits for, directly or through a thread of the
 //! device's ([`Host`]), so a callback may call the device at once, and may wait for something the
@@ -148,14 +166,27 @@
 //! `DOORBELL`: the host wakes no ring at a page but its context's. A reset unbinds every page.
 //!
 //! The host's route functions may wait for the host's own lock (QEMU's BQL), so the device calls
-//! them holding no lock of its own, and no function a host calls under that lock waits for a
-//! thread inside one. The calls, and what their thread holds:
-//! - a `QUEUE_CREATE` routes the new queue, and drops the route of a queue it remakes or of one
-//!   whose service thread could not start; an `OBJECT_DESTROY` of a queue and a `CONTEXT_CLOSE`
-//!   drop their queues' routes. Each runs on the context's lane, on one of ring 0's threads or
-//!   the control thread ([`lanes`]), which holds no lock of the device's as it carries out a
-//!   lane's job, and the call comes after the queues' table and the ended queues' rings are let
-//!   go;
+//! them holding no lock of its own but a queue's `routing` (below), and no function a host calls
+//! under that lock waits for a thread inside one. The calls, and what their thread holds:
+//! - a queue's service thread routes its queue once it has handed the host the queue's create,
+//!   holding the queue's `routing` alone, so neither the `QUEUE_CREATE`'s answer nor its lane
+//!   waits for the host's lock: until the host takes the route, the queue's doorbells come
+//!   through the device's write, counted ([`Host::queue_routed`]). A route that lands after its
+//!   queue ended, or after its page was bound to another context, is dropped on that thread, and
+//!   the queue serving the ring then is woken: a doorbell the late route took meanwhile is not
+//!   lost. That queue's route is asked for again ([`Shared::route_again`]): the host may have let
+//!   the late route replace it, and the drop then took it;
+//! - a `QUEUE_CREATE` drops the route of a queue it remakes or of one whose service thread could
+//!   not start; an `OBJECT_DESTROY` of a queue and a `CONTEXT_CLOSE` drop their queues' routes.
+//!   Each runs on the context's lane, on one of ring 0's threads or the control thread
+//!   ([`lanes`]), which holds no lock of the device's as it carries out a lane's job, and the
+//!   call comes after the queues' table and the ended queues' rings are let go. It takes the
+//!   queue's `routing` first, so the drop comes after a route the queue's thread has under way,
+//!   and before the lane's next job (and a close's answer): a queue made again over the ring gets
+//!   every write of its own.
+//!   Waiting there, the lane waits for the host's lock through that one route, as it would
+//!   calling the host itself, and another lane's job waits for it only where that job waits for
+//!   the lane's earlier jobs ([`lanes`]);
 //! - a reset (`STATUS` 0 through [`Device::mmio_write`] or [`Device::mmio_write_taking`], or
 //!   [`Device::reset`]) drops every ended queue's route on the host's thread that resets, after
 //!   the reset let go of ring 0, the display, the completion ring, the queues' table and each
@@ -165,13 +196,26 @@
 //!   [`Device::mmio_write`] or [`Device::mmio_write_taking`]) drops the routes on the page of its
 //!   old context's queues on the host's thread that writes it, after the queues' table is let go.
 //!
+//! The lock order: a queue's `routing` is taken only by its service thread, around its route, by
+//! a lane, around a drop, and by the thread of a queue that ended while it routed, around the
+//! route again of its ring's new queue; never by a thread that may hold the host's lock (the reset's and
+//! the bind's drops take none, and leave a late route to its own thread's drop, above). Holding
+//! it, a thread takes nothing but what the route or the drop takes: the host's lock inside the
+//! host's call, and the queues' table, to wake the ring's queue after a late drop. Debug builds
+//! assert it ([`Routing`]): no thread inside a host's call into the device takes a `routing`,
+//! none holding one takes another or calls into the device as the host, and a route is asked
+//! for holding its queue's `routing`, or inside a host's call (a snapshot's load, which routes the
+//! queues it makes again).
+//!
 //! The device's functions a host calls under its lock wait at most for ring 0's message the
 //! control thread holds (a display message, which waits for no thread of the device's), for a
 //! take of a queue's ring or a post onto one under way, and, in a reset, for the queues' table and
 //! for the host's settle ([`Host::reset_settles`]), which waits for no thread of the device's:
 //! none of these is held across a route call, and none waits for a lane. The release of the
 //! process's last device waits for the device's threads, a route call among them, at most 5 s
-//! (docs/api.md, "The process's exit"). Tested by
+//! (docs/api.md, "The process's exit"), and a quiesce ([`Device::quiesce`]) for the lanes' jobs,
+//! a lane's drop waiting for its queue's route among them, at most 5 s, refused past that. Tested
+//! by
 //! `the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_nothing`.
 //!
 //! A `DOORBELL` write of ring 0 through [`Device::mmio_write_taking`] answers ring 0's next
@@ -196,7 +240,8 @@
 //! **The end.** The last [`Device`] handle's drop ends its threads without waiting for them: each
 //! sees the end at its next wake (the control thread and the lanes' at once, or once the message
 //! a lane carries out returns, the refresh thread within a refresh, or within
-//! [`REFRESH_SLEEP_PART`] where a refresh is longer), and the last of them to let go drops its
+//! [`REFRESH_SLEEP_PART`] where a refresh is longer, or at once where it waits with no timer), and
+//! the last of them to let go drops its
 //! reference to the region and the host's callbacks.
 //!
 //! **Reset.** Writing `STATUS` 0, and the host's reset, put the device back as it was made, as a
@@ -250,8 +295,7 @@ use crate::device::gate::{Gate, Look, Offer, Waited};
 use crate::device::lanes::{Hand, Key, Lanes};
 use crate::display::cursor_color::CursorColor;
 use crate::display::{
-    CursorImage, Mode, Scanout, Screen, fixed_rate_mode, offered_modes, scanout_room,
-    scanout_room_at,
+    CursorImage, Mode, Scanout, ScanoutRoom, Screen, fixed_rate_mode, offered_modes_shaped_in,
 };
 use crate::ops::RgfxCommandBuffer;
 use crate::region::Region;
@@ -297,6 +341,9 @@ pub const MAX_DOORBELL_ROUTES: u32 = 128;
 /// at or below 0x4000_0000: the host caps the guest's RAM below 4 GiB at 1 GiB (QEMU's
 /// `-machine max-ram-below-4g=1G`). With q35's default of 2 GiB there the BAR gets no address.
 pub const REGION_SIZE: u64 = 1 << 30;
+
+// BAR 5's bytes are named right past BAR 2's (`RGFX_FEATURE_EXT_DISPLAY_CONNECT`).
+const _: () = assert!(RGFX_SCANOUTS_OFFSET == REGION_SIZE);
 
 /// The longest the refresh thread sleeps at once: a longer wait for its next tick is slept in
 /// parts, so the thread, which holds the region and the host's callbacks, sees the device's end
@@ -363,8 +410,12 @@ const MIN_QUEUE_RING_DATA: u64 = 4096;
 
 /// The feature bits 64 to 95 a `DRIVER_FEATURES_EXT` write may take, of those `FEATURES_EXT`
 /// offers: the `RGFX_FEATURE_EXT_*` that are taken, where the others are used with no take.
-pub(crate) const TAKEN_EXT_FEATURES: u32 =
-    RGFX_FEATURE_EXT_SURFACE_HOLD | RGFX_FEATURE_EXT_DISPLAY_RATE;
+pub(crate) const TAKEN_EXT_FEATURES: u32 = RGFX_FEATURE_EXT_SURFACE_HOLD
+    | RGFX_FEATURE_EXT_DISPLAY_RATE
+    | RGFX_FEATURE_EXT_DISPLAY_CONNECT
+    | RGFX_FEATURE_EXT_STOP_REQUEST
+    | RGFX_FEATURE_EXT_QUEUE_COUNT
+    | RGFX_FEATURE_EXT_TEXTURE_CREATOR;
 
 /// The feature bits whose meaning the host knows, which a `DRIVER_FEATURES` write may take:
 /// `RGFX_FEATURE_*`, bits 0 to 9 and 11 to 63.
@@ -432,11 +483,23 @@ const KNOWN_FEATURES: u64 = (RGFX_FEATURE_SURFACE_PAGES
     | RGFX_FEATURE_SURFACE_CACHE_EVERY
     | RGFX_FEATURE_MANAGED_AT_COPY;
 
-/// The `RGFX_QUEUE_*` flags the host carries out, each with the feature the guest's driver must
-/// take for a `QUEUE_CREATE` to ask for it: [`RGFX_QUEUE_UNSHARED`] alone, so a create that asks
-/// for any other flag is refused. The host hands a queue's flags to [`Host::stage3_message`] in
-/// its `QUEUE_CREATE`'s tail.
-const QUEUE_FLAGS: &[(u32, u64)] = &[(RGFX_QUEUE_UNSHARED, RGFX_FEATURE_UNSHARED_QUEUES as u64)];
+/// The `RGFX_QUEUE_*` flags the host carries out, each with the feature of bits 0 to 63 the guest's
+/// driver must take for a `QUEUE_CREATE` to ask for it: [`RGFX_QUEUE_QUIET_SCHEDULED`] (the
+/// device's own: the queue's completion ring posts its `CB_SCHEDULED`s quiet, `ring`'s module
+/// doc) and [`RGFX_QUEUE_UNSHARED`]; with [`QUEUE_FLAGS_EXT`], every flag the host carries out, so
+/// a create that asks for any other flag is refused. The host hands a queue's flags to
+/// [`Host::stage3_message`] in its `QUEUE_CREATE`'s tail.
+const QUEUE_FLAGS: &[(u32, u64)] = &[
+    (
+        RGFX_QUEUE_QUIET_SCHEDULED,
+        RGFX_FEATURE_QUIET_SCHEDULED as u64,
+    ),
+    (RGFX_QUEUE_UNSHARED, RGFX_FEATURE_UNSHARED_QUEUES as u64),
+];
+
+/// [`QUEUE_FLAGS`]' flags whose feature is of bits 64 to 95 (`DRIVER_FEATURES_EXT`):
+/// [`RGFX_QUEUE_COUNT`], with the queue's `maxCommandBufferCount` in the tail.
+const QUEUE_FLAGS_EXT: &[(u32, u32)] = &[(RGFX_QUEUE_COUNT, RGFX_FEATURE_EXT_QUEUE_COUNT)];
 
 /// The control submission ring.
 const SUBMIT: RingAt = RingAt {
@@ -803,15 +866,26 @@ pub trait Host: Send + Sync + 'static {
     /// The host takes a copy of `bell` and may take the route after the call: until then, and
     /// where it refuses it, the writes reach the device's write. Whether it took the route, so
     /// the device counts it among its [`MAX_DOORBELL_ROUTES`]; false where it refuses it. Asked
-    /// only where
-    /// the guest's driver took [`RGFX_FEATURE_DOORBELL_ASKS`], on the context's lane (one of
-    /// ring 0's threads, or the control thread) as the queue is made, after its service thread
-    /// started and before the create is answered, with no lock of the device's held: it may wait
-    /// for a lock the host holds while it calls the device (the module doc, "Routed doorbells").
+    /// only where the guest's driver took [`RGFX_FEATURE_DOORBELL_ASKS`], on the queue's service
+    /// thread once it has handed the host the queue's create ([`Host::stage3_message`]), before
+    /// or after the create is answered, holding no lock of the device's but the queue's
+    /// `routing`, which no function a host calls takes: it may wait for a lock the host holds
+    /// while it calls the device (the module doc, "Routed doorbells"). A snapshot's load
+    /// ([`Device::import_snapshot`]) asks it on the host's thread for the queues it makes again.
     /// The default takes none.
     fn route_doorbell(&self, route: u64, at: DoorbellAt, ring_id: u32, bell: RawDoorbell) -> bool {
         let _ = (route, at, ring_id, bell);
         false
+    }
+
+    /// A command queue's service thread asked for its doorbell's route ([`Self::route_doorbell`])
+    /// and has the host's answer: `routed` whether the host took it, `bells_before` the queue's
+    /// plain doorbells the device's write took before then, from the queue's make on, each an
+    /// exit of the guest's vCPU to the host that a route would have taken in the kernel. Called
+    /// once a queue that has a bell, on its service thread, with no lock of the device's held. A
+    /// diagnostic; the default does nothing.
+    fn queue_routed(&self, routed: bool, bells_before: u64) {
+        let _ = (routed, bells_before);
     }
 
     /// Whether the host routes doorbells on the doorbell pages ([`Host::route_doorbell`] with
@@ -824,14 +898,16 @@ pub trait Host: Send + Sync + 'static {
     /// Drops the route [`Host::route_doorbell`] took as `route`, of ring `ring_id` at `at`, once
     /// its queue has ended, or, at a doorbell page, once the page is bound to another context:
     /// once this returns no write reaches the file, as the ring may be a later queue's, and the
-    /// host closes its copy. On the thread that ends the queue, with no lock of the device's held:
-    /// the context's lane (an `OBJECT_DESTROY` of the queue, its context's `CONTEXT_CLOSE`, or a
-    /// `QUEUE_CREATE` that remakes it), where it may wait for a lock the host holds while it calls
-    /// the device, or the host's own inside [`Device::mmio_write`], [`Device::mmio_write_taking`]
-    /// (a `STATUS` 0 write, or a `DOORBELL_PAGE_BIND` write that binds a page to another context)
-    /// or [`Device::reset`], where it must not wait for a lock the host holds around that call.
-    /// The routes the device holds at its end
-    /// are the host's to drop: no call drops them. The default does nothing.
+    /// host closes its copy. On the thread that ends the queue: the context's lane (an
+    /// `OBJECT_DESTROY` of the queue, its context's `CONTEXT_CLOSE`, or a `QUEUE_CREATE` that
+    /// remakes it), holding no lock of the device's but the queue's `routing`, where it may wait
+    /// for a lock the host holds while it calls the device, or the host's own inside
+    /// [`Device::mmio_write`], [`Device::mmio_write_taking`] (a `STATUS` 0 write, or a
+    /// `DOORBELL_PAGE_BIND` write that binds a page to another context) or [`Device::reset`], with
+    /// no lock of the device's held, where it must not wait for a lock the host holds around that
+    /// call; or the queue's service thread, holding its `routing`, for a route that landed after
+    /// the queue ended or its page was bound to another context. The routes the device holds at
+    /// its end are the host's to drop: no call drops them. The default does nothing.
     fn unroute_doorbell(&self, route: u64, at: DoorbellAt, ring_id: u32) {
         let _ = (route, at, ring_id);
     }
@@ -897,10 +973,35 @@ pub trait Host: Send + Sync + 'static {
 
     /// A refresh of display `display`, on its refresh thread, after its `VBLANK` (while the guest
     /// has them on): the vblank at which the presents the window has shown on it since the last
-    /// one are first on the display, which the host answers here ([`Host::present_surface`]). The
+    /// one are first on the display, which the host answers here ([`Host::present_surface`]). A
+    /// display has one after each present, and at each tick of its grid while an answer is owed;
+    /// with nothing to refresh, none (the module doc). `period_ns` is the display's period, its
+    /// grid's, in nanoseconds: the one its refresh thread stepped to this refresh by
+    /// (`Shared::refresh_period_ns` as the thread read it), not the time since the refresh
+    /// before, which a thread woken late for one tick and on time for the next makes short. The
     /// default does nothing.
-    fn refreshed(&self, display: u32) {
-        let _ = display;
+    fn refreshed(&self, display: u32, period_ns: u64) {
+        let _ = (display, period_ns);
+    }
+
+    /// Whether the guest may have written any of the `span.1` bytes at region offset `span.0`
+    /// (display `display`'s scanout: in BAR 2, or in BAR 5 from [`RGFX_SCANOUTS_OFFSET`]) since
+    /// the display's last ask, from the host's dirty log of those pages: the device shows the
+    /// scanout again at a refresh only where this answered true since the refresh that last
+    /// showed it, and at most [`SCANOUT_REDRAWS_A_SECOND`] times a second, however many refreshes
+    /// ask ([`ScanoutWatch`]). The first ask of a watch starts
+    /// the host's log and answers true, as does an ask the host cannot tell (a hypervisor with no
+    /// dirty tracking): an answer of false is a log that saw no write. `None` ends the display's
+    /// watch: the device asks it once its screen stops showing the scanout
+    /// ([`Screen::shows_scanout`]: a presented surface shows, or the panel is off) or the guest
+    /// blanks it, and the host stops its log there, so a desktop pays for none. The device asks
+    /// again, starting a new watch, once the screen shows the scanout again. On the display's
+    /// refresh thread, with no lock of the device's held; it must not block. The default answers
+    /// true and keeps no log: the scanout shows again at every refresh, at most
+    /// [`SCANOUT_REDRAWS_A_SECOND`] times a second.
+    fn scanout_written(&self, display: u32, span: Option<(u64, u64)>) -> bool {
+        let _ = (display, span);
+        true
     }
 
     /// Shows the IOSurface of global ID `iosurface_id` on display `display` (one the guest sees,
@@ -1061,6 +1162,73 @@ impl Asked {
     }
 }
 
+/// Why [`Device::set_connected`] refused a display's plug or unplug.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectRefusal {
+    /// The device was made without a connected state ([`Device::with_screens`]).
+    NoConnectedState,
+    /// The device has no display of the id.
+    NoSuchDisplay,
+    /// Display 0 is always plugged in.
+    DisplayZero,
+    /// A plug while the guest has not taken `DISPLAY_CONNECT`: its driver has not started yet,
+    /// or does not take display changes, and would not see the display.
+    NotTaken,
+}
+
+/// Why a snapshot of the device ([`Device::export_snapshot`]) cannot carry it whole
+/// ([`Device::snapshot_refusal`]): it carries neither which displays are plugged in nor a byte
+/// of the scanouts' tail (BAR 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotRefusal {
+    /// A display after display 0 is plugged in: a load would find it as the host's `connected`
+    /// at the device's make says, whatever the guest was told.
+    Plugged(u32),
+    /// A display after display 0 was plugged in while the guest held the scanouts' tail
+    /// ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]): its room may hold the guest's writes, which stay
+    /// until the device drops.
+    TailWritten,
+}
+
+impl std::fmt::Display for SnapshotRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotRefusal::Plugged(id) => write!(
+                f,
+                "display {id} is plugged in, and a snapshot carries no display's connected state"
+            ),
+            SnapshotRefusal::TailWritten => f.write_str(
+                "a display after display 0 was plugged in while the guest held BAR 5, whose \
+                 scanout rooms a snapshot does not carry",
+            ),
+        }
+    }
+}
+
+/// How long [`Device::quiesce`] waits for the device's work under way before it refuses
+/// ([`QuiesceRefused`]).
+const QUIESCE_WITHIN: Duration = Duration::from_secs(5);
+
+/// Why [`Device::quiesce`] refused: the device's work under way, ring 0's take or a job of one
+/// of ring 0's lanes, did not end within its bound, 5 s. A lane's job may wait for a lock the
+/// host holds while it calls the quiesce (QEMU's BQL, which its [`Host::route_doorbell`] takes),
+/// and would then end only once the quiesce returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuiesceRefused {
+    /// The bound it waited.
+    pub within: Duration,
+}
+
+impl std::fmt::Display for QuiesceRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the device's work under way did not end within {} s",
+            self.within.as_secs_f64()
+        )
+    }
+}
+
 /// Where the guest writes a command queue's doorbell, which the host routes there
 /// ([`Host::route_doorbell`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,6 +1314,16 @@ pub(crate) struct Shared {
     pub(crate) host: Box<dyn Host>,
     /// The displays, display `i` at index `i`: 1 to [`RGFX_DISPLAYS_MAX`], fixed at the make.
     pub(crate) displays: Box<[Display]>,
+    /// The displays have a connected state, which the host changes while the device runs
+    /// ([`Device::set_connected`]): the device offers [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`], and
+    /// its region has the scanouts' tail (BAR 5). Fixed at the make.
+    pub(crate) connect: bool,
+    /// A display after display 0 was plugged in while the guest held the scanouts' tail: a plug
+    /// after the take ([`Device::set_connected`]), or a take with one plugged in
+    /// ([`Self::take_driver_features_ext`]). The kext writes a room only of a display it was told
+    /// is plugged in, so a tail never so used holds no byte of the guest's. Never cleared: the
+    /// tail's pages stay until the device drops ([`Device::snapshot_refusal`]).
+    tail_used: AtomicBool,
     /// BAR 2, which what shows the displays may hold too.
     pub(crate) region: Arc<Region>,
     /// `STATUS`.
@@ -1158,6 +1336,10 @@ pub(crate) struct Shared {
     driver_features_ext: AtomicU32,
     /// Moved on at each reset: work begun before one drops what it would send.
     epoch: AtomicU64,
+    /// The host's request that the guest shut down ([`Device::request_stop`]) not yet posted:
+    /// the [`Self::epoch`] it was made in, plus 1; 0 for none. Display 0's refresh posts it in
+    /// that epoch alone, so a request a reset came after never reaches the next boot's driver.
+    stop_asked: AtomicU64,
     /// A reset the host has not been told of yet ([`Host::device_reset`]): set with the control
     /// submission ring held, so the control thread sees it before any message published after
     /// the reset.
@@ -1166,6 +1348,8 @@ pub(crate) struct Shared {
     version_watch: guest_drivers::VersionWatch,
     /// Set at the device's end.
     ending: AtomicBool,
+    /// Set while quiesced for checkpointing.
+    quiesced: AtomicBool,
     /// The control thread's own wake.
     wake: Wake,
     /// The host's doorbell file for ring 0, once given.
@@ -1179,7 +1363,8 @@ pub(crate) struct Shared {
     /// each after the host is told of every reset before it, whichever thread takes them: the
     /// control thread, a queue's thread waiting at the gate while no thread takes ring 0
     /// ([`Shared::take_for`]), or a doorbell's ([`Shared::download_on_doorbell`]). Taken before
-    /// the control submission ring's lock, and only tried off the control thread.
+    /// the control submission ring's lock, and only tried off the control thread, but by a
+    /// quiesce, which waits for it within its bound ([`Shared::quiesce`]).
     taking: Mutex<()>,
     /// The control completion ring.
     completion: Mutex<Producer>,
@@ -1260,6 +1445,10 @@ pub(crate) struct Shared {
     /// it: called with the count it moves to.
     #[cfg(test)]
     before_count: Mutex<Option<Stop>>,
+    /// How long a quiesce waits for the device's work under way: [`QUIESCE_WITHIN`], but where a
+    /// test sets another ([`Device::set_quiesce_within`]).
+    #[cfg(test)]
+    quiesce_within: Mutex<Duration>,
 }
 
 /// What [`Shared::before_count`] holds.
@@ -1303,7 +1492,9 @@ impl Queues {
 /// How long a crossing holds the pointer's positions back from the guest's pointing device
 /// ([`Shared::pointer_at`]), in nanoseconds: until the guest's cursor shows on the pointer's
 /// display, or this long after the `POINTER_OVER` that moves it there, should the guest not show
-/// it (a hidden cursor) or be slow to. A position handed on before the cursor shows there lands at
+/// it (a hidden cursor) or be slow to; a cursor hidden where the guest shows it nowhere (a
+/// recording's or a share's) until the `POINTER_OVER` is posted ([`Pointer::crossed_hidden`]).
+/// A position handed on before the cursor shows there lands at
 /// its mirror on the display the cursor is on, and the arm64e kext's crossing takes up to four
 /// posts 250 ms apart (its `kRgfxCrossingPosts` and `kRgfxLandingWaitNs`): an arm64 guest under
 /// TCG had not shown the cursor on display 1 100 ms after the `POINTER_OVER` while the pointer
@@ -1361,14 +1552,16 @@ const MOTION_OWED_MAX: usize = 64;
 struct Pointer {
     /// The reset count it is of.
     epoch: u64,
-    /// The display of the guest's last `MOVE_CURSOR` that showed its cursor.
+    /// The display of the guest's last `MOVE_CURSOR` that showed its cursor, or of the
+    /// `POINTER_OVER` posted since that took its cursor hidden there ([`Pointer::crossed_hidden`]).
     cursor: u32,
     /// The (pointer's display, cursor's display) the guest was last told the pointer is over the
-    /// first while its cursor is on the second, until the cursor shows on the pointer's display
-    /// or the pointer is over the cursor's display again.
+    /// first while its cursor is on the second, until the cursor shows on the pointer's display,
+    /// the pointer is over the cursor's display again, or the crossing of a cursor shown nowhere
+    /// is posted ([`Pointer::crossed_hidden`]).
     told: Option<(u32, u32)>,
     /// When it was told, on the device's clock: the pointer's positions over that display are
-    /// held back until the cursor shows there, or [`CROSSING_HOLD_NS`] after.
+    /// held back while it is told, for [`CROSSING_HOLD_NS`] at most.
     told_at: u64,
     /// That `POINTER_OVER`, until it is posted: one that found the ring held by another thread,
     /// full, or behind answers handed over goes at the next refresh of any display.
@@ -1498,6 +1691,70 @@ impl Pointer {
         }
         self
     }
+
+    /// The `POINTER_OVER` told of display `display` is posted: where the guest reports where its
+    /// hidden cursor goes and hides it on every display, in a hide that is no game's, it is the
+    /// crossing carried out, the cursor on `display` and the pointer's positions over it going
+    /// on. Whether it was taken so.
+    ///
+    /// macOS hides the cursor on every display for as long as it records or shares the screen,
+    /// and shows it on none: no `MOVE_CURSOR` shows it on the display the `POINTER_OVER` took it
+    /// to, nor does the guest report where it went, as WindowServer leaves the hidden cursor's
+    /// place put through a recording ([`HiddenPlace`]). Kept on the display it last showed on,
+    /// the cursor left the crossing back onto that display untold, and the tablet scaled the
+    /// pointer over the display the cursor had gone to; and each crossing held the positions for
+    /// the whole [`CROSSING_HOLD_NS`]. The x86-64 kext, the guest that reports hidden places,
+    /// carries out a `POINTER_OVER` with one post of IOHIDSystem's, and the tablet's next
+    /// position follows the host's next pointer event, so a position reaching WindowServer before
+    /// that post lands at its mirror on the display the cursor left until the post moves it
+    /// (inferred, not seen). A game's hide, whose hidden cursor the guest reported following the
+    /// tablet, and a guest that reports no hidden places (the arm64e kext, whose crossing takes
+    /// up to four posts) keep the crossing until the cursor shows.
+    fn crossed_hidden(&mut self, display: u32) -> bool {
+        let hidden_away = self.hidden_places && self.hidden_since.is_some() && !self.place.followed;
+        if !hidden_away || !self.told.is_some_and(|(over, _)| over == display) {
+            return false;
+        }
+        self.cursor = display;
+        self.told = None;
+        true
+    }
+}
+
+/// A handle a display's screen wakes the display's refresh thread through, from any thread
+/// ([`Screen::watch`]), where what the screen answers the device changed on its own: the thread
+/// looks again at once, as it does at each refresh, so the guest is told of the change within a
+/// refresh period, though the thread waits with no timer while it has nothing to refresh
+/// ([`Shared::wait_idle`]). It holds the device weakly, so it keeps it alive no longer.
+#[derive(Clone)]
+pub struct ScreenWake {
+    /// The device's shared state, weakly.
+    shared: Weak<Shared>,
+    /// The display.
+    display: u32,
+}
+
+impl std::fmt::Debug for ScreenWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenWake")
+            .field("display", &self.display)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScreenWake {
+    /// What the screen answers the device ([`Screen::mode`], [`Screen::rates`],
+    /// [`Screen::fixed_rate`], [`Screen::shape_step`], [`Screen::shows_scanout`]) may have
+    /// changed: the display's refresh thread looks again. Waits only for the display's lock,
+    /// which is held for no call of the host's or the screen's; does nothing once the device has
+    /// ended.
+    pub fn wake(&self) {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(display) = shared.displays.get(self.display as usize)
+        {
+            display.wake_idle();
+        }
+    }
 }
 
 /// A handle that tells the guest where the host's pointer is, from any thread ([`Self::pointer_at`]):
@@ -1522,10 +1779,12 @@ impl PointerLink {
     ///
     /// Whether the position goes on to the guest's pointing device now: not while the guest has
     /// yet to move its cursor onto the display, after the `POINTER_OVER` that has it do so, for up
-    /// to 100 ms, so that the guest never takes the position as one of the display its cursor is
+    /// to a second, so that the guest never takes the position as one of the display its cursor is
     /// still on (where its tablet's place would land at the same spot of the other display), but
-    /// for a position whose buttons differ from the last that went on. True wherever nothing is
-    /// told.
+    /// for a position whose buttons differ from the last that went on. A cursor the guest hides
+    /// on every display while it records or shares the screen shows nowhere: where the guest
+    /// reports its hidden cursor's places, the crossing's own position is held and the next goes
+    /// on once the `POINTER_OVER` is posted. True wherever nothing is told.
     pub fn pointer_at(&self, display: u32, x: i32, y: i32, buttons: u32) -> bool {
         self.shared
             .upgrade()
@@ -1640,6 +1899,9 @@ pub(crate) struct QueueShared {
     /// The `RGFX_QUEUE_*` flags its create asked for, all of them ones the host carries out
     /// ([`QUEUE_FLAGS`]): the host is handed them in the create's tail.
     flags: u32,
+    /// The queue's `maxCommandBufferCount` its create carried ([`RGFX_QUEUE_COUNT`]), 1 or more;
+    /// 0 where it carried none. The host is handed it in the create's tail.
+    max_command_buffer_count: u32,
     /// The reset count its `QUEUE_CREATE` was taken at: a reset since ends it, and its posts are
     /// dropped.
     epoch: u64,
@@ -1693,6 +1955,16 @@ pub(crate) struct QueueShared {
     /// Where that route is: `u32::MAX` for `DOORBELL`, else the doorbell page's index. Stored
     /// before `route`, whose SeqCst store and swap order it for the queue's ender.
     route_page: AtomicU32,
+    /// Held by its service thread while it routes the queue's doorbell ([`Shared::route`]), which
+    /// may wait for the host's lock: a lane that ends the queue takes it before it drops the
+    /// route ([`Shared::unroute_routed`]), so the drop comes after a route under way, and before
+    /// the lane's next job.
+    routing: Mutex<()>,
+    /// Set once its route was asked for and answered, taken or not ([`Shared::queue_service`]).
+    route_asked: AtomicBool,
+    /// Its plain doorbells the device's write took before that ([`Self::rung`]), told to the host
+    /// then ([`Host::queue_routed`]): what the queue ran unrouted.
+    bells_before_route: AtomicU64,
     /// Set when the queue is destroyed, or at a reset or the device's end.
     ending: AtomicBool,
     /// Whether its context's `CONTEXT_CLOSE` was carried out ([`Shared::close_context`]) before
@@ -1765,6 +2037,30 @@ struct Untold {
 }
 
 impl QueueShared {
+    /// The queue's command buffer of message `header` is begun, before anything of it is handed
+    /// to the host: taken off the submission ring, or offered at a doorbell. On a queue created
+    /// with [`RGFX_QUEUE_QUIET_SCHEDULED`], a want of its `CB_SCHEDULED` is then kept until the
+    /// record is posted, and a want of a seqno no buffer begun holds raises at once (`ring`'s
+    /// module doc, [`Producer::begun`]). A `COMMAND_BUFFER` too short to hold its `cb_obj_id` is
+    /// not begun: no record can name it, so none would let it go. Takes the completion ring's
+    /// lock.
+    fn begun(&self, header: &RgfxMsgHeader) {
+        let names_its_buffer = header.r#type != RGFX_CMD_COMMAND_BUFFER
+            || header.size as usize >= size_of::<RgfxCommandBuffer>();
+        if self.flags & RGFX_QUEUE_QUIET_SCHEDULED != 0 && names_its_buffer {
+            self.complete.lock().begun(header.seqno);
+        }
+    }
+
+    /// The queue's command buffer at submission `seqno`, begun, is refused with nothing posted:
+    /// on a queue created with [`RGFX_QUEUE_QUIET_SCHEDULED`], it is forgotten
+    /// ([`Producer::forget`]). Takes the completion ring's lock.
+    fn forget(&self, seqno: u64) {
+        if self.flags & RGFX_QUEUE_QUIET_SCHEDULED != 0 {
+            self.complete.lock().forget(seqno);
+        }
+    }
+
     /// The `QUEUE_CREATE` the host is handed: the create as the guest sent it, with the tail of
     /// its flags where it has any, as the kext sends it.
     fn create_message(&self) -> Vec<u8> {
@@ -1772,7 +2068,7 @@ impl QueueShared {
         if self.flags != 0 {
             let tail = RgfxQueueCreateFlags {
                 flags: self.flags,
-                reserved_04: 0,
+                max_command_buffer_count: self.max_command_buffer_count,
             };
             message.extend_from_slice(tail.as_bytes());
         }
@@ -1784,10 +2080,15 @@ impl QueueShared {
         self.ending.load(Ordering::Acquire)
     }
 
+    /// Takes its `routing`, in the lock order the module doc states ([`Routing`]).
+    fn take_routing(&self) -> Routing<'_> {
+        Routing::take(&self.routing)
+    }
+
     /// Ends the queue's service: its thread stops at its next wake, and a post waiting for room
     /// on its completion ring stops waiting.
     fn end(&self) {
-        // SeqCst, as the route's store and swap are ([`Shared::route`]): either the queue's maker
+        // SeqCst, as the route's store and swap are ([`Shared::route`]): either the queue's router
         // sees the end after it stored its route, or the ender sees the route.
         self.ending.store(true, Ordering::SeqCst);
         self.wake.wake();
@@ -1834,9 +2135,15 @@ impl QueueShared {
         )
     }
 
-    /// Its doorbell was rung: its service thread wakes, and so does a post waiting for room on
-    /// its completion ring, as the guest may have taken completions before it rang.
-    fn rung(&self) {
+    /// Its doorbell was rung through the device's write, `plain` where the write asked for nothing
+    /// at the doorbell: its service thread wakes, and so does a post waiting for room on its
+    /// completion ring, as the guest may have taken completions before it rang. A plain write of a
+    /// queue that has a bell before its route was asked for is counted
+    /// ([`Self::bells_before_route`]).
+    fn rung(&self, plain: bool) {
+        if plain && self.bell.is_some() && !self.route_asked.load(Ordering::Acquire) {
+            self.bells_before_route.fetch_add(1, Ordering::Relaxed);
+        }
         if trip::on() {
             trip::count(trip::Count::MmioBells);
         }
@@ -1905,6 +2212,124 @@ pub(crate) struct Display {
     /// The screen's rate, in thousandths of a hertz, that the display's set rate
     /// ([`Screen::fixed_rate`]) was last logged lowered to; 0 while it is not lowered.
     pub(crate) lowered_mhz: AtomicU32,
+    /// It is plugged in: always, but on a device with a connected state ([`Shared::connect`]),
+    /// where the host plugs it in and out ([`Device::set_connected`]).
+    pub(crate) connected: AtomicBool,
+    /// Its presents whose answers the host still holds ([`OwedPresent`]): the host gives them at
+    /// its refreshes, so its refresh thread refreshes it unplugged while any is owed.
+    owed: Arc<AtomicU32>,
+    /// Wakes its refresh thread from its waits with no timer ([`Shared::wait_unplugged`],
+    /// [`Shared::wait_idle`]): notified under `state`'s lock, or after taking and dropping it,
+    /// once what ends the wait is stored.
+    woken: Condvar,
+    /// Moved on at each wake of its refresh thread ([`Self::wake_refresh`]), before the wake's
+    /// notify: a wake for what `state` does not hold (its screen's modes, a pointer's event the
+    /// window's thread could not post), between the thread's look at it and its wait, ends the
+    /// wait ([`Shared::wait_idle`]).
+    nudges: AtomicU64,
+    /// Its watch of the scanout's pages with the host ([`Host::scanout_written`]), which its
+    /// refreshes keep; locked for no call of the host's.
+    watch: Mutex<ScanoutWatch>,
+    /// Its refresh thread's wakes, from a sleep or its wait while unplugged.
+    #[cfg(test)]
+    pub(crate) wakes: AtomicU64,
+    /// Its refresh thread waits unplugged ([`Shared::wait_unplugged`]).
+    #[cfg(test)]
+    pub(crate) waiting: AtomicBool,
+    /// While its refresh thread waits plugged in, with nothing a refresh would give
+    /// ([`Shared::wait_idle`]), one past the count of [`Self::nudges`] it looked at last, so a
+    /// test sees it wait after a given wake; 0 while it does not.
+    #[cfg(test)]
+    pub(crate) idle: AtomicU64,
+}
+
+impl Display {
+    /// Its refresh thread woke, from a sleep or its wait: counted for the tests.
+    fn woke(&self) {
+        #[cfg(test)]
+        self.wakes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Wakes its refresh thread where it waits with no timer, to look again at what a refresh
+    /// would give.
+    pub(crate) fn wake_refresh(&self) {
+        self.nudges.fetch_add(1, Ordering::AcqRel);
+        drop(self.state.lock());
+        self.woken.notify_all();
+    }
+
+    /// Wakes its refresh thread where it waits plugged in with nothing to refresh
+    /// ([`Shared::wait_idle`]), to look again; a display unplugged waits for none of what this
+    /// wakes it for ([`Shared::wait_unplugged`]), and is not woken.
+    pub(crate) fn wake_idle(&self) {
+        if self.connected.load(Ordering::Acquire) {
+            self.wake_refresh();
+        }
+    }
+
+    /// A present of it was made: its refresh thread refreshes it after the present
+    /// ([`DisplayState::presented`]), woken where it waits with no timer.
+    fn presented(&self) {
+        self.nudges.fetch_add(1, Ordering::AcqRel);
+        self.state.lock().presented = true;
+        self.woken.notify_all();
+    }
+}
+
+/// A present of a display, counted in the display's [`Display::owed`] from its answer's make
+/// until the answer is given or dropped.
+struct OwedPresent(Arc<AtomicU32>);
+
+impl Drop for OwedPresent {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The most times a second a display's refreshes show its scanout again ([`Screen::present`]),
+/// whatever its refresh rate: the scanout the screen shows before the guest's first present and
+/// after its last (the firmware's, the boot's, an installer's frames), not the guest's presents,
+/// which the window draws as they come. Each such redraw is one draw of the whole scanout by the
+/// window, which on a discrete GPU copies the scanout's pages into the GPU's memory: 33,177,600
+/// bytes at 3840 x 2160. A host whose dirty log answers at every ask that the guest wrote the
+/// scanout ([`Host::scanout_written`]), as one that cannot tell does, had it redrawn at every
+/// refresh: on a user's RTX 3080 at 240 Hz, 95% of the refreshes before the guest's first present
+/// drew, about 7.6 GB a second (issue 262). The cap makes that 60 draws a second, about 2 GB. A
+/// guest's writes the log sees at most this often show as before; faster ones (a desktop drawn in
+/// software on a screen above this rate) show this often.
+pub(crate) const SCANOUT_REDRAWS_A_SECOND: u64 = 60;
+
+/// The slot of the scanout's redraws that `now`, on the monotonic clock, lies in: its count of
+/// [`SCANOUT_REDRAWS_A_SECOND`]ths of a second, at most one redraw in each. A display's refreshes
+/// at a rate at or above the cap find a refresh in every slot, so they show a scanout written at
+/// every refresh exactly [`SCANOUT_REDRAWS_A_SECOND`] times a second, at 75 Hz as at 240 Hz; below
+/// it, at every refresh.
+fn redraw_slot(now: u64) -> u64 {
+    let slot = u128::from(now) * u128::from(SCANOUT_REDRAWS_A_SECOND) / 1_000_000_000;
+    u64::try_from(slot).unwrap_or(u64::MAX)
+}
+
+/// A display's watch of its scanout's pages ([`Host::scanout_written`]): from the first refresh
+/// that asks the host whether the guest wrote the scanout to the refresh that ends it, which finds
+/// its screen showing no scanout ([`Screen::shows_scanout`]) or the guest's scanout blanked. A
+/// refresh shows the scanout again where a write is owed and no refresh of its slot
+/// ([`redraw_slot`]) showed it: a write the host saw in a slot that showed the scanout stays owed
+/// to the slot's next, so it shows at most a slot late and is never lost, though the host's log,
+/// cleared by the ask that found it, says nothing of it again.
+#[derive(Debug, Default)]
+struct ScanoutWatch {
+    /// The refresh time it began at, on the monotonic clock; `None` while no watch runs.
+    since_ns: Option<u64>,
+    /// The refreshes that asked the host in it.
+    asked: u64,
+    /// Those the host answered that the guest wrote the scanout.
+    written: u64,
+    /// The host said the guest wrote the scanout since the refresh that last showed it.
+    owed: bool,
+    /// The slot ([`redraw_slot`]) of the refresh that last showed the scanout in it.
+    shown_slot: Option<u64>,
+    /// The refreshes that showed the scanout again in it.
+    shown: u64,
 }
 
 /// A display, as the guest has set it, and what the device has told it.
@@ -1916,7 +2341,8 @@ pub(crate) struct DisplayState {
     pub(crate) vblank: bool,
     /// The panel is off (`SET_DISPLAY_POWER`): the screen shows black.
     pub(crate) asleep: bool,
-    /// Refreshes since the last reset.
+    /// The ticks of its refresh grid since the last reset, as its refreshes counted them
+    /// ([`Shared::refresh_ticks`]): `VBLANK`'s count.
     refreshes: u64,
     /// The modes the guest was last told, in a `DISPLAYS` or a `DISPLAY_CHANGED`'s wake.
     pub(crate) told: Option<Vec<Mode>>,
@@ -1926,6 +2352,10 @@ pub(crate) struct DisplayState {
     pub(crate) rate_mhz: Option<u32>,
     /// A `DISPLAY_CHANGED` is owed.
     changed: bool,
+    /// A present of it was made since its last refresh ([`Shared::present_answer`]): the host
+    /// lets go at a refresh of what the display showed before ([`Host::refreshed`]), so the
+    /// display has a refresh after each present, though the host may owe no answer by then.
+    presented: bool,
     /// The cursor's image as the guest's last `SET_CURSOR` set it, straight RGBA, before its
     /// colour chain: what a new chain converts again.
     pub(crate) cursor_image: Option<CursorImage>,
@@ -1966,7 +2396,23 @@ impl Device {
         host: Box<dyn Host>,
         screens: Vec<Box<dyn Screen>>,
     ) -> Option<Device> {
-        Device::with_lanes(region, host, screens, Lanes::default())
+        Device::with_lanes(region, host, screens, None, Lanes::default())
+    }
+
+    /// [`Self::with_screens`], for a device whose displays have a connected state, which the host
+    /// changes while it runs ([`Self::set_connected`]): display `i` plugged in at the start where
+    /// bit `i` of `connected` is set. It offers [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`], and the
+    /// displays after display 0 scan out in the region's scanouts' tail, BAR 5
+    /// ([`Region::with_tail`]). `None` also where `connected` lacks bit 0 (display 0 is always
+    /// plugged in) or sets one at or past the count, where there are fewer than two displays,
+    /// and where the region is not [`REGION_SIZE`] bytes with an `RGFX_SCANOUTS_SPAN` tail.
+    pub fn with_connected_screens(
+        region: Arc<Region>,
+        host: Box<dyn Host>,
+        screens: Vec<Box<dyn Screen>>,
+        connected: u32,
+    ) -> Option<Device> {
+        Device::with_lanes(region, host, screens, Some(connected), Lanes::default())
     }
 
     /// [`Self::with_screens`], over `lanes`, whose threads wait as long as they keep (the tests;
@@ -1975,6 +2421,7 @@ impl Device {
         region: Arc<Region>,
         host: Box<dyn Host>,
         screens: Vec<Box<dyn Screen>>,
+        connected: Option<u32>,
         lanes: Lanes,
     ) -> Option<Device> {
         if region.size() < RGFX_ALLOCATIONS_OFFSET + 4096
@@ -1983,12 +2430,36 @@ impl Device {
         {
             return None;
         }
+        if let Some(mask) = connected {
+            let count = screens.len() as u32;
+            if count < 2
+                || mask & 1 == 0
+                || mask >> count != 0
+                || region.size() != REGION_SIZE
+                || region.tail().map(|(_, length)| length) != Some(RGFX_SCANOUTS_SPAN)
+            {
+                return None;
+            }
+        }
+        let mask = connected.unwrap_or(u32::MAX);
         let displays = screens
             .into_iter()
-            .map(|screen| Display {
+            .enumerate()
+            .map(|(i, screen)| Display {
                 screen,
                 state: Mutex::new(DisplayState::default()),
                 lowered_mhz: AtomicU32::new(0),
+                connected: AtomicBool::new(mask & (1 << i) != 0),
+                owed: Arc::default(),
+                woken: Condvar::new(),
+                nudges: AtomicU64::new(0),
+                watch: Mutex::new(ScanoutWatch::default()),
+                #[cfg(test)]
+                wakes: AtomicU64::new(0),
+                #[cfg(test)]
+                waiting: AtomicBool::new(false),
+                #[cfg(test)]
+                idle: AtomicU64::new(0),
             })
             .collect();
         let mut consumer = Consumer::new(SUBMIT);
@@ -2000,14 +2471,18 @@ impl Device {
         let shared = Arc::new(Shared {
             host,
             displays,
+            connect: connected.is_some(),
+            tail_used: AtomicBool::new(false),
             region,
             status: AtomicU32::new(RGFX_STATUS_RESET),
             driver_features: AtomicU64::new(0),
             driver_features_ext: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
+            stop_asked: AtomicU64::new(0),
             reset_owed: AtomicBool::new(false),
             version_watch: guest_drivers::VersionWatch::default(),
             ending: AtomicBool::new(false),
+            quiesced: AtomicBool::new(false),
             wake: Wake::new()?,
             doorbell: OnceLock::new(),
             submit: Mutex::new(Submit {
@@ -2045,9 +2520,17 @@ impl Device {
             guest_times: Mutex::new(guest_times::Window::default()),
             #[cfg(test)]
             before_count: Mutex::new(None),
+            #[cfg(test)]
+            quiesce_within: Mutex::new(QUIESCE_WITHIN),
         });
         // A queue's service thread and completion poster reach the shared state weakly.
         let _ = shared.weak_self.set(Arc::downgrade(&shared));
+        for (display, shown) in (0_u32..).zip(shared.displays.iter()) {
+            shown.screen.watch(ScreenWake {
+                shared: Arc::downgrade(&shared),
+                display,
+            });
+        }
         let control = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("reims-vgpu.graphics-control".to_owned())
@@ -2089,6 +2572,136 @@ impl Device {
     /// The region's size: BAR 2's.
     pub fn region_size(&self) -> u64 {
         self.shared.region.size()
+    }
+
+    /// Asks the guest to shut down ([`RGFX_FEATURE_EXT_STOP_REQUEST`]): where the guest's driver
+    /// took the bit, display 0's next refresh after the driver's start posts `STOP_REQUEST` onto
+    /// the control completion ring, once, and true; false, with nothing posted, where it did not
+    /// take it (the option ROM, a kext built before the bit, the arm64e kext, or no driver since a
+    /// reset). A reset before the post drops the request. Waits for nothing; any thread.
+    pub fn request_stop(&self) -> bool {
+        let shared = &self.shared;
+        // The epoch first: a reset after this load moves it on, and the refresh then posts
+        // nothing of this request, whatever the next driver takes.
+        let epoch = shared.epoch.load(Ordering::Acquire);
+        if !shared.driver_took_ext(RGFX_FEATURE_EXT_STOP_REQUEST) {
+            return false;
+        }
+        shared.stop_asked.store(epoch + 1, Ordering::Release);
+        // Display 0's refresh sends it: its thread may wait with no timer.
+        if let Some(display) = shared.displays.first() {
+            display.wake_refresh();
+        }
+        log::info!(
+            target: "reims_vgpu_graphics",
+            "the host asked the guest to shut down (STOP_REQUEST)"
+        );
+        true
+    }
+
+    /// The region's scanouts' tail, which the host maps into the guest as BAR 5
+    /// ([`RGFX_PCI_BAR_SCANOUTS`]): its first byte and its length, `RGFX_SCANOUTS_SPAN`; `None`
+    /// for a device without a connected state ([`Self::with_connected_screens`]).
+    pub fn scanouts(&self) -> Option<(*mut u8, u64)> {
+        self.shared
+            .connect
+            .then(|| self.shared.region.tail())
+            .flatten()
+    }
+
+    /// Whether the guest may reach the scanouts' tail now: from the moment `DRIVER_FEATURES_EXT`'s
+    /// write that takes [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] returns, until a write without it or
+    /// a reset. The host maps BAR 5 into the guest while it is open, and checks after each write
+    /// to the registers, whose handler a change of it is a write of. The tail's pages are
+    /// committed at its first open and stay so until the device drops: a close only refuses the
+    /// guest's spans, so no vCPU reaches memory the host gave back while BAR 5 is still mapped.
+    pub fn scanouts_open(&self) -> bool {
+        self.shared.connect && self.shared.region.tail_is_open()
+    }
+
+    /// Plugs display `id` in or out (`connected`), on a device whose displays have a connected
+    /// state ([`Self::with_connected_screens`]): whether its state changed. A change is told to a
+    /// guest that took [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] with a `DISPLAY_CHANGED` of the
+    /// display at its next refresh, once its new state is what `GET_DISPLAYS` answers. Waits for
+    /// nothing; any thread. Refused: a device without a connected state
+    /// ([`ConnectRefusal::NoConnectedState`]), an `id` at or past the count, display 0 out
+    /// ([`ConnectRefusal::NoSuchDisplay`], [`ConnectRefusal::DisplayZero`]), and a plug of a
+    /// display unplugged while the guest has not taken the bit ([`Self::scanouts_open`]), which
+    /// it could not be told of ([`ConnectRefusal::NotTaken`]).
+    pub fn set_connected(&self, id: u32, connected: bool) -> Result<bool, ConnectRefusal> {
+        let shared = &self.shared;
+        if !shared.connect {
+            return Err(ConnectRefusal::NoConnectedState);
+        }
+        let display = shared
+            .displays
+            .get(id as usize)
+            .ok_or(ConnectRefusal::NoSuchDisplay)?;
+        if id == 0 && !connected {
+            return Err(ConnectRefusal::DisplayZero);
+        }
+        // Under the display's lock, so the refresh that posts the change sees the state it tells.
+        let mut state = display.state.lock();
+        if connected && !display.connected.load(Ordering::Acquire) && !self.scanouts_open() {
+            return Err(ConnectRefusal::NotTaken);
+        }
+        let was = display.connected.swap(connected, Ordering::AcqRel);
+        if was == connected {
+            return Ok(false);
+        }
+        if connected && self.scanouts_open() {
+            shared.tail_used.store(true, Ordering::Release);
+        }
+        state.changed = true;
+        drop(state);
+        // A plug wakes its refresh thread from its wait ([`Shared::wait_unplugged`]).
+        display.woken.notify_all();
+        log::info!(
+            target: "reims_vgpu_graphics",
+            "display {id} {}",
+            if connected { "plugged in" } else { "unplugged" }
+        );
+        Ok(true)
+    }
+
+    /// Whether display `id` is plugged in ([`Self::set_connected`]); `None` for no such display.
+    pub fn connected(&self, id: u32) -> Option<bool> {
+        let display = self.shared.displays.get(id as usize)?;
+        Some(display.connected.load(Ordering::Acquire))
+    }
+
+    /// Why a snapshot ([`Self::export_snapshot`]) would not carry the device whole, on a device
+    /// whose displays have a connected state: a display after display 0 plugged in now
+    /// ([`SnapshotRefusal::Plugged`], the first), or one plugged in at any time the guest held the
+    /// scanouts' tail ([`SnapshotRefusal::TailWritten`]). A snapshot carries neither the displays'
+    /// connected state nor BAR 5's bytes. `None` on a device without a connected state, and on
+    /// one whose displays after display 0 were never plugged in while the guest held the tail.
+    pub fn snapshot_refusal(&self) -> Option<SnapshotRefusal> {
+        let shared = &self.shared;
+        if !shared.connect {
+            return None;
+        }
+        let plugged = (1..shared.display_count())
+            .find(|&id| shared.is_connected(id))
+            .map(SnapshotRefusal::Plugged);
+        plugged.or_else(|| {
+            (shared.tail_used.load(Ordering::Acquire)).then_some(SnapshotRefusal::TailWritten)
+        })
+    }
+
+    /// The driver feature bits a snapshot ([`Self::export_snapshot`]) holds taken that this device
+    /// does not offer a driver that took them: the `DRIVER_FEATURES` bits outside those it offers
+    /// ([`KNOWN_FEATURES`], [`Host::features`]), and the `DRIVER_FEATURES_EXT` bits outside those
+    /// it offers to take ([`TAKEN_EXT_FEATURES`]). The guest's driver uses what it took, and this
+    /// device would not carry it out, so [`Self::import_snapshot`] refuses such a snapshot.
+    /// `None` where it offers them all, as it does for every snapshot a device made as it was
+    /// wrote.
+    pub fn snapshot_unoffered(&self, snap: &crate::snapshot::DeviceSnapshot) -> Option<(u64, u32)> {
+        let shared = &self.shared;
+        let taken = snap.driver_features;
+        let lo_hi = taken & !(KNOWN_FEATURES & shared.offered_to(taken));
+        let ext = snap.driver_features_ext & !(shared.features_ext() & TAKEN_EXT_FEATURES);
+        (lo_hi != 0 || ext != 0).then_some((lo_hi, ext))
     }
 
     /// How many command queues have a per-queue ring and service thread: the tests check a
@@ -2150,11 +2763,17 @@ impl Device {
         let at = u32::try_from(offset).unwrap_or(u32::MAX);
         match at {
             RGFX_REG_MAGIC => {}
-            RGFX_REG_VERSION => self.shared.version_watch.version_read(
-                self.shared.started(),
-                self.shared.epoch.load(Ordering::Acquire),
-                now_ns(),
-            ),
+            RGFX_REG_VERSION => {
+                let watched = self.shared.version_watch.version_read(
+                    self.shared.started(),
+                    self.shared.epoch.load(Ordering::Acquire),
+                    now_ns(),
+                );
+                // Display 0's refreshes watch it: its thread may wait with no timer.
+                if watched && let Some(display) = self.shared.displays.first() {
+                    display.wake_refresh();
+                }
+            }
             _ => self.shared.other_access(),
         }
         match at {
@@ -2180,7 +2799,7 @@ impl Device {
             RGFX_REG_POOL_BASE_HI => (pool().0 >> 32) as u32,
             RGFX_REG_POOL_LENGTH_LO => (pool().1 & 0xffff_ffff) as u32,
             RGFX_REG_POOL_LENGTH_HI => (pool().1 >> 32) as u32,
-            RGFX_REG_FEATURES_EXT => self.shared.host.features_ext(),
+            RGFX_REG_FEATURES_EXT => self.shared.features_ext(),
             RGFX_REG_DRIVER_FEATURES_EXT => self.shared.driver_features_ext.load(Ordering::Acquire),
             _ => 0,
         }
@@ -2196,6 +2815,7 @@ impl Device {
     /// ring, and for the host's settle of the GPU work committed before it
     /// ([`Host::reset_settles`]); no write waits for the host's decoder.
     pub fn mmio_write(&self, offset: u64, value: u32) {
+        let _call = HostCall::enter();
         self.shared.other_access();
         match u32::try_from(offset).unwrap_or(u32::MAX) {
             RGFX_REG_STATUS if value == RGFX_STATUS_RESET => self.reset(),
@@ -2218,6 +2838,7 @@ impl Device {
                     .status
                     .store(RGFX_STATUS_DRIVER_READY, Ordering::Release);
                 self.shared.wake.wake();
+                self.shared.wake_refreshes();
                 for queue in self.shared.queues.lock().by_obj.values() {
                     queue.wake.wake();
                 }
@@ -2239,6 +2860,7 @@ impl Device {
     /// queues' table where it is held, as `mmio_write` does, and for nothing else, and the offer
     /// allocates nothing.
     pub fn mmio_write_taking(&self, offset: u64, value: u32) {
+        let _call = HostCall::enter();
         match u32::try_from(offset).unwrap_or(u32::MAX) {
             RGFX_REG_DOORBELL => {
                 self.shared.other_access();
@@ -2258,6 +2880,7 @@ impl Device {
     /// but its own context's through its page. A ring of no queue is ignored, as at `DOORBELL`.
     /// It waits for the queues' table where it is held, and for nothing else.
     pub fn doorbell_write(&self, offset: u64, value: u32) {
+        let _call = HostCall::enter();
         self.shared.page_doorbell(offset, value);
     }
 
@@ -2294,7 +2917,62 @@ impl Device {
 
     /// The host's reset of the device, as `STATUS` 0 (the module doc).
     pub fn reset(&self) {
+        let _call = HostCall::enter();
         self.shared.reset();
+    }
+
+    /// Stops the device for a save of the VM: its threads take no more of the guest's messages and
+    /// its displays raise no VBLANK, until [`Self::unquiesce`]. What the guest has published by
+    /// then is taken on the calling thread, which may raise there, and the device's work under
+    /// way, ring 0's take and the lanes' jobs, is waited for, within 5 s: refused past that
+    /// ([`QuiesceRefused`]), the device's quiesce left as the call found it.
+    pub fn quiesce(&self) -> Result<(), QuiesceRefused> {
+        let _call = HostCall::enter();
+        let was_quiesced = self.is_quiesced();
+        let quiesced = self.shared.quiesce();
+        if quiesced.is_err() && !was_quiesced {
+            self.shared.unquiesce();
+        }
+        quiesced
+    }
+
+    /// Sets how long [`Self::quiesce`] waits for the device's work under way, in place of 5 s: for
+    /// the tests of a route that waits for the host's lock, which run on Linux.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_quiesce_within(&self, within: Duration) {
+        *self.shared.quiesce_within.lock() = within;
+    }
+
+    /// Resumes VBLANK ticks and ring consumption after quiesce.
+    pub fn unquiesce(&self) {
+        let _call = HostCall::enter();
+        self.shared.unquiesce();
+    }
+
+    /// Whether the device is quiesced: from [`Self::quiesce`] (or a snapshot's import) until
+    /// [`Self::unquiesce`].
+    pub fn is_quiesced(&self) -> bool {
+        self.shared.quiesced.load(Ordering::Acquire)
+    }
+
+    /// Exports the quiescent device's BAR0/ring/display/queue/region state.
+    pub fn export_snapshot(&self) -> crate::snapshot::DeviceSnapshot {
+        let _call = HostCall::enter();
+        self.shared.export_snapshot()
+    }
+
+    /// Restores device state on a freshly created device (after QEMU restored BAR2). Refused, with
+    /// the device as it was, where the snapshot holds a driver feature taken that this device does
+    /// not offer ([`Self::snapshot_unoffered`]).
+    pub fn import_snapshot(
+        &self,
+        snap: &crate::snapshot::DeviceSnapshot,
+    ) -> Result<(), &'static str> {
+        let _call = HostCall::enter();
+        if self.snapshot_unoffered(snap).is_some() {
+            return Err("snapshot's driver took a feature this device does not offer");
+        }
+        self.shared.import_snapshot(snap)
     }
 }
 
@@ -2350,6 +3028,8 @@ pub struct CompleteAnswer {
     later: bool,
     /// Its command's type and its make's time, which a slow answer tells the host.
     asked: Asked,
+    /// A `PRESENT_SURFACE`'s: counted in its display's presents owed while it lives.
+    _owed: Option<OwedPresent>,
 }
 
 /// A `PRESENT_SURFACE`'s answer.
@@ -2574,6 +3254,14 @@ pub struct CompletionPoster {
 }
 
 impl CompletionPoster {
+    /// Tests: on a quiet queue's ring, how many buffers begun it keeps, and how many of them are
+    /// wanted (`ring`'s `Producer::quiet_kept`); `None` on any other ring.
+    #[cfg(test)]
+    pub(crate) fn quiet_kept(&self) -> Option<(usize, usize)> {
+        let queue = self.queue.as_ref()?.0.upgrade()?;
+        queue.complete.lock().quiet_kept()
+    }
+
     /// The id of the queue whose ring the poster posts on; `None` for the control ring. A message
     /// the host takes off a queue's submission ring is handed with that queue's poster, so this
     /// names the queue (and the context) the message came from, whatever the message says.
@@ -2689,6 +3377,24 @@ impl CompletionPoster {
         }
     }
 
+    /// The guest wants the `CB_SCHEDULED` of the queue's command buffer at submission `seqno` to
+    /// raise the ring's vector ([`RGFX_FEATURE_QUIET_SCHEDULED`]): the buffer holds
+    /// `SCHEDULED_WANTED`, or a thread of its process asked to wait for it (`SCHEDULED_ASK`). On
+    /// a queue created with [`RGFX_QUEUE_QUIET_SCHEDULED`] the record raises once posted, or,
+    /// posted already, the vector is raised here where the guest armed the ring and has not
+    /// taken every record (`ring`'s module doc); told before the record can be posted, nothing
+    /// is raised here. Nothing on any other ring, or where the device has ended, the queue is gone
+    /// or a reset came since the work began. Takes the ring's lock, held elsewhere only across a
+    /// write into it.
+    pub fn want_scheduled(&self, seqno: u64) {
+        let (Some(shared), Some((queue, _))) = (self.shared.upgrade(), &self.queue) else {
+            return;
+        };
+        if let Some(queue) = queue.upgrade() {
+            shared.want_scheduled(&queue, seqno, self.epoch);
+        }
+    }
+
     /// [`Self::post`], from a thread that may neither post onto the ring nor raise its vector: a
     /// thread of the host's, or one of the library's the host's raise callback is not named for
     /// (the window's render thread, a commit's inside a call of the host's into the library),
@@ -2717,6 +3423,85 @@ thread_local! {
     static RAISE_ELSEWHERE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// How many of the device's raises ([`Host::raise_interrupt`]) this thread is inside.
     static RAISING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// How many of the host's calls into the device ([`HostCall`]) this thread is inside, counted
+    /// in debug builds.
+    static IN_HOST_CALL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Whether this thread holds a queue's `routing` ([`Routing`]), marked in debug builds.
+    static HOLDS_ROUTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A host's call into the device ([`Device::mmio_write`], [`Device::reset`] and the other
+/// functions a host calls under its lock), which may run with the host's own lock held (QEMU's
+/// BQL): its thread is counted inside it, in debug builds, until it returns or unwinds, for the
+/// lock order's assertions (the module doc, "Routed doorbells"; [`Routing`]).
+struct HostCall;
+
+impl HostCall {
+    /// Enters the call on this thread. A thread that holds a queue's `routing` is inside the
+    /// host's route function, which calls nothing of the device's.
+    fn enter() -> Self {
+        if cfg!(debug_assertions) {
+            debug_assert!(
+                !Routing::held(),
+                "the host called into the device on a thread holding a queue's routing"
+            );
+            IN_HOST_CALL.with(|depth| depth.set(depth.get().saturating_add(1)));
+        }
+        Self
+    }
+
+    /// Whether this thread is inside a host's call into the device; false in release builds,
+    /// which count none.
+    fn inside() -> bool {
+        cfg!(debug_assertions) && IN_HOST_CALL.with(|depth| depth.get() != 0)
+    }
+}
+
+impl Drop for HostCall {
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) {
+            IN_HOST_CALL.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+}
+
+/// A queue's `routing` held ([`QueueShared::take_routing`]), in the lock order the module doc
+/// states ("Routed doorbells"), which debug builds assert: a thread inside a host's call into the
+/// device ([`HostCall`]), which may hold the host's lock that a route waits for, takes none, and a
+/// thread takes one at a time. The thread is marked as holding it until the guard goes.
+struct Routing<'a> {
+    _held: MutexGuard<'a, ()>,
+}
+
+impl<'a> Routing<'a> {
+    fn take(routing: &'a Mutex<()>) -> Self {
+        if cfg!(debug_assertions) {
+            debug_assert!(
+                !HostCall::inside(),
+                "a queue's routing taken inside a host's call into the device, which may hold the \
+                 host's lock a route waits for"
+            );
+            debug_assert!(!Self::held(), "a queue's routing taken holding another's");
+        }
+        let held = routing.lock();
+        if cfg!(debug_assertions) {
+            HOLDS_ROUTING.with(|holds| holds.set(true));
+        }
+        Self { _held: held }
+    }
+
+    /// Whether this thread holds a queue's `routing`; false in release builds, which mark none.
+    fn held() -> bool {
+        cfg!(debug_assertions) && HOLDS_ROUTING.with(std::cell::Cell::get)
+    }
+}
+
+impl Drop for Routing<'_> {
+    fn drop(&mut self) {
+        if cfg!(debug_assertions) {
+            HOLDS_ROUTING.with(|holds| holds.set(false));
+        }
+    }
 }
 
 /// Raises `vector` through `host` ([`Host::raise_interrupt`]), this thread counted inside the
@@ -2813,6 +3598,9 @@ impl Shared {
     fn end(&self) {
         self.ending.store(true, Ordering::Release);
         self.wake.wake();
+        for display in &*self.displays {
+            display.wake_refresh();
+        }
         for queue in self.queues.lock().by_obj.values() {
             queue.end();
         }
@@ -2857,6 +3645,284 @@ impl Shared {
         }
     }
 
+    /// [`Device::quiesce`]: stops the device's threads, takes what the guest has published, and
+    /// waits for ring 0's take, a reset's tell ([`Self::tell_reset`]) and the lanes' jobs until
+    /// the bound ([`QUIESCE_WITHIN`]) from its start, refused past it with the device still
+    /// quiesced. A lane's job may wait for the host's lock the caller holds
+    /// ([`Host::route_doorbell`]), and so may a thread holding ring 0's take, where it carries out
+    /// a lane's job itself or waits for one before it tells the host of a reset.
+    fn quiesce(&self) -> Result<(), QuiesceRefused> {
+        let within = self.quiesce_within();
+        let by =
+            Some(now_ns().saturating_add(u64::try_from(within.as_nanos()).unwrap_or(u64::MAX)));
+        let refused = QuiesceRefused { within };
+        self.quiesced.store(true, Ordering::Release);
+        self.wake.wake();
+        let active_queues: Vec<Arc<QueueShared>> =
+            { self.queues.lock().by_obj.values().cloned().collect() };
+        for q in &active_queues {
+            q.wake.wake();
+        }
+        drop(self.take_ring0(by).ok_or(refused)?);
+        if !self.take_messages(by) || !self.lanes.wait_idle(by) {
+            return Err(refused);
+        }
+        if self.control_handing.load(Ordering::Acquire) {
+            self.post_behind_control_handed(None);
+        }
+        for q in &active_queues {
+            let poster = self.queue_poster(q);
+            self.take_queue_messages(q, &poster);
+            if q.handing.load(Ordering::Acquire) {
+                self.post_handed(q);
+            }
+        }
+        if !self.lanes.wait_idle(by) {
+            return Err(refused);
+        }
+        Ok(())
+    }
+
+    /// How long a quiesce waits for the device's work under way ([`QUIESCE_WITHIN`]).
+    fn quiesce_within(&self) -> Duration {
+        #[cfg(test)]
+        {
+            *self.quiesce_within.lock()
+        }
+        #[cfg(not(test))]
+        {
+            QUIESCE_WITHIN
+        }
+    }
+
+    /// Ring 0's take ([`Self::taking`]), waited for until `by` on [`now_ns`]'s clock where given:
+    /// `None` where `by` came first.
+    fn take_ring0(&self, by: Option<u64>) -> Option<MutexGuard<'_, ()>> {
+        match by {
+            None => Some(self.taking.lock()),
+            Some(by) => {
+                (self.taking).try_lock_for(Duration::from_nanos(by.saturating_sub(now_ns())))
+            }
+        }
+    }
+
+    fn unquiesce(&self) {
+        self.quiesced.store(false, Ordering::Release);
+        self.wake.wake();
+        self.wake_refreshes();
+        let active_queues: Vec<Arc<QueueShared>> =
+            { self.queues.lock().by_obj.values().cloned().collect() };
+        for q in &active_queues {
+            q.wake.wake();
+        }
+    }
+
+    fn export_snapshot(&self) -> crate::snapshot::DeviceSnapshot {
+        use crate::snapshot::{DeviceSnapshot, DisplaySnapshot, QueueSnapshot};
+        let status = self.status.load(Ordering::Acquire);
+        let driver_features = self.driver_features.load(Ordering::Acquire);
+        let control_done = self.control_done.load(Ordering::Acquire);
+        let (control_submit_count, control_submit_broken) = {
+            let s = self.submit.lock();
+            (s.consumer.consumed(), s.broken)
+        };
+        let control_completion_count = self.completion.lock().produced();
+        let vt_ring_count = self.vt_ring.lock().produced();
+        let pages: Vec<u32> = self
+            .pages
+            .iter()
+            .map(|p| p.load(Ordering::Acquire))
+            .collect();
+        let displays: Vec<DisplaySnapshot> = self
+            .displays
+            .iter()
+            .map(|d| {
+                let st = d.state.lock();
+                DisplaySnapshot {
+                    scanout: st.scanout,
+                    vblank: st.vblank,
+                    asleep: st.asleep,
+                    refreshes: st.refreshes,
+                    told: st.told.as_ref().and_then(|modes| modes.first().copied()),
+                    changed: st.changed,
+                    cursor_image: st.cursor_image.clone(),
+                }
+            })
+            .collect();
+        let region_blocks = self.region.export_blocks();
+        let mut queue_list: Vec<Arc<QueueShared>> =
+            self.queues.lock().by_obj.values().cloned().collect();
+        queue_list.sort_by_key(|q| q.obj_id);
+        let queues: Vec<QueueSnapshot> = queue_list
+            .iter()
+            .map(|q| {
+                let s = q.submit.lock();
+                let c = q.complete.lock();
+                QueueSnapshot {
+                    create_bytes: q.create.as_bytes().to_vec(),
+                    flags: q.flags,
+                    max_command_buffer_count: q.max_command_buffer_count,
+                    taken_seqno: q.taken_seqno.load(Ordering::Acquire),
+                    taken_buffer_seqno: q.taken_buffer_seqno.load(Ordering::Acquire),
+                    submit_count: s.consumer.consumed(),
+                    submit_broken: s.broken,
+                    complete_count: c.produced(),
+                }
+            })
+            .collect();
+        DeviceSnapshot {
+            status,
+            driver_features,
+            driver_features_ext: self.driver_features_ext.load(Ordering::Acquire),
+            control_done,
+            control_submit_count,
+            control_submit_broken,
+            control_completion_count,
+            vt_ring_count,
+            pages,
+            displays,
+            region_blocks,
+            queues,
+        }
+    }
+
+    fn import_snapshot(&self, snap: &crate::snapshot::DeviceSnapshot) -> Result<(), &'static str> {
+        self.quiesced.store(true, Ordering::Release);
+        self.region.import_blocks(&snap.region_blocks);
+        self.driver_features
+            .store(snap.driver_features, Ordering::Release);
+        self.driver_features_ext
+            .store(snap.driver_features_ext, Ordering::Release);
+        if snap.driver_features != 0 || snap.driver_features_ext != 0 {
+            self.host
+                .driver_ready(snap.driver_features, snap.driver_features_ext);
+        }
+        let mut any_page = false;
+        for (dst, &val) in self.pages.iter().zip(snap.pages.iter()) {
+            dst.store(val, Ordering::Release);
+            if val != 0 {
+                any_page = true;
+            }
+        }
+        if any_page {
+            self.pages_bound.store(true, Ordering::Release);
+        }
+        {
+            let mut submit = self.submit.lock();
+            submit.consumer.set_count(snap.control_submit_count);
+            submit.broken = snap.control_submit_broken;
+            submit.backlog.clear();
+        }
+        self.control_done
+            .store(snap.control_done, Ordering::Release);
+        self.completion
+            .lock()
+            .set_count(snap.control_completion_count);
+        self.vt_ring.lock().set_count(snap.vt_ring_count);
+        self.reset_owed.store(false, Ordering::Release);
+        for (display, ds) in self.displays.iter().zip(snap.displays.iter()) {
+            {
+                let mut st = display.state.lock();
+                st.scanout = ds.scanout;
+                st.vblank = ds.vblank;
+                st.asleep = ds.asleep;
+                st.refreshes = ds.refreshes;
+                st.told = ds.told.map(|mode| vec![mode]);
+                st.changed = ds.changed;
+                st.cursor_image = ds.cursor_image.clone();
+            }
+            display.screen.scanout(ds.scanout);
+            display.screen.cursor_image(ds.cursor_image.clone());
+            display.screen.power(!ds.asleep);
+        }
+        self.status.store(snap.status, Ordering::Release);
+        let epoch = self.epoch.load(Ordering::Acquire);
+        for qs in &snap.queues {
+            let Ok(q) = RgfxQueueCreate::read_from_bytes(&qs.create_bytes) else {
+                return Err("malformed RgfxQueueCreate in snapshot");
+            };
+            let Some((submit_at, complete_at)) = self.validate_rings(&q) else {
+                return Err("queue rings invalid against restored BAR2 block ledger");
+            };
+            let Some(me) = self.weak_self.get().and_then(Weak::upgrade) else {
+                return Err("device weak_self missing");
+            };
+            let Some(wake) = Wake::new() else {
+                return Err("queue wake allocation failed");
+            };
+            let bell = if self.driver_took(RGFX_FEATURE_DOORBELL_ASKS) {
+                wake::bell()
+            } else {
+                None
+            };
+            let mut consumer = Consumer::new(submit_at);
+            consumer.set_count(qs.submit_count);
+            let mut producer = Producer::new(complete_at);
+            producer.set_count(qs.complete_count);
+            // Restored with nothing begun, wanted or posted. A want of a record posted before the
+            // snapshot names no buffer begun since, so it raises at once where the guest armed the
+            // ring and has a record untaken. A buffer taken before the snapshot whose record was
+            // not yet posted is not begun again here (the service thread takes only what follows
+            // the restored consumer count), so its want is not told again: its record, posted
+            // quiet, reaches the process at the next record that raises, its buffer's
+            // `CB_COMPLETE` at the latest.
+            if qs.flags & RGFX_QUEUE_QUIET_SCHEDULED != 0 {
+                producer.set_quiet();
+            }
+            let queue = Arc::new(QueueShared {
+                obj_id: q.obj_id,
+                context: (q.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32,
+                create: q,
+                flags: qs.flags,
+                max_command_buffer_count: qs.max_command_buffer_count,
+                epoch,
+                ring_id: q.submit_offset,
+                vector: q.vector,
+                submit: Mutex::new(Submit {
+                    consumer,
+                    broken: qs.submit_broken,
+                    backlog: Backlog::default(),
+                    asleep: false,
+                }),
+                taken_seqno: AtomicU64::new(qs.taken_seqno),
+                taken_buffer_seqno: AtomicU64::new(qs.taken_buffer_seqno),
+                consuming: Mutex::new(None),
+                complete: Mutex::new(producer),
+                room: Room::default(),
+                full: AtomicBool::new(false),
+                untold: Mutex::new(Untold::default()),
+                handed: Mutex::new(Handed::default()),
+                handing: AtomicBool::new(false),
+                wake,
+                bell,
+                route: AtomicU64::new(0),
+                route_page: AtomicU32::new(u32::MAX),
+                routing: Mutex::new(()),
+                route_asked: AtomicBool::new(true),
+                bells_before_route: AtomicU64::new(0),
+                ending: AtomicBool::new(false),
+                context_closed: Mutex::new(false),
+                trip: trip::Queue::default(),
+            });
+            {
+                let mut queues = self.queues.lock();
+                queues.by_obj.insert(q.obj_id, Arc::clone(&queue));
+                queues.by_ring.insert(q.submit_offset, Arc::clone(&queue));
+            }
+            let service = Arc::clone(&queue);
+            std::thread::Builder::new()
+                .name(format!("reims-vgpu.graphics-queue-{:#x}", q.obj_id))
+                .spawn(move || {
+                    crate::threads::started();
+                    me.queue_service_restored(&service);
+                })
+                .map_err(|_| "failed to spawn restored queue thread")?;
+            self.route(&queue);
+            self.host.queue_made(&self.queue_poster(&queue));
+        }
+        Ok(())
+    }
+
     /// The reset (the module doc). It waits for the message the control thread is taking, and
     /// for a take of a queue's ring or a post onto one under way, none of which waits for the
     /// host, then, last, for the host's settle ([`Host::reset_settles`]); the host is told on the
@@ -2865,6 +3931,8 @@ impl Shared {
         self.status.store(RGFX_STATUS_RESET, Ordering::Release);
         self.driver_features.store(0, Ordering::Release);
         self.driver_features_ext.store(0, Ordering::Release);
+        self.stop_asked.store(0, Ordering::Release);
+        self.region.close_tail();
         self.version_watch.reset();
         // No page is any context's: the kext binds them again as its contexts open.
         for page in &self.pages {
@@ -2897,6 +3965,9 @@ impl Shared {
                 let woken = state.asleep;
                 **state = DisplayState {
                     scanout: state.scanout,
+                    // The refresh after a present before the reset still lets go of what the
+                    // display showed before it.
+                    presented: state.presented,
                     ..DisplayState::default()
                 };
                 woken
@@ -2993,13 +4064,33 @@ impl Shared {
     }
 
     /// How many displays the guest sees: every one where its driver took
-    /// [`RGFX_FEATURE_MULTI_DISPLAY`], else display 0 alone, as on a device of one display.
+    /// [`RGFX_FEATURE_MULTI_DISPLAY`], and on a device whose displays have a connected state
+    /// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] too, else display 0 alone, as on a device of one
+    /// display.
     pub(crate) fn displays_seen(&self) -> u32 {
-        if self.driver_took(RGFX_FEATURE_MULTI_DISPLAY) {
+        if self.driver_took(RGFX_FEATURE_MULTI_DISPLAY)
+            && (!self.connect || self.driver_took_ext(RGFX_FEATURE_EXT_DISPLAY_CONNECT))
+        {
             self.display_count()
         } else {
             1
         }
+    }
+
+    /// Display `id`'s scanout room ([`ScanoutRoom`]): on a device whose displays have a connected
+    /// state [`ScanoutRoom::connected`], display 0's the whole span whatever the guest took;
+    /// otherwise its even share of the span ([`ScanoutRoom::split`]).
+    pub(crate) fn room(&self, id: u32) -> ScanoutRoom {
+        if self.connect {
+            ScanoutRoom::connected(id)
+        } else {
+            ScanoutRoom::split(id, self.display_count())
+        }
+    }
+
+    /// Whether display `id` is plugged in, as `DISPLAYS` tells the guest.
+    pub(crate) fn is_connected(&self, id: u32) -> bool {
+        (self.displays.get(id as usize)).is_some_and(|d| d.connected.load(Ordering::Acquire))
     }
 
     /// Display `id`, where the guest sees it ([`Self::displays_seen`]): a command naming any other
@@ -3088,6 +4179,10 @@ impl Shared {
         (0..self.displays_seen())
             .map(|id| {
                 let display = self.displays.get(id as usize)?;
+                // A display unplugged has no place in the desktop the pointer crosses into.
+                if !display.connected.load(Ordering::Acquire) {
+                    return None;
+                }
                 let scanout = display.state.lock().scanout?;
                 (scanout.width > 0 && scanout.height > 0).then_some((scanout.width, scanout.height))
             })
@@ -3342,6 +4437,7 @@ impl Shared {
             }
         }
         self.post_motion(epoch, false);
+        self.wake_for_pointer();
         true
     }
 
@@ -3390,6 +4486,7 @@ impl Shared {
             *owed_right = owed_right.saturating_add(right);
         }
         self.post_motion(epoch, false);
+        self.wake_for_pointer();
         true
     }
 
@@ -3505,12 +4602,35 @@ impl Shared {
             buttons_changed
         };
         self.post_pointer(epoch, false);
+        self.wake_for_pointer();
         goes_on
+    }
+
+    /// Whether a pointer's event of the current reset count is owed: a `POINTER_OVER`,
+    /// `POINTER_MOTION` or `SCROLL` the window's thread could not post, which a refresh posts.
+    fn pointer_owed(&self) -> bool {
+        let epoch = self.epoch.load(Ordering::Acquire);
+        let mut pointer = self.pointer.lock();
+        let pointer = pointer.at(epoch);
+        pointer.owed.is_some() || !pointer.motion.is_empty() || pointer.scroll.is_some()
+    }
+
+    /// After a post of the window's thread: where it left a pointer's event owed, display 0's
+    /// refresh thread is woken where it waits with no timer ([`Self::wait_idle`]), to post it at
+    /// its next refresh.
+    fn wake_for_pointer(&self) {
+        if self.pointer_owed()
+            && let Some(display) = self.displays.first()
+        {
+            display.wake_refresh();
+        }
     }
 
     /// Posts the `POINTER_OVER` owed at reset count `epoch`, where one is ([`Pointer::owed`]),
     /// waiting for the ring held elsewhere and for room where `wait`. One that finds answers
-    /// handed over before it, or that is not posted, stays owed.
+    /// handed over before it, or that is not posted, stays owed. One posted while the guest hides
+    /// its cursor where no `MOVE_CURSOR` will show it ([`Pointer::crossed_hidden`]) is the
+    /// crossing carried out.
     fn post_pointer(&self, epoch: u64, wait: bool) {
         let Some(event) = self.pointer.lock().at(epoch).owed else {
             return;
@@ -3518,43 +4638,53 @@ impl Shared {
         if self.control_handing.load(Ordering::Acquire) {
             return;
         }
-        if matches!(
-            self.post_on(&sized(&event), epoch, wait),
-            Post::Done | Post::Dropped
-        ) {
+        let post = self.post_on(&sized(&event), epoch, wait);
+        if matches!(post, Post::Done | Post::Dropped) {
             let mut pointer = self.pointer.lock();
             let pointer = pointer.at(epoch);
             if pointer.owed == Some(event) {
                 pointer.owed = None;
+                if post == Post::Done && pointer.crossed_hidden(event.display) {
+                    log::debug!(
+                        target: "reims_vgpu_graphics",
+                        "the guest's cursor, hidden on every display in a hide that is no \
+                         game's, is taken to be on display {} once its POINTER_OVER is posted",
+                        event.display
+                    );
+                }
             }
         }
     }
 
-    /// The modes `display` offers its guest now ([`offered_modes`]): first its screen's
+    /// The modes `display` offers its guest now
+    /// ([`offered_modes`](crate::display::offered_modes)): first its screen's
     /// ([`Screen::mode`]), sized to its scanout room on a device of more than one display, then
     /// its smaller sizes, then, where the guest took `RGFX_FEATURE_EXT_DISPLAY_RATE`, each size
-    /// again at the screen's other rates ([`Screen::rates`]). Where such a guest's display has a
-    /// rate set ([`Screen::fixed_rate`]), every size is at that one rate alone, at most the
-    /// screen's ([`fixed_rate_mode`]), which the guest's `SET_DISPLAY_RATE` then has its
-    /// refreshes run at; a rate lowered to the screen's is logged as a warning, which a host
-    /// that keeps warnings alone shows, once for each screen rate it is lowered to. A guest that
-    /// did not take the bit sends no rate, and its display offers the screen's alone, set rate
-    /// or none, as its refreshes run at the screen's.
+    /// again at the screen's other rates ([`Screen::rates`]), and last, where the guest took
+    /// `DISPLAY_SCALE` and the screen is above 1x, the larger mode at those rates. Where such a
+    /// guest's display has a rate set ([`Screen::fixed_rate`]), every size is at that one rate
+    /// alone, at most the screen's ([`fixed_rate_mode`]), which the guest's `SET_DISPLAY_RATE`
+    /// then has its refreshes run at; a rate lowered to the screen's is logged as a warning,
+    /// which a host that keeps warnings alone shows, once for each screen rate it is lowered to.
+    /// A guest that did not take the bit sends no rate, and its display offers the screen's
+    /// alone, set rate or none, as its refreshes run at the screen's.
     pub(crate) fn offered_modes(&self, display: &Display) -> Vec<Mode> {
         let screen = &display.screen;
-        let count = self.display_count();
+        let id = (self.displays.iter())
+            .position(|d| std::ptr::eq(d, display))
+            .unwrap_or(0);
+        let room = self.room(id as u32);
+        let told = self.driver_took(RGFX_FEATURE_DISPLAY_SCALE);
+        let step = screen.shape_step();
         if !self.driver_took_ext(RGFX_FEATURE_EXT_DISPLAY_RATE) {
-            return offered_modes(screen.mode(), &[], count);
+            return offered_modes_shaped_in(screen.mode(), &[], room, told, step);
         }
         let Some(fixed) = screen.fixed_rate() else {
-            return offered_modes(screen.mode(), &screen.rates(), count);
+            return offered_modes_shaped_in(screen.mode(), &screen.rates(), room, told, step);
         };
         let (mode, lowered) = fixed_rate_mode(screen.mode(), fixed);
         let to = if lowered { mode.refresh_mhz } else { 0 };
         if display.lowered_mhz.swap(to, Ordering::Relaxed) != to && lowered {
-            let id = (self.displays.iter())
-                .position(|d| std::ptr::eq(d, display))
-                .unwrap_or(0);
             log::warn!(
                 "display {id}: the refresh rate set for it, {} Hz, is above its screen's, {} Hz: \
                  it offers {} Hz",
@@ -3563,7 +4693,7 @@ impl Shared {
                 hz(mode.refresh_mhz)
             );
         }
-        offered_modes(mode, &[], count)
+        offered_modes_shaped_in(mode, &[], room, told, step)
     }
 
     /// The time between `display`'s refreshes, in nanoseconds: the period of the rate the guest
@@ -3587,18 +4717,16 @@ impl Shared {
         }
     }
 
-    /// Whether `len` bytes at `offset` lie in display `id`'s scanout room
-    /// ([`scanout_room_at`]: the whole of [`RGFX_SCANOUT_SPAN`] at [`RGFX_ALLOCATIONS_OFFSET`] on
-    /// a device of one display), before the next display's room or the accelerator kext's blocks
-    /// ([`RGFX_CONTEXT_ALLOCATIONS_OFFSET`]), and in the region, `offset` a multiple of 4. A
-    /// scanout past its room would show another display's, or the processes' blocks.
+    /// Whether `len` bytes at `offset` lie in display `id`'s scanout room ([`Self::room`]: the
+    /// whole of [`RGFX_SCANOUT_SPAN`] at [`RGFX_ALLOCATIONS_OFFSET`] on a device of one display,
+    /// and on a device with a connected state display 0's, the later displays' in the scanouts'
+    /// tail), before the next display's room or the accelerator kext's blocks
+    /// ([`RGFX_CONTEXT_ALLOCATIONS_OFFSET`]), and in the region, `offset` a multiple of 4: a room
+    /// in the tail only while the guest took [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`], which opens
+    /// it. A scanout past its room would show another display's, or the processes' blocks.
     pub(crate) fn in_scanout_room(&self, id: u32, offset: u64, len: u64) -> bool {
-        let count = self.display_count();
-        let (start, room) = (scanout_room_at(id, count), scanout_room(count));
         offset.is_multiple_of(4)
-            && offset >= start
-            && len <= room
-            && offset - start <= room - len
+            && self.room(id).holds(offset, len)
             && self.region.contains(offset, len)
     }
 
@@ -3640,6 +4768,7 @@ impl Shared {
         {
             self.host.pool_taken();
         }
+        self.wake_refreshes();
     }
 
     /// `DRIVER_FEATURES_EXT` written `value`: the bits of it the host offers in `FEATURES_EXT`
@@ -3649,47 +4778,104 @@ impl Shared {
         if self.status.load(Ordering::Acquire) == RGFX_STATUS_DRIVER_READY {
             return;
         }
-        let taken = value & self.host.features_ext() & TAKEN_EXT_FEATURES;
+        let mut taken = value & self.features_ext() & TAKEN_EXT_FEATURES;
+        // The scanouts' tail is the guest's from the take: where the host cannot commit its
+        // pages, the bit is not taken, and the guest drives display 0 alone.
+        if taken & RGFX_FEATURE_EXT_DISPLAY_CONNECT != 0 && !self.region.open_tail() {
+            taken &= !RGFX_FEATURE_EXT_DISPLAY_CONNECT;
+        }
+        if taken & RGFX_FEATURE_EXT_DISPLAY_CONNECT == 0 {
+            self.region.close_tail();
+        } else if (1..self.display_count()).any(|id| self.is_connected(id)) {
+            self.tail_used.store(true, Ordering::Release);
+        }
         self.driver_features_ext.store(taken, Ordering::Release);
+        self.wake_refreshes();
+    }
+
+    /// After a take of the driver's features, which may show the guest more displays
+    /// ([`Self::displays_seen`]) and change the modes they offer, the driver's start, or the end
+    /// of a quiesce: each display's refresh thread is woken where it waits with no timer, to look
+    /// again at what a refresh owes, plugged in ([`Self::wait_idle`]), or unplugged with a
+    /// `DISPLAY_CHANGED` owed to tell the guest that now sees the display
+    /// ([`Self::wait_unplugged`]).
+    fn wake_refreshes(&self) {
+        for display in &*self.displays {
+            if display.connected.load(Ordering::Acquire) {
+                display.wake_refresh();
+            } else if self.connect && display.state.lock().changed {
+                display.woken.notify_all();
+            }
+        }
+    }
+
+    /// The feature bits 64 to 95 `FEATURES_EXT` reads: the host's ([`Host::features_ext`]), and
+    /// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] on a device whose displays have a connected state,
+    /// the device's to offer.
+    pub(crate) fn features_ext(&self) -> u32 {
+        let host = self.host.features_ext() & !RGFX_FEATURE_EXT_DISPLAY_CONNECT;
+        if self.connect {
+            host | RGFX_FEATURE_EXT_DISPLAY_CONNECT
+        } else {
+            host
+        }
     }
 
     /// The `RGFX_QUEUE_*` flags a `QUEUE_CREATE` may ask for: those the host carries out
-    /// ([`QUEUE_FLAGS`]) whose feature the guest's driver took.
+    /// ([`QUEUE_FLAGS`], [`QUEUE_FLAGS_EXT`]) whose feature the guest's driver took.
     fn queue_flags_allowed(&self) -> u32 {
         let taken = self.driver_features.load(Ordering::Acquire);
-        QUEUE_FLAGS
-            .iter()
+        let taken_ext = self.driver_features_ext.load(Ordering::Acquire);
+        let lo_hi = (QUEUE_FLAGS.iter())
             .filter(|&&(_, feature)| taken & feature != 0)
-            .fold(0, |allowed, &(flag, _)| allowed | flag)
+            .fold(0, |allowed, &(flag, _)| allowed | flag);
+        (QUEUE_FLAGS_EXT.iter())
+            .filter(|&&(_, feature)| taken_ext & feature != 0)
+            .fold(lo_hi, |allowed, &(flag, _)| allowed | flag)
     }
 
     /// Tells the host of a reset it has not been told of ([`Host::device_reset`]), on the control
-    /// thread, before the thread takes anything the guest published after it, and with ring 0's
-    /// take held ([`Self::taking`]), so no other thread takes such a message meanwhile.
-    fn tell_reset(&self) {
+    /// thread, or a quiesce's, before the thread takes anything the guest published after it,
+    /// and with ring 0's take held ([`Self::taking`]), so no other thread takes such a message
+    /// meanwhile. A quiesce's waits until `by`: false where `by` came first, the reset still
+    /// owed.
+    fn tell_reset(&self, by: Option<u64>) -> bool {
         if !self.reset_owed.load(Ordering::Acquire) {
-            return;
+            return true;
         }
-        let _taking = self.taking.lock();
+        let Some(_taking) = self.take_ring0(by) else {
+            return false;
+        };
         if self.reset_owed.swap(false, Ordering::AcqRel) {
             // After every message a lane began before the reset, as the message of ring 0's in
             // flight, whichever thread took it, comes before it.
-            self.lanes.wait_begun(self.epoch.load(Ordering::Acquire));
+            if !self
+                .lanes
+                .wait_begun(self.epoch.load(Ordering::Acquire), by)
+            {
+                self.reset_owed.store(true, Ordering::Release);
+                return false;
+            }
             self.host.device_reset();
             // At debug: reims-vgpu's own line of the reset, at info, carries its counts.
             log::debug!(target: "reims_vgpu_graphics", "the device was reset");
         }
+        true
     }
 
     /// The control thread (the module doc).
     fn control_thread(&self) {
         while !self.ending() {
+            if self.quiesced.load(Ordering::Acquire) {
+                self.wake.sleep_for(None, Some(Duration::from_millis(20)));
+                continue;
+            }
             // The answers handed over to it, posted first, as a post onto the ring would.
             if self.control_handing.load(Ordering::Acquire) {
                 self.post_behind_control_handed(None);
             }
-            self.tell_reset();
-            self.take_messages();
+            self.tell_reset(None);
+            self.take_messages(None);
             // Asleep with `consumer_idle` set only while the device takes the ring.
             let (idle, epoch) = {
                 let mut submit = self.submit.lock();
@@ -3731,14 +4917,20 @@ impl Shared {
     /// answer is posted with nothing of the device's held, so the interrupt is raised with no lock
     /// of the device's held, and dropped where a reset came after its message was taken. A reset
     /// is told to the host before any message published after it is taken ([`Self::tell_reset`]).
-    fn take_messages(&self) {
+    /// A quiesce's waits for ring 0's take and a reset's tell until `by`: false where `by` came
+    /// first.
+    fn take_messages(&self, by: Option<u64>) -> bool {
         loop {
-            self.tell_reset();
-            let taking = self.taking.lock();
+            if !self.tell_reset(by) {
+                return false;
+            }
+            let Some(taking) = self.take_ring0(by) else {
+                return false;
+            };
             let took = self.take_one(Taker::Control);
             drop(taking);
             if took == Took::Stop {
-                return;
+                return true;
             }
         }
     }
@@ -4085,7 +5277,7 @@ impl Shared {
         // their blocks out again once the close is answered.
         for queue in &ended {
             queue.fence();
-            self.unroute(queue);
+            self.unroute_routed(queue);
         }
         // Their threads waiting for ring 0 look again, and go.
         if !ended.is_empty() {
@@ -4224,14 +5416,14 @@ impl Shared {
     /// thread (ring id 0) or the service thread of the queue whose submission ring is at that
     /// region offset; an unknown id is ignored.
     fn ring_doorbell(&self, value: u64) {
-        let (ring_id, _) = self.doorbell_value(value);
+        let (ring_id, asks) = self.doorbell_value(value);
         if ring_id == u64::from(RGFX_CONTROL_RING_ID) {
             self.wake.wake();
             self.room.wake();
             return;
         }
         if let Some(queue) = self.queues.lock().by_ring.get(&ring_id) {
-            queue.rung();
+            queue.rung(!asks);
         }
     }
 
@@ -4270,7 +5462,7 @@ impl Shared {
             if asks {
                 self.answer_on_doorbell(&queue);
             }
-            queue.rung();
+            queue.rung(!asks);
         }
     }
 
@@ -4371,7 +5563,7 @@ impl Shared {
         if asks && offer {
             self.answer_on_doorbell(&queue);
         }
-        queue.rung();
+        queue.rung(!asks);
     }
 
     /// Marks `queue`'s submission ring walking while its service thread works on something other
@@ -4545,6 +5737,7 @@ impl Shared {
         // the service thread's hand-overs.
         drop(submit);
         let poster = self.queue_poster(queue);
+        queue.begun(&header);
         if self.host.answer_command_buffer(&poster, &bytes[..size]) {
             *consuming = Some(header.seqno);
         }
@@ -4612,7 +5805,13 @@ impl Shared {
     /// driver took and the ring parameters are valid; the status its `COMPLETE` carries. A queue
     /// made is told to the host before this returns ([`Host::queue_made`]), which is all of the
     /// host's it waits for; it waits for no thread of the device's.
-    pub(crate) fn create_queue(&self, q: &RgfxQueueCreate, flags: u32, epoch: u64) -> u32 {
+    pub(crate) fn create_queue(
+        &self,
+        q: &RgfxQueueCreate,
+        tail: RgfxQueueCreateFlags,
+        epoch: u64,
+    ) -> u32 {
+        let flags = tail.flags;
         let refused_flags = flags & !self.queue_flags_allowed();
         if refused_flags != 0 {
             log::warn!(
@@ -4622,6 +5821,22 @@ impl Shared {
             );
             return RGFX_STATUS_INVALID_ARGUMENT;
         }
+        // Metal's queue holds at least one command buffer (the runtime refuses a queue of none,
+        // metal2vulkan-runtime's `Device::new_command_queue`); any count of 32 bits but 0 is
+        // the guest's.
+        let max_command_buffer_count = if flags & RGFX_QUEUE_COUNT != 0 {
+            if tail.max_command_buffer_count == 0 {
+                log::warn!(
+                    target: "reims_vgpu_graphics",
+                    "queue {:#x}: its create carries a maxCommandBufferCount of 0, so it is \
+                     refused", q.obj_id
+                );
+                return RGFX_STATUS_INVALID_ARGUMENT;
+            }
+            tail.max_command_buffer_count
+        } else {
+            0
+        };
         let Some((submit_at, complete_at)) = self.validate_rings(q) else {
             log::warn!(
                 target: "reims_vgpu_graphics",
@@ -4656,12 +5871,16 @@ impl Shared {
         // it. The service thread takes what is published before it first sleeps, and sets
         // `consumer_idle` itself when it does.
         let consumer = Consumer::new(submit_at);
-        let producer = Producer::new(complete_at);
+        let mut producer = Producer::new(complete_at);
+        if flags & RGFX_QUEUE_QUIET_SCHEDULED != 0 {
+            producer.set_quiet();
+        }
         let queue = Arc::new(QueueShared {
             obj_id: q.obj_id,
             context: (q.obj_id >> RGFX_CONTEXT_OBJ_ID_SHIFT) as u32,
             create: *q,
             flags,
+            max_command_buffer_count,
             epoch,
             ring_id: q.submit_offset,
             vector: q.vector,
@@ -4684,6 +5903,9 @@ impl Shared {
             bell,
             route: AtomicU64::new(0),
             route_page: AtomicU32::new(u32::MAX),
+            routing: Mutex::new(()),
+            route_asked: AtomicBool::new(false),
+            bells_before_route: AtomicU64::new(0),
             ending: AtomicBool::new(false),
             context_closed: Mutex::new(false),
             trip: trip::Queue::default(),
@@ -4712,7 +5934,7 @@ impl Shared {
         };
         for old in &ended {
             old.fence();
-            self.unroute(old);
+            self.unroute_routed(old);
         }
         if !ended.is_empty() {
             self.gate.every();
@@ -4737,8 +5959,8 @@ impl Shared {
             );
             return RGFX_STATUS_INVALID_ARGUMENT;
         }
-        self.route(&queue);
-        // Before the answer: a buffer of another queue may name this one's from then on.
+        // Before the answer: a buffer of another queue may name this one's from then on. Its
+        // doorbell's route is its service thread's to take ([`Self::queue_service`]).
         self.host.queue_made(&self.queue_poster(&queue));
         RGFX_STATUS_OK
     }
@@ -4749,9 +5971,19 @@ impl Shared {
     /// had it, and the first of each is logged, the rest counted. A queue ended meanwhile drops
     /// the route it took at once.
     fn route(&self, queue: &QueueShared) {
+        debug_assert!(
+            Routing::held() || HostCall::inside(),
+            "queue {:#x}'s route asked for holding no routing, outside a host's call",
+            queue.obj_id
+        );
         let Some(bell) = &queue.bell else {
             return;
         };
+        // A queue that ended before its route was asked for takes none: its ender, holding
+        // [`QueueShared::routing`] after the end, found none to drop.
+        if queue.ended() {
+            return;
+        }
         // The guest writes a ring's id as 32 bits: a ring past them is never rung.
         let Ok(ring_id) = u32::try_from(queue.ring_id) else {
             return;
@@ -4809,11 +6041,44 @@ impl Shared {
         };
         if moved || queue.ending.load(Ordering::SeqCst) {
             self.unroute(queue);
+            // The route landed after the queue's end (a reset's, whose thread may hold the host's
+            // lock and so takes no [`QueueShared::routing`]) or its page's bind to another
+            // context: a doorbell of its ring written before the drop reached this queue's bell,
+            // which no thread serves now. The queue serving the ring now (one the guest made again
+            // over it after the reset) looks at its ring, and takes what that doorbell rang for.
+            self.wake_ring(queue.ring_id);
+        }
+    }
+
+    /// Wakes the queue serving ring `ring_id` now, where one does: it takes what the guest
+    /// published on its ring.
+    fn wake_ring(&self, ring_id: u64) {
+        let queue = self.queues.lock().by_ring.get(&ring_id).cloned();
+        if let Some(queue) = queue {
+            queue.wake.wake();
+        }
+    }
+
+    /// After `ended`'s route was asked for, the queue ended meanwhile: the queue serving its ring
+    /// now (one the guest made again over it after a reset) has its route asked for again where
+    /// it holds one. The host may have let the ended queue's late route replace it (a route of a
+    /// ring at a place replaces the one there) before that route's drop ([`Self::route`]) took it,
+    /// which would leave the new queue's doorbells on the device's write for its life.
+    fn route_again(&self, ended: &Arc<QueueShared>) {
+        let queue = self.queues.lock().by_ring.get(&ended.ring_id).cloned();
+        let Some(queue) = queue.filter(|queue| !Arc::ptr_eq(queue, ended)) else {
+            return;
+        };
+        let _routing = queue.take_routing();
+        if queue.route.load(Ordering::SeqCst) != 0 {
+            self.unroute(&queue);
+            self.route(&queue);
         }
     }
 
     /// Drops the route of `queue`'s doorbell the host took ([`Host::unroute_doorbell`]), once,
-    /// where it took one; called once the queue has ended.
+    /// where it took one; called once the queue has ended, or to route it again
+    /// ([`Self::route_again`]).
     fn unroute(&self, queue: &QueueShared) {
         let route = queue.route.swap(0, Ordering::SeqCst);
         if route != 0 {
@@ -4825,6 +6090,15 @@ impl Shared {
             self.host.unroute_doorbell(route, at, queue.ring_id as u32);
             self.routes.fetch_sub(1, Ordering::AcqRel);
         }
+    }
+
+    /// [`Self::unroute`] on a lane, once its service thread's route of `queue` under way is
+    /// taken or refused ([`QueueShared::routing`]): the route goes before the lane's next job, so
+    /// a queue the guest makes again over the same ring gets every write of its own. It may wait
+    /// for the host's lock, as the route does; a lane holds no lock of the device's here.
+    fn unroute_routed(&self, queue: &QueueShared) {
+        let _routed = queue.take_routing();
+        self.unroute(queue);
     }
 
     /// Ends and forgets the queue `obj_id`'s per-queue service, where it has one (an
@@ -4840,7 +6114,7 @@ impl Shared {
         };
         // Its rings are no longer a live queue's (`rings_in`): nothing touches them past this.
         queue.fence();
-        self.unroute(&queue);
+        self.unroute_routed(&queue);
         // Its thread, where it waits for ring 0, looks again and goes.
         self.gate.every();
         true
@@ -4856,7 +6130,23 @@ impl Shared {
             pages: false,
             later: false,
             asked: Asked::now(kind),
+            _owed: None,
         }
+    }
+
+    /// The answer `PRESENT_SURFACE` `seqno` of display `display`, taken at reset count `epoch`,
+    /// owes ([`Self::complete_answer`]): counted in the display's presents owed until it is
+    /// given or dropped, and its refresh thread woken where it waits with no timer, as the host
+    /// gives it at a refresh of the display ([`Host::refreshed`]), which the display has after
+    /// the present however soon the host gives it ([`Display::presented`]).
+    pub(crate) fn present_answer(&self, display: u32, seqno: u64, epoch: u64) -> CompleteAnswer {
+        let mut answer = self.complete_answer(seqno, epoch, RGFX_CMD_PRESENT_SURFACE);
+        if let Some(shown) = self.displays.get(display as usize) {
+            shown.owed.fetch_add(1, Ordering::AcqRel);
+            answer._owed = Some(OwedPresent(Arc::clone(&shown.owed)));
+            shown.presented();
+        }
+        answer
     }
 
     /// The answer `POOL_TAKE` `seqno`, taken at reset count `epoch`, owes ([`PoolAnswer`]).
@@ -4889,6 +6179,23 @@ impl Shared {
         }
     }
 
+    fn queue_service_restored(&self, queue: &Arc<QueueShared>) {
+        let poster = self.queue_poster(queue);
+        self.queue_loop(queue, &poster);
+        self.close_handed(queue);
+        if !self.ending() && self.epoch.load(Ordering::Acquire) == queue.epoch {
+            let destroy = RgfxObjectDestroy {
+                header: RgfxMsgHeader {
+                    r#type: RGFX_CMD_OBJECT_DESTROY,
+                    size: size_of::<RgfxObjectDestroy>() as u32,
+                    seqno: 0,
+                },
+                obj_id: queue.obj_id,
+            };
+            self.host.stage3_message(&poster, destroy.as_bytes());
+        }
+    }
+
     /// A queue's service thread (the module doc): it takes the queue's submission ring with the
     /// control thread's `consumer_idle` handshake, hands each message to the host, and sleeps on
     /// the queue's own wake, woken by its doorbell or its end.
@@ -4896,6 +6203,22 @@ impl Shared {
         let poster = self.queue_poster(queue);
         // The host makes the queue's handle first, so a command buffer on it can name it.
         self.host.stage3_message(&poster, &queue.create_message());
+        // Then its doorbell's route, which may wait for the host's lock (QEMU's BQL): here, so the
+        // create's answer and its lane wait for none of it. Until the host takes the route, the
+        // guest's doorbells come through the device's write.
+        {
+            let _routing = queue.take_routing();
+            self.route(queue);
+            queue.route_asked.store(true, Ordering::Release);
+        }
+        if queue.ended() {
+            self.route_again(queue);
+        }
+        if queue.bell.is_some() {
+            let routed = queue.route.load(Ordering::SeqCst) != 0;
+            let bells = queue.bells_before_route.load(Ordering::Relaxed);
+            self.host.queue_routed(routed, bells);
+        }
         self.queue_loop(queue, &poster);
         // Nothing is posted onto its ring any more: what follows the records handed over is run.
         self.close_handed(queue);
@@ -4930,6 +6253,10 @@ impl Shared {
     /// The loop of a queue's service thread: take, then sleep, until the queue or the device ends.
     fn queue_loop(&self, queue: &Arc<QueueShared>, poster: &CompletionPoster) {
         while !self.ending() && !queue.ended() {
+            if self.quiesced.load(Ordering::Acquire) {
+                queue.wake.sleep_for(None, Some(Duration::from_millis(20)));
+                continue;
+            }
             // The records handed over to it, posted first, as far as its ring has room: those
             // left wait for its next look, while it takes the guest's buffers meanwhile.
             if queue.handing.load(Ordering::Acquire) {
@@ -5053,6 +6380,7 @@ impl Shared {
                 }
                 Ok(None) | Err(_) => return,
             };
+            queue.begun(&message.header);
             let take = if timed {
                 queue.trip.took(taken_ns)
             } else {
@@ -5167,6 +6495,7 @@ impl Shared {
                              process's: refused",
                             queue.obj_id, message.header.seqno
                         );
+                        queue.forget(message.header.seqno);
                         continue;
                     }
                 }
@@ -5495,6 +6824,23 @@ impl Shared {
         Post::Done
     }
 
+    /// [`CompletionPoster::want_scheduled`] on `queue`, for work begun at reset count `epoch`.
+    fn want_scheduled(&self, queue: &QueueShared, seqno: u64, epoch: u64) {
+        if queue.flags & RGFX_QUEUE_QUIET_SCHEDULED == 0 {
+            return;
+        }
+        let raise = {
+            let mut completion = queue.complete.lock();
+            if self.epoch.load(Ordering::Acquire) != epoch || !self.started() || queue.ended() {
+                return;
+            }
+            completion.want(&self.region, seqno)
+        };
+        if raise {
+            self.raise_queue(queue);
+        }
+    }
+
     /// Raises `queue`'s vector, timed for the host's trace where it times posts on this thread
     /// (`qraise`, [`Host::trace`]).
     fn raise_queue(&self, queue: &QueueShared) {
@@ -5508,38 +6854,284 @@ impl Shared {
     }
 
     /// Display `display`'s refresh thread (the module doc): a refresh at each tick of its grid
-    /// ([`RefreshGrid`]), stamped with the tick's time however late the thread woke for it.
+    /// ([`RefreshGrid`]), stamped with the tick's time however late the thread woke for it. While
+    /// the display is unplugged and owes nothing, the thread waits with no timer
+    /// ([`Self::wait_unplugged`]); its refreshes start again a period after its wake, on a grid
+    /// of their own.
     fn refresh_thread(&self, display: u32) {
         let Some(shown) = self.displays.get(display as usize) else {
             return;
         };
+        self.refresh_loop(display, shown);
+        // The host ends its watches as it releases the device: the watch's line alone is owed.
+        self.end_watch(display, shown, now_ns(), "the device ended", false);
+    }
+
+    /// [`Self::refresh_thread`]'s refreshes of display `display` (`shown`), until the device
+    /// ends.
+    fn refresh_loop(&self, display: u32, shown: &Display) {
         let mut grid = RefreshGrid::new(now_ns());
-        let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
+        // The period read before a wait with no timer, which the ticks passed in it and the first
+        // refresh after it keep, as a refresh the thread sleeps to keeps the period read before
+        // its sleep: a rate set meanwhile applies from the refresh after.
+        let mut held = None;
         while !self.ending() {
+            if self.wait_unplugged(display, shown) {
+                grid = RefreshGrid::new(now_ns());
+                held = None;
+                continue;
+            }
+            let period = held.take().unwrap_or_else(|| self.refresh_period_ns(shown));
+            if self.wait_idle(display, shown) {
+                grid.pass(period, now_ns());
+                held = Some(period);
+                continue;
+            }
             let now = now_ns();
-            let tick = grid.next(self.refresh_period_ns(shown), now);
-            let mut left = tick.saturating_sub(now);
-            while left > part {
-                std::thread::sleep(REFRESH_SLEEP_PART);
-                if self.ending() {
-                    return;
-                }
-                left = tick.saturating_sub(now_ns());
-            }
-            if left > 0 {
-                std::thread::sleep(Duration::from_nanos(left));
-            }
-            if self.ending() {
+            let wait = |tick| self.sleep_to_tick(shown, now, tick);
+            if !self.refresh_on_grid(display, &mut grid, period, now, wait) {
                 break;
             }
-            self.refresh(display, tick);
         }
     }
 
-    /// One refresh of display `id`, at `now` on the monotonic clock. Its events go to a guest
-    /// that sees it ([`Self::displays_seen`]) alone: a guest that did not take
-    /// [`RGFX_FEATURE_MULTI_DISPLAY`] gets none of a display but 0's.
+    /// One step of display `display`'s refresh thread on its grid (`grid`), asked at `now` on the
+    /// monotonic clock at the display's period `period`: the grid's next tick
+    /// ([`RefreshGrid::advance`]), `wait` until it (the thread's sleep, [`Self::sleep_to_tick`],
+    /// which says whether the device goes on), then the display's refresh at that tick, its count
+    /// moved on by every tick of the grid since its last refresh ([`Self::refresh_ticks`]).
+    /// Whether it refreshed.
+    fn refresh_on_grid(
+        &self,
+        display: u32,
+        grid: &mut RefreshGrid,
+        period: u64,
+        now: u64,
+        wait: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let (tick, ticks) = grid.advance(period, now);
+        if !wait(tick) {
+            return false;
+        }
+        self.refresh_ticks(display, tick, ticks, period);
+        true
+    }
+
+    /// Sleeps display `shown`'s refresh thread from `now` to `tick` on the monotonic clock, in
+    /// parts of [`REFRESH_SLEEP_PART`] at most, so that it sees the device's end within one:
+    /// whether the device goes on.
+    fn sleep_to_tick(&self, shown: &Display, now: u64, tick: u64) -> bool {
+        let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
+        let mut left = tick.saturating_sub(now);
+        while left > part {
+            std::thread::sleep(REFRESH_SLEEP_PART);
+            shown.woke();
+            if self.ending() {
+                return false;
+            }
+            left = tick.saturating_sub(now_ns());
+        }
+        if left > 0 {
+            std::thread::sleep(Duration::from_nanos(left));
+            shown.woke();
+        }
+        !self.ending()
+    }
+
+    /// Waits, with no timer, while display `id` (`display`) is unplugged and owes nothing a
+    /// refresh gives: no `DISPLAY_CHANGED` is owed to a guest that sees it, and the host holds no
+    /// answer of a present of it ([`Display::owed`]), which it gives at the display's refreshes.
+    /// A display that is not there has no refresh: its thread wakes for nothing until its plug
+    /// ([`Device::set_connected`]), a present of it ([`Self::present_answer`]), a take that shows
+    /// the guest a display with a change owed ([`Self::wake_refreshes`]), or the device's end.
+    /// A change of the modes it offers while it waits is told with its plug's. Whether it waited.
+    fn wait_unplugged(&self, id: u32, display: &Display) -> bool {
+        if !self.connect {
+            return false;
+        }
+        let mut state = display.state.lock();
+        let mut waited = false;
+        while !self.ending()
+            && !display.connected.load(Ordering::Acquire)
+            && display.owed.load(Ordering::Acquire) == 0
+            && !(state.changed && id < self.displays_seen())
+        {
+            #[cfg(test)]
+            display.waiting.store(true, Ordering::SeqCst);
+            display.woken.wait(&mut state);
+            display.woke();
+            waited = true;
+        }
+        #[cfg(test)]
+        display.waiting.store(false, Ordering::SeqCst);
+        waited
+    }
+
+    /// Waits, with no timer, while display `id` (`display`), plugged in, has nothing a refresh
+    /// would give: no `VBLANK` to send, no `DISPLAY_CHANGED` owed or due, no present since its
+    /// last refresh, no scanout a refresh would show, and nothing else a refresh sends or tells
+    /// ([`Self::idle_now`], [`Self::idle_state`], [`Self::idle_screen`]). The ticks of its grid
+    /// pass meanwhile ([`RefreshGrid::pass`]), counted in the next refresh's, so its `VBLANK`s
+    /// keep the grid's phase and count. Its thread wakes ([`Display::wake_refresh`]) for a
+    /// `SET_VBLANK`, `SET_SCANOUT`, `SET_DISPLAY_POWER` or `SET_DISPLAY_RATE` of the display, a
+    /// present of it ([`Self::present_answer`]), a change of what its screen answers
+    /// ([`ScreenWake`]), a plug or an unplug, a take of the driver's features, the driver's
+    /// start, the device's quiesce's end, and on display 0 the host's ask that the guest shut
+    /// down, a read of `VERSION` the device watches, and a pointer's event the window's thread
+    /// could not post; and for the device's end. Whether it waited.
+    fn wait_idle(&self, id: u32, display: &Display) -> bool {
+        let mut waited = false;
+        loop {
+            let nudged = display.nudges.load(Ordering::Acquire);
+            if self.ending()
+                || !self.idle_now(id, display)
+                || !self.idle_state(id, display, &display.state.lock())
+            {
+                break;
+            }
+            // Asked with no lock held, as a refresh asks them.
+            let modes = self.offered_modes(display);
+            let shows = display.screen.shows_scanout();
+            let mut state = display.state.lock();
+            if display.nudges.load(Ordering::Acquire) != nudged {
+                continue;
+            }
+            if !self.idle_state(id, display, &state) || !Self::idle_screen(&state, &modes, shows) {
+                break;
+            }
+            #[cfg(test)]
+            display.idle.store(nudged + 1, Ordering::SeqCst);
+            display.woken.wait(&mut state);
+            display.woke();
+            waited = true;
+        }
+        #[cfg(test)]
+        display.idle.store(0, Ordering::SeqCst);
+        waited
+    }
+
+    /// What of display `id`'s (`display`'s) wait ([`Self::wait_idle`]) its state does not hold:
+    /// the host holds no answer of a present of it ([`Display::owed`]), no watch of its scanout
+    /// runs, which a refresh keeps or ends, and on display 0, whose refreshes send them, no
+    /// `STOP_REQUEST` waits to go ([`Self::post_stop`]), no read of `VERSION` is watched
+    /// ([`Self::watch_version_leave`]), and no pointer's event the window's thread could not post
+    /// is owed ([`Self::pointer_owed`]).
+    fn idle_now(&self, id: u32, display: &Display) -> bool {
+        display.owed.load(Ordering::Acquire) == 0
+            && display.watch.lock().since_ns.is_none()
+            && (id != 0
+                || (self.stop_asked.load(Ordering::Acquire) == 0
+                    && !self.version_watch.watching()
+                    && !self.pointer_owed()))
+    }
+
+    /// What of display `id`'s (`display`'s) wait ([`Self::wait_idle`]) `state`, its state, holds:
+    /// it is plugged in, sends no `VBLANK` (off, or a display the guest does not see), owes no
+    /// `DISPLAY_CHANGED` the guest sees, and had no present since its last refresh.
+    fn idle_state(&self, id: u32, display: &Display, state: &DisplayState) -> bool {
+        let seen = id < self.displays_seen();
+        display.connected.load(Ordering::Acquire)
+            && !(state.vblank && seen)
+            && !(state.changed && seen)
+            && !state.presented
+    }
+
+    /// What of a display's wait ([`Self::wait_idle`]) its screen answers, `state` its state:
+    /// `modes`, those it offers now, are those the guest was last told, or it was told none, so
+    /// no `DISPLAY_CHANGED` is due; and it has no scanout a refresh would show (none, or a screen
+    /// that shows none, `shows`).
+    fn idle_screen(state: &DisplayState, modes: &[Mode], shows: bool) -> bool {
+        state.told.as_deref().is_none_or(|told| told == modes)
+            && (state.scanout.is_none() || !shows)
+    }
+
+    /// Whether display `id`'s (`display`'s) refresh at `now` shows its scanout again
+    /// ([`Screen::present`]): where the guest has a scanout, the screen shows it
+    /// ([`Screen::shows_scanout`]), the host's dirty log said the guest wrote it since the refresh
+    /// that last showed it ([`Host::scanout_written`], asked once at every such refresh, which
+    /// starts the display's watch where none runs), and no refresh of `now`'s slot showed it
+    /// ([`redraw_slot`]): at most [`SCANOUT_REDRAWS_A_SECOND`] times a second, whatever the
+    /// display's rate. A write found in a slot that showed the scanout shows at the slot's next
+    /// ([`ScanoutWatch`]). A refresh that finds no scanout, or a screen that shows none, ends the
+    /// watch, telling the host, so that its log stops ([`Self::end_watch`]). Called with no lock
+    /// held.
+    fn redraws_scanout(
+        &self,
+        id: u32,
+        display: &Display,
+        scanout: Option<Scanout>,
+        now: u64,
+    ) -> bool {
+        let Some(scanout) = scanout else {
+            self.end_watch(id, display, now, "the guest set no scanout", true);
+            return false;
+        };
+        if !display.screen.shows_scanout() {
+            self.end_watch(id, display, now, "the screen shows no scanout", true);
+            return false;
+        }
+        display.watch.lock().since_ns.get_or_insert(now);
+        let span = (scanout.offset, scanout.span());
+        let written = self.host.scanout_written(id, Some(span));
+        let mut watch = display.watch.lock();
+        watch.asked = watch.asked.saturating_add(1);
+        watch.written = watch.written.saturating_add(u64::from(written));
+        watch.owed |= written;
+        let slot = redraw_slot(now);
+        if !watch.owed || watch.shown_slot == Some(slot) {
+            return false;
+        }
+        watch.owed = false;
+        watch.shown_slot = Some(slot);
+        watch.shown = watch.shown.saturating_add(1);
+        true
+    }
+
+    /// Ends display `id`'s (`display`'s) watch of its scanout's pages, at `now` on the monotonic
+    /// clock, where one runs: it tells the host where `tell` ([`Host::scanout_written`] with
+    /// `None`), whose log stops there, and logs how long the watch ran and what its asks found,
+    /// for `why`. Nothing where no watch runs. Called with no lock held.
+    fn end_watch(&self, id: u32, display: &Display, now: u64, why: &str, tell: bool) {
+        let watch = std::mem::take(&mut *display.watch.lock());
+        let Some(since_ns) = watch.since_ns else {
+            return;
+        };
+        if tell {
+            self.host.scanout_written(id, None);
+        }
+        log::info!(
+            target: "reims_vgpu_graphics",
+            "display {id}: the watch of the scanout's pages ended after {:.3} s ({why}): {} \
+             refreshes asked the host's dirty log, {} found the scanout written, {} showed it (at \
+             most {SCANOUT_REDRAWS_A_SECOND} a second)",
+            now.saturating_sub(since_ns) as f64 / 1e9,
+            watch.asked,
+            watch.written,
+            watch.shown,
+        );
+    }
+
+    /// One refresh of display `id`, one tick of its grid after its last ([`Self::refresh_ticks`]),
+    /// at the display's period.
+    #[cfg(test)]
     pub(crate) fn refresh(&self, id: u32, now: u64) {
+        let period = (self.displays.get(id as usize)).map_or(0, |d| self.refresh_period_ns(d));
+        self.refresh_ticks(id, now, 1, period);
+    }
+
+    /// One refresh of display `id`, at `now` on the monotonic clock, `ticks` ticks of its grid
+    /// after its last refresh, at least one ([`RefreshGrid::advance`]). Its count moves on by each
+    /// tick, as a panel's vblank counter does over vblanks whose interrupt was missed, so the
+    /// guest's period (the stamps' gap over the counts' gap, the kext's `RgfxVblankClock`) stays
+    /// the mode's period. Its events go to a guest that sees it ([`Self::displays_seen`]) alone: a
+    /// guest that did not take [`RGFX_FEATURE_MULTI_DISPLAY`] gets none of a display but 0's. A
+    /// display unplugged raises no `VBLANK`, as a panel that is not there has no vblank, whatever
+    /// `SET_VBLANK` set. The host is told of it with the grid's `period`, in nanoseconds
+    /// ([`Host::refreshed`]).
+    pub(crate) fn refresh_ticks(&self, id: u32, now: u64, ticks: u64, period: u64) {
+        if self.quiesced.load(Ordering::Acquire) {
+            return;
+        }
         let Some(display) = self.displays.get(id as usize) else {
             return;
         };
@@ -5549,20 +7141,24 @@ impl Shared {
         let epoch = self.epoch.load(Ordering::Acquire);
         let modes = self.offered_modes(display);
         let seen = id < self.displays_seen();
+        // Read under the display's lock, which a plug or an unplug changes it under.
+        let connected = &display.connected;
         let (scanout, vblank, changed) = {
             let mut display = display.state.lock();
-            display.refreshes = display.refreshes.wrapping_add(1);
+            display.presented = false;
+            display.refreshes = display.refreshes.wrapping_add(ticks);
             if display.told.as_ref().is_some_and(|told| *told != modes) {
                 display.told = Some(modes);
                 display.changed = true;
             }
+            let plugged = connected.load(Ordering::Acquire);
             (
                 display.scanout,
-                (display.vblank && seen).then_some(display.refreshes),
+                (display.vblank && seen && plugged).then_some(display.refreshes),
                 display.changed && seen,
             )
         };
-        if scanout.is_some() {
+        if self.redraws_scanout(id, display, scanout, now) {
             display.screen.present();
         }
         if let Some(count) = vblank {
@@ -5602,10 +7198,39 @@ impl Shared {
                 display.state.lock().changed = false;
             }
         }
+        if id == 0 {
+            self.post_stop(epoch);
+        }
         // A POINTER_OVER the window's thread could not post, and the motion.
         self.post_pointer(epoch, true);
         self.post_motion(epoch, true);
-        self.host.refreshed(id);
+        self.host.refreshed(id, period);
+    }
+}
+
+impl Shared {
+    /// Posts the host's request that the guest shut down ([`Device::request_stop`]) where one
+    /// made in `epoch` waits and the driver has started: told again at the next refresh where
+    /// answers handed over wait before it, or the ring has no room.
+    fn post_stop(&self, epoch: u64) {
+        if self.stop_asked.load(Ordering::Acquire) != epoch + 1
+            || !self.started()
+            || !self.driver_took_ext(RGFX_FEATURE_EXT_STOP_REQUEST)
+            || self.control_handing.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let event = RgfxStopRequest {
+            header: event_header(RGFX_EVT_STOP_REQUEST),
+        };
+        if self.post(&sized(&event), epoch) == Post::Done {
+            let _ = (self.stop_asked).compare_exchange(
+                epoch + 1,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 }
 
@@ -5616,23 +7241,46 @@ impl Shared {
 pub(crate) struct RefreshGrid {
     /// The last tick's time.
     last: u64,
+    /// The ticks up to `last` that passed with no refresh ([`Self::pass`]).
+    passed: u64,
 }
 
 impl RefreshGrid {
     /// A grid whose ticks follow `start`.
     pub(crate) fn new(start: u64) -> Self {
-        Self { last: start }
+        Self {
+            last: start,
+            passed: 0,
+        }
+    }
+
+    /// The grid's ticks up to `now`, at `period`, pass with no refresh, its thread having
+    /// waited with no timer ([`Shared::wait_idle`]): its next tick is its first after `now`, in
+    /// the grid's phase, and the next [`Self::advance`] counts them in its ticks.
+    pub(crate) fn pass(&mut self, period: u64, now: u64) {
+        if period == 0 || now <= self.last {
+            return;
+        }
+        let ticks = (now - self.last) / period;
+        self.last += ticks * period;
+        self.passed += ticks;
     }
 
     /// The next tick's time, `period` after the last, or the grid's last tick not after `now`
-    /// where that one is past.
-    pub(crate) fn next(&mut self, period: u64, now: u64) -> u64 {
+    /// where that one is past; and how many ticks of the grid that is past the last one
+    /// refreshed: 1, or more where the thread was held over a period and the grid skipped ticks,
+    /// or ticks passed with no refresh ([`Self::pass`]). A panel's vblank counter counts each of
+    /// those, refreshed or not.
+    pub(crate) fn advance(&mut self, period: u64, now: u64) -> (u64, u64) {
         let mut tick = self.last.saturating_add(period);
+        let mut ticks = 1 + std::mem::take(&mut self.passed);
         if tick <= now && period > 0 {
-            tick += (now - tick) / period * period;
+            let skipped = (now - tick) / period;
+            tick += skipped * period;
+            ticks += skipped;
         }
         self.last = tick;
-        tick
+        (tick, ticks)
     }
 }
 

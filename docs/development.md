@@ -11,7 +11,7 @@ AGENTS.md                   the rules for working on the repository
 Cargo.toml                  the Cargo workspace, with Cargo.lock,
                             rust-toolchain.toml, clippy.toml and
                             .cargo/config.toml
-crates/                     its seven crates (below), and reims-ctl, a
+crates/                     its nine crates (below), and reims-ctl, a
                             workspace of its own that links none of them
 xtask/                      cargo xtask (below)
 firmware/                   the reims-graphics device's option ROM: its UEFI
@@ -53,9 +53,13 @@ docs/
   qemu.md                   QEMU on the library: its build, VM boots and
                             what they measured
   lessons.md                traps that tests, reviews and boots found
+  orchestration.md          how several agents' work lands: the merge
+                            pipeline and the shared machines' queues
   accuracy-ledger.md        where the Vulkan platform's answers can
                             differ from Metal's, and what it has not
                             built or rt refuses
+  degradation-codes.md      every degradation code the library counts,
+                            which cargo xtask codes writes
   graphics-kext/            the reims-graphics device: its design, the dGPU
                             oracle and the benchmark
   video/                    the device's host video: what it answers, its
@@ -114,7 +118,7 @@ in progress; on `development` and `master` a new run waits for the one in progre
 | Linux, cargo xtask check | `cargo xtask check`, its tests under nextest's `ci` profile (below) |
 | Linux, make check-ctl | `make check-ctl`, with Ubuntu's MinGW for the Windows clippy |
 | Linux, rustdoc | `cargo doc --document-private-items` with `-D warnings`, for Linux and for `x86_64-pc-windows-gnullvm` |
-| Linux, QEMU and its unit tests | `make qemu`, then the fork's unit tests and qtests the lab runs for it (`test-cutils`, `test-dsound-ring`, `test-audio-rate`, `test-whpx-mmio`, `test-reims-pointer`, `virtio-pci-caps-test`, `usb-hcd-xhci-test`) in that build |
+| Linux, QEMU and its unit tests | `make qemu`, then the fork's unit tests and qtests the lab runs for it (`test-cutils`, `test-dsound-ring`, `test-audio-rate`, `test-whpx-mmio`, `test-reims-pointer`, `virtio-pci-caps-test`, `usb-hcd-xhci-test`, `audio-pipewire-test`, `reims-wlan-pci-test`, `reims-bt-uart-test`) in that build, with the `pipewire` package installed and a skip of that test's cases failing the job |
 | Linux, device tests on lavapipe | the tests the `ci` profile leaves out, on Mesa's lavapipe in metal2vulkan's lavapipe image at the commit `Cargo.toml` pins, to which the job adds gcc and git from the image's own Arch Linux Archive date: every one but the tests `.github/lavapipe-expected-failures` names, each under its reason, must pass, and each of those must fail |
 | macOS, cargo xtask check --lints | every step of `cargo xtask check` but the tests, clippy for Linux among them |
 | macOS, cargo xtask check --tests | the check's tests, core's tests as `x86_64-apple-darwin` under Rosetta among them |
@@ -153,8 +157,168 @@ of 2026-12-03 where the lab runs the same step:
 | macOS, make check-ctl | 6 min 13 s | 107 s |
 | macOS, rustdoc | 4 min 43 s | |
 | macOS, guest tests | 8 min 56 s | |
-| Windows, clippy and tests | 7 min 24 s | the mini's cold base build 560 s on 6 cores |
+| Windows, clippy and tests | 7 min 24 s | a cold base build on an i7-8700B, 560 s on 6 cores |
 | Windows, make check-ctl | 8 min 4 s | |
+
+## Releases
+
+`.github/workflows/release.yml` publishes reims-vgpu's binaries and Reims OS's installer ISO as
+GitHub releases, each day at 08:00 UTC, from master's head:
+
+- A commit's version is its committer date in UTC and the first 7 characters of its hash:
+  `2026-12-05.c5bc54c`. `reims-ctl --version` and `reims-restore --version` print it, from
+  `REIMS_VGPU_VERSION` where the build is given it, as the workflow gives it, else from git, else
+  `unversioned` (`crates/reims-ctl/src/build_version.rs`).
+- Each day it makes a nightly release, tagged `nightly-<version>` and marked as a pre-release, and
+  on Mondays a weekly release of the same build too, tagged `<version>`, with GitHub's notes since
+  the last weekly. A weekly is also due on any day once the newest one is more than 7 days old,
+  so a week whose Monday run failed still gets one. A head that already has the release gets none
+  again. It then deletes, with
+  their tags, the nightlies published more than 7 days before, but the head's own, so an idle
+  master keeps one. Weeklies are never deleted.
+- Each release has an archive per platform, `reims-vgpu-<version>-<platform>.tar.gz` (a `.zip` on
+  Windows) for `linux-x86_64`, `linux-arm64`, `macos-arm64` and `windows-x86_64`, and
+  `SHA256SUMS`. An archive is what `scripts/install-ctl.sh` installs on that platform's GitHub
+  runner, on Linux in Debian 13's container: `bin/` (reims-ctl, reims-restore, and reims-util
+  where x86-64 VMs run) and `qemu/`, the QEMU build with reims-vgpu's device, without the headers,
+  static libraries and pkg-config files its install holds for builds, which reims-ctl runs from
+  beside its `bin/` (`crates/reims-ctl/src/install.rs`, `packed_qemu`). Beside them, at their
+  paths in the checkout, is the guest's side that reims-ctl embeds, as files: the kext sets
+  `guest/prebuilt/` and `guest/prebuilt-arm64e/`, and the option ROM
+  `firmware/prebuilt/ReimsGraphics.rom` with its record, `ReimsGraphics.toml`. `VERSION` names the
+  commit and vendor/qemu's, and `THIRD-PARTY.txt` lists what is not ours (on Windows, the MSYS2
+  packages whose DLLs QEMU loads, with their licence texts in `third-party/`: each package's own,
+  or where it installs no licence text, our copies of the texts its licence names, from
+  `LICENSES/` and `.github/third-party/`) and what the programs need from the system.
+- The Linux archives need glibc 2.41, Debian 13's, or a newer one (`release.sh`'s `GLIBC_FLOOR`),
+  and the libraries of Debian 13 or newer ones: they are built in Debian 13's container, and
+  linked against its libraries. The check of an archive fails where one of its ELF files does
+  not load in that container, a library, version or symbol it names missing (`ldd -r`), or needs
+  a newer glibc. QEMU is built against Debian 13's SPICE server, 0.15, and libslirp, 4.8. It
+  leaves out the SPICE server 0.16's multi-plane GL scanout (`spice_qxl_gl_scanout2`), which
+  only `-spice gl=on` reaches and reims-ctl never passes, and polls libslirp's sockets through
+  4.8's calls by file descriptor, which 4.9's calls by socket replace (`net/slirp.c`): on Linux,
+  a socket is its file descriptor.
+- Each release also has Reims OS's installer ISO, `reimsos-<version>-x86_64.iso`, and its package
+  list, `reimsos-<version>-x86_64.pkgs.txt`, which `SHA256SUMS` covers too. The Reims OS job builds
+  them from the same commit, in Arch Linux's container: Reims OS's packages (`os/build-pkgs.sh`),
+  whose reims-vgpu is a build of the commit of its own against Arch Linux's libraries (the Linux
+  archive links Debian's), and the ISO that carries them (`os/build-iso.sh`), which must stay
+  under 2 GiB, the most a release takes in one file. The job then boots each of the ISO's UEFI
+  entries and its BIOS entry in a VM with KVM (`os/check-boot.sh`, below), and a failed check
+  fails it; where the runner gives no KVM, the job fails without booting. It also checks what the
+  installer's driver step gives an NVIDIA card (`os/check-chwd.sh`, below), and a failed check
+  fails it too. A check job installs the packages in new containers (`os/check-pkgs.sh` fresh and
+  corrupt). Where either job fails, the release is made with the archives alone, its notes say
+  that Reims OS's jobs failed, and the run ends failed. The run's artifacts keep the ISO's kernel,
+  initramfs and volume label for 7 days, for `os/check-iso.sh` in the lab, and the boot check's
+  serial logs, reads and screendumps.
+- `.github/release.sh` holds the workflow's steps: the version, the packing, the check of an
+  archive unpacked with no install and no checkout (on Linux, that its programs load and need no
+  newer glibc; everywhere, that its guest files are the bytes its reims-ctl embeds), the notes,
+  and the choice of the nightlies to delete. Run `.github/release.sh` with no arguments for its
+  usage.
+- A push that changes the workflow, `release.sh`, `os/`, `scripts/install-ctl.sh` (each
+  platform's build) or `scripts/install.ps1` (which runs it on a user's Windows), on any branch but
+  master, runs it all as a test, making no release and no tag and deleting nothing: it prints what
+  each archive holds, their checksums, the commands that would make the releases and the nightlies
+  a scheduled run would delete. It also builds the commit as a user does, with no version given, by
+  `scripts/install-ctl.sh` and then by that install's `reims-ctl update`, and fails unless their
+  `reims-ctl --version` and `reims-restore --version` print the archive's lines. Only the run on
+  the schedule, on master, publishes and deletes.
+- A push to `steelbrain/release-rehearsal` rehearses a publish for real: it makes the nightly's
+  release under the tag `rehearsal-<version>`, which the prune and the weekly's notes never take,
+  reads it back (a pre-release, its files at their sizes, its tag at the commit, one archive
+  downloaded against `SHA256SUMS`), then deletes it with its tag, whatever happened before, and
+  reads back that both are gone. It runs nowhere else.
+
+The workflow uses the run's own `GITHUB_TOKEN`, with `contents: write` in its publish job alone,
+and no other secret. macOS's binaries are ad-hoc signed and not notarized, which would need
+Apple's credentials.
+
+### Reims OS's boot menus
+
+The ISO boots through UEFI with systemd-boot (`os/profile/efiboot/loader/entries`) and through
+BIOS with syslinux (`os/profile/syslinux/syslinux.cfg`). Its initramfs carries the GPUs' kernel
+modules, nouveau, i915 and xe among them (mkinitcpio's kms hook), which load as the initramfs's
+udev finds their cards.
+
+- UEFI's default entry, "Reims OS installer", boots with `module_blacklist=nouveau`. On an NVIDIA
+  card the live session then draws on the framebuffer the firmware set up (simpledrm), which
+  nouveau would otherwise take over in the initramfs. The installed system is not affected: on an
+  NVIDIA card it boots NVIDIA's own driver, whose package blacklists nouveau.
+- UEFI's second entry, "Reims OS installer (safe graphics)", is the default's with `nomodeset`,
+  for a screen that stops during boot: the GPUs' kernel drivers drive no card, and the live
+  session draws on the firmware's framebuffer whatever the GPU. It is the fallback where another
+  driver than nouveau stops a boot, such as i915 or xe, which load at the same point.
+- BIOS's one entry, "Reims OS installer", boots with `vga=0x318` and `module_blacklist=nouveau`.
+  `vga=0x318` has the kernel's setup code set VESA mode 0x118 (1024x768, true colour) through the
+  card's video BIOS, a framebuffer the kernel gives simpledrm; without it a BIOS boot starts in
+  text mode, which gives simpledrm none. On an NVIDIA card the live session then draws on that
+  framebuffer, as on UEFI. A video BIOS that lacks mode 0x118 has the kernel wait 30 s at its
+  video mode prompt and then start in text mode, with no DRM card (measured under SeaBIOS with a
+  mode its standard VGA lacks): with nouveau kept off, a machine whose only GPU is an NVIDIA card
+  then shows no live session, and its UEFI boot is the way to install.
+
+`os/check-boot.sh` boots each UEFI entry once in a VM, with virtio-vga under OVMF and no network,
+and the BIOS entry once, under SeaBIOS with QEMU's standard VGA, whose DRM driver (bochs) it keeps
+out at syslinux's prompt (`modprobe.blacklist=bochs`) so that only the video BIOS's framebuffer
+can give a DRM card. It reads the guest over its serial console: the default entry's command
+line, nouveau not loaded and refused by the kernel, and the session's sway; the safe graphics
+entry's command line, its DRM card on simpledrm, and the session's sway; the BIOS entry's command
+line, nouveau not loaded and refused, its DRM card on simpledrm, and the session's sway. Each boot
+that read its guest ends by the guest's own power-off: `sudo -n systemctl poweroff` in its shell,
+then QMP's `SHUTDOWN` event with the reason `guest-shutdown` within 60 s, which fails the entry
+otherwise; QEMU is quit only after that ([lessons.md](lessons.md)). A UEFI
+boot whose serial console holds nothing past OVMF's line for starting systemd-boot, that line or
+none, and has not grown for 60 s, is booted once more with new UEFI variables: OVMF stalled after
+its screen set-up on a release's runner, and on the same QEMU and OVMF in the lab with a vCPU
+busy and QEMU's main loop idle, until a QMP command released it. The restart is printed on the
+entry's line (`restarts=1`) with the CPU seconds of QEMU's main thread and vCPU threads over the
+quiet seconds, the stalled attempt's serial log and screendump are kept, and a second stall
+fails the entry. The release's job runs these boots on the QEMU of the reims-vgpu package it has
+just built, with that install's own UEFI firmware and SeaBIOS, rather than on Arch Linux's, whose
+qemu-system-x86 11.1.4-1 with edk2-ovmf 202611-1 stalls in OVMF on about one UEFI boot in six
+until a QMP command wakes it. The check reads QEMU's own log of the serial console from the VM's
+start, not the script's socket, which gets only what the VM writes while it is connected;
+`os/check-boot-test.py` tests it and the power-off. These entries have not been booted on a
+machine with an NVIDIA card: the release job and the lab (`os/check-iso.sh`, `os/check-boot.sh`)
+boot the ISO in VMs alone.
+
+### NVIDIA's drivers on Reims OS
+
+The ISO carries no NVIDIA driver: its live session draws on the firmware's framebuffer
+(simpledrm) on an NVIDIA card, and the installer installs the driver into the installed system.
+Its driver step is CachyOS's chwd (Calamares's chwd job runs `chwd --autoconfigure` in the
+installed system after pacstrap), which installs, for each GPU, the matching profile of highest
+priority in its `graphic_drivers/profiles.toml`, from the repositories, as the rest of the online
+install does: the install needs the network, which the installer's welcome page requires. By
+NVIDIA's generation, the ISO's chwd (1.25.0) chooses:
+
+- Turing (RTX 20 and GTX 16) and every later card, the RTX 50 series among them:
+  `nvidia-open-dkms`, NVIDIA's open kernel modules, prebuilt for each CachyOS kernel installed
+  (`linux-cachyos-nvidia-open`), with `nvidia-utils` and NVIDIA's libraries;
+- Maxwell, Pascal and Volta (the ids in chwd's `nvidia-580.ids`): `nvidia-dkms-580xx`, NVIDIA's
+  closed 580xx driver, which DKMS builds;
+- Kepler (`nvidia-470.ids`): `nvidia-dkms-470xx`, NVIDIA's closed 470xx driver;
+- Fermi and older (`nouveau.ids`): `nouveau`, the base's choice, unchanged.
+
+The driver packages of the first three, `nvidia-utils`, `nvidia-580xx-utils` and
+`nvidia-470xx-utils`, each blacklist nouveau and nova (`/usr/lib/modprobe.d/`, read from the
+repositories' packages on 2026-12-08), so nouveau stays off the installed system wherever chwd
+installs NVIDIA's driver. On that driver sway shows a swaynag bar saying that proprietary GPU
+drivers are not supported, unless `SWAY_UNSUPPORTED_GPU=true` is set, which reimsos-settings'
+`/etc/profile.d/reimsos-session.sh` does on every machine.
+
+No machine with an NVIDIA card has run the install. `os/check-chwd.sh`, in the release's Reims OS
+job, checks the ISO's own chwd and profiles: chwd's choice for fake cards (a PCI tree of its own
+in a mount namespace, the chassis read as a desktop's), which must be `nvidia-open-dkms` for a
+Turing card and a 50-series card, with what a Pascal card and a Fermi card get printed; that the
+open profile's packages, with the modules of the kernels the installed system has when chwd runs
+(`linux-cachyos` and `linux-cachyos-lts`, which `reimsos-kernels` removes after it), resolve in
+the repositories on the build's day; and that `linux-cachyos-nvidia-open`'s `nvidia.ko` is built
+for the ISO's kernel (its vermagic), so a kernel update whose module is not yet built fails the
+job.
 
 ## The Rust library
 
@@ -173,6 +337,8 @@ doc holds its area's ordering contracts and the measured platform facts it relie
 | `reims-vgpu-video` | `crates/reims-vgpu-video` | the reims-graphics device's video on the host, independent of the library and QEMU: `core` (what the video arms share), `codec` (the codecs above the hardware, in plain Rust), and on Linux `vaapi` (VA-API through libva) and `nvidia` (NVDEC and NVENC over the CUDA driver API), their libraries loaded at run time |
 | `reims-vgpu-video-conformance` | `crates/reims-vgpu-video/conformance` | the test streams' readers and writers the video examples use: MP4 in and out, and frames hashed as ffmpeg's `framemd5` does |
 | `reims-vgpu-graphics` | `crates/reims-vgpu-graphics` | the reims-graphics device (1234:5247, `docs/graphics-kext/design.md`): its wire format, whose C header (`include/reims_graphics_wire.h`) the guest's kext and option ROM include, and its host side |
+| `reims-vgpu-wireless` | `crates/reims-vgpu-wireless` | the Wi-Fi chip model for the guest's own Wi-Fi driver, which binds it but does not yet start it (`rvg_wireless_device_*`, QEMU's `reims-wlan-pci`): its registers, its RAM and the firmware download into it, the rings it shares with the driver, and its firmware side's answers, counting every request by name; no threads, and nothing of the platform |
+| `reims-vgpu-bt-arbiter` | `crates/reims-vgpu-bt-arbiter` | the Bluetooth sharing arbiter: one host adapter (R) shared between the host's stack (H) and a guest's (G), each answered as a controller of its own; commands onto R one at a time, the host's first, each stack given one credit; every connection handle owned by one stack; vendor commands and stored-key writes never reach R; every queue and table bounded; the arbiter itself plain state over HCI bytes, with no threads and no clock, which its runner (Unix) drives over file descriptors in one thread, a guest's stream at a time from a UNIX socket; and its binary, `reims-vgpu-bt-arbiter`, which on a Linux host opens R's user channel and H on /dev/vhci and runs it |
 | `xtask` | `xtask` | `cargo xtask`, below |
 
 ### Build and test
@@ -183,7 +349,7 @@ Run from the repository root. `cargo xtask` is an alias for `cargo run --package
 ```sh
 cargo build --workspace
 cargo nextest run --workspace
-cargo xtask check          # the lints, rustfmt, clippy and every test; run it once before a merge
+cargo xtask check          # the lints, rustfmt, clippy and every test (AGENTS.md says when)
 make check-ctl             # reims-ctl's and reims-restore's checks, in their own workspaces
 cargo xtask dist           # target/dist-vulkan: the library, its header and reims-vgpu.pc,
                            # for a host that links it through pkg-config
@@ -194,14 +360,16 @@ cargo xtask metallibs      # on a Mac: the Vulkan platform's metallibs and their
 |---|---|
 | `testkit` | core's `testkit` module is gated, and only dev-dependencies turn its feature on (D50) |
 | `header [--check]` | `include/reims_vgpu.h` from cbindgen; `--check` fails when the committed header drifts from cbindgen's output |
+| `codes [--check]` | [degradation-codes.md](degradation-codes.md), the register of every degradation code, from the library's sources; `--check` fails when the committed register differs from them, or when a count names its code in a shape the scanner does not read |
 | `dist` | the library as a plain library, below |
 | `metallibs` | the Vulkan platform's metallibs and their record, `metallibs.toml`, compiled on a Mac into `crates/reims-vgpu-vulkan/metallibs`, which a build elsewhere takes them from |
-| `check` | `testkit`, `header --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--no-cargo` skips the cargo steps, `--lints` runs every step but the tests, and `--tests` the tests alone |
+| `check` | `testkit`, `header --check`, `codes --check`, the records of the prebuilt option ROM and kext set, rustfmt, clippy and the tests ([architecture.md](architecture.md) 13.1); `--no-cargo` skips the cargo steps, `--lints` runs every step but the tests, and `--tests` the tests alone |
 
 `cargo xtask check` tests with every feature but `reims-vgpu-c/vulkan`, which puts the C API on the
 Vulkan platform, and lints with every feature too. On a Mac it also clippy-checks the Linux target,
 and, where Rosetta is installed, runs core's tests (the Vulkan crate's unit tests below `core::`)
-as `x86_64-apple-darwin`. On the Mac and on Linux it clippy-checks the Windows target,
+as `x86_64-apple-darwin`, for the x86-64 guest's 4 KiB pages and instructions; it skips them,
+saying so, where Rosetta is not. On the Mac and on Linux it clippy-checks the Windows target,
 `x86_64-pc-windows-gnullvm`, too. Its cargo steps run in the environment it was started in,
 incremental as cargo's dev and test profiles are, so a check run again after a fix rebuilds what
 the fix changed.
