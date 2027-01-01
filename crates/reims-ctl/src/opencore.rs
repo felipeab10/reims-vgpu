@@ -1219,7 +1219,7 @@ fn renewal(
         // a write stopped at any point leaves the old image as it was, and one that succeeds
         // leaves the new image presenting the same Mac. No rename of the VM's image has happened.
         if let Err(e) = write_product_name(&new, &id) {
-            let _ = std::fs::remove_file(&new);
+            let _ = steps::remove_file(&new);
             return Err(e);
         }
     }
@@ -3279,6 +3279,7 @@ pub(crate) mod tests {
             .position(|l| *l == "--prev-lang")
             .unwrap_or_else(|| panic!("{argv:?}"));
         assert_eq!(argv.get(at + 1), Some(&"zh-Hans:252"), "{argv:?}");
+    }
     /// A VM presenting a Mac reims-util makes no OpenCore image for (MacPro7,1, as one moved
     /// from the Control presents): the image is made presenting iMac20,1 with the Mac's other
     /// fields, and the model the VM was is written into the new image, which reads back
@@ -3339,9 +3340,9 @@ pub(crate) mod tests {
         let util = env.root.join("reims-util");
         let script = format!(
             "#!/bin/sh\nm=\nout=\nwhile [ $# -gt 0 ]; do case \"$1\" in --model) m=\"$2\"; shift 2;; -o) out=\"$2\"; shift 2;; *) shift;; esac; done\nif [ \"$m\" != iMac20,1 ] && [ \"$m\" != iMacPro1,1 ]; then\n  echo \"unknown \
-             model \\\"$m\\\": iMac20,1 and iMacPro1,1 are known\" >&2\n  exit 1\nfi\ncp '{made}' \"$out\"\necho \
+             model \\\"$m\\\": iMac20,1 and iMacPro1,1 are known\" >&2\n  exit 1\nfi\ncp {made} \"$out\"\necho \
              '{{\"event\":\"done\",\"result\":{{}}}}'\n",
-            made = made.display()
+            made = crate::testenv::sh(&made)
         );
         let util = crate::testenv::program(&util, &script);
         env.set("REIMS_CTL_UTIL", &util);

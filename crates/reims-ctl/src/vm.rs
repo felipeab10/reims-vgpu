@@ -1460,6 +1460,7 @@ pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
         return None;
     }
     Some((bus.parse().ok()?, ports))
+}
 fn check_additional_disks(c: &VmConfig) -> Result<()> {
     if c.additional_disks.is_empty() {
         return Ok(());
@@ -1530,15 +1531,6 @@ fn normalized_image_path(path: &Path) -> Result<PathBuf> {
         );
     }
     Ok(path.to_path_buf())
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Vmapple {
-    /// The auxiliary storage Virtualization.framework made, relative to the VM's directory. QEMU
-    /// boots a copy without its first 16 KiB block (`aux.img.trimmed`).
-    pub aux: PathBuf,
-    /// The machine identifier's ECID, which `-M vmapple,uuid=` takes.
-    pub ecid: u64,
 }
 
 impl VmConfig {
@@ -3626,6 +3618,7 @@ pub(crate) mod tests {
         invalid.vmapple = Some(Vmapple {
             aux: "aux.img".into(),
             ecid: 1,
+            serial: None,
         });
         assert!(
             invalid

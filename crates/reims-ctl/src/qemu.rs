@@ -778,6 +778,10 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
                     &format!("ide-hd,bus={sata}.0,drive={id},rotation_rate=1"),
                 ]);
             }
+            crate::vm::DiskController::Virtio => push(&[
+                "-device",
+                &format!("virtio-blk-pci,drive={id},addr=0x{slot:x}"),
+            ]),
             crate::vm::DiskController::Nvme => push(&[
                 "-device",
                 &format!(

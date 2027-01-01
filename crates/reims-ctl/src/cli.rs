@@ -2311,7 +2311,11 @@ fn command(
             std::fs::write(p, script)?;
             crate::os::set_mode(p, 0o755)?;
             println!("wrote {}", p.display());
-
+        }
+        None => print!("{script}"),
+    }
+    Ok(())
+}
 #[derive(serde::Serialize)]
 struct CapabilityDocument {
     version: String,
@@ -2344,12 +2348,6 @@ fn capabilities(json: bool) -> Result<()> {
 
 fn capability_json() -> Result<String> {
     Ok(serde_json::to_string_pretty(&capability_document())?)
-}
-
-        }
-        None => print!("{script}"),
-    }
-    Ok(())
 }
 
 /// The name the interface writes a VM's script under in its directory ([`start_script`]).

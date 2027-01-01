@@ -2571,6 +2571,8 @@ pub fn other_suspended(
         Some(why) => bail!("can't tell whether {whether}: {why}"),
         None => Ok(None),
     }
+}
+
 /// Readies the VM's directory for a run of QEMU: its logs rotated, and the QMP socket's
 /// directory made, its path refused where it is too long for a socket
 /// ([`crate::vm::check_socket_path`]). Returns the socket.
