@@ -242,7 +242,8 @@ case "$OS/$ARCH" in
     QEMU_TARGETS=(x86_64-softmmu aarch64-softmmu)
     QEMU_CONFIGURE=(--enable-kvm --disable-sdl --enable-gtk
       --enable-slirp --enable-libusb --enable-spice --enable-gnutls
-      --enable-zstd --disable-vnc-jpeg --disable-curses "$GLIB_LIMIT")
+      --enable-zstd --disable-vnc-jpeg --disable-curses \
+      --disable-brlapi --disable-libiscsi --disable-sndio "$GLIB_LIMIT")
     ;;
   MINGW*/x86_64 | MSYS*/x86_64)
     [[ ${MSYSTEM:-} == CLANG64 ]] || die "on Windows, run this in MSYS2's CLANG64 shell (\"MSYS2 CLANG64\" in the Start menu), whose clang builds the library and QEMU; this is its ${MSYSTEM:-MSYS} shell"
