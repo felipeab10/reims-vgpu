@@ -1,10 +1,9 @@
 // The order of the boot-time install's steps on a full system
-// (RgfxGateInstall.cpp's installBundle and placeBundle): the bundle is built in
-// a staging sibling and swapped over the live tree at the bundle's path, then
-// moved to its place under /System, with a symbolic link at the bundle's path
-// naming it. Every step keeps a whole bundle where Metal looks for it: an
-// install that fails leaves the old tree, and the pass then puts it back in its
-// place.
+// (RgfxGateInstall.cpp's installBundle and placeBundle): the bundle is built in a
+// staging sibling and swapped over the live tree at the bundle's path, then moved
+// to its place under /System, with a symbolic link at the bundle's path naming
+// it. Every step keeps a whole bundle where Metal looks for it: an install that
+// fails leaves the old tree, and the pass then puts it back in its place.
 //
 // No kernel or Graft dependency: the steps take the file system as a
 // parameter, which the kext gives its VNOP calls and the native tests

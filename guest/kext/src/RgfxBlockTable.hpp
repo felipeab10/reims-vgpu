@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "RgfxRegionMapping.hpp"
+#include "RgfxReleaseTable.hpp"
 
 // The most blocks the kext's table hands out at once.
 constexpr uint32_t kRgfxMaxBlocks = 16384;
@@ -30,8 +31,8 @@ constexpr uint32_t kRgfxMaxBlocks = 16384;
 // five apps opened, so the bytes hold a WindowServer started again with a fifth to spare. Its
 // blocks came to 110 to 366 there, and to 1358 with some 70 processes open; the entries hold
 // three times that. Its blocks then held 169.7 MiB, most of it its no-copy buffers' copies and its
-// Managed textures' CPU copies, which lie in its own pages now (the bundle's RgfxSlabs.hpp), as
-// its Managed buffers' do.
+// Managed textures' CPU copies, which lie in the Shared pool now (the bundle's RgfxSlabs.hpp),
+// as its Managed buffers' do.
 constexpr uint64_t kRgfxWindowServerReserveBytes = 160ull << 20;
 constexpr uint32_t kRgfxWindowServerReserveEntries = 4096;
 
@@ -80,6 +81,10 @@ struct RgfxBlock {
 	// the table (its release answered OK, rgfxBlockReleased; a pages block's owner's close
 	// answered, rgfxBlockTakeWired). Null for any other block.
 	void *wired;
+	// For a pages block: the bytes of a process's memory `wired` wires, and the guest physical
+	// address of the first of them (rgfxBlockSetPages). 0 for any other block.
+	uint64_t pagesBytes;
+	uint64_t pagesFirst;
 	// Made for a client that may take the reserve (rgfxBlockAlloc's `mayReserve`): counted in
 	// the table's reservedCount and reservedBytes while it is in the table.
 	bool reserved;
@@ -207,6 +212,8 @@ inline RgfxBlockResult rgfxBlockAlloc(RgfxBlockTable &t, const void *owner, uint
 			b.state = kRgfxBlockLive;
 			b.refused = false;
 			b.wired = nullptr;
+			b.pagesBytes = 0;
+			b.pagesFirst = 0;
 			b.reserved = mayReserve;
 			b.freedAt = 0;
 			t.count++;
@@ -229,24 +236,43 @@ inline RgfxBlockResult rgfxBlockAlloc(RgfxBlockTable &t, const void *owner, uint
 	return kRgfxBlockNoSpace;
 }
 
+// The index of the first block, in offset order, that holds the `length` bytes at `offset` (an
+// empty span at a block's end among them), or -1: as a walk from the first block finds it, by a
+// binary search for the first block that ends at or past `offset`, the blocks before it ending
+// short of it, then a walk on while blocks start at or before it. The blocks never overlap, so
+// their ends rise with their offsets.
+inline int64_t rgfxBlockHolding(const RgfxBlockTable &t, uint64_t offset, uint64_t length)
+{
+	uint32_t lo = 0, hi = t.count;
+	while (lo < hi) {
+		const uint32_t mid = lo + (hi - lo) / 2;
+		if (t.blocks[mid].offset + t.blocks[mid].size < offset)
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	for (uint32_t i = lo; i < t.count && t.blocks[i].offset <= offset; i++) {
+		const RgfxBlock &b = t.blocks[i];
+		if (offset - b.offset <= b.size && length <= b.size - (offset - b.offset))
+			return static_cast<int64_t>(i);
+	}
+	return -1;
+}
+
 // Pins the live block of `owner` that holds the `length` bytes at `offset`, for a create that
-// names them: false where no such block does.
+// names them: false where no such block does (rgfxBlockHolding's).
 inline bool rgfxBlockPin(RgfxBlockTable &t, const void *owner, uint64_t offset, uint64_t length,
                          RgfxBlockPin *pin)
 {
-	for (uint32_t i = 0; i < t.count; i++) {
-		RgfxBlock &b = t.blocks[i];
-		if (b.offset > offset)
-			return false;
-		if (offset - b.offset <= b.size && length <= b.size - (offset - b.offset)) {
-			if (b.owner != owner || b.state != kRgfxBlockLive)
-				return false;
-			b.pins++;
-			*pin = {b.offset, b.serial};
-			return true;
-		}
-	}
-	return false;
+	const int64_t at = rgfxBlockHolding(t, offset, length);
+	if (at < 0)
+		return false;
+	RgfxBlock &b = t.blocks[at];
+	if (b.owner != owner || b.state != kRgfxBlockLive)
+		return false;
+	b.pins++;
+	*pin = {b.offset, b.serial};
+	return true;
 }
 
 // Gives back a pin; nothing where its block has gone since.
@@ -256,19 +282,15 @@ inline bool rgfxBlockPin(RgfxBlockTable &t, const void *owner, uint64_t offset, 
 inline bool rgfxBlockPinAny(RgfxBlockTable &t, uint64_t offset, uint64_t length,
                             RgfxBlockPin *pin)
 {
-	for (uint32_t i = 0; i < t.count; i++) {
-		RgfxBlock &b = t.blocks[i];
-		if (b.offset > offset)
-			return false;
-		if (offset - b.offset <= b.size && length <= b.size - (offset - b.offset)) {
-			if (b.state != kRgfxBlockLive)
-				return false;
-			b.pins++;
-			*pin = {b.offset, b.serial};
-			return true;
-		}
-	}
-	return false;
+	const int64_t at = rgfxBlockHolding(t, offset, length);
+	if (at < 0)
+		return false;
+	RgfxBlock &b = t.blocks[at];
+	if (b.state != kRgfxBlockLive)
+		return false;
+	b.pins++;
+	*pin = {b.offset, b.serial};
+	return true;
 }
 
 // The context the BLOCK_RELEASE of the block at `offset` names: a shared block's last holder's.
@@ -303,6 +325,30 @@ inline bool rgfxBlockSetWired(RgfxBlockTable &t, uint64_t offset, void *wired)
 		return false;
 	t.blocks[at].wired = wired;
 	return true;
+}
+
+// The pages block at `offset` wires `bytes` of a process's memory, the first at guest physical
+// address `first`, for as long as it holds its wired pages (rgfxBlockSetWired).
+inline void rgfxBlockSetPages(RgfxBlockTable &t, uint64_t offset, uint64_t first, uint64_t bytes)
+{
+	int64_t at = rgfxBlockIndex(t, offset);
+	if (at < 0)
+		return;
+	t.blocks[at].pagesFirst = first;
+	t.blocks[at].pagesBytes = bytes;
+}
+
+// Whether a pages block of the table wires the `bytes` of memory whose first lies at guest physical
+// address `first`: one more block over them, as another process's over memory both map is, wires no
+// more of the guest's memory.
+inline bool rgfxBlockWiresPages(const RgfxBlockTable &t, uint64_t first, uint64_t bytes)
+{
+	for (uint32_t i = 0; bytes != 0 && i < t.count; i++) {
+		const RgfxBlock &b = t.blocks[i];
+		if (b.pagesFirst == first && b.pagesBytes == bytes && b.wired != nullptr)
+			return true;
+	}
+	return false;
 }
 
 // The block at `offset`, which stays in the table, holds `wire`, a wiring of pages the device may
@@ -396,16 +442,26 @@ inline RgfxBlockResult rgfxBlockFree(RgfxBlockTable &t, const void *owner, uint6
 	return kRgfxBlockOk;
 }
 
-// The first freed block with no BLOCK_UNSHARE still to post, now releasing: its release is the
-// caller's to post. False where none is.
-inline bool rgfxBlockNextRelease(RgfxBlockTable &t, RgfxBlock *block)
+// The first freed block with no BLOCK_UNSHARE still to post, and, where `shares` is given, of a
+// context that may take one more of the releases in flight (rgfxReleaseMayTake), now releasing:
+// its release is the caller's to post. False where none is. `shares` has no default: the kext's
+// worker without them would let one process's releases fill the table and hold every other's.
+inline bool rgfxBlockNextRelease(RgfxBlockTable &t, RgfxBlock *block,
+                                 const RgfxReleaseShares *shares)
 {
+	// The block passed over last, whose context's next blocks are passed over uncounted.
+	const RgfxBlock *over = nullptr;
 	for (uint32_t i = 0; i < t.count; i++) {
-		if (t.blocks[i].state == kRgfxBlockFreed && !t.blocks[i].unshares) {
-			t.blocks[i].state = kRgfxBlockReleasing;
-			*block = t.blocks[i];
-			return true;
+		RgfxBlock &b = t.blocks[i];
+		if (b.state != kRgfxBlockFreed || b.unshares || (over && over->context == b.context))
+			continue;
+		if (shares && !rgfxReleaseMayTake(*shares, b.context)) {
+			over = &b;
+			continue;
 		}
+		b.state = kRgfxBlockReleasing;
+		*block = b;
+		return true;
 	}
 	return false;
 }
@@ -438,6 +494,20 @@ inline void rgfxBlockReleased(RgfxBlockTable &t, uint64_t offset, uint64_t seria
 		t.blocks[at].state = kRgfxBlockKept;
 		t.blocks[at].refused = true;
 	}
+}
+
+// The device answered the release of the block at `offset` of `serial` with its GPU lost
+// (RGFX_STATUS_LOST): it is kept for good, no one's, its release never posted again, and holds
+// `wire`, the wiring its surface's cache held of its pages, where it holds none of its own, so the
+// pages never go back to macOS. True where it holds `wire` now; false where the caller lets `wire`
+// go. Nothing where that block has gone since.
+inline bool rgfxBlockLost(RgfxBlockTable &t, uint64_t offset, uint64_t serial, void *wire)
+{
+	if (!rgfxBlockReleasingAt(t, offset, serial))
+		return false;
+	rgfxBlockReleased(t, offset, serial, false);
+	rgfxBlockKeepAt(t, offset);
+	return rgfxBlockHoldWire(t, offset, wire);
 }
 
 // Posts again the release of every block kept after the device refused it (an object of some

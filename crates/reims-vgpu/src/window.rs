@@ -8,13 +8,15 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use reims_vgpu_graphics::wire::{
     RGFX_POINTER_BUTTON_EXTRA, RGFX_POINTER_BUTTON_LEFT, RGFX_POINTER_BUTTON_MIDDLE,
-    RGFX_POINTER_BUTTON_RIGHT, RGFX_POINTER_BUTTON_SIDE,
+    RGFX_POINTER_BUTTON_RIGHT, RGFX_POINTER_BUTTON_SIDE, RGFX_SCROLL_PHASE_BEGAN,
+    RGFX_SCROLL_PHASE_CANCELLED, RGFX_SCROLL_PHASE_CHANGED, RGFX_SCROLL_PHASE_ENDED,
+    RGFX_SCROLL_PHASE_MAY_BEGIN, RGFX_SCROLL_PHASE_NONE,
 };
-use reims_vgpu_graphics::{PointerLink, Spot};
+use reims_vgpu_graphics::{PointerLink, ScrollStep, Spot};
 use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_window::{
-    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, Landed, PointerBeyond,
-    PointerMotion, Window, WindowConfig,
+    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, GuestScroll, Landed,
+    MomentumPhase, PointerBeyond, PointerMotion, ScrollPhase, Window, WindowConfig,
 };
 
 use crate::entry;
@@ -106,18 +108,71 @@ impl PointerMotion for GuestMouse {
         self.link.get()?.cursor_hidden_for()
     }
 
+    fn settle(&self, ns: u64) {
+        if let Some(link) = self.link.get() {
+            link.settle(ns);
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.link.get().is_some_and(PointerLink::settled)
+    }
+
+    fn end(&self) {
+        if let Some(link) = self.link.get() {
+            link.end_motion();
+        }
+    }
+
+    fn unanswered_for(&self) -> u64 {
+        self.link.get().map_or(0, PointerLink::unanswered_for)
+    }
+
     fn moved(&self, by: (i32, i32), wheel: i32, buttons: u32) -> bool {
         self.link
             .get()
             .is_some_and(|link| link.motion(by.0, by.1, wheel, buttons))
     }
 
-    /// The device's `SCROLL` (docs/graphics-kext/design.md, "Scrolling"), whose sideways is to
-    /// the right where the window's is to the left.
-    fn scrolled(&self, (up, left): (i32, i32), precise: bool) -> bool {
-        self.link
-            .get()
-            .is_some_and(|link| link.scroll((up, left.saturating_neg()), precise))
+    /// The device's `SCROLL` or `SCROLL_STEP` (docs/graphics-kext/design.md, "Scrolling"), whose
+    /// sideways is to the right where the window's is to the left.
+    fn scrolled(&self, scroll: GuestScroll) -> bool {
+        let (up, left) = scroll.delta;
+        let delta = (up, left.saturating_neg());
+        let (notches, fine) = if scroll.precise {
+            ((0, 0), delta)
+        } else {
+            (delta, (0, 0))
+        };
+        self.link.get().is_some_and(|link| {
+            link.scroll(ScrollStep {
+                notches,
+                fine,
+                glide: scroll.glide,
+                end: false,
+                coast: scroll.coast,
+                phase: match scroll.phase {
+                    ScrollPhase::None => RGFX_SCROLL_PHASE_NONE,
+                    ScrollPhase::MayBegin => RGFX_SCROLL_PHASE_MAY_BEGIN,
+                    ScrollPhase::Began => RGFX_SCROLL_PHASE_BEGAN,
+                    ScrollPhase::Changed => RGFX_SCROLL_PHASE_CHANGED,
+                    ScrollPhase::Ended => RGFX_SCROLL_PHASE_ENDED,
+                    ScrollPhase::Cancelled => RGFX_SCROLL_PHASE_CANCELLED,
+                },
+                momentum: match scroll.momentum {
+                    MomentumPhase::None => RGFX_SCROLL_PHASE_NONE,
+                    MomentumPhase::Began => RGFX_SCROLL_PHASE_BEGAN,
+                    MomentumPhase::Changed => RGFX_SCROLL_PHASE_CHANGED,
+                    MomentumPhase::Ended => RGFX_SCROLL_PHASE_ENDED,
+                },
+            })
+        })
+    }
+
+    fn end_glide(&self) {
+        if let Some(link) = self.link.get() {
+            link.end_glide();
+        }
     }
 }
 
@@ -129,8 +184,9 @@ impl PointerMotion for GuestMouse {
 pub(crate) struct Desktop {
     /// The device's link, once it is made.
     link: Arc<OnceLock<PointerLink>>,
-    /// Each display's window, by its id, once they are made: `None` for a display without one.
-    windows: OnceLock<Vec<Option<Weak<Window>>>>,
+    /// Each display's window, by its id, once they are made: `None` for a display without one,
+    /// and for one unplugged.
+    windows: Mutex<Vec<Option<Weak<Window>>>>,
     /// Where the drag's pointer last landed while away, until it comes back or drops: the
     /// display whose window puts the host's pointer over it at the drag's end
     /// ([`PointerBeyond::dropped`]).
@@ -145,7 +201,7 @@ impl Desktop {
     pub(crate) fn new(link: Arc<OnceLock<PointerLink>>) -> Arc<Desktop> {
         Arc::new(Desktop {
             link,
-            windows: OnceLock::new(),
+            windows: Mutex::new(Vec::new()),
             landed: Mutex::new(None),
             #[cfg(test)]
             handed: Mutex::new(Vec::new()),
@@ -154,7 +210,14 @@ impl Desktop {
 
     /// The displays' windows, display `i`'s at `i`.
     pub(crate) fn set_windows(&self, windows: Vec<Option<Weak<Window>>>) {
-        let _ = self.windows.set(windows);
+        *self.windows.lock() = windows;
+    }
+
+    /// Display `display`'s window, opened at its plug, or `None` at its unplug.
+    pub(crate) fn set_window(&self, display: usize, window: Option<Weak<Window>>) {
+        if let Some(at) = self.windows.lock().get_mut(display) {
+            *at = window;
+        }
     }
 
     /// Display `display`'s window's side of the desktop, which `config` takes as its
@@ -168,11 +231,8 @@ impl Desktop {
 
     /// Display `display`'s window, while it lives.
     fn window(&self, display: u32) -> Option<Arc<Window>> {
-        self.windows
-            .get()?
-            .get(display as usize)?
-            .as_ref()?
-            .upgrade()
+        let windows = self.windows.lock();
+        windows.get(display as usize)?.as_ref()?.upgrade()
     }
 }
 
@@ -260,12 +320,6 @@ impl WindowLink {
         WindowLink { window }
     }
 
-    /// The window, for the tests' look at it.
-    #[cfg(test)]
-    pub(crate) fn window(&self) -> &Window {
-        &self.window
-    }
-
     /// The window, held weakly: the [`Desktop`]'s hold, which keeps it alive no longer.
     pub(crate) fn weak(&self) -> Weak<Window> {
         Arc::downgrade(&self.window)
@@ -276,6 +330,6 @@ impl Drop for WindowLink {
     /// Closes the window, as an entry: it waits for nothing, and what the window lets go of here
     /// (the host's window callbacks, the sink) is released on this thread.
     fn drop(&mut self) {
-        entry::run(|_| self.window.close());
+        entry::run(|| self.window.close());
     }
 }

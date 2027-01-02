@@ -28,7 +28,7 @@
  * host posts its command buffers' completions on, and a reader over it; the device's
  * ringless reader takes the replies the kext hands back from the control ring (deliver).
  *
- * DRIVEN BY THE COMPLETION THREAD. The read is `pump()` (alias `drainReplies()`). The
+ * DRIVEN BY THE COMPLETION THREAD. The read is `pump()`. The
  * process's completion thread (RgfxCompletionThread) drives each queue's reader: it
  * pumps, arms the ring (armAndCheck: `armed` set, so the host raises the vector for its
  * next completion) and sleeps in the kext until the vector shows a record for it. While
@@ -66,6 +66,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "RgfxCompletionThread.hpp"
 #include "RgfxRingRoomEvents.hpp"
 #include "reims_graphics_wire.h"
 
@@ -152,6 +153,13 @@ public:
 	/// Fires this reader's listeners for `msg`'s shared event, in registration order.
 	void signalled(const RgfxEventSignalled &msg);
 
+	/// Around the import of another process's shared event, from before the ask to after its
+	/// listener's registration. The host signals the event's id from the import on, ahead of the
+	/// listener: meanwhile a signal of an id with no listener is kept, and addEventListener hands
+	/// it over, the highest where there were several, as an event's value only rises.
+	void beginEventImport();
+	void endEventImport();
+
 	/// Hands each RGFX_EVT_SUBMIT_ROOM this reader reads to `room` (arrived): a queue's reader,
 	/// to its submission ring's writer (RgfxRingWriter::setRoomEvents).
 	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room);
@@ -163,9 +171,6 @@ public:
 	/// malformed message size (a broken ring). Once stopped (stop), it reads nothing and fails
 	/// every completion expected, returning how many.
 	uint32_t pump();
-
-	/// Alias for pump() (the device's boot-thread name).
-	uint32_t drainReplies() { return pump(); }
 
 	/// Arms the ring (its `armed` set to 1, so the host raises the vector with its next
 	/// completion), then, after a full fence, whether the host published records this has
@@ -185,8 +190,46 @@ public:
 	/// with no wake of the completion thread (RgfxCmdBuffer's rgfxPost).
 	bool holdsSubmitted(uint64_t seqno);
 
+	/// Whether the ring holds, among the records not yet taken, the host's word that the command
+	/// buffer submitted at `seqno` is scheduled: its RGFX_EVT_CB_SCHEDULED, or the CB_COMPLETE
+	/// that stands for one. Reads as holdsSubmitted reads.
+	bool holdsScheduled(uint64_t seqno);
+
 	/// The most records holdsSubmitted reads.
 	static constexpr uint32_t kLookRecords = 64;
+
+	/// Where the host's word that the buffer submitted at `seqno` is submitted stands, for a
+	/// thread that waits for it (RgfxCmdBuffer's rgfxWaitFor): on the ring and not yet taken
+	/// (holdsSubmitted), taken already (its registration is gone: its handler has run or runs
+	/// on the taking thread), or still to come.
+	enum SubmittedLook { kSubmittedOnRing, kSubmittedTaken, kSubmittedToCome };
+
+	/// Where the word for `seqno` stands (SubmittedLook), the registration and the ring read
+	/// under one hold of the lock, so the consumer's take falls on one side of the look.
+	SubmittedLook lookSubmitted(uint64_t seqno);
+
+	/// The kext's wait the completion thread that drives this reader sleeps in, its context, and
+	/// the wake count the thread sleeps at (RgfxCompletionThread::kAwake while it does not):
+	/// a thread that waits for a buffer's submission sleeps in the wait too, as the vector's
+	/// filter wakes every waiter of the process, but only beside the thread asleep at the count
+	/// it knows, so a record the thread takes has woken it as well
+	/// (RgfxCompletionThread.hpp). Given by the thread as it adds the reader, before the
+	/// reader is driven; none for a reader no thread drives.
+	struct KextWait {
+		RgfxCompletionThread::WaitFn wait = nullptr;
+		void *context = nullptr;
+		std::shared_ptr<const std::atomic<uint64_t>> asleepAt;
+	};
+	void setKextWait(KextWait wait)
+	{
+		std::lock_guard<std::mutex> guard(m_lock);
+		m_kextWait = std::move(wait);
+	}
+	KextWait kextWait()
+	{
+		std::lock_guard<std::mutex> guard(m_lock);
+		return m_kextWait;
+	}
 
 	/// Stops reading the ring for good: pump() and armAndCheck() touch it no more, so its
 	/// block can go back to the region (the queue's end) though the completion thread still
@@ -226,6 +269,13 @@ public:
 	bool awaitingReflection(uint64_t seqno);
 
 private:
+	/// holdsSubmitted (`submitted`) or holdsScheduled: the record of `seqno` among the records not
+	/// yet taken.
+	bool holds(uint64_t seqno, bool submitted);
+
+	/// holds's read of the ring, with the lock held.
+	bool holdsLocked(uint64_t seqno, bool submitted);
+
 	/// One event listener: its obj_id and its handler, kept by token.
 	struct EventListener {
 		uint64_t obj_id;
@@ -253,6 +303,7 @@ private:
 	bool m_closed = false; // close() or stop(): the ring is not read again
 	std::atomic<bool> m_stopped{false}; // stop(), set under m_lock
 	std::atomic<bool> m_driven{false};
+	KextWait m_kextWait; // setKextWait, under m_lock
 
 	std::unordered_map<uint64_t, CompletionHandler> m_completions;
 	std::unordered_map<uint64_t, ScheduledHandler> m_scheduled;
@@ -260,6 +311,8 @@ private:
 	std::unordered_map<uint64_t, ReflectionHandler> m_reflections;
 	std::unordered_map<uint64_t, RgfxPipelineReply> m_earlyReflections;
 	std::unordered_map<uint64_t, EventListener> m_eventListeners;
+	uint32_t m_eventImports = 0; // beginEventImport's under way
+	std::unordered_map<uint64_t, RgfxEventSignalled> m_unheardSignals; // by obj_id, while any is
 	uint64_t m_nextToken;
 	RgfxReplyReader *m_eventsTo = nullptr; // setEventsTo: borrowed
 	std::shared_ptr<RgfxRingRoomEvents> m_room; // setRoomEvents'

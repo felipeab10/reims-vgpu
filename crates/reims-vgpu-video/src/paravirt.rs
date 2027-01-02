@@ -29,12 +29,14 @@
     clippy::mod_module_files
 )]
 
-pub mod atom;
+pub(crate) mod atom;
 mod counts;
 pub mod decoder;
 pub mod encoder;
+#[cfg(test)]
+mod fuzz;
 mod host;
-pub mod image_description;
+pub(crate) mod image_description;
 mod known_keys;
 mod lists;
 pub mod message;
@@ -44,18 +46,19 @@ pub mod message;
 pub mod names;
 #[cfg(not(any(test, feature = "testkit")))]
 mod names;
-pub mod plist;
+pub(crate) mod plist;
 pub mod sample_buffer;
+mod saved;
 mod session;
 pub mod status;
 
 pub use decoder::{
-    Backend, BackendDecoder, Decoded, DecoderConfig, LandedBy, OutputAlignment, Stream, TileLimits,
-    TileRegion,
+    Backend, BackendDecoder, DecodeError, Decoded, DecoderConfig, LandedBy, OutputAlignment,
+    Stream, TileLimits, TileRegion,
 };
 pub use encoder::{BackendEncoder, Encoder, EncoderBackend, EncoderConfig, SourceFrame};
-pub use host::{Answer, Codec, Decoder, Host};
-pub use session::{LentSurface, Link, surface_release};
+pub use host::{Answer, Codec, Decoder, Host, SavedSession};
+pub use session::{Lend, LentSurface, Link, Ready, SessionKind, surface_release};
 
 /// Why guest bytes could not be read.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -75,12 +78,12 @@ impl WireError {
     }
 }
 
-/// The code a session counts each message of the guest's it cannot read under ([`Link::count`]),
-/// its line logged once a boot for each kind of [`WireError`]: the message is carried out no
-/// further.
+/// The code a session counts each message of the guest's it cannot read under
+/// ([`Link::count_degradation`]), its line logged once a boot for each kind of [`WireError`]: the
+/// message is carried out no further.
 pub const MESSAGE_UNREAD: &str = "vt-message-unread";
 
 /// The code an encoder session counts each property set under that its running encoder cannot
-/// take ([`Link::count`]), its line logged once a boot for each property: the set is answered
-/// the encoder's status, and the property keeps its earlier value.
+/// take ([`Link::count_degradation`]), its line logged once a boot for each property: the set is
+/// answered the encoder's status, and the property keeps its earlier value.
 pub const ENCODER_PROPERTY_REFUSED: &str = "vt-encoder-property-refused";

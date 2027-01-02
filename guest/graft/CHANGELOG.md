@@ -5,6 +5,48 @@ Each release of Graft, newest first. A version is the kext's
 that lists `ai.aneesiqbal.graft` 0.1.0 in its `OSBundleLibraries` loads with
 each later release that keeps it.
 
+## 0.5.0
+
+**Upgrading**
+
+- Rebuild every bound consumer with this release's SDK. The manifest format is
+  now version 6 for x86-64 and version 7 for arm64e, and Graft reads no other.
+  It refuses a consumer built with an earlier SDK by naming its version.
+- An owned client needs no rebuild. `Graft.h` is unchanged, and Graft still
+  declares `OSBundleCompatibleVersion` 0.1.0.
+- The arm64 boot firmware hands over nothing new.
+
+**Binding**
+
+- A class in `graft.json` can name a `sibling`, a concrete Apple subclass of
+  it. Every pure slot of a class holds one stub, so a release that reordered a
+  class's pure methods at the same size and slot count would have bound, and
+  the consumer's methods would have answered each other's calls. With a
+  sibling, Graft checks at bind that the sibling has the consumer's method in
+  each such slot, and refuses the consumer by class, slot and method when it
+  does not. A class that names none binds as before
+  ([docs/manifest.md](docs/manifest.md#siblings)).
+
+## 0.4.1
+
+**Upgrading**
+
+- An arm64 synthesized display rebuilds against this release's SDK to bind on
+  macOS 27.3. A display built against an earlier SDK still binds where it did
+  before, and Graft refuses it by name on 27.3. The kexts do not change, and
+  Graft still declares `OSBundleCompatibleVersion` 0.1.0.
+- The arm64 boot firmware hands over nothing new.
+
+**The SDK**
+
+- The `IOMobileFramebufferLegacy` stand-in reserves twice the room for the live
+  class's fields. On macOS 27.3 the live class outgrew the old reserve, so Graft
+  refused a synthesized display's bind by name, as it does wherever the live
+  class is larger than the reserve. The reserve now covers 27.3 with room for
+  several releases of growth. Every other count and table Graft checks at bind
+  is unchanged from macOS 27.2.1, and the stand-in's symbols are the same on
+  macOS 13.6 to 27.3.
+
 ## 0.4.0
 
 **Upgrading**

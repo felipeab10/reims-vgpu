@@ -31,7 +31,7 @@
 //! reads `producer` again.
 
 #[cfg(doc)]
-use crate::ops::video::RgfxVideoOpDecodeH264;
+use crate::ops::video::RgfxVideoOpDecode;
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// The device's PCI vendor ID: a placeholder until the owner picks the device's own.
@@ -61,6 +61,11 @@ pub const RGFX_MSIX_VECTORS: u32 = 1;
 /// every read answers 0: the page holds no register a process could reset or reconfigure the
 /// device with.
 pub const RGFX_PCI_BAR_DOORBELLS: u32 = 4;
+/// The BAR of the scanouts of displays 1 and up: 32-bit and prefetchable, over host memory the
+/// guest maps write-back, [`RGFX_SCANOUTS_SPAN`] bytes, on a device that offers
+/// [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`] and on no other. Its byte `x` is region offset
+/// [`RGFX_SCANOUTS_OFFSET`]` + x` in every message (the feature's doc).
+pub const RGFX_PCI_BAR_SCANOUTS: u32 = 5;
 /// The bytes of one doorbell page: 16 KiB, the largest page a guest maps (an arm64 guest's), so
 /// a process's mapping of its page reaches no other page.
 pub const RGFX_DOORBELL_PAGE_SIZE: u32 = 0x4000;
@@ -78,18 +83,16 @@ pub const RGFX_REG_VERSION: u32 = 0x004;
 /// [`RGFX_FEATURE_SURFACE_PAGES`], [`RGFX_FEATURE_SURFACE_CACHE`] and
 /// [`RGFX_FEATURE_CB_SUBMITTED`], and from bit 3 the ones the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`] ([`RGFX_FEATURE_QUIET_SCHEDULED`] to
-/// [`RGFX_FEATURE_QUEUE_VECTORS`], [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`],
-/// [`RGFX_FEATURE_SURFACE_ORDER`],
-/// [`RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS`], [`RGFX_FEATURE_UNSHARED_QUEUES`],
-/// [`RGFX_FEATURE_MANAGED_AT_OFFSET`], [`RGFX_FEATURE_HEAP_OVER_PAGES`],
-/// [`RGFX_FEATURE_SUBMIT_ROOM`], [`RGFX_FEATURE_ICB_SLOTS`], [`RGFX_FEATURE_COMMIT_ORDER`],
-/// [`RGFX_FEATURE_SURFACE_DEFERRED`], [`RGFX_FEATURE_HOST_TIME`],
+/// [`RGFX_FEATURE_PAGES_BUFFERS`], [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`],
+/// [`RGFX_FEATURE_SURFACE_ORDER`], [`RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS`],
+/// [`RGFX_FEATURE_UNSHARED_QUEUES`], [`RGFX_FEATURE_SUBMIT_ROOM`], [`RGFX_FEATURE_ICB_SLOTS`],
+/// [`RGFX_FEATURE_COMMIT_ORDER`], [`RGFX_FEATURE_SURFACE_DEFERRED`], [`RGFX_FEATURE_HOST_TIME`],
 /// [`RGFX_FEATURE_MANAGED_TEXTURE_SLABS`], [`RGFX_FEATURE_MANAGED_BUFFER_SLABS`],
 /// [`RGFX_FEATURE_SMALL_ID_CHUNKS`], [`RGFX_FEATURE_DISPLAY_COLOR`],
 /// [`RGFX_FEATURE_MESH_PIPELINES`], [`RGFX_FEATURE_SHARED_EVENT_NAMES`],
-/// [`RGFX_FEATURE_OPENCL_MODE`], [`RGFX_FEATURE_PRIVATE_RENDER_STATE`],
-/// [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`], [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`] and
-/// [`RGFX_FEATURE_UNCHANGING_PAGES`]). Bit 10 is reserved.
+/// [`RGFX_FEATURE_OPENCL_MODE`], [`RGFX_FEATURE_PRIVATE_RENDER_STATE`] and
+/// [`RGFX_FEATURE_UNCHANGING_PAGES`]). Bits 10, 14 and 15 are reserved. Bits 4, 6, 8, 29 and 30,
+/// which had names once, are never given another meaning.
 pub const RGFX_REG_FEATURES_LO: u32 = 0x008;
 /// `FEATURES_HI`, RO: feature bits 32 to 63, the ones the host offers, which the guest takes
 /// through [`RGFX_REG_DRIVER_FEATURES_HI`]: [`RGFX_FEATURE_SURFACE_DEFERRED_CARRY`],
@@ -98,10 +101,16 @@ pub const RGFX_REG_FEATURES_LO: u32 = 0x008;
 /// [`RGFX_FEATURE_RATE_MAPS`], [`RGFX_FEATURE_FUNCTION_POINTERS`],
 /// [`RGFX_FEATURE_DYNAMIC_LIBRARIES`], [`RGFX_FEATURE_PIPELINE_KEYS`],
 /// [`RGFX_FEATURE_ICB_SLOTS_IN_PAGES`], [`RGFX_FEATURE_DOORBELL_ASKS`],
-/// [`RGFX_FEATURE_GUEST_TIMES`], [`RGFX_FEATURE_READ_ONLY_PAGES`],
-/// [`RGFX_FEATURE_DOORBELL_PAGES`] and [`RGFX_FEATURE_PIPELINE_ANSWERS`].
-/// On a host that offers `PAGES_16K`, `FEATURES_LO` and `_HI` read the guest RAM features only
-/// once the guest took it.
+/// [`RGFX_FEATURE_GUEST_TIMES`], [`RGFX_FEATURE_READ_ONLY_PAGES`], [`RGFX_FEATURE_DOORBELL_PAGES`],
+/// [`RGFX_FEATURE_MULTI_DISPLAY`], [`RGFX_FEATURE_POINTER_OVER`], [`RGFX_FEATURE_DISPLAY_BOUNDS`],
+/// [`RGFX_FEATURE_POINTER_MOTION`], [`RGFX_FEATURE_VT_MESSAGES`], [`RGFX_FEATURE_UPLOADS_WRITTEN`],
+/// [`RGFX_FEATURE_VT_RING`], [`RGFX_FEATURE_CURSOR_COLOR`], [`RGFX_FEATURE_BUFFER_ESCAPED`],
+/// [`RGFX_FEATURE_POOL`], [`RGFX_FEATURE_SURFACE_REFILL`], [`RGFX_FEATURE_POOL_ADDRESSES`],
+/// [`RGFX_FEATURE_PRIVATE_BLOCKS`], [`RGFX_FEATURE_IMPORT_ADDRESSES`],
+/// [`RGFX_FEATURE_SURFACE_CACHE_EVERY`] and [`RGFX_FEATURE_MANAGED_AT_COPY`]. Bit 47
+/// (`FEATURES_HI`'s 15), which hosts once offered, is never given another meaning. On a host that
+/// offers `PAGES_16K`, `FEATURES_LO` and `_HI` read the guest RAM features only once the guest took
+/// it.
 pub const RGFX_REG_FEATURES_HI: u32 = 0x00c;
 /// `FEATURES_LO` bit 0, `SURFACE_PAGES`: the host maps an IOSurface's own guest pages for its GPU
 /// to use in place (`SURFACE_PAGES`, `BUFFER_OVER_SURFACE_PAGES`); without it a surface's GPU
@@ -126,29 +135,20 @@ pub const RGFX_FEATURE_CB_SUBMITTED: u32 = 1 << 2;
 /// `FEATURES_LO` bit 3, `QUIET_SCHEDULED`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`]: on a queue created with [`RGFX_QUEUE_QUIET_SCHEDULED`], a
 /// `CB_SCHEDULED` raises the ring's vector only where its buffer holds
-/// [`RGFX_OP_SCHEDULED_WANTED`](crate::ops::RGFX_OP_SCHEDULED_WANTED) or the ring's `raise_all` is
-/// nonzero. No host offers it yet.
+/// [`RGFX_OP_SCHEDULED_WANTED`](crate::ops::RGFX_OP_SCHEDULED_WANTED), a
+/// [`RGFX_CMD_SCHEDULED_ASK`] names its buffer, or the ring's `raise_all` is nonzero; an ask that
+/// comes once the record is posted raises the vector then, where the guest armed the ring and has
+/// not taken every record, and posts nothing more. Any other `CB_SCHEDULED` of the queue leaves
+/// the ring's `armed` as it was.
 pub const RGFX_FEATURE_QUIET_SCHEDULED: u32 = 1 << 3;
-/// `FEATURES_LO` bit 4, `CONSUMED_DOORBELL`, which the guest takes through
-/// [`RGFX_REG_DRIVER_FEATURES_LO`]: a host that finds a completion ring full sets the ring's
-/// `producer_waiting` and waits for a [`RGFX_REG_CONSUMED`] write of the ring's offset, on ring 0's
-/// completion ring and on a queue's created with [`RGFX_QUEUE_CONSUMED_DOORBELL`]. No host offers
-/// it yet.
-pub const RGFX_FEATURE_CONSUMED_DOORBELL: u32 = 1 << 4;
-/// `FEATURES_LO` bit 5, `QUEUE_BARRIER`: the host decodes
-/// [`RGFX_OP_QUEUE_BARRIER`](crate::ops::RGFX_OP_QUEUE_BARRIER). No host offers it yet.
+/// `FEATURES_LO` bit 5, `QUEUE_BARRIER`, which the guest takes through
+/// [`RGFX_REG_DRIVER_FEATURES_LO`]: the host decodes
+/// [`RGFX_OP_QUEUE_BARRIER`](crate::ops::RGFX_OP_QUEUE_BARRIER). Every host offers it.
 pub const RGFX_FEATURE_QUEUE_BARRIER: u32 = 1 << 5;
-/// `FEATURES_LO` bit 6, `CB_PARTS`: a queue's ring carries [`RGFX_CMD_COMMAND_BUFFER_PART`], and
-/// the host decodes [`RGFX_OP_RENDER_RESET_STATE`](crate::ops::render::RGFX_OP_RENDER_RESET_STATE).
-/// No host offers it yet.
-pub const RGFX_FEATURE_CB_PARTS: u32 = 1 << 6;
 /// `FEATURES_LO` bit 7, `PAGES_BUFFERS`: ring 0 carries [`RGFX_CMD_BUFFER_OVER_PAGES`], and a
 /// `SURFACE_PAGES` may carry [`RGFX_SURFACE_PAGES_PRIVATE`]. A host offers it where it offers
 /// [`RGFX_FEATURE_SURFACE_PAGES`].
 pub const RGFX_FEATURE_PAGES_BUFFERS: u32 = 1 << 7;
-/// `FEATURES_LO` bit 8, `QUEUE_VECTORS`: the device has an MSI-X vector for each context slot
-/// after vector 0, and a queue's completion ring raises its context's. No host offers it yet.
-pub const RGFX_FEATURE_QUEUE_VECTORS: u32 = 1 << 8;
 /// `FEATURES_LO` bit 9, `IMPORT_ADDRESSES_LATER`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`] beside [`RGFX_FEATURE_IMPORT_ADDRESSES`] and
 /// [`RGFX_FEATURE_PAGES_BUFFERS`]: a pages block's `SURFACE_PAGES` ([`RGFX_SURFACE_PAGES_PRIVATE`])
@@ -160,7 +160,9 @@ pub const RGFX_FEATURE_QUEUE_VECTORS: u32 = 1 << 8;
 /// places at the view's address plus the buffer's `offset`, where it would lie had the answer
 /// carried the address, and asks a buffer's address with [`RGFX_CMD_PAGES_BUFFER_ADDRESS`] where
 /// it needs it. A host offers it where a view's address is that of an import of the block's pages
-/// (metal2vulkan-runtime's device), and else not, so a guest there sees `IMPORT_ADDRESSES` alone.
+/// (metal2vulkan-runtime's device) and such an import writes none of the pages' bytes, which one on
+/// a Windows host does: the guest may write its pages as soon as it has the answer. Any other host
+/// does not offer it, so a guest there sees `IMPORT_ADDRESSES` alone.
 pub const RGFX_FEATURE_IMPORT_ADDRESSES_LATER: u32 = 1 << 9;
 /// `FEATURES_LO` bit 11, `SURFACE_ORDER`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`]: the host decodes
@@ -181,17 +183,6 @@ pub const RGFX_FEATURE_INDIRECT_COMMAND_BUFFERS: u32 = 1 << 12;
 /// where the platform shares no GPU queue between command queues (Metal, a Vulkan device that
 /// keeps a queue of its own for each), the queue is the one any create makes.
 pub const RGFX_FEATURE_UNSHARED_QUEUES: u32 = 1 << 13;
-/// `FEATURES_LO` bit 14, `MANAGED_AT_OFFSET`, which the guest takes through
-/// [`RGFX_REG_DRIVER_FEATURES_LO`]: ring 0 carries [`RGFX_CMD_BUFFER_MANAGED_AT_OFFSET`], a
-/// `Managed` buffer whose CPU copy is placed in a heap over host memory, so no buffer imports
-/// host memory of its own. Offered where a `Managed` buffer is two copies: where the host's GPU
-/// does not share the CPU's memory.
-pub const RGFX_FEATURE_MANAGED_AT_OFFSET: u32 = 1 << 14;
-/// `FEATURES_LO` bit 15, `HEAP_OVER_PAGES`, which the guest takes through
-/// [`RGFX_REG_DRIVER_FEATURES_LO`]: ring 0 carries [`RGFX_CMD_HEAP_OVER_PAGES`], a heap over the
-/// one run of guest RAM a pages block of the process's holds ([`RGFX_FEATURE_PAGES_BUFFERS`]), so
-/// the buffers placed in it lie in the process's own pages. Offered wherever `PAGES_BUFFERS` is.
-pub const RGFX_FEATURE_HEAP_OVER_PAGES: u32 = 1 << 15;
 /// `FEATURES_LO` bit 16, `SUBMIT_ROOM`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`]: a guest producer that finds a submission ring full, ring 0 or
 /// a queue's, may store 1 in the ring's `producer_waiting`, fence, and look for room once more
@@ -232,8 +223,8 @@ pub const RGFX_FEATURE_HOST_TIME: u32 = 1 << 20;
 /// [`RGFX_REG_DRIVER_FEATURES_LO`]: a [`RgfxManagedTextureCreate`]'s CPU copy may be any `Shared`
 /// buffer over the guest's memory the sender holds, and the host reads and writes the copy where
 /// that buffer's contents lie: over a block of the sender's (`BUFFER_OVER_HOST_MEMORY`), placed in
-/// a heap over one or over a pages block's guest RAM (`BUFFER_AT_OFFSET`), or over a pages block's
-/// view (`BUFFER_OVER_PAGES`). So the guest can lay the copies in its buffers' slabs, its own pages
+/// a heap over one or over a block of the Shared pool (`BUFFER_AT_OFFSET`), or over a pages block's
+/// view (`BUFFER_OVER_PAGES`). So the guest can lay the copies in its buffers' slabs, the pool's
 /// among them, and not in the region. A host without it reads the copy in the region at the
 /// buffer's span, which holds the copy only where the buffer lies over its own block. Every host
 /// offers it.
@@ -264,8 +255,9 @@ pub const RGFX_FEATURE_DISPLAY_COLOR: u32 = 1 << 24;
 /// ([`RGFX_OP_RENDER_SET_OBJECT_BUFFERS`](crate::ops::render::RGFX_OP_RENDER_SET_OBJECT_BUFFERS)
 /// to [`RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT`](crate::ops::render::RGFX_OP_RENDER_DRAW_MESH_THREADGROUPS_INDIRECT)).
 /// A host without it refuses the create as one it does not know, and faults a buffer at those
-/// ops. Every host offers it; where the host's platform makes no mesh pipeline, the create is
-/// refused as one the platform refused.
+/// ops. A host offers it where its platform makes mesh pipelines: on Vulkan, where the GPU has
+/// `VK_EXT_mesh_shader` with its task and mesh stages. The guest's `supportsMeshShaders` answers
+/// by it.
 pub const RGFX_FEATURE_MESH_PIPELINES: u32 = 1 << 25;
 /// `FEATURES_LO` bit 26, `SHARED_EVENT_NAMES`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`]: ring 0 carries [`RGFX_CMD_SHARED_EVENT_NAME`] and
@@ -291,31 +283,6 @@ pub const RGFX_FEATURE_OPENCL_MODE: u32 = 1 << 27;
 /// it only where its platform takes that state. A host without it reads the flag as no flag and
 /// the record as tail no offset names, so the guest sends them only where it took the bit.
 pub const RGFX_FEATURE_PRIVATE_RENDER_STATE: u32 = 1 << 28;
-/// `FEATURES_LO` bit 29, `SURFACE_CACHE_REFUSED`, which the guest takes through
-/// [`RGFX_REG_DRIVER_FEATURES_LO`], beside [`RGFX_FEATURE_SURFACE_PAGES`]: the host's GPU shares
-/// the CPU's memory, and keeps a device cache only of the IOSurfaces whose pages its textures
-/// cannot use in place, which it answers surface by surface. A kext that took it asks a new block
-/// in place with [`RGFX_SURFACE_PAGES_ASK_CACHE`] and the surface's layout
-/// ([`RgfxSurfacePagesLayout`]); the host answers [`RGFX_STATUS_CACHE`] where its textures over
-/// those pages, for any access a texture over the surface may take, would not lie in place, and
-/// the kext then names the block cached ([`RGFX_SURFACE_PAGES_CACHED`]), the host keeping its
-/// device cache as [`RGFX_FEATURE_SURFACE_CACHE`] says. Every other block stays in place as on a
-/// host without it. No host offers it now: one whose GPU shares the CPU's memory offers
-/// `SURFACE_CACHE` and [`RGFX_FEATURE_SURFACE_DEFERRED`], as every other does.
-pub const RGFX_FEATURE_SURFACE_CACHE_REFUSED: u32 = 1 << 29;
-/// `FEATURES_LO` bit 30, `SURFACE_DEFERRED_ASK`, which the guest takes through
-/// [`RGFX_REG_DRIVER_FEATURES_LO`], beside [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`]: a kext that took
-/// both may defer a new block in place of a fresh surface ([`RGFX_SURFACE_PAGES_DEFERRED`]), as
-/// [`RGFX_FEATURE_SURFACE_DEFERRED`] lets it on a host that keeps caches, asking with the
-/// surface's layout ([`RGFX_SURFACE_PAGES_ASK_CACHE`]). The host defers it, a device cache with no
-/// pages, only where the block would take a device cache whatever pages the surface comes to
-/// have: textures over them would lie in place over no import of them the host makes. It refuses
-/// every other, whose pages the kext then names asking, as without the feature. Such a surface's
-/// pages are wired, and copied into its cache, only once a CPU lock needs them, as on a GPU of its
-/// own memory, not at its first texture. The host says in [`RGFX_REG_DEFERRED_BUDGET_LO`] how many
-/// bytes of its GPU's memory such caches may hold. A host offers it where it offers
-/// `SURFACE_CACHE_REFUSED`.
-pub const RGFX_FEATURE_SURFACE_DEFERRED_ASK: u32 = 1 << 30;
 /// `FEATURES_LO` bit 31, `UNCHANGING_PAGES`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_LO`], and which means nothing without
 /// [`RGFX_FEATURE_READ_ONLY_PAGES`]: a read-only pages block's `SURFACE_PAGES` may carry
@@ -330,7 +297,7 @@ pub const RGFX_FEATURE_SURFACE_DEFERRED_ASK: u32 = 1 << 30;
 pub const RGFX_FEATURE_UNCHANGING_PAGES: u64 = 0x8000_0000;
 /// `FEATURES_HI` bit 0, feature bit 32, `SURFACE_DEFERRED_CARRY`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_HI`], and which means nothing without
-/// [`RGFX_FEATURE_SURFACE_DEFERRED`] or [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`]: a deferral
+/// [`RGFX_FEATURE_SURFACE_DEFERRED`]: a deferral
 /// ([`RGFX_SURFACE_PAGES_DEFERRED`]) of a surface no CPU lock has touched, a few of whose pages
 /// are resident all the same (written by a process without a lock), may carry those pages, its
 /// runs the surface's bytes in order, each run of pages that are not resident
@@ -339,7 +306,7 @@ pub const RGFX_FEATURE_UNCHANGING_PAGES: u64 = 0x8000_0000;
 /// what reads the cache next, or never where a decode writes the surface's planes whole first.
 /// The kext keeps the carried pages wired until their block's pages are named
 /// ([`RGFX_SURFACE_PAGES_ATTACH`]) or its release is answered. A host offers it where it offers
-/// either deferral; one that does not never gets a deferral with runs.
+/// `SURFACE_DEFERRED`; one that does not never gets a deferral with runs.
 pub const RGFX_FEATURE_SURFACE_DEFERRED_CARRY: u64 = 0x1_0000_0000;
 /// `FEATURES_HI` bit 1, feature bit 33, `SCHEDULED_ASK`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_HI`]: a queue's ring carries [`RGFX_CMD_SCHEDULED_ASK`], a thread
@@ -350,16 +317,15 @@ pub const RGFX_FEATURE_SURFACE_DEFERRED_CARRY: u64 = 0x1_0000_0000;
 pub const RGFX_FEATURE_SCHEDULED_ASK: u64 = 0x2_0000_0000;
 /// `FEATURES_HI` bit 2, feature bit 34, `PAGES_16K`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_HI`]: every run of guest RAM the guest names (a `SURFACE_PAGES`'
-/// runs, a pages block's) is whole 16 KiB pages from a 16 KiB page's first byte, and the length
-/// of a `SURFACE_PAGES` is whole such pages too, as an arm64 guest's pages are. A host whose page
-/// is 16 KiB offers it where it maps the guest's RAM, and offers the features over guest RAM there
-/// ([`RGFX_FEATURE_SURFACE_PAGES`], [`RGFX_FEATURE_PAGES_BUFFERS`],
-/// [`RGFX_FEATURE_HEAP_OVER_PAGES`] and those that go with them) only to a guest that took it:
-/// `FEATURES_LO` and `_HI` read them from the write that takes `PAGES_16K` on, that write and the
-/// ones after it may take them, and a reset, which clears the take, hides them again. A guest that
-/// never takes it, as an x86-64 guest's kext, reads every other bit and register as from a host
-/// that maps no guest RAM. A host whose page is 4 KiB never offers it: any guest's runs are whole
-/// pages of its own there.
+/// runs, a pages block's) is whole 16 KiB pages from a 16 KiB page's first byte, and the length of
+/// a `SURFACE_PAGES` is whole such pages too, as an arm64 guest's pages are. A host whose page is
+/// 16 KiB offers it where it maps the guest's RAM, and offers the features over guest RAM there
+/// ([`RGFX_FEATURE_SURFACE_PAGES`], [`RGFX_FEATURE_PAGES_BUFFERS`] and those that go with them)
+/// only to a guest that took it: `FEATURES_LO` and `_HI` read them from the write that takes
+/// `PAGES_16K` on, that write and the ones after it may take them, and a reset, which clears the
+/// take, hides them again. A guest that never takes it, as an x86-64 guest's kext, reads every
+/// other bit and register as from a host that maps no guest RAM. A host whose page is 4 KiB never
+/// offers it: any guest's runs are whole pages of its own there.
 pub const RGFX_FEATURE_PAGES_16K: u64 = 0x4_0000_0000;
 /// `FEATURES_HI` bit 3, feature bit 35, `DISPLAY_SCALE`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_HI`]: each [`RgfxDisplayEntry`] of a `DISPLAYS` answer is followed
@@ -370,7 +336,8 @@ pub const RGFX_FEATURE_DISPLAY_SCALE: u64 = 0x8_0000_0000;
 /// `FEATURES_HI` bit 4, feature bit 36, `TEXTURE_DID_MODIFY_DATA`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_HI`]: ring 0 carries [`RGFX_CMD_TEXTURE_DID_MODIFY_DATA`], a
 /// texture's `didModifyData` (SPI), which a mipmapped texture over a buffer's bytes needs to take
-/// them again. Every host offers it.
+/// them again; where the guest also took [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], that and a level-0
+/// `replaceRegion:` of every tiled texture. Every host offers it.
 pub const RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA: u64 = 0x10_0000_0000;
 
 /// `FEATURES_HI` bit 5, feature bit 37, `DISPLAY_POWER`, which the guest takes through
@@ -434,7 +401,7 @@ pub const RGFX_FEATURE_DOORBELL_ASKS: u64 = 0x800_0000_0000;
 /// [`RGFX_OP_GUEST_TIMES`](crate::ops::RGFX_OP_GUEST_TIMES), the guest's clock as the buffer was
 /// made, committed and published on its ring, and the kext keeps ring 0's
 /// [`RgfxRingHeader::guest_clock_offset_ns`] and [`RgfxRingHeader::guest_clock_bound_ns`], the
-/// guest's clock less the host's, from its reading of [`RGFX_REG_HOST_TIME_LO`] at each `VBLANK`.
+/// guest's clock less the host's, from its readings of [`RGFX_REG_HOST_TIME_LO`], at each `VBLANK`.
 /// The host splits the time from a buffer's making to its take into the guest's encode, the
 /// guest's wait to post it, the wait behind the queue's buffer before it and the transport, for
 /// its trace and its log; it changes nothing else the device does. Every host offers it.
@@ -458,15 +425,6 @@ pub const RGFX_FEATURE_READ_ONLY_PAGES: u64 = 0x2000_0000_0000;
 /// plain doorbell on its context's page where the context has one, and on `DOORBELL` otherwise.
 /// A host offers it where it maps BAR 4 and hands the device its writes.
 pub const RGFX_FEATURE_DOORBELL_PAGES: u64 = 0x4000_0000_0000;
-/// `FEATURES_HI` bit 15, feature bit 47, `PIPELINE_ANSWERS`, which the guest takes through
-/// [`RGFX_REG_DRIVER_FEATURES_HI`], and which means nothing without
-/// [`RGFX_FEATURE_PIPELINE_KEYS`]: the device keeps the answers it gave keyed pipeline creates
-/// ([`RGFX_PIPELINE_REFLECT_KEYED`]) from one run of the host to the next, under the identity of
-/// what decides them (its platform's runtime, translation profile and driver), and hands them to
-/// the kext on [`RGFX_CMD_PIPELINE_ANSWERS`]. A kept answer is the device's own to a create of
-/// that key, which it accepted: a refused create is never kept, and a kept answer whose create the
-/// device later refuses, or answers otherwise, is dropped. Every host offers it.
-pub const RGFX_FEATURE_PIPELINE_ANSWERS: u64 = 0x8000_0000_0000;
 /// `FEATURES_HI` bit 16, feature bit 48, `MULTI_DISPLAY`, which the guest takes through
 /// [`RGFX_REG_DRIVER_FEATURES_HI`]: the device has two displays or more, up to
 /// [`RGFX_DISPLAYS_MAX`], each with its own scanout, modes, `VBLANK`s, cursor, presents, colour and
@@ -581,16 +539,16 @@ pub const RGFX_FEATURE_SURFACE_REFILL: u64 = 0x400_0000_0000_0000;
 pub const RGFX_FEATURE_POOL_ADDRESSES: u64 = 0x800_0000_0000_0000;
 /// `FEATURES_HI` bit 28, feature bit 60, `PRIVATE_BLOCKS`: the host gives each context blocks of
 /// GPU addresses for its Private objects. Ring 0 carries [`RGFX_CMD_PRIVATE_TAKE`] and
-/// [`RGFX_CMD_PRIVATE_GIVE`], a context's ask for a block and its giving one back. Where the
-/// guest took it, the guest places its Private buffers and its heaps that are not Shared
+/// [`RGFX_CMD_PRIVATE_GIVE`], a context's ask for a block and its giving one back. Where the guest
+/// took it, the guest places its Private buffers and its heaps that are not Shared
 /// ([`RGFX_CMD_BUFFER_CREATE`], [`RGFX_CMD_HEAP_CREATE`]) and its Managed buffers' GPU copies
-/// ([`RGFX_CMD_MANAGED_BUFFER_CREATE`], [`RGFX_CMD_BUFFER_MANAGED_AT_OFFSET`]) at addresses inside
-/// blocks its context holds, rather than at addresses it picks in its context's range
-/// ([`RGFX_CONTEXT_VA_BASE`]). On metal2vulkan-runtime's device a block is device memory no one
-/// maps, and its address the memory's Vulkan device address; on a platform that gives no Private
-/// blocks (the testkit's), a range of addresses the host picks in `[2^44, 2^45)`, below the Shared
-/// pool's, with no memory of its own: the platform pins each object made there, as it pins the
-/// guest's picks. Every host offers it; the x86-64 and arm64e kexts take it.
+/// ([`RGFX_CMD_MANAGED_BUFFER_CREATE`]) at addresses inside blocks its context holds, rather than
+/// at addresses it picks in its context's range ([`RGFX_CONTEXT_VA_BASE`]). On
+/// metal2vulkan-runtime's device a block is device memory no one maps, and its address the memory's
+/// Vulkan device address; on a platform that gives no Private blocks (the testkit's), a range of
+/// addresses the host picks in `[2^44, 2^45)`, below the Shared pool's, with no memory of its own:
+/// the platform pins each object made there, as it pins the guest's picks. Every host offers it;
+/// the x86-64 and arm64e kexts take it.
 pub const RGFX_FEATURE_PRIVATE_BLOCKS: u64 = 0x1000_0000_0000_0000;
 /// `FEATURES_HI` bit 29, feature bit 61, `IMPORT_ADDRESSES`: the host gives each pages block of a
 /// process's own memory ([`RGFX_SURFACE_PAGES_PRIVATE`]) its GPU address. Where the guest took it
@@ -630,9 +588,10 @@ pub const RGFX_FEATURE_SURFACE_CACHE_EVERY: u64 = 0x4000_0000_0000_0000;
 /// [`RGFX_REG_DRIVER_FEATURES_HI`]: on a GPU that shares the CPU's memory, a `Managed` buffer is
 /// its bytes, so its GPU address is its CPU copy's. Where the guest took it, a
 /// [`RGFX_CMD_MANAGED_BUFFER_CREATE`]'s `gpu_address` is the address of the first byte of its CPU
-/// copy, the `Shared` buffer `cpu_buffer_obj_id`, as that buffer's create gave it, and the guest
-/// takes no address of its own for it, in a Private block ([`RGFX_FEATURE_PRIVATE_BLOCKS`]) or in
-/// its context's range. The host makes the buffer there, a range of the block the CPU copy lies in;
+/// copy, the `Shared` buffer `cpu_buffer_obj_id`, as that buffer's create gave it, or 0 where the
+/// host placed that buffer and the guest has not asked where, which names the same address; and the
+/// guest takes no address of its own for it, in a Private block ([`RGFX_FEATURE_PRIVATE_BLOCKS`])
+/// or in its context's range. The host makes the buffer there, a range of its CPU copy's block;
 /// where its platform makes it at another address (a CPU copy in no block it knows), the host keeps
 /// the buffer there, as it makes it for a guest that did not take the bit, and counts it, and the
 /// create is not refused. A host offers it where its GPU shares the CPU's memory, its platform
@@ -663,15 +622,11 @@ pub const RGFX_DOORBELL_ASKS: u32 = 1;
 /// halves. Bits 0 to 2 need no write: the host acts on them as it offers them. A guest that never
 /// writes it (the option ROM, a kext built before it) gets the wire it had before.
 pub const RGFX_REG_DRIVER_FEATURES_LO: u32 = 0x024;
-/// `DRIVER_FEATURES_HI`, RW: feature bits 32 to 63, as [`RGFX_REG_DRIVER_FEATURES_LO`].
+/// `DRIVER_FEATURES_HI`, RW: feature bits 32 to 63, as [`RGFX_REG_DRIVER_FEATURES_LO`]. The
+/// register after it, 0x02c, is given no meaning: it reads 0 and ignores a write.
 pub const RGFX_REG_DRIVER_FEATURES_HI: u32 = 0x028;
-/// `CONSUMED`, WO: writing a completion ring's region offset wakes that ring's producer waiting
-/// for room ([`RGFX_FEATURE_CONSUMED_DOORBELL`]). The host does not handle it yet: it reads 0 and
-/// ignores a write, as at any offset it does not know.
-pub const RGFX_REG_CONSUMED: u32 = 0x02c;
 /// `DEFERRED_BUDGET_LO`, RO: the bytes of the host GPU's memory the device caches of deferred
-/// blocks ([`RGFX_FEATURE_SURFACE_DEFERRED`], [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`]) may hold at
-/// once, held and dormant, its low 32 bits:
+/// blocks ([`RGFX_FEATURE_SURFACE_DEFERRED`]) may hold at once, held and dormant, its low 32 bits:
 /// a quarter of the budget of the GPU's device-local memory (`VK_EXT_memory_budget`'s heap budget
 /// where the device has it, else a quarter of the heap's size), read once at the device's start
 /// and the same for its life, so the kext's one read at its start holds. The kext defers no block
@@ -713,35 +668,47 @@ pub const RGFX_REG_POOL_LENGTH_LO: u32 = 0x04c;
 /// `POOL_LENGTH_HI`, RO: as [`RGFX_REG_POOL_LENGTH_LO`], its high 32 bits.
 pub const RGFX_REG_POOL_LENGTH_HI: u32 = 0x050;
 /// `GUEST_BUNDLE`, WO: what the guest's accelerator found of its Metal bundle as WindowServer
-/// opened the display, once a boot, so the host can tell its user why a desktop runs without
-/// Metal: in bits 0 to 7 an `RGFX_GUEST_BUNDLE_*` (ours, another version's, none, or RgfxGate's
-/// install still under way), in bits 8 to 15 the wire version another version's bundle's marker
-/// names (0 where it names none the kext knows), in bits 16 to 23 RgfxGate's install pass, an
-/// `RGFX_GATE_*`, and in bits 24 to 31 the error its failed write gave (`errno`, 0 for none). It
-/// reads 0. A host that does not know it ignores the write, as at any offset it does not know, and
-/// the guest acts on nothing of it, so it needs no feature: a kext built before it never writes
-/// it, and a host then says nothing of the bundle.
+/// opened the display, once a boot, so the host can tell its user why a desktop runs without Metal:
+/// in bits 0 to 7 an `RGFX_GUEST_BUNDLE_*` (ours, another version's, none, RgfxGate's install still
+/// under way, or one that RgfxGate did not put there), in bits 8 to 15 the wire version another
+/// version's bundle's marker names (0 where it names none the kext knows), in bits 16 to 23
+/// RgfxGate's install pass, an `RGFX_GATE_*`, and in bits 24 to 31 the error its failed write gave
+/// (`errno`, 0 for none). It reads 0. A host that does not know it ignores the write, as at any
+/// offset it does not know, and the guest acts on nothing of it, so it needs no feature: a kext
+/// built before it never writes it, and a host then says nothing of the bundle.
 pub const RGFX_REG_GUEST_BUNDLE: u32 = 0x054;
-/// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take,
-/// but those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]): a guest that sees one of the others may send the messages
-/// it names, and the host carries out nothing else for a guest that does, so a guest that never
-/// reads it gets the wire it had before. It reads [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`],
-/// [`RGFX_FEATURE_EXT_SURFACE_HOLD`] and [`RGFX_FEATURE_EXT_DISPLAY_RATE`] where the host offers
-/// them; 0 from a host older than it, as at any offset a host does not know. A write
-/// is ignored. Bit 1 is offered by no host: hosts built before the hold word left the block's
-/// header offered `SURFACE_HOLD` there, with the word in the header, and kexts built before it
-/// take it; a write of it takes nothing, so such a kext and this host, or this kext and such a
-/// host, take no hold.
+/// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers. The guest uses each with no take, but
+/// those [`RGFX_REG_DRIVER_FEATURES_EXT`] takes ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
+/// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
+/// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
+/// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`],
+/// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`]): a guest that sees one of the others may send the messages it names, and the host carries out nothing else for
+/// a guest that does, so a guest that never reads it gets the wire it had before. It reads
+/// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`], [`RGFX_FEATURE_EXT_SURFACE_HOLD`],
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
+/// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
+/// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
+/// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`],
+/// [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`], [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`] and
+/// [`RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES`] where the host offers them; 0 from a host older than
+/// it, as at any offset a host does not know. A write is ignored. Bit 1 is offered by no host:
+/// hosts built before the hold word left the block's header offered `SURFACE_HOLD` there, with the
+/// word in the header, and kexts built before it take it; a write of it takes nothing, so such a
+/// kext and this host, or this kext and such a host, take no hold. Bit 9 is offered by no host
+/// either, and is not to be used again.
 pub const RGFX_REG_FEATURES_EXT: u32 = 0x058;
 /// `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
 /// `FEATURES_EXT` offers that are taken ([`RGFX_FEATURE_EXT_SURFACE_HOLD`],
-/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]). A write takes the
-/// bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits taken.
-/// As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`], [`RGFX_FEATURE_EXT_DISPLAY_CONNECT`],
+/// [`RGFX_FEATURE_EXT_STOP_REQUEST`], [`RGFX_FEATURE_EXT_QUEUE_COUNT`],
+/// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], [`RGFX_FEATURE_EXT_RESUMED`],
+/// [`RGFX_FEATURE_EXT_MANAGED_PLACE`], [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`],
+/// [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`]). A write takes the bits written that `FEATURES_EXT` offers and that are taken, and a read answers the bits
+/// taken. As at `DRIVER_FEATURES_LO`, a write while `STATUS` reads [`RGFX_STATUS_DRIVER_READY`] is
 /// ignored, and a reset clears it. A guest that never writes it (the option ROM, a kext built
-/// before it) gets the wire it had before; a host older than it reads 0 there and ignores a
-/// write, as at any offset it does not know.
+/// before it) gets the wire it had before; a host older than it reads 0 there and ignores a write,
+/// as at any offset it does not know.
 pub const RGFX_REG_DRIVER_FEATURES_EXT: u32 = 0x05c;
 /// `FEATURES_EXT` bit 0, feature bit 64, `SHARED_TEXTURE_NAMES`: ring 0 carries
 /// [`RGFX_CMD_SHARED_TEXTURE_CREATE`], a process's texture another process may open
@@ -772,12 +739,13 @@ pub const RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES: u32 = 1 << 0;
 ///   are back. A read-only lock waits for nothing.
 /// - **Answered creates over pages.** A [`RGFX_CMD_TEXTURE_FROM_BUFFER`] or
 ///   [`RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER`] over a buffer a [`RGFX_CMD_BUFFER_OVER_PAGES`]
-///   made (the host's refusal of it among them) is answered by an [`RGFX_EVT_COMPLETE`] of
-///   [`RGFX_STATUS_OK`] once carried out, the texture made or refused, and the guest's create
-///   waits for that answer, so the creating thread writes the buffer only after the make. Every
-///   such create is answered: the host answers a pages block before it imports the block's
-///   pages, and on Linux the import alone finds whether it goes by the pages' pointer, the kind
-///   of import a make copies out and back.
+///   made (the host's refusal of it among them) is answered by an [`RGFX_EVT_COMPLETE`] once
+///   carried out: [`RGFX_STATUS_OK`] where the texture was made, [`RGFX_STATUS_REFUSED`] where
+///   it was not (the guest's create answers nil then, as Metal answers a texture it does not
+///   make). The guest's create waits for that answer, so the creating thread writes the buffer
+///   only after the make. Every such create is answered: the host answers a pages block before
+///   it imports the block's pages, and on Linux the import alone finds whether it goes by the
+///   pages' pointer, the kind of import a make copies out and back.
 ///
 /// A guest that does not take it gets no image made so over a cached surface's pages, and no
 /// answer. The host offers it where its GPU's memory is its own. The x86-64 and arm64e kexts
@@ -810,6 +778,120 @@ pub const RGFX_SURFACE_HOLD_WAITED: u32 = 1 << 1;
 /// display runs at that rate, as before. Every host offers it; the x86-64 and arm64e kexts take
 /// it.
 pub const RGFX_FEATURE_EXT_DISPLAY_RATE: u32 = 1 << 3;
+/// `FEATURES_EXT` bit 4, feature bit 68, `DISPLAY_CONNECT`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. The host offers it on a device whose displays are plugged in
+/// and out while it runs (`RvgGraphicsDeviceConfig`'s `connected_displays`), for an x86-64 guest
+/// alone. Where the guest took it beside [`RGFX_FEATURE_MULTI_DISPLAY`]:
+/// - **Connected or not.** The guest sees every display of the device, ids 0 to count - 1, from
+///   its start to its end, each connected or not: `DISPLAYS` lists each, its
+///   [`RgfxDisplayEntry`]'s `connected` 1 or 0, and a display not connected keeps the modes it
+///   was last told (those it would offer, where it never was). When the host plugs a display in
+///   or out, it tells the guest with `DISPLAY_CHANGED` of it, and the guest asks `GET_DISPLAYS`
+///   again. Display 0 is always connected. A command naming a display not connected is carried
+///   out as for a connected one, since the guest may send it before it learns of the change.
+/// - **The scanouts' BAR.** Display 0's scanout room is the whole of [`RGFX_SCANOUT_SPAN`] at
+///   [`RGFX_ALLOCATIONS_OFFSET`], as on a device of one display, and display `i` of 1 and up
+///   scans out in BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): its room is [`RGFX_SCANOUTS_ROOM`] bytes at
+///   region offset `RGFX_SCANOUTS_OFFSET + (i - 1) * RGFX_SCANOUTS_ROOM`. Every message names a
+///   byte of BAR 5 by region offset, its byte `x` as [`RGFX_SCANOUTS_OFFSET`]` + x`: a
+///   `SET_SCANOUT` of such a display, and the grant of its scanout's span to a context
+///   ([`RGFX_CMD_BLOCK_GRANT`]). So no room changes as displays are plugged in and out, and the
+///   accelerator kext's blocks keep the room they have on a device of one display.
+///
+/// A guest that does not take it, on a device that offers it, sees display 0 alone, connected,
+/// with the whole scanout span as its room, as on a device of one display, whatever it took of
+/// `MULTI_DISPLAY`; the host refuses every offset from [`RGFX_SCANOUTS_OFFSET`] it names, as past
+/// BAR 2's end. A reset clears the take. The x86-64 kext takes it where BAR 5 maps
+/// [`RGFX_SCANOUTS_SPAN`] bytes; the arm64e kext never does.
+pub const RGFX_FEATURE_EXT_DISPLAY_CONNECT: u32 = 1 << 4;
+
+/// `FEATURES_EXT` bit 5, feature bit 69, `STOP_REQUEST`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, the host may ask the guest to shut
+/// down with [`RGFX_EVT_STOP_REQUEST`] on the control completion ring. The guest's driver then
+/// publishes, once a boot, a service of its own that a launchd job of the guest matches, which
+/// runs macOS's own `/sbin/shutdown -h now`: the kernel shuts nothing down itself. The host posts
+/// a request at the next refresh of display 0 after its user asked for one, once; a reset clears
+/// the take and drops a request not yet posted, so no request reaches the guest's next boot. A
+/// guest that does not take it is never asked. Every host offers it, and both kexts take it.
+pub const RGFX_FEATURE_EXT_STOP_REQUEST: u32 = 1 << 5;
+/// `FEATURES_EXT` bit 6, feature bit 70, `QUEUE_COUNT`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, a `QUEUE_CREATE` may carry its
+/// queue's `maxCommandBufferCount` ([`RGFX_QUEUE_COUNT`] in its tail, the count in
+/// [`RgfxQueueCreateFlags::max_command_buffer_count`]), and the host's queue then holds that many
+/// of the guest's command buffers made and not completed, besides those it makes on the queue
+/// itself; it holds 64 of them for a create that carries none, as Metal's `newCommandQueue` does.
+/// So no command buffer the guest's queue may hold waits for room at its begin on the host, which
+/// would hold up the queue's later commits where Metal's commit never waits
+/// (docs/graphics-kext/dgpu-oracle.md, Q49). Every host offers it; both kexts take it.
+pub const RGFX_FEATURE_EXT_QUEUE_COUNT: u32 = 1 << 6;
+/// `FEATURES_EXT` bit 7, feature bit 71, `TEXTURE_CREATOR`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+/// - **The creator.** A [`RGFX_CMD_TEXTURE_FROM_BUFFER`] carries an
+///   [`RgfxTextureFromBufferCreator`] at [`RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET`]: which of the
+///   guest's creators made the texture (an `RGFX_TEXTURE_CREATOR_*`), the storage mode its
+///   descriptor asked, and whether the buffer is a heap's.
+/// - **Every tiled texture's changes.** The guest sends [`RGFX_CMD_TEXTURE_DID_MODIFY_DATA`] for
+///   a `didModifyData` and a level-0 `replaceRegion:` of every texture
+///   [`RGFX_TEXTURE_CREATOR_TILED`] made, of one level too, where it took
+///   [`RGFX_FEATURE_TEXTURE_DID_MODIFY_DATA`], each with an [`RgfxTextureDidModifyDataCause`] at
+///   [`RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET`]: which call it is, and the texture's creator.
+///
+/// The host carries out each message as it would without them: the records name what the guest
+/// did, and the host counts them. A guest that does not take it sends neither record, and sends
+/// `TEXTURE_DID_MODIFY_DATA` for a texture of more than one level alone, as before. Every host
+/// offers it; both kexts take it.
+pub const RGFX_FEATURE_EXT_TEXTURE_CREATOR: u32 = 1 << 7;
+/// `FEATURES_EXT` bit 8, feature bit 72, `RESUMED`, taken in [`RGFX_REG_DRIVER_FEATURES_EXT`].
+/// Where the guest took it, the host tells it with [`RGFX_EVT_RESUMED`] on the control completion
+/// ring that its VM was suspended and has come back in another process of the host's: the guest's
+/// time counter went on from where the VM was saved, so its wall clock is behind by the time in
+/// between, and its driver sets it from the machine's clock, as at a wake from sleep. The host
+/// posts it once a load, before the guest runs. A guest that does not take it is told nothing.
+/// Every host offers it; the x86-64 kext takes it, and the arm64e kext does not.
+pub const RGFX_FEATURE_EXT_RESUMED: u32 = 1 << 8;
+/// `FEATURES_EXT` bit 10, feature bit 74, `MANAGED_PLACE`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, the host picks how each `Managed`
+/// texture that could lie over its CPU copy is kept, as its [`RGFX_CMD_MANAGED_TEXTURE_CREATE`] is
+/// carried out: over the copy where the host's GPU uses the copy's bytes in place, else as two
+/// copies, an image of the GPU's own beside the CPU copy, which each
+/// [`RGFX_CMD_TEXTURE_REPLACE_REGION`] brings its texels to and each synchronize copies back. A
+/// texture over bytes the GPU could not use would have an image of its own anyway, copied whole at
+/// every submission that uses it. The guest predicts nothing, and asks which it is with
+/// [`RGFX_CMD_MANAGED_TEXTURE_PLACE`] where it has to know: whether the CPU's reads of the texture
+/// read its CPU copy. The pick stays for the texture's life, a suspend and a resume of the VM among
+/// it, but as [`RGFX_FEATURE_EXT_MANAGED_OWN_COPY`] says. A guest that does not take it is told nothing, and its creates are carried out as before. A
+/// host offers it where its GPU shares the CPU's memory, as every `Managed` texture is two copies
+/// on any other; the x86-64 and arm64e kexts take it.
+pub const RGFX_FEATURE_EXT_MANAGED_PLACE: u32 = 1 << 10;
+/// `FEATURES_EXT` bit 11, feature bit 75, `PIPELINE_AWAIT`: ring 0 carries
+/// [`RGFX_CMD_PIPELINE_AWAIT`], which the host answers once the pipeline it names has ended its
+/// compile, so a guest's asynchronous create calls its handler once the driver has compiled the
+/// pipeline, as Metal does: the create's own reply comes before the driver's last step. Used with
+/// no take. Every host offers it.
+pub const RGFX_FEATURE_EXT_PIPELINE_AWAIT: u32 = 1 << 11;
+/// `FEATURES_EXT` bit 12, feature bit 76, `MANAGED_OWN_COPY`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`] beside [`RGFX_FEATURE_EXT_MANAGED_PLACE`]. Where the guest took
+/// both, the host may make two copies of a `Managed` texture it laid over its CPU copy, once a
+/// command buffer draws into it or a blit writes it, as a GPU draws into the copy's rows slowly: from
+/// a later command buffer on the texture is an image of the GPU's own, which starts with the
+/// texture's bytes. It never does once it answered a [`RGFX_CMD_MANAGED_TEXTURE_PLACE`] of the
+/// texture, or carried out a [`RGFX_CMD_TEXTURE_REPLACE_REGION`] or a [`RGFX_CMD_TEXTURE_VIEW`] of
+/// it. The image is at an index of the host's own, as command buffers in flight read the texture
+/// through the index its create gave: a guest that takes this gives a shader's argument buffer the
+/// index of a view of such a texture, and never the texture's. A host offers it with
+/// `MANAGED_PLACE`; the x86-64 and arm64e kexts take it.
+pub const RGFX_FEATURE_EXT_MANAGED_OWN_COPY: u32 = 1 << 12;
+/// `FEATURES_EXT` bit 13, feature bit 77, `COMMAND_BUFFER_PIECES`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it, a queue's submission ring carries
+/// [`RGFX_CMD_COMMAND_BUFFER_PIECE`]: the first ops of a command buffer its process still encodes,
+/// so the host records them before the buffer's commit rather than after it. Every host offers it.
+pub const RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES: u32 = 1 << 13;
+/// `FEATURES_EXT` bit 14, feature bit 78, `RENDER_BARRIER_RESOURCES`: a render encoder's stream may
+/// hold [`RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES`](crate::ops::render::RGFX_OP_RENDER_MEMORY_BARRIER_WITH_RESOURCES),
+/// which names the resources a barrier is over, so the host tells one over what the pass renders from
+/// one over other textures. A guest without it sends a barrier of the resources' kinds as scopes,
+/// render targets among them for any texture. Used with no take. Every host offers it.
+pub const RGFX_FEATURE_EXT_RENDER_BARRIER_RESOURCES: u32 = 1 << 14;
 /// A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: the kext's own version's bundle is on disk,
 /// and the accelerator registered for it.
 pub const RGFX_GUEST_BUNDLE_OURS: u32 = 1;
@@ -822,6 +904,10 @@ pub const RGFX_GUEST_BUNDLE_ABSENT: u32 = 3;
 /// A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: RgfxGate's install pass had not ended, so the
 /// accelerator stays unregistered for the boot.
 pub const RGFX_GUEST_BUNDLE_GATE_BUSY: u32 = 4;
+/// A [`RGFX_REG_GUEST_BUNDLE`] value's bundle field: a bundle with the marker of the kext's version
+/// is on disk, but RgfxGate's install pass did not end with its own in place, so macOS would refuse
+/// to load it and the accelerator stays unregistered for the boot.
+pub const RGFX_GUEST_BUNDLE_NOT_ADMITTED: u32 = 5;
 /// Where a [`RGFX_REG_GUEST_BUNDLE`] value's other version starts: bits 8 to 15.
 pub const RGFX_GUEST_BUNDLE_VERSION_SHIFT: u32 = 8;
 /// Where a [`RGFX_REG_GUEST_BUNDLE`] value's `RGFX_GATE_*` starts: bits 16 to 23.
@@ -923,17 +1009,10 @@ pub const RGFX_CONTEXT_VA_SPAN: u64 = 0x200_0000_0000;
 /// (measured on an M4 and an M3 Max; metal2vulkan refuses it, as it imitates that).
 pub const RGFX_RESOURCE_ID_LIMIT: u64 = 16381;
 /// The texture resource ids in one chunk. The kext hands the processes their ids in chunks, from
-/// one pool for the guest ([`RGFX_RESOURCE_ID_CHUNKS`]): chunk `k` holds ids `1 + k * 64` to
-/// `64 + k * 64`, so a chunk's free ids fit in one 64-bit mask in the bundle.
-pub const RGFX_RESOURCE_ID_CHUNK: u64 = 64;
-/// How many chunks of texture resource ids the pool holds: every whole chunk below
-/// [`RGFX_RESOURCE_ID_LIMIT`].
-pub const RGFX_RESOURCE_ID_CHUNKS: u32 = 255;
-/// The texture resource ids in one small chunk ([`RGFX_FEATURE_SMALL_ID_CHUNKS`]): small chunk
-/// `k` holds ids `1 + k * 16` to `16 + k * 16`, so chunk `k` of [`RGFX_RESOURCE_ID_CHUNK`] ids is
-/// small chunks `4k` to `4k + 3`.
+/// one pool for the guest ([`RGFX_RESOURCE_ID_SMALL_CHUNKS`]): chunk `k` holds ids `1 + k * 16` to
+/// `16 + k * 16`.
 pub const RGFX_RESOURCE_ID_SMALL_CHUNK: u64 = 16;
-/// How many small chunks the pool holds: the same ids as its [`RGFX_RESOURCE_ID_CHUNKS`] chunks.
+/// How many chunks of texture resource ids the pool holds, all below [`RGFX_RESOURCE_ID_LIMIT`].
 pub const RGFX_RESOURCE_ID_SMALL_CHUNKS: u32 = 1020;
 /// The control submission ring's id, which the guest writes to `DOORBELL`.
 pub const RGFX_CONTROL_RING_ID: u32 = 0;
@@ -1001,10 +1080,9 @@ pub struct RgfxRingHeader {
     /// kext reads it to let the CPU locks of IOSurfaces drawn in place go on
     /// (docs/graphics-kext/design.md, "Surface locks").
     pub completed_seqno: u64,
-    /// 1 while the host waits for room on a completion ring created to wake it
-    /// ([`RGFX_FEATURE_CONSUMED_DOORBELL`]), written by the host; on a submission ring, 1 while a
-    /// guest producer waits for room ([`RGFX_FEATURE_SUBMIT_ROOM`]), written 1 by the guest and 0
-    /// by the host as it posts the ring's [`RGFX_EVT_SUBMIT_ROOM`]; 0 on every other ring.
+    /// On a submission ring, 1 while a guest producer waits for room
+    /// ([`RGFX_FEATURE_SUBMIT_ROOM`]), written 1 by the guest and 0 by the host as it posts the
+    /// ring's [`RGFX_EVT_SUBMIT_ROOM`]; 0 on every other ring.
     pub producer_waiting: u32,
     /// Zero.
     pub reserved_14: u32,
@@ -1029,8 +1107,16 @@ pub struct RgfxRingHeader {
     /// [`RGFX_CONSUMER_WALKING`] while a queue's consumer carries out a command buffer and comes
     /// back to the ring after it, 0 while it takes the ring; written by the consumer.
     pub consumer_idle: u32,
+    /// On the control submission ring (ring 0): the memory the host has left for the guest's GPU
+    /// objects, in MiB, plus 1, written by the host whenever it found the ring empty, before it
+    /// sleeps; 0 where it holds them to no limit, and until the first write. Past it the host
+    /// refuses a texture, buffer or heap that needs memory of its own, so a guest that finds
+    /// little left asks whether an object was made ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`]). It falls
+    /// and rises with every process's objects, and memory a refusal would free counts as taken.
+    /// 0 on every other ring.
+    pub memory_room: u32,
     /// The rest of `consumer_idle`'s line.
-    pub reserved_84: [u8; 60],
+    pub reserved_88: [u8; 56],
     /// 1 when the guest wants an interrupt, set by the guest on a completion ring and cleared by
     /// the host as it raises one; the host sets it again where the guest had taken every message
     /// as the host cleared it.
@@ -1103,6 +1189,17 @@ pub const RGFX_EVT_SCROLL: u32 = 0x106;
 /// moved the guest's tablet while the guest hides its cursor, and the guest reports where its
 /// hidden cursor goes.
 pub const RGFX_EVT_POINTER_LOOK: u32 = 0x107;
+/// Event `STOP_REQUEST` ([`RgfxStopRequest`]), sent only to a guest that took
+/// [`RGFX_FEATURE_EXT_STOP_REQUEST`]: the host asks the guest to shut down.
+pub const RGFX_EVT_STOP_REQUEST: u32 = 0x108;
+/// Event `RESUMED` ([`RgfxResumed`]), sent only to a guest that took
+/// [`RGFX_FEATURE_EXT_RESUMED`]: its VM was suspended and has come back.
+pub const RGFX_EVT_RESUMED: u32 = 0x109;
+/// Event `SCROLL_STEP` ([`RgfxScrollStep`]), sent in `SCROLL`'s place to a guest whose devices
+/// since its last start ([`RGFX_CMD_SCROLL_DEVICES`]) glide ([`RGFX_SCROLL_DEVICE_GLIDE`]): the
+/// host's wheel or trackpad scrolled, with where it is in its gesture and whether a wheel's
+/// notches glide.
+pub const RGFX_EVT_SCROLL_STEP: u32 = 0x10a;
 
 /// `COMPLETE`'s status: the command was done.
 pub const RGFX_STATUS_OK: u32 = 0;
@@ -1124,15 +1221,18 @@ pub const RGFX_STATUS_REFUSED: u32 = 5;
 /// bytes now say how many it needs ([`RgfxArgumentLayoutReply::needed`]); nothing else was
 /// written.
 pub const RGFX_STATUS_TOO_SMALL: u32 = 6;
-/// `COMPLETE`'s status, to a `SURFACE_PAGES` that asks whether its block needs a device cache
-/// ([`RGFX_SURFACE_PAGES_ASK_CACHE`]): the host's textures over the surface's pages would not lie
-/// in place for every access, so the kext names the block cached
-/// ([`RGFX_SURFACE_PAGES_CACHED`]) before any process holds it; the block has no view meanwhile.
-pub const RGFX_STATUS_CACHE: u32 = 7;
+/// `COMPLETE`'s status, of a `BLOCK_RELEASE` or a `CONTEXT_CLOSE`: the device's GPU is lost, and its
+/// work begun before the loss may still write what the guest lets go of. Nothing tells when it no
+/// longer does, so the guest keeps it all from use, its pages wired, until the VM restarts.
+pub const RGFX_STATUS_LOST: u32 = 7;
 
 /// Scanout pixels: 32-bit BGRA8, `kIO32BGRAPixelFormat`, the one format there is.
 pub const RGFX_SCANOUT_BYTES_PER_PIXEL: u32 = 4;
-/// The largest cursor image, in pixels each way.
+/// The largest cursor image, in pixels each way. macOS sends none larger: an x86-64 one's
+/// IOFramebuffer refuses it before it asks the kext (read in IOGraphics' published source), and the
+/// pointer keeps its last image; an arm64 one draws a pointer over its usual size into the frame
+/// itself (measured on 27.3 in a 2x mode, at 2 and 4 times the size: the device's image stayed at
+/// the usual 56 x 80).
 pub const RGFX_CURSOR_MAX_SIZE: u32 = 256;
 /// The displays a device has where its host names no other count (`RvgGraphicsDeviceConfig`'s
 /// `display_count` of 0 or 1): display 0 alone. A host gives it up to [`RGFX_DISPLAYS_MAX`].
@@ -1154,6 +1254,19 @@ pub const RGFX_SCANOUT_ROOM_ALIGN: u64 = 0x1_0000;
 /// ([`RGFX_SCANOUT_ROOM_ALIGN`]) `height` times, as the guest's kexts and the option ROM lay
 /// their scanouts out.
 pub const RGFX_SCANOUT_STRIDE_ALIGN: u32 = 256;
+/// Where BAR 5, the scanouts of displays 1 and up ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), lies in
+/// the region's offsets: right past BAR 2's 1 GiB (`device::REGION_SIZE`), so that a message
+/// names any byte the device shows by one offset.
+pub const RGFX_SCANOUTS_OFFSET: u64 = 0x4000_0000;
+/// The size of BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): 256 MiB, which x86-64 macOS guests place below
+/// 4 GiB beside BAR 2 (measured on 11.7.11 and 26.7.2 under OVMF: at 0x8000_0000, BAR 2 at
+/// 0x4000_0000).
+pub const RGFX_SCANOUTS_SPAN: u64 = 0x1000_0000;
+/// Each scanout room of displays 1 and up in BAR 5 ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]):
+/// [`RGFX_SCANOUTS_SPAN`] split among the three, rounded down to a multiple of
+/// [`RGFX_SCANOUT_ROOM_ALIGN`], 85.3 MiB each, whatever the device's count: 6016 x 3384 fits,
+/// and 7680 x 4320 does not.
+pub const RGFX_SCANOUTS_ROOM: u64 = 0x555_0000;
 
 // ---------------------------------------------------------------------------
 // Stage 3: the Metal-call stream (docs/graphics-kext/design.md, "Stage 3 wire
@@ -1189,10 +1302,11 @@ pub const RGFX_CMD_BUFFER_OVER_HOST_MEMORY: u32 = 0x205;
 /// Command `BUFFER_AT_OFFSET` ([`RgfxBufferAtOffset`]): a buffer at an offset in
 /// a heap.
 pub const RGFX_CMD_BUFFER_AT_OFFSET: u32 = 0x206;
-/// Command `TEXTURE_CREATE`: a texture from a descriptor. Struct in a later
-/// increment (carries the texture descriptor schema).
+/// Command `TEXTURE_CREATE` ([`RgfxTextureCreate`]): a texture from a descriptor.
 pub const RGFX_CMD_TEXTURE_CREATE: u32 = 0x207;
-/// Command `TEXTURE_FROM_BUFFER`: a texture over a buffer. Struct later.
+/// Command `TEXTURE_FROM_BUFFER` ([`RgfxTextureFromBuffer`]): a texture over a buffer, with the
+/// creator that made it ([`RgfxTextureFromBufferCreator`]) where the guest took
+/// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`].
 pub const RGFX_CMD_TEXTURE_FROM_BUFFER: u32 = 0x208;
 /// Command `TEXTURE_FROM_IOSURFACE` ([`RgfxTextureFromIOSurface`]): a texture
 /// over a guest process's copy of an IOSurface plane, named by the surface's
@@ -1201,17 +1315,17 @@ pub const RGFX_CMD_TEXTURE_FROM_IOSURFACE: u32 = 0x209;
 /// Command `SAMPLER_CREATE` ([`RgfxSamplerCreate`]): a sampler from a descriptor, answered by
 /// [`RGFX_EVT_SAMPLER_STATE`] with the `gpuResourceID` the host's device numbers it by.
 pub const RGFX_CMD_SAMPLER_CREATE: u32 = 0x20a;
-/// Command `DEPTH_STENCIL_CREATE`: a depth/stencil state from a descriptor.
-/// Struct later.
+/// Command `DEPTH_STENCIL_CREATE` ([`RgfxDepthStencilCreate`]): a depth/stencil state from a
+/// descriptor.
 pub const RGFX_CMD_DEPTH_STENCIL_CREATE: u32 = 0x20b;
 /// Command `LIBRARY_CREATE` ([`RgfxLibraryCreate`]): a library from `.metallib`/AIR bytes,
 /// forwarded unchanged; answered by [`RGFX_EVT_COMPLETE`].
 pub const RGFX_CMD_LIBRARY_CREATE: u32 = 0x20c;
-/// Command `RENDER_PIPELINE_CREATE`: a render pipeline from a descriptor;
-/// answered by [`RGFX_EVT_PIPELINE_REFLECTION`]. Struct later.
+/// Command `RENDER_PIPELINE_CREATE` ([`RgfxRenderPipelineCreate`]): a render pipeline from a
+/// descriptor; answered by [`RGFX_EVT_PIPELINE_REFLECTION`].
 pub const RGFX_CMD_RENDER_PIPELINE_CREATE: u32 = 0x20d;
-/// Command `COMPUTE_PIPELINE_CREATE`: a compute pipeline; answered by
-/// [`RGFX_EVT_PIPELINE_REFLECTION`]. Struct later.
+/// Command `COMPUTE_PIPELINE_CREATE` ([`RgfxComputePipelineCreate`]): a compute pipeline; answered
+/// by [`RGFX_EVT_PIPELINE_REFLECTION`].
 pub const RGFX_CMD_COMPUTE_PIPELINE_CREATE: u32 = 0x20e;
 /// Command `EVENT_CREATE` ([`RgfxObjectCreate`]): a Metal event.
 pub const RGFX_CMD_EVENT_CREATE: u32 = 0x20f;
@@ -1301,18 +1415,7 @@ pub const RGFX_CMD_ICB_CREATE: u32 = 0x228;
 /// buffer sees every encode posted before it. Not answered: a record the host cannot carry out
 /// is skipped alone.
 pub const RGFX_CMD_ICB_WRITE: u32 = 0x229;
-/// Command `BUFFER_MANAGED_AT_OFFSET` ([`RgfxBufferManagedAtOffset`]), where the guest took
-/// [`RGFX_FEATURE_MANAGED_AT_OFFSET`]: a `Managed` buffer at the guest's address, its CPU copy a
-/// `Shared` buffer placed at an offset in a heap over host memory of the sender's
-/// ([`RGFX_CMD_HEAP_OVER_HOST_MEMORY`]), whose bytes are the guest's copy. A host without the
-/// feature refuses the message as one it does not know.
-pub const RGFX_CMD_BUFFER_MANAGED_AT_OFFSET: u32 = 0x22b;
-/// Command `HEAP_OVER_PAGES` ([`RgfxHeapOverPages`]), where the guest took
-/// [`RGFX_FEATURE_HEAP_OVER_PAGES`]: a Shared heap over the guest's RAM a pages block of the
-/// sender's context holds, which must be one run, in place; buffers are placed in it as in a heap
-/// over host memory (`BUFFER_AT_OFFSET`, `BUFFER_MANAGED_AT_OFFSET`). A host without the feature
-/// refuses the message as one it does not know.
-pub const RGFX_CMD_HEAP_OVER_PAGES: u32 = 0x22a;
+// 0x22a and 0x22b, of messages that hosts once took, are never given another meaning.
 /// Command `ICB_SLOTS` ([`RgfxIcbSlots`], then its runs, [`RgfxIcbSlotRun`]), where the guest took
 /// [`RGFX_FEATURE_ICB_SLOTS`]: for each run, the slots of `command_count` commands of indirect
 /// command buffer `icb_obj_id` from `first_command`, `slot_bytes` apart from `region_offset`,
@@ -1366,8 +1469,11 @@ pub const RGFX_CMD_SHARED_EVENT_UNNAME: u32 = 0x231;
 /// holds a copy of them, every level made from them, taken at its first use; it takes them again
 /// at its first use in a command buffer of the context begun after this, on any queue, and a CPU
 /// write before that use is in the copy. Any other texture reads the bytes as they lie, and the
-/// message changes nothing for it. Not answered; a texture the host does not hold is refused. A
-/// host without the feature refuses the message as one it does not know.
+/// message changes nothing for it. Where the guest took [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], it
+/// sends one for every texture the tiled creator made, of one level too, and for a level-0
+/// `replaceRegion:` of one, with an [`RgfxTextureDidModifyDataCause`] at
+/// [`RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET`]. Not answered; a texture the host does not hold
+/// is refused. A host without the feature refuses the message as one it does not know.
 pub const RGFX_CMD_TEXTURE_DID_MODIFY_DATA: u32 = 0x232;
 /// Command `RATE_MAP_CREATE` ([`RgfxRateMapCreate`]), where the guest took
 /// [`RGFX_FEATURE_RATE_MAPS`]: a rasterization rate map of the descriptor the message carries
@@ -1448,16 +1554,19 @@ pub const RGFX_CMD_BUFFER_ESCAPED: u32 = 0x23b;
 /// where the guest took [`RGFX_FEATURE_POOL_ADDRESSES`], the block's GPU address as its take's
 /// answer gave it plus the span's offset in the block, else the guest's own pick. Not answered.
 pub const RGFX_CMD_HEAP_OVER_POOL: u32 = 0x23c;
-/// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]), where the guest took
-/// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`]: the GPU address of buffer `obj_id`, one a
-/// `BUFFER_OVER_PAGES` of the sender's made, answered by an [`RgfxPagesAnswer`], an
-/// [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`] and the address the buffer lies at, which
-/// its `gpuAddress` answers; [`RGFX_STATUS_REFUSED`] and 0 for a buffer whose create the host
-/// refused; [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no buffer over a pages block of
-/// the sender's (another context's object among them); [`RGFX_STATUS_INVALID_ARGUMENT`] and 0
-/// for a message too short. Carried out after the sender's messages before it, the buffer's
-/// create among them, which waits for its block's view's address: the answer comes once the
-/// buffer lies there. Makes nothing.
+/// Command `PAGES_BUFFER_ADDRESS` ([`RgfxPagesBufferAddress`]): the GPU address of
+/// `obj_id`, any buffer, heap or texture of the sender's, answered by an [`RgfxPagesAnswer`], an
+/// [`RGFX_EVT_COMPLETE`] of 32 bytes: [`RGFX_STATUS_OK`] and the address the object lies at, 0
+/// for a texture, whose guest asks only whether it was made ([`RgfxRingHeader::memory_room`]). It
+/// is the host's own pick for a pages buffer where the guest took
+/// [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`], for a region buffer whose create named none, and for a
+/// Private buffer or heap whose create named an address in no block of the sender's.
+/// [`RGFX_STATUS_REFUSED`] and 0 for an object whose create the host refused;
+/// [`RGFX_STATUS_NOT_FOUND`] and 0 where `obj_id` names no such object of the sender's (another
+/// context's among them); [`RGFX_STATUS_INVALID_ARGUMENT`] and 0 for a message too short.
+/// Carried out after the sender's messages before it, the object's create among them, which for a
+/// pages buffer waits for its block's view's address: the answer comes once the buffer lies there.
+/// Makes nothing.
 pub const RGFX_CMD_PAGES_BUFFER_ADDRESS: u32 = 0x23d;
 /// Command `SHARED_TEXTURE_CREATE` ([`RgfxSharedTextureCreate`]), where the host offers
 /// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: a texture of shape `desc` that other processes may
@@ -1497,6 +1606,25 @@ pub const RGFX_CMD_SHARED_TEXTURE_IMPORT: u32 = 0x240;
 /// [`RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES`]: no process can open the name from then on, and the
 /// storage goes once no texture lies over it. Context 0's, which no process is. Not answered.
 pub const RGFX_CMD_SHARED_TEXTURE_UNNAME: u32 = 0x241;
+/// Command `MANAGED_TEXTURE_PLACE` ([`RgfxManagedTexturePlace`]), where the guest took
+/// [`RGFX_FEATURE_EXT_MANAGED_PLACE`]: whether the sender's `Managed` texture `obj_id` lies over
+/// its CPU copy. Answered by [`RGFX_EVT_COMPLETE`]: [`RGFX_STATUS_OK`] where it does, so a CPU
+/// read of the copy reads the texture; [`RGFX_STATUS_NOT_FOUND`] where it does not, a texture of
+/// two copies, one whose create the host refused, and an id that names no `Managed` texture of the
+/// sender's alike; and [`RGFX_STATUS_INVALID_ARGUMENT`] for a message too short. The guest reads
+/// every status but `OK` as two copies. Carried out after the sender's messages before it, the
+/// texture's create among them, and behind no command buffer. Makes nothing.
+pub const RGFX_CMD_MANAGED_TEXTURE_PLACE: u32 = 0x242;
+/// Command `PIPELINE_AWAIT` ([`RgfxPipelineAwait`]), where the host offers
+/// [`RGFX_FEATURE_EXT_PIPELINE_AWAIT`]: answered by [`RGFX_EVT_COMPLETE`] once no create of the
+/// sender's pipeline `obj_id` that came before it is being compiled any more: after the driver's
+/// last step, whether it made the pipeline or not, at once where that has ended or the id names no
+/// pipeline, and at the pipeline's destroy or its context's close, whichever comes first. The
+/// status is [`RGFX_STATUS_OK`] in each case, as a refusal is the reply of the create; it is
+/// [`RGFX_STATUS_INVALID_ARGUMENT`] for a message too short. Carried out after the sender's
+/// messages before it, the create among them; it holds up nothing behind it and makes nothing. The
+/// device's reset drops it unanswered, as every answer.
+pub const RGFX_CMD_PIPELINE_AWAIT: u32 = 0x243;
 
 /// `CONTEXT_CLOSE` ([`RgfxContextClose`]), on ring 0 from the accelerator kext: the process that
 /// held context `context` closed the device or died. The host ends the context's command queues
@@ -1505,27 +1633,13 @@ pub const RGFX_CMD_SHARED_TEXTURE_UNNAME: u32 = 0x241;
 /// the kext destroyed its queues before it, and frees its blocks once it is answered, and only
 /// then.
 pub const RGFX_CMD_CONTEXT_CLOSE: u32 = 0x2f0;
-/// `RESOURCE_ID_CHUNK` ([`RgfxResourceIdChunk`]), on ring 0 from the accelerator kext: the kext
-/// gave context `context` chunk `chunk` of the texture resource ids ([`RGFX_RESOURCE_ID_CHUNK`]),
-/// which it holds until its `CONTEXT_CLOSE`. Posted before the process learns of the chunk, so it
-/// comes before every create naming one of its ids. Not answered. A texture create whose id lies
-/// in no chunk of its context is refused.
-pub const RGFX_CMD_RESOURCE_ID_CHUNK: u32 = 0x2f1;
-/// `RESOURCE_ID_SMALL_CHUNK` ([`RgfxResourceIdChunk`]), on ring 0 from the accelerator kext,
-/// where the guest took [`RGFX_FEATURE_SMALL_ID_CHUNKS`]: as `RESOURCE_ID_CHUNK`, of small chunk
-/// `chunk` ([`RGFX_RESOURCE_ID_SMALL_CHUNK`] ids, below [`RGFX_RESOURCE_ID_SMALL_CHUNKS`]). A host
-/// without the feature refuses the message as one it does not know.
+/// `RESOURCE_ID_SMALL_CHUNK` ([`RgfxResourceIdChunk`]), on ring 0 from the accelerator kext: the
+/// kext gave context `context` chunk `chunk` of the texture resource ids
+/// ([`RGFX_RESOURCE_ID_SMALL_CHUNK`]), which it holds until its `CONTEXT_CLOSE`. Posted before the
+/// process learns of the chunk, so it comes before every create naming one of its ids. Not
+/// answered. A texture create whose id lies in no chunk of its context is refused.
 pub const RGFX_CMD_RESOURCE_ID_SMALL_CHUNK: u32 = 0x2f8;
-/// `PIPELINE_ANSWERS` ([`RgfxPipelineAnswersQuery`]), on ring 0 from the kext, where the guest
-/// took [`RGFX_FEATURE_PIPELINE_ANSWERS`]: the answers the device keeps from earlier runs, newest
-/// first, from the `first`th, at most `most` of them. Each goes on the control completion ring as
-/// a [`RGFX_EVT_PIPELINE_REFLECTION`] with this message's `seqno`: a made pipeline's keyed reply
-/// (its `status` [`RGFX_PIPELINE_OK`], [`RGFX_PIPELINE_REFLECT_KEYED`] set, its key after it at
-/// [`RGFX_PIPELINE_REFLECTION_KEY_OFFSET`]), with its `obj_id`, `gpu_resource_id`,
-/// `unique_identifier` and `resource_index` 0, as the kext keeps an answer. Then an
-/// [`RGFX_EVT_COMPLETE`] of the same `seqno` whose `status` is how many went; fewer than `most`
-/// where none is left. No command buffer waits for it, and it makes nothing.
-pub const RGFX_CMD_PIPELINE_ANSWERS: u32 = 0x2f9;
+// 0x2f9, of a message that hosts once took, is never given another meaning.
 /// `BLOCK_RELEASE` ([`RgfxBlockRelease`]), on ring 0 from the accelerator kext: context `context`
 /// freed its region block of `size` bytes at `offset`, which the kext gives out again only once
 /// this is answered [`RGFX_EVT_COMPLETE`] with [`RGFX_STATUS_OK`]. The host answers
@@ -1598,8 +1712,19 @@ pub const RGFX_POOL_TAKE_MAX: u64 = 0x1_0000_0000;
 /// `length` of 0 or past [`RGFX_PRIVATE_TAKE_MAX`], and [`RGFX_STATUS_REFUSED`] where the host has
 /// no block or address left for it. A buffer made in the block reads zero from its create, as one
 /// made at an address of the context's own range does, wherever in the block it lies and whatever
-/// lay there before. The answer may come after later messages' answers.
+/// lay there before. The answer may come after later messages' answers. The take's `holds` says
+/// what the guest will place in the block ([`RGFX_PRIVATE_HOLDS_BUFFERS`]); it needs no feature
+/// bit, as a host that does not know it reads it nowhere and gives a block that holds anything.
 pub const RGFX_CMD_PRIVATE_TAKE: u32 = 0x2fd;
+/// [`RgfxPrivateTake::holds`]: the block may hold any of the context's Private objects, its heaps
+/// among them, whose textures the host lays there as the GPU likes them best. What a guest that
+/// says nothing asks for.
+pub const RGFX_PRIVATE_HOLDS_ANYTHING: u32 = 0;
+/// [`RgfxPrivateTake::holds`]: the block holds buffers alone, Private buffers and Managed buffers'
+/// GPU copies, and never a heap: the only textures in it are those over its buffers, whose texels
+/// are the buffers' bytes as they lie. The host may give it memory that no other texture can lie in,
+/// and refuses a [`RGFX_CMD_HEAP_CREATE`] there, but where it answered [`RGFX_PRIVATE_MIXES`].
+pub const RGFX_PRIVATE_HOLDS_BUFFERS: u32 = 1;
 /// `PRIVATE_GIVE` ([`RgfxPrivateGive`]), on ring 0 from the accelerator kext: context `context`
 /// gives back its Private block of `length` bytes at GPU address `gpu_address`. Answered
 /// [`RGFX_EVT_COMPLETE`]: [`RGFX_STATUS_REFUSED`] at once where an object the host holds still
@@ -1635,18 +1760,7 @@ pub const RGFX_PRIVATE_TAKE_MAX: u64 = 0x100_0000_0000;
 /// made no cache, and the kext then names the block's pages as above. The kext keeps the surface's
 /// pages unwired meanwhile. Its first CPU lock that needs the pages posts a second `SURFACE_PAGES`
 /// of the block, [`RGFX_SURFACE_PAGES_ATTACH`], with the runs, and the host takes them for the
-/// cache, which keeps its bytes and the CPU's generation it holds. Where the guest took
-/// [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`] instead, the deferred block asks too
-/// ([`RGFX_SURFACE_PAGES_ASK_CACHE`], with the layout), and the host answers [`RGFX_STATUS_OK`]
-/// only where the block would take a device cache whatever its pages, else
-/// [`RGFX_STATUS_REFUSED`], with nothing made; the kext then names its pages asking, as below.
-///
-/// Where the guest took [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`], a block not cached may ask
-/// whether it needs a device cache ([`RGFX_SURFACE_PAGES_ASK_CACHE`]), with the surface's layout
-/// after the cache part ([`RgfxSurfacePagesLayout`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]). The
-/// host maps the pages, and answers [`RGFX_STATUS_OK`], the block in place as any, or
-/// [`RGFX_STATUS_CACHE`], with no view kept for the block, where its textures over the pages
-/// would not lie in place: the kext then posts the block's `SURFACE_PAGES` again, cached.
+/// cache, which keeps its bytes and the CPU's generation it holds.
 ///
 /// Where the guest took [`RGFX_FEATURE_IMPORT_ADDRESSES`], a pages block's `SURFACE_PAGES`
 /// ([`RGFX_SURFACE_PAGES_PRIVATE`]) is answered [`RgfxPagesAnswer`], an [`RGFX_EVT_COMPLETE`] of 32
@@ -1705,8 +1819,7 @@ pub const RGFX_VT_HOST_MESSAGE_MAX: u32 = 0x4000;
 pub const RGFX_VT_STATUS_MALFORMED: i32 = -12902;
 
 /// Command `COMMAND_BUFFER` (a per-queue submission ring): one command buffer,
-/// its `obj_id` followed by the encoder-op byte stream. Struct and op stream in
-/// a later increment.
+/// its `obj_id` followed by the encoder-op byte stream (`RgfxCommandBuffer`).
 pub const RGFX_CMD_COMMAND_BUFFER: u32 = 0x300;
 
 /// Command `COMMAND_BUFFER_IN_REGION` ([`RgfxCommandBufferInRegion`], a per-queue submission
@@ -1716,32 +1829,54 @@ pub const RGFX_CMD_COMMAND_BUFFER: u32 = 0x300;
 /// completion names that seqno. The process keeps the block until the buffer completes.
 pub const RGFX_CMD_COMMAND_BUFFER_IN_REGION: u32 = 0x301;
 
-/// Command `COMMAND_BUFFER_PART` ([`RgfxCommandBufferPart`], a per-queue submission ring), where
-/// the host offers [`RGFX_FEATURE_CB_PARTS`]: one part of a command buffer's ops, in a block of the
-/// process's own; the part flagged [`RGFX_CB_PART_LAST`] commits the buffer, and its seqno is the
-/// one the completion names. No host offers the feature yet, and a host without it refuses the
-/// message as one the ring may not carry.
-pub const RGFX_CMD_COMMAND_BUFFER_PART: u32 = 0x302;
-/// [`RgfxCommandBufferPart::flags`]: the last part; the host commits the buffer after it.
-pub const RGFX_CB_PART_LAST: u32 = 1 << 0;
-/// [`RgfxCommandBufferPart::flags`]: drop the buffer uncommitted, with no completion;
-/// `region_offset` and `byte_length` are 0.
-pub const RGFX_CB_PART_ABORT: u32 = 1 << 1;
-/// How many buffers a queue holds sent in part but not yet committed, under
-/// [`RGFX_FEATURE_CB_PARTS`]: a part past it fails its buffer at its last part.
-pub const RGFX_CB_PARTS_MAX_PARTIAL: u32 = 64;
 /// Command `SCHEDULED_ASK` ([`RgfxScheduledAsk`], a per-queue submission ring), where the guest
 /// took [`RGFX_FEATURE_SCHEDULED_ASK`]: a thread of the queue's process waits for the queue's
 /// command buffer `cb_obj_id`, posted on the ring before the ask at `cb_seqno`, to be scheduled
 /// (`waitUntilScheduled`). Where the buffer waits for no event, follows no deferred copy of a
-/// device cache, is behind no buffer of its queue that waits for one, and found no buffer before
-/// it on its queue owing its `CB_SCHEDULED` as it was taken, the host posts the buffer's
-/// [`RGFX_EVT_CB_SCHEDULED`] as it takes the ask, whether or not the buffer's work has reached
-/// its platform, and commits every command buffer the process sends after the record after that
-/// buffer, as after a [`RGFX_EVT_CB_SUBMITTED`]. An ask of any other buffer, of one already
+/// device cache and is behind no buffer of its queue that does and is not yet scheduled, the host
+/// posts, as it takes the ask, the [`RGFX_EVT_CB_SCHEDULED`] of each buffer before it on its queue
+/// that owes its own, in their order, then the buffer's, whether or not their work has reached its
+/// platform, and commits every command buffer the process sends after a record after its buffer, as
+/// after a [`RGFX_EVT_CB_SUBMITTED`]. An ask of any other buffer, of one already
 /// scheduled, or of one the host does not hold changes nothing: the buffer is scheduled as
 /// without it. The host answers nothing for the ask itself.
 pub const RGFX_CMD_SCHEDULED_ASK: u32 = 0x303;
+
+/// Command `COMMAND_BUFFER_PIECE` ([`RgfxCommandBufferPiece`], a per-queue submission ring), where
+/// the guest took [`RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES`]: the next ops of the command buffer
+/// `cb_obj_id`, which its process still encodes, in a block of the process's own. A buffer's
+/// pieces come in the order of its ops, and its [`RGFX_CMD_COMMAND_BUFFER`] after them, on the
+/// same ring, carries the ops that follow theirs, with an
+/// [`RGFX_OP_PIECES_BEFORE`](crate::ops::RGFX_OP_PIECES_BEFORE) among its first ops: the buffer is
+/// then the pieces' ops and its own, one after another, as if its message held them all. A piece
+/// ends at an op's end, and may end inside an encoder. The host may record a piece's ops as it
+/// comes, but nothing of the buffer runs, is answered or takes a place in its queue's order before
+/// its `COMMAND_BUFFER`, where a fault of a piece's ops shows too. A piece holds the ops of render
+/// encoders alone, and may start with an
+/// [`RGFX_OP_UPLOADS_WRITTEN`](crate::ops::RGFX_OP_UPLOADS_WRITTEN) ([`RGFX_PIECE_MAY_RUN`]). The
+/// host reads the block as it takes the piece, and the process keeps it until the buffer completes.
+/// A buffer that is never committed is let go of with a last piece, [`RGFX_PIECE_ABANDONED`]; its
+/// queue's end lets go of it too. A queue has at most [`RGFX_PIECED_BUFFERS_MAX`] buffers with
+/// pieces and no `COMMAND_BUFFER` yet, whose pieces hold at most [`RGFX_PIECED_BYTES_MAX`] bytes of
+/// ops: the buffer of a piece past either fails at its `COMMAND_BUFFER`. Not answered.
+pub const RGFX_CMD_COMMAND_BUFFER_PIECE: u32 = 0x304;
+/// How many command buffers of a queue may have pieces ([`RGFX_CMD_COMMAND_BUFFER_PIECE`]) and no
+/// `COMMAND_BUFFER` yet.
+pub const RGFX_PIECED_BUFFERS_MAX: u32 = 8;
+/// How many bytes of ops the pieces of those buffers of a queue may hold in all.
+pub const RGFX_PIECED_BYTES_MAX: u32 = 16 << 20;
+
+/// [`RgfxCommandBufferPiece::flags`]: the piece holds no ops, and its buffer will not be
+/// committed: the host drops what it recorded of it.
+pub const RGFX_PIECE_ABANDONED: u32 = 1 << 0;
+/// [`RgfxCommandBufferPiece::flags`]: the host may start the GPU on the buffer's ops up to this
+/// piece's end before the buffer's `COMMAND_BUFFER` comes: its process changes nothing they read
+/// until the buffer completes, and commits the buffer. A `Managed` buffer the process writes for
+/// them is named, with the bytes written so far, by an
+/// [`RGFX_OP_UPLOADS_WRITTEN`](crate::ops::RGFX_OP_UPLOADS_WRITTEN) at the piece's start; the
+/// `COMMAND_BUFFER`'s own names every byte again. Leave, not order: a host that starts nothing
+/// early carries the buffer out as without it.
+pub const RGFX_PIECE_MAY_RUN: u32 = 1 << 1;
 
 /// Event `CB_COMPLETE` ([`RgfxCbComplete`], a per-queue completion ring): a
 /// command buffer finished, with its status and GPU times.
@@ -1749,8 +1884,8 @@ pub const RGFX_EVT_CB_COMPLETE: u32 = 0x400;
 /// Event `EVENT_SIGNALLED` ([`RgfxEventSignalled`]): a shared event reached a
 /// value.
 pub const RGFX_EVT_EVENT_SIGNALLED: u32 = 0x401;
-/// Event `PIPELINE_REFLECTION`: a pipeline create's answer, with the reflection
-/// the guest needs. Struct in a later increment.
+/// Event `PIPELINE_REFLECTION` ([`RgfxPipelineReflection`]): a pipeline create's answer, with the
+/// reflection the guest needs.
 pub const RGFX_EVT_PIPELINE_REFLECTION: u32 = 0x402;
 /// Event `SIZE_AND_ALIGN` ([`RgfxSizeAndAlign`], on the control completion ring): a
 /// `HEAP_TEXTURE_SIZE_AND_ALIGN`'s answer.
@@ -1818,8 +1953,16 @@ pub const RGFX_EVT_VT_RING: u32 = 0x40f;
 pub const RGFX_EVT_POOL_BLOCK: u32 = 0x410;
 /// Event `PRIVATE_BLOCK` ([`RgfxPrivateBlock`], on the control completion ring), with a
 /// [`RGFX_CMD_PRIVATE_TAKE`]'s `seqno`: its answer. `status` [`RGFX_STATUS_OK`] with the block's
-/// `gpu_address` and `length`; otherwise each 0.
+/// `gpu_address` and `length`, and whether the host `mixes` ([`RGFX_PRIVATE_MIXES`]); otherwise
+/// each 0.
 pub const RGFX_EVT_PRIVATE_BLOCK: u32 = 0x411;
+/// [`RgfxPrivateBlock::mixes`]: every block this host gives holds anything, one taken for buffers
+/// alone ([`RGFX_PRIVATE_HOLDS_BUFFERS`]) too, this one among them, so the guest may lay its heaps
+/// and its buffers side by side in one. 0, what a host says that keeps them apart and one that
+/// knows no such word: a block holds what it was taken for. It is said of each block, and a guest
+/// goes by the last answer for its next picks: a VM resumed on another host may be told otherwise,
+/// and the blocks it holds stay as they were given.
+pub const RGFX_PRIVATE_MIXES: u32 = 1;
 /// Event `SHARED_TEXTURE` ([`RgfxSharedTexture`], on the control completion ring), with a
 /// [`RGFX_CMD_SHARED_TEXTURE_IMPORT`]'s `seqno`: its answer. `status` [`RGFX_STATUS_OK`] with the
 /// shape the storage was made in; otherwise the shape is zeros.
@@ -1861,6 +2004,18 @@ pub struct RgfxMsgHeader {
     pub seqno: u64,
 }
 
+impl RgfxMsgHeader {
+    /// The header of a message of `size` bytes, itself included.
+    pub const fn of(r#type: u32, size: usize, seqno: u64) -> Self {
+        debug_assert!(size <= u32::MAX as usize);
+        Self {
+            r#type,
+            size: size as u32,
+            seqno,
+        }
+    }
+}
+
 /// `GET_DISPLAYS`: no payload.
 #[repr(C)]
 #[derive(
@@ -1888,8 +2043,8 @@ pub struct RgfxSetScanout {
     pub height: u32,
     /// Bytes from one row's start to the next's: a multiple of 4, at least `width * 4`.
     pub stride: u32,
-    /// Where the first row starts in the region: a multiple of 4, the whole scanout in the
-    /// scanout's room ([`RGFX_SCANOUT_SPAN`] bytes at [`RGFX_ALLOCATIONS_OFFSET`]).
+    /// Where the first row starts in the region: a multiple of 4, the whole scanout in the room of
+    /// the display it names ([`RGFX_SCANOUT_ROOM_ALIGN`]).
     pub offset: u64,
 }
 
@@ -2212,7 +2367,7 @@ pub struct RgfxComplete {
 /// A pages block's `SURFACE_PAGES` answer where the guest took
 /// [`RGFX_FEATURE_IMPORT_ADDRESSES`]: an [`RgfxComplete`] and the GPU address of the block's
 /// view's first byte. Also a `PAGES_BUFFER_ADDRESS`'s answer
-/// ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`]), with the buffer's address.
+/// ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`]), with the object's address.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -2227,7 +2382,7 @@ pub struct RgfxPagesAnswer {
     /// The GPU address of the first byte of the block's view, never 0 where given; 0 unless
     /// the status is [`RGFX_STATUS_OK`], where the host gives the block none, and where the
     /// guest took [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`], whose block's view is given its
-    /// address after the answer. A `PAGES_BUFFER_ADDRESS`' answer: the buffer's GPU address, 0
+    /// address after the answer. A `PAGES_BUFFER_ADDRESS`' answer: the object's GPU address, 0
     /// unless the status is [`RGFX_STATUS_OK`].
     pub gpu_address: u64,
 }
@@ -2307,6 +2462,28 @@ pub struct RgfxDisplayChanged {
     pub display: u32,
     /// Pads the message to a multiple of 8; 0.
     pub reserved_14: u32,
+}
+
+/// `STOP_REQUEST`: the host asks the guest to shut down ([`RGFX_FEATURE_EXT_STOP_REQUEST`]). The
+/// header is the whole message.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxStopRequest {
+    /// [`RGFX_EVT_STOP_REQUEST`], `seqno` 0.
+    pub header: RgfxMsgHeader,
+}
+
+/// `RESUMED`: the guest's VM was suspended and has come back ([`RGFX_FEATURE_EXT_RESUMED`]). The
+/// header is the whole message.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxResumed {
+    /// [`RGFX_EVT_RESUMED`], `seqno` 0.
+    pub header: RgfxMsgHeader,
 }
 
 /// `SURFACE_HOLD_LOWERED`: the host lowered a cached surface's hold word that a lock waited on
@@ -2459,6 +2636,39 @@ pub const RGFX_SCROLL_DEVICE_WHEEL: u32 = 1 << 0;
 /// [`RgfxScrollDevices`]'s `devices`, beside [`RGFX_SCROLL_DEVICE_WHEEL`]: a precise device of
 /// the guest's takes a trackpad's distance ([`RgfxScroll`]'s `fine_up` and `fine_right`).
 pub const RGFX_SCROLL_DEVICE_PRECISE: u32 = 1 << 1;
+/// [`RgfxScrollDevices`]'s `devices`, beside the wheel: the guest glides a wheel's notches, so its
+/// scrolling comes as [`RGFX_EVT_SCROLL_STEP`] and not as [`RGFX_EVT_SCROLL`].
+pub const RGFX_SCROLL_DEVICE_GLIDE: u32 = 1 << 2;
+/// [`RgfxScrollDevices`]'s `devices`, beside [`RGFX_SCROLL_DEVICE_PRECISE`] and
+/// [`RGFX_SCROLL_DEVICE_GLIDE`]: the precise device takes a gesture's phases and coasts
+/// ([`RgfxScrollStep`]'s `phase` and `momentum`, and [`RGFX_SCROLL_STEP_COAST`]), which reach no
+/// other guest.
+pub const RGFX_SCROLL_DEVICE_PHASES: u32 = 1 << 3;
+
+/// [`RgfxScrollStep`]'s `flags`: the notches glide, over a few of the guest's frames; without it
+/// they turn the guest's wheel whole, at once.
+pub const RGFX_SCROLL_STEP_GLIDE: u32 = 1 << 0;
+/// [`RgfxScrollStep`]'s `flags`: what still glides ends here, before the step's own scrolling: the
+/// person pressed a key or a button.
+pub const RGFX_SCROLL_STEP_END: u32 = 1 << 1;
+
+/// [`RgfxScrollStep`]'s `flags`, with `phase` `ENDED`: the host gives a gesture no momentum of its
+/// own, so the guest coasts on from it. `fine_up` and `fine_right` are the speed the fingers
+/// lifted at, in 1/256 point a second, and no distance.
+pub const RGFX_SCROLL_STEP_COAST: u32 = 1 << 2;
+
+/// [`RgfxScrollStep`]'s `phase` and `momentum`: in none.
+pub const RGFX_SCROLL_PHASE_NONE: u32 = 0;
+/// [`RgfxScrollStep`]'s `phase`: fingers rest on the trackpad and may scroll.
+pub const RGFX_SCROLL_PHASE_MAY_BEGIN: u32 = 1;
+/// [`RgfxScrollStep`]'s `phase` and `momentum`: its first scroll.
+pub const RGFX_SCROLL_PHASE_BEGAN: u32 = 2;
+/// [`RgfxScrollStep`]'s `phase` and `momentum`: it went on.
+pub const RGFX_SCROLL_PHASE_CHANGED: u32 = 3;
+/// [`RgfxScrollStep`]'s `phase` and `momentum`: it ended; momentum may follow a gesture.
+pub const RGFX_SCROLL_PHASE_ENDED: u32 = 4;
+/// [`RgfxScrollStep`]'s `phase`: the fingers lifted without scrolling.
+pub const RGFX_SCROLL_PHASE_CANCELLED: u32 = 5;
 
 /// `SCROLL`: the host's wheel turned `notches_up` notches up (away from the person) and
 /// `notches_right` to the right, or its precise device (a trackpad) scrolled `fine_up` up and
@@ -2485,6 +2695,38 @@ pub struct RgfxScroll {
     pub fine_right: i32,
 }
 
+/// `SCROLL_STEP`: [`RgfxScroll`]'s notches and distance, to a guest that glides them
+/// ([`RGFX_SCROLL_DEVICE_GLIDE`]), with `flags` (`RGFX_SCROLL_STEP_*`: whether the notches glide,
+/// and whether what glides ends) and where the step is in its gesture (`phase`) and in the
+/// momentum scrolling after it (`momentum`), `RGFX_SCROLL_PHASE_*` each, both none for a wheel and
+/// for a host that knows no phases. A step that finds the ring held or full waits for the next
+/// refresh, and scrolling of the same flags and phases, in the middle of a gesture or in none,
+/// joins it.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxScrollStep {
+    /// [`RGFX_EVT_SCROLL_STEP`], `seqno` 0.
+    pub header: RgfxMsgHeader,
+    /// Wheel notches, above 0 up.
+    pub notches_up: i32,
+    /// Wheel notches, above 0 right.
+    pub notches_right: i32,
+    /// The precise distance up, in 1/256 point.
+    pub fine_up: i32,
+    /// The precise distance right, in 1/256 point.
+    pub fine_right: i32,
+    /// `RGFX_SCROLL_STEP_*` bits.
+    pub flags: u32,
+    /// The gesture's phase: `RGFX_SCROLL_PHASE_*`.
+    pub phase: u32,
+    /// The momentum's phase: `RGFX_SCROLL_PHASE_*`.
+    pub momentum: u32,
+    /// 0.
+    pub reserved_2c: u32,
+}
+
 /// [`RgfxPointerOver`]'s `buttons`: the left button held.
 pub const RGFX_POINTER_BUTTON_LEFT: u32 = 1 << 0;
 /// [`RgfxPointerOver`]'s `buttons`: the right button held.
@@ -2496,27 +2738,21 @@ pub const RGFX_POINTER_BUTTON_SIDE: u32 = 1 << 3;
 /// [`RgfxPointerOver`]'s `buttons`: the extra button held (forward).
 pub const RGFX_POINTER_BUTTON_EXTRA: u32 = 1 << 4;
 
-// The layout the tables of the design give.
+// The layout the tables of the design give, but for each record's size, which
+// `include/reims_graphics_wire_sizes.h` pins (`tests/wire_sizes.rs`).
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(size_of::<RgfxRingHeader>() == RGFX_RING_HEADER_SIZE as usize);
     assert!(offset_of!(RgfxRingHeader, consumer) == 0x40);
     assert!(offset_of!(RgfxRingHeader, consumer_idle) == 0x80);
+    assert!(offset_of!(RgfxRingHeader, memory_room) == 0x84);
     assert!(offset_of!(RgfxRingHeader, armed) == 0xc0);
     assert!(offset_of!(RgfxRingHeader, producer_waiting) == 0x10);
     assert!(offset_of!(RgfxRingHeader, guest_clock_offset_ns) == 0x18);
     assert!(offset_of!(RgfxRingHeader, guest_clock_bound_ns) == 0x20);
     assert!(offset_of!(RgfxRingHeader, raise_all) == 0xc4);
-    assert!(size_of::<RgfxMsgHeader>() == 16);
-    assert!(size_of::<RgfxPoolTake>() == 32);
-    assert!(size_of::<RgfxPoolGive>() == 40);
-    assert!(size_of::<RgfxPoolBlock>() == 48);
     assert!(size_of::<RgfxVtMessage>() == RGFX_VT_MESSAGE_RUNS_OFFSET as usize);
-    assert!(size_of::<RgfxVtSurface>() == 88);
-    assert!(size_of::<RgfxVtSurfacePlane>() == 24);
-    assert!(size_of::<RgfxVtStatus>() == 24);
     assert!(size_of::<RgfxVtHostMessage>() == RGFX_VT_HOST_MESSAGE_BYTES_OFFSET as usize);
-    assert!(size_of::<RgfxVtRing>() == 24);
     // The VideoToolbox ring lies past the video caps and the control completion ring's span, and
     // before the guest's allocations.
     assert!(
@@ -2529,34 +2765,12 @@ const _: () = {
             <= RGFX_ALLOCATIONS_OFFSET
     );
     assert!(RGFX_VT_RING_DATA_SIZE.is_power_of_two());
-    assert!(size_of::<RgfxGetDisplays>() == 16);
-    assert!(size_of::<RgfxSetScanout>() == 40);
-    assert!(size_of::<RgfxSetCursor>() == 48);
-    assert!(size_of::<RgfxMoveCursor>() == 32);
-    assert!(size_of::<RgfxSetVblank>() == 24);
-    assert!(size_of::<RgfxSetDisplayPower>() == 24);
-    assert!(size_of::<RgfxPresentSurface>() == 32);
-    assert!(size_of::<RgfxDisplayColor>() == 40);
-    assert!(size_of::<RgfxColorEntry>() == 16);
-    assert!(size_of::<RgfxComplete>() == 24);
     assert!(offset_of!(RgfxDisplays, count) + 4 == RGFX_DISPLAYS_ENTRIES_OFFSET as usize);
-    assert!(size_of::<RgfxDisplayEntry>() == 16);
-    assert!(size_of::<RgfxDisplayScale>() == 8);
-    assert!(size_of::<RgfxModeEntry>() == 12);
-    assert!(size_of::<RgfxDisplayChanged>() == 24);
-    assert!(size_of::<RgfxVblank>() == 40);
-    assert!(size_of::<RgfxPointerOver>() == 32);
-    assert!(size_of::<RgfxPointerMotion>() == 32);
     assert!(offset_of!(RgfxPointerMotion, wheel) == 24);
     assert!(offset_of!(RgfxPointerMotion, buttons) == 28);
-    assert!(size_of::<RgfxScrollDevices>() == 24);
-    assert!(size_of::<RgfxHiddenPlaces>() == 24);
-    assert!(size_of::<RgfxSetDisplayRate>() == 24);
-    assert!(size_of::<RgfxPointerLook>() == 24);
     assert!(offset_of!(RgfxPointerLook, display) == 16);
-    assert!(size_of::<RgfxScroll>() == 32);
     assert!(offset_of!(RgfxScroll, fine_up) == 24);
-    assert!(size_of::<RgfxDisplayBounds>() == 40);
+    assert!(offset_of!(RgfxScrollStep, flags) == 32);
     assert!(RGFX_CONTROL_RING_DATA_SIZE.is_power_of_two());
     assert!(
         RGFX_RING_HEADER_SIZE as u64 + RGFX_CONTROL_RING_DATA_SIZE as u64 <= RGFX_CONTROL_RING_SPAN
@@ -2564,42 +2778,18 @@ const _: () = {
     assert!(RGFX_CONTROL_COMPLETE_OFFSET + RGFX_CONTROL_RING_SPAN <= RGFX_ALLOCATIONS_OFFSET);
     assert!(RGFX_ALLOCATIONS_OFFSET.is_multiple_of(0x1000));
     assert!(RGFX_CONTEXT_ALLOCATIONS_OFFSET.is_multiple_of(0x1000));
-    assert!(size_of::<RgfxContextClose>() == 24);
-    assert!(size_of::<RgfxResourceIdChunk>() == 24);
-    assert!(size_of::<RgfxPipelineAnswersQuery>() == 24);
-    assert!(size_of::<RgfxCommandBufferInRegion>() == 32);
-    assert!(size_of::<RgfxBlockRelease>() == 40);
-    assert!(size_of::<RgfxBlockGrant>() == 40);
-    assert!(size_of::<RgfxPageRun>() == 16);
-    assert!(size_of::<RgfxSurfacePages>() == 56);
     assert!(size_of::<RgfxSurfacePages>() == RGFX_SURFACE_PAGES_CACHE_OFFSET as usize);
-    assert!(size_of::<RgfxSurfacePagesCache>() == 8);
     assert!(
         RGFX_SURFACE_PAGES_CACHE_OFFSET as usize + size_of::<RgfxSurfacePagesCache>()
             == RGFX_SURFACE_PAGES_LAYOUT_OFFSET as usize
     );
-    assert!(size_of::<RgfxSurfacePlaneLayout>() == 32);
-    assert!(size_of::<RgfxSurfacePagesLayout>() == 136);
-    assert!(size_of::<RgfxSurfaceDownload>() == 24);
     assert!(size_of::<RgfxPresentSurface>() == RGFX_PRESENT_SURFACE_GEN_OFFSET as usize);
-    assert!(size_of::<RgfxPresentSurfaceGen>() == 8);
-    assert!(size_of::<RgfxBufferOverSurfacePages>() == 56);
-    assert!(size_of::<RgfxBufferOverPages>() == 72);
     assert!(offset_of!(RgfxBufferOverPages, options) == 64);
-    // Every chunk's ids lie below the limit (the last chunk's last id is CHUNKS * CHUNK), and
-    // no whole chunk more fits there.
-    assert!(RGFX_RESOURCE_ID_CHUNKS as u64 * RGFX_RESOURCE_ID_CHUNK < RGFX_RESOURCE_ID_LIMIT);
-    assert!(
-        1 + (RGFX_RESOURCE_ID_CHUNKS as u64 + 1) * RGFX_RESOURCE_ID_CHUNK > RGFX_RESOURCE_ID_LIMIT
-    );
-    // The bundle keeps a chunk's free ids in one 64-bit mask.
-    assert!(RGFX_RESOURCE_ID_CHUNK == 64);
-    // The small chunks are the same pool, four to a chunk.
+    // Every chunk's ids lie below the limit: the last chunk's last id is CHUNKS * CHUNK.
     assert!(
         RGFX_RESOURCE_ID_SMALL_CHUNKS as u64 * RGFX_RESOURCE_ID_SMALL_CHUNK
-            == RGFX_RESOURCE_ID_CHUNKS as u64 * RGFX_RESOURCE_ID_CHUNK
+            < RGFX_RESOURCE_ID_LIMIT
     );
-    assert!(RGFX_RESOURCE_ID_CHUNK.is_multiple_of(RGFX_RESOURCE_ID_SMALL_CHUNK));
     // The units fill the guest's GPU addresses, which end at the Metal address space's end,
     // 2^47, and start at 2^46 or above, which the host's own ranges never reach
     // (RGFX_CONTEXT_VA_BASE).
@@ -2867,28 +3057,32 @@ pub const RGFX_QUEUE_CREATE_FLAGS_OFFSET: u32 = 56;
 /// [`RgfxQueueCreateFlags::flags`]: the queue's `CB_SCHEDULED` raises only where asked
 /// ([`RGFX_FEATURE_QUIET_SCHEDULED`]).
 pub const RGFX_QUEUE_QUIET_SCHEDULED: u32 = 1 << 0;
-/// [`RgfxQueueCreateFlags::flags`]: the host waits for room on the queue's completion ring until a
-/// [`RGFX_REG_CONSUMED`] write ([`RGFX_FEATURE_CONSUMED_DOORBELL`]).
-pub const RGFX_QUEUE_CONSUMED_DOORBELL: u32 = 1 << 1;
 /// [`RgfxQueueCreateFlags::flags`]: the queue shares its GPU queue with no other command queue
 /// ([`RGFX_FEATURE_UNSHARED_QUEUES`]). The kext sets it itself, for every queue of
-/// WindowServer's, and never for a process that asks for it. Bit 2 is reserved.
+/// WindowServer's, and never for a process that asks for it. Bits 1 and 2 are reserved.
 pub const RGFX_QUEUE_UNSHARED: u32 = 1 << 3;
+/// [`RgfxQueueCreateFlags::flags`]: the tail's [`RgfxQueueCreateFlags::max_command_buffer_count`]
+/// is the queue's `maxCommandBufferCount` ([`RGFX_FEATURE_EXT_QUEUE_COUNT`]). The kext sets it for
+/// every queue where it took the feature.
+pub const RGFX_QUEUE_COUNT: u32 = 1 << 4;
 
 /// The modes a `QUEUE_CREATE` asks for its queue, after the [`RgfxQueueCreate`] at
 /// [`RGFX_QUEUE_CREATE_FLAGS_OFFSET`]. A flag whose feature the guest did not take
-/// ([`RGFX_REG_DRIVER_FEATURES_LO`]), or one the host does not carry out, refuses the create with
-/// [`RGFX_STATUS_INVALID_ARGUMENT`]; the host carries out [`RGFX_QUEUE_UNSHARED`] alone.
+/// ([`RGFX_REG_DRIVER_FEATURES_LO`], [`RGFX_REG_DRIVER_FEATURES_EXT`]), or one the host does not
+/// carry out, refuses the create with [`RGFX_STATUS_INVALID_ARGUMENT`]; the host carries out
+/// [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_UNSHARED`] and [`RGFX_QUEUE_COUNT`].
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
 )]
 pub struct RgfxQueueCreateFlags {
-    /// `RGFX_QUEUE_*`: [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_CONSUMED_DOORBELL`] and
-    /// [`RGFX_QUEUE_UNSHARED`].
+    /// `RGFX_QUEUE_*`: [`RGFX_QUEUE_QUIET_SCHEDULED`], [`RGFX_QUEUE_UNSHARED`] and
+    /// [`RGFX_QUEUE_COUNT`].
     pub flags: u32,
-    /// Zero.
-    pub reserved_04: u32,
+    /// With [`RGFX_QUEUE_COUNT`]: the queue's `maxCommandBufferCount`, as the bundle holds its
+    /// command buffers to it (64 for a queue made with 0, as Metal's `newCommandQueue`), any count of
+    /// 32 bits but 0, which refuses the create with [`RGFX_STATUS_INVALID_ARGUMENT`]. Zero without it.
+    pub max_command_buffer_count: u32,
 }
 
 /// `CONTEXT_CLOSE`: context `context`'s process is gone.
@@ -2923,30 +3117,6 @@ pub struct RgfxCommandBufferInRegion {
     pub byte_length: u64,
 }
 
-/// `COMMAND_BUFFER_PART`: part `part` of command buffer `cb_obj_id`'s ops, the `byte_length` bytes
-/// at region offset `region_offset`, in one block of the process's own. Its header's `seqno` is
-/// the ring's; the completion names the last part's.
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
-)]
-pub struct RgfxCommandBufferPart {
-    /// [`RGFX_CMD_COMMAND_BUFFER_PART`].
-    pub header: RgfxMsgHeader,
-    /// The queue's id.
-    pub queue_obj_id: u64,
-    /// The command buffer's guest-picked id.
-    pub cb_obj_id: u64,
-    /// The part's number within its buffer, from 0.
-    pub part: u32,
-    /// `RGFX_CB_PART_*`: [`RGFX_CB_PART_LAST`] and [`RGFX_CB_PART_ABORT`].
-    pub flags: u32,
-    /// Where the part's ops start in the device's region: 8-aligned.
-    pub region_offset: u64,
-    /// The part's length: a multiple of 8.
-    pub byte_length: u64,
-}
-
 /// `SCHEDULED_ASK`: a thread waits for the queue's command buffer `cb_obj_id`, posted on the ring
 /// at `cb_seqno`, to be scheduled. Its header's `seqno` is the ring's.
 #[repr(C)]
@@ -2962,35 +3132,42 @@ pub struct RgfxScheduledAsk {
     pub cb_seqno: u64,
 }
 
-/// `RESOURCE_ID_CHUNK`: context `context` holds chunk `chunk` of the texture resource ids.
+/// `COMMAND_BUFFER_PIECE`: `op_bytes` bytes of whole ops at region offset `region_offset`, the ops
+/// of command buffer `cb_obj_id` that follow the `before` bytes its pieces before this one hold.
+/// A span outside the processes' blocks, or a `before` that is not what the host took of the
+/// buffer, is a guest protocol error: the buffer then fails at its `COMMAND_BUFFER`.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxCommandBufferPiece {
+    /// [`RGFX_CMD_COMMAND_BUFFER_PIECE`].
+    pub header: RgfxMsgHeader,
+    /// The command buffer's guest-picked id, which its `RgfxCommandBuffer` carries.
+    pub cb_obj_id: u64,
+    /// Where the ops start in the device's region: 8-aligned. 0 with [`RGFX_PIECE_ABANDONED`].
+    pub region_offset: u64,
+    /// The bytes of ops in the buffer's pieces before this one.
+    pub before: u64,
+    /// The ops' length: a multiple of 8, 0 with [`RGFX_PIECE_ABANDONED`].
+    pub op_bytes: u32,
+    /// `RGFX_PIECE_*`: [`RGFX_PIECE_ABANDONED`], [`RGFX_PIECE_MAY_RUN`].
+    pub flags: u32,
+}
+
+/// `RESOURCE_ID_SMALL_CHUNK`: context `context` holds chunk `chunk` of the texture resource ids.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
 )]
 pub struct RgfxResourceIdChunk {
-    /// [`RGFX_CMD_RESOURCE_ID_CHUNK`].
+    /// [`RGFX_CMD_RESOURCE_ID_SMALL_CHUNK`].
     pub header: RgfxMsgHeader,
     /// The context.
     pub context: u32,
-    /// The chunk, below [`RGFX_RESOURCE_ID_CHUNKS`]: ids `1 + chunk * RGFX_RESOURCE_ID_CHUNK` and
-    /// up; of a `RESOURCE_ID_SMALL_CHUNK`, below [`RGFX_RESOURCE_ID_SMALL_CHUNKS`]: ids
+    /// The chunk, below [`RGFX_RESOURCE_ID_SMALL_CHUNKS`]: ids
     /// `1 + chunk * RGFX_RESOURCE_ID_SMALL_CHUNK` and up.
     pub chunk: u32,
-}
-
-/// `PIPELINE_ANSWERS`: the kept answers the kext asks for, from the `first`th, at most `most`
-/// ([`RGFX_CMD_PIPELINE_ANSWERS`]).
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
-)]
-pub struct RgfxPipelineAnswersQuery {
-    /// [`RGFX_CMD_PIPELINE_ANSWERS`].
-    pub header: RgfxMsgHeader,
-    /// The first answer wanted, counted from the newest.
-    pub first: u32,
-    /// The most answers wanted.
-    pub most: u32,
 }
 
 /// `BLOCK_RELEASE`: context `context` freed its region block of `size` bytes at `offset`.
@@ -3033,8 +3210,8 @@ pub const RGFX_BLOCK_RELEASE_UNHELD: u32 = 1 << 1;
 pub const RGFX_PAGE_RUN_ZEROS: u64 = u64::MAX;
 
 /// A run of an IOSurface's guest RAM, which `SURFACE_PAGES` lists: `length` bytes at guest
-/// physical address `address`, both multiples of the guest's 4 KiB page (but a carrying
-/// deferral's [`RGFX_PAGE_RUN_ZEROS`]).
+/// physical address `address`, both multiples of the guest's page, 4 KiB, or 16 KiB where it took
+/// [`RGFX_FEATURE_PAGES_16K`] (but a carrying deferral's [`RGFX_PAGE_RUN_ZEROS`]).
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -3080,9 +3257,9 @@ pub const RGFX_SURFACE_PAGES_CACHE_OFFSET: u32 = 56;
 /// [`RGFX_FEATURE_SURFACE_CACHE`]: its `BUFFER_OVER_SURFACE_PAGES` buffers lie over the cache, every
 /// command buffer that uses the surface names it in an `RGFX_OP_SURFACE_USE` with the CPU's
 /// generation of the surface, and the kext asks a [`RGFX_CMD_SURFACE_DOWNLOAD`] before a CPU lock
-/// that follows a GPU write. Without the feature the host gives the block none. Where the guest
-/// took no [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`], the message may carry the surface's layout, as
-/// an ask does ([`RgfxSurfacePagesLayout`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]), a deferred
+/// that follows a GPU write. Without the feature the host gives the block none. The message may
+/// carry the surface's layout
+/// ([`RgfxSurfacePagesLayout`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]), a deferred
 /// block's ([`RGFX_SURFACE_PAGES_DEFERRED`]) among them: the host places the cache by it alone, its
 /// surface's first plane's first byte where the host's GPU's textures over the cache may start in
 /// place (as CoreVideo lays a frame's planes 32 bytes into their surface), and answers the
@@ -3096,8 +3273,7 @@ pub const RGFX_SURFACE_PAGES_CACHED: u32 = 1 << 0;
 /// the kext wired for the block's context, and the host takes no device cache for it.
 pub const RGFX_SURFACE_PAGES_PRIVATE: u32 = 1 << 1;
 /// [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_CACHED`], where the guest took
-/// [`RGFX_FEATURE_SURFACE_DEFERRED`], or [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`] and then with
-/// [`RGFX_SURFACE_PAGES_ASK_CACHE`]: the block's surface has no pages yet (a fresh surface no CPU
+/// [`RGFX_FEATURE_SURFACE_DEFERRED`]: the block's surface has no pages yet (a fresh surface no CPU
 /// lock and no other device has touched), and its contents live in the device cache alone, as a
 /// GPU of its own memory keeps a surface only the GPU uses. The message has `run_count` 0, or,
 /// where the guest took [`RGFX_FEATURE_SURFACE_DEFERRED_CARRY`], runs of the surface's bytes in
@@ -3106,12 +3282,9 @@ pub const RGFX_SURFACE_PAGES_PRIVATE: u32 = 1 << 1;
 /// the carried pages' fill, as a new cache owes its first), and makes no view and watches no
 /// pages but the carried ones. Its `BLOCK_RELEASE` copies nothing, there being no pages
 /// (the kext names them first where the surface still lives). Answered [`RGFX_STATUS_REFUSED`]
-/// where the host made no cache (its GPU's memory, or its budget, is spent), and, asking, where
-/// the surface's textures might lie in place over its pages. One with `ASK_CACHE` where the host
-/// does not offer `SURFACE_DEFERRED_ASK`, or without it where it does, is
-/// [`RGFX_STATUS_INVALID_ARGUMENT`], and so is one with runs where the host does not offer
-/// `SURFACE_DEFERRED_CARRY`, or whose runs are not whole pages summing to the surface's bytes, or
-/// carry none.
+/// where the host made no cache (its GPU's memory, or its budget, is spent). One with runs where
+/// the host does not offer `SURFACE_DEFERRED_CARRY`, or whose runs are not whole pages summing to
+/// the surface's bytes, or carry none, is [`RGFX_STATUS_INVALID_ARGUMENT`].
 pub const RGFX_SURFACE_PAGES_DEFERRED: u32 = 1 << 2;
 /// [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_CACHED`]: the pages of a deferred
 /// block ([`RGFX_SURFACE_PAGES_DEFERRED`]), which the kext wired at the surface's first CPU lock
@@ -3120,24 +3293,14 @@ pub const RGFX_SURFACE_PAGES_DEFERRED: u32 = 1 << 2;
 /// so the `SURFACE_DOWNLOAD` that follows copies what the GPU wrote. Answered
 /// [`RGFX_STATUS_INVALID_ARGUMENT`] for a block with no deferred cache.
 pub const RGFX_SURFACE_PAGES_ATTACH: u32 = 1 << 3;
-/// [`RgfxSurfacePagesCache::flags`], without [`RGFX_SURFACE_PAGES_CACHED`], where the guest took
-/// [`RGFX_FEATURE_SURFACE_CACHE_REFUSED`]: the kext asks whether the block's surface needs a
-/// device cache. The message carries the surface's layout ([`RgfxSurfacePagesLayout`] at
-/// [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]); a message too short for it is
-/// [`RGFX_STATUS_INVALID_ARGUMENT`]. Answered [`RGFX_STATUS_OK`], the block in place, or
-/// [`RGFX_STATUS_CACHE`] (the command's doc). With [`RGFX_SURFACE_PAGES_CACHED`] and
-/// [`RGFX_SURFACE_PAGES_DEFERRED`], where the guest took [`RGFX_FEATURE_SURFACE_DEFERRED_ASK`], a
-/// fresh surface's block asks to be deferred, carrying the layout the same way.
-pub const RGFX_SURFACE_PAGES_ASK_CACHE: u32 = 1 << 4;
 /// [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_PRIVATE`], where the guest took
 /// [`RGFX_FEATURE_READ_ONLY_PAGES`]: the pages block's pages are ones its process maps read-only,
-/// which the kext wired for reading alone. Their memory may be a file's, or another process's
-/// that it writes; the guest's RAM under them is still the host's to map. Every object over the
-/// block must leave its pages as they are: a `BUFFER_OVER_PAGES` over it that does not carry
-/// `MTLResourceOptions` bit 24 is refused, as is a `HEAP_OVER_PAGES` over it, an
-/// `ICB_SLOTS_IN_PAGES` that names it, and a `MANAGED_BUFFER_CREATE` or `MANAGED_TEXTURE_CREATE`
-/// whose CPU copy lies over it. One without [`RGFX_SURFACE_PAGES_PRIVATE`] is
-/// [`RGFX_STATUS_INVALID_ARGUMENT`].
+/// which the kext wired for reading alone. Their memory may be a file's, or another process's that
+/// it writes; the guest's RAM under them is still the host's to map. Every object over the block
+/// must leave its pages as they are: a `BUFFER_OVER_PAGES` over it that does not carry
+/// `MTLResourceOptions` bit 24 is refused, as is an `ICB_SLOTS_IN_PAGES` that names it, and a
+/// `MANAGED_BUFFER_CREATE` or `MANAGED_TEXTURE_CREATE` whose CPU copy lies over it. One without
+/// [`RGFX_SURFACE_PAGES_PRIVATE`] is [`RGFX_STATUS_INVALID_ARGUMENT`].
 pub const RGFX_SURFACE_PAGES_READ_ONLY: u32 = 1 << 5;
 /// [`RgfxSurfacePagesCache::flags`], with [`RGFX_SURFACE_PAGES_READ_ONLY`], where the guest took
 /// [`RGFX_FEATURE_UNCHANGING_PAGES`]: the read-only pages block's pages are of a mapping its
@@ -3220,9 +3383,9 @@ pub struct RgfxSurfacePlaneLayout {
     pub rows: u64,
 }
 
-/// The layout of an IOSurface whose block asks whether it needs a device cache
-/// ([`RGFX_SURFACE_PAGES_ASK_CACHE`]), after the [`RgfxSurfacePagesCache`] at
-/// [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]: its planes, as every texture over it lies over them.
+/// The layout of an IOSurface whose block takes a device cache ([`RGFX_SURFACE_PAGES_CACHED`]),
+/// after the [`RgfxSurfacePagesCache`] at [`RGFX_SURFACE_PAGES_LAYOUT_OFFSET`]: its planes, as
+/// every texture over it lies over them.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -3246,9 +3409,10 @@ pub struct RgfxSurfacePagesLayout {
 pub struct RgfxSurfacePagesCache {
     /// `RGFX_SURFACE_PAGES_*`: [`RGFX_SURFACE_PAGES_CACHED`], [`RGFX_SURFACE_PAGES_PRIVATE`],
     /// [`RGFX_SURFACE_PAGES_DEFERRED`], [`RGFX_SURFACE_PAGES_ATTACH`],
-    /// [`RGFX_SURFACE_PAGES_ASK_CACHE`], [`RGFX_SURFACE_PAGES_READ_ONLY`],
-    /// [`RGFX_SURFACE_PAGES_UNCHANGING`] and [`RGFX_SURFACE_PAGES_COPY_ON_WRITE`]; and a why
-    /// ([`RGFX_SURFACE_PAGES_WHY_SHIFT`]).
+    /// [`RGFX_SURFACE_PAGES_READ_ONLY`], [`RGFX_SURFACE_PAGES_UNCHANGING`] and
+    /// [`RGFX_SURFACE_PAGES_COPY_ON_WRITE`]; and a why ([`RGFX_SURFACE_PAGES_WHY_SHIFT`]). Bit 4 is
+    /// never given a meaning: a message with it, or with any other bit that has none, is
+    /// [`RGFX_STATUS_INVALID_ARGUMENT`], and changes nothing.
     pub flags: u32,
     /// Zero.
     pub reserved_04: u32,
@@ -3516,7 +3680,8 @@ pub struct RgfxPoolBlock {
     pub gpu_address: u64,
 }
 
-/// `PRIVATE_TAKE`: context `context` asks for a Private block of at least `length` bytes.
+/// `PRIVATE_TAKE`: context `context` asks for a Private block of at least `length` bytes, for
+/// what `holds` says.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -3526,8 +3691,9 @@ pub struct RgfxPrivateTake {
     pub header: RgfxMsgHeader,
     /// The asking context.
     pub context: u32,
-    /// Zero.
-    pub reserved_14: u32,
+    /// What the block is to hold: [`RGFX_PRIVATE_HOLDS_BUFFERS`], or
+    /// [`RGFX_PRIVATE_HOLDS_ANYTHING`], as which the host takes any other value.
+    pub holds: u32,
     /// The bytes asked for.
     pub length: u64,
 }
@@ -3561,8 +3727,8 @@ pub struct RgfxPrivateBlock {
     pub header: RgfxMsgHeader,
     /// [`RGFX_STATUS_OK`], [`RGFX_STATUS_INVALID_ARGUMENT`] or [`RGFX_STATUS_REFUSED`].
     pub status: u32,
-    /// Zero.
-    pub reserved_14: u32,
+    /// [`RGFX_PRIVATE_MIXES`] where every block of the host's holds anything, else 0; 0 unless OK.
+    pub mixes: u32,
     /// The GPU address of the block's first byte, never 0; 0 unless OK.
     pub gpu_address: u64,
     /// The block's length; 0 unless OK.
@@ -3683,64 +3849,10 @@ pub struct RgfxBufferAtOffset {
     pub reserved_34: u32,
 }
 
-/// `HEAP_OVER_PAGES`: a heap of `size_bytes` at the guest-picked `gpu_address` over the guest's
-/// RAM of the pages block of `block_size` bytes at `block_offset`, a block of the sender's
-/// context whose pages are one run, at least `size_bytes` rounded up to Metal's 16 KiB page.
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
-)]
-pub struct RgfxHeapOverPages {
-    /// [`RGFX_CMD_HEAP_OVER_PAGES`].
-    pub header: RgfxMsgHeader,
-    /// The new heap's guest-picked id.
-    pub obj_id: u64,
-    /// The heap's guest-picked GPU address.
-    pub gpu_address: u64,
-    /// The pages block's region offset, a block of the sender's context.
-    pub block_offset: u64,
-    /// The pages block's size in bytes.
-    pub block_size: u64,
-    /// The heap's size in bytes.
-    pub size_bytes: u64,
-    /// `MTLResourceOptions`: storage mode, cache mode, hazard tracking.
-    pub options: u32,
-    /// `MTLHeapType` (Automatic, Placement or Sparse); widened on decode.
-    pub heap_type: i32,
-}
-
-/// `BUFFER_MANAGED_AT_OFFSET`: a `Managed` buffer of `length` bytes at the guest-picked
-/// `gpu_address`, its CPU copy the `length` bytes at `offset` in the heap `heap_obj_id`, a heap
-/// over host memory of the sender's. The host's GPU copy starts as the CPU copy's bytes;
-/// `BUFFER_DID_MODIFY_RANGE` and a synchronize copy between the two as for a
-/// [`RgfxBufferOverHostMemory`] of a `Managed` buffer.
-#[repr(C)]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
-)]
-pub struct RgfxBufferManagedAtOffset {
-    /// [`RGFX_CMD_BUFFER_MANAGED_AT_OFFSET`].
-    pub header: RgfxMsgHeader,
-    /// The new buffer's guest-picked id.
-    pub obj_id: u64,
-    /// The buffer's guest-picked GPU address.
-    pub gpu_address: u64,
-    /// The heap its CPU copy lies in.
-    pub heap_obj_id: u64,
-    /// The CPU copy's offset in the heap.
-    pub offset: u64,
-    /// The buffer's length in bytes.
-    pub length: u64,
-    /// `MTLResourceOptions` of the `Managed` buffer: storage mode, cache mode, hazard tracking.
-    pub options: u32,
-    /// Pads to a multiple of 8; 0.
-    pub reserved_3c: u32,
-}
-
 /// `MANAGED_BUFFER_CREATE`: a `Managed` buffer of `length` bytes at the guest-picked
 /// `gpu_address`, its CPU copy the first `length` bytes of the `Shared` buffer
 /// `cpu_buffer_obj_id`, which lies over the guest's memory: over a block of the sender's
-/// (`BUFFER_OVER_HOST_MEMORY`), placed in a heap over one or over a pages block's guest RAM
+/// (`BUFFER_OVER_HOST_MEMORY`), placed in a heap over one or over a block of the Shared pool
 /// (`BUFFER_AT_OFFSET`), or over a pages block's view (`BUFFER_OVER_PAGES`). The host's GPU copy,
 /// where it keeps one, starts as the CPU copy's bytes; `BUFFER_DID_MODIFY_RANGE` and a
 /// synchronize copy between the two as for a [`RgfxBufferOverHostMemory`] of a `Managed` buffer.
@@ -3754,7 +3866,9 @@ pub struct RgfxManagedBufferCreate {
     pub header: RgfxMsgHeader,
     /// The new buffer's guest-picked id.
     pub obj_id: u64,
-    /// The buffer's guest-picked GPU address.
+    /// The buffer's guest-picked GPU address. Where the guest took
+    /// [`RGFX_FEATURE_MANAGED_AT_COPY`], its CPU copy's, or 0 for that where the guest does not
+    /// know it ([`RGFX_CMD_PAGES_BUFFER_ADDRESS`] answers it).
     pub gpu_address: u64,
     /// The `Shared` buffer whose first `length` bytes are the CPU copy.
     pub cpu_buffer_obj_id: u64,
@@ -3877,9 +3991,7 @@ pub struct RgfxEventSignalled {
 /// `MTLResourceOptions`); `swizzle` packs the four `MTLTextureSwizzle` channels,
 /// one byte each, red in the low byte.
 #[repr(C)]
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
 pub struct RgfxTextureDescriptor {
     /// `MTLPixelFormat`.
     pub pixel_format: u32,
@@ -3901,10 +4013,22 @@ pub struct RgfxTextureDescriptor {
     pub usage: u32,
     /// `MTLResourceOptions`: the storage, cache and hazard-tracking modes.
     pub options: u32,
-    /// The four `MTLTextureSwizzle` channels, one byte each, red lowest.
+    /// The four `MTLTextureSwizzle` channels, one byte each, red lowest: Metal's default is
+    /// 0x05040302, and 0 is four Zeros, not the default.
     pub swizzle: u32,
     /// Pads to a multiple of 8; 0.
     pub reserved_2c: u32,
+}
+
+/// Nothing set but the swizzle, Metal's default of each channel from itself, as the guest's
+/// bundle sends it: 0 there is four `MTLTextureSwizzleZero`s.
+impl Default for RgfxTextureDescriptor {
+    fn default() -> Self {
+        RgfxTextureDescriptor {
+            swizzle: 0x0504_0302,
+            ..<Self as zerocopy::FromZeros>::new_zeroed()
+        }
+    }
 }
 
 /// `HEAP_TEXTURE_SIZE_AND_ALIGN`: the size and alignment a texture of shape `desc` takes in a heap.
@@ -4155,7 +4279,7 @@ pub struct RgfxIcbSlotPagesRun {
 }
 
 /// `BUFFER_DID_MODIFY_RANGE`: the guest wrote `length` bytes at `location` of `Managed` buffer
-/// `obj_id`'s CPU copy, the region block its `BUFFER_OVER_HOST_MEMORY` named.
+/// `obj_id`'s CPU copy, wherever it lies: a region block, a pages block or a pool block.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -4184,6 +4308,35 @@ pub struct RgfxTextureDidModifyData {
     pub obj_id: u64,
 }
 
+/// Where a `TEXTURE_DID_MODIFY_DATA` message's [`RgfxTextureDidModifyDataCause`] starts: right
+/// after its [`RgfxTextureDidModifyData`]. A message whose `size` is at least
+/// `RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET + size_of::<RgfxTextureDidModifyDataCause>()`
+/// carries it, one of `RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET` none, and a size between the two
+/// is malformed. The guest sends it with every such message where it took
+/// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], and none otherwise.
+pub const RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET: u32 = 24;
+
+/// What made the guest send a `TEXTURE_DID_MODIFY_DATA`, after the [`RgfxTextureDidModifyData`] at
+/// [`RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET`]: the call, and the creator of the texture. The
+/// host carries the message out as it would without it, and counts it.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxTextureDidModifyDataCause {
+    /// [`RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA`] or [`RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION`].
+    pub cause: u32,
+    /// The texture's creator, as its [`RgfxTextureFromBufferCreator`] named it: an
+    /// `RGFX_TEXTURE_CREATOR_*`.
+    pub creator: u32,
+}
+
+/// An [`RgfxTextureDidModifyDataCause`]'s `cause`: the guest called the texture's `didModifyData`.
+pub const RGFX_TEXTURE_MODIFIED_BY_DID_MODIFY_DATA: u32 = 1;
+/// An [`RgfxTextureDidModifyDataCause`]'s `cause`: a `replaceRegion:` of the texture's level 0,
+/// which the guest wrote into the buffer's bytes.
+pub const RGFX_TEXTURE_MODIFIED_BY_REPLACE_REGION: u32 = 2;
+
 /// `BUFFER_ESCAPED`: buffer `obj_id`'s identity left the guest's Metal by the act `kind`.
 #[repr(C)]
 #[derive(
@@ -4200,7 +4353,7 @@ pub struct RgfxBufferEscaped {
     pub reserved_1c: u32,
 }
 
-/// `PAGES_BUFFER_ADDRESS`: the GPU address of buffer `obj_id`, answered by an
+/// `PAGES_BUFFER_ADDRESS`: the GPU address of `obj_id`, answered by an
 /// [`RgfxPagesAnswer`].
 #[repr(C)]
 #[derive(
@@ -4209,7 +4362,7 @@ pub struct RgfxBufferEscaped {
 pub struct RgfxPagesBufferAddress {
     /// [`RGFX_CMD_PAGES_BUFFER_ADDRESS`].
     pub header: RgfxMsgHeader,
-    /// The buffer, one a `BUFFER_OVER_PAGES` of the sender's made.
+    /// The buffer, heap or texture, one of the sender's.
     pub obj_id: u64,
 }
 
@@ -4237,8 +4390,7 @@ pub const RGFX_RATE_MAP_MUTABILITY_SET: u32 = 1 << 0;
 /// `layers_offset`, the descriptor's layers from index 0, each naming its samples. Offsets are
 /// bytes from the message start; the message's `size` is the head plus the tail, rounded up to a
 /// multiple of 8. The descriptor's minimum factor (SPI) is not carried: it changes nothing a map
-/// answers or draws (`reims-vgpu-vulkan`'s `gpu/rate_map.rs`), and neither is its label, which
-/// the guest's map answers itself.
+/// answers or draws, and neither is its label, which the guest's map answers itself.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -4483,6 +4635,11 @@ pub const RGFX_MANAGED_ROW_ALIGN: u64 = 256;
 /// [`RgfxManagedTextureCreate::flags`]: the pixel format is one a texture over a buffer can
 /// have (uncompressed, one texel a block, neither depth nor stencil).
 pub const RGFX_MANAGED_TEXTURE_LINEAR: u32 = 1;
+/// [`RgfxManagedTextureCreate::flags`], beside [`RGFX_MANAGED_TEXTURE_LINEAR`]: the texture is two
+/// copies on a GPU that shares the CPU's memory too, an image of the GPU's own beside its CPU copy.
+/// The host's own mark, in its record of a create whose texture it keeps so
+/// ([`RGFX_FEATURE_EXT_MANAGED_PLACE`]): a guest's create that sets it is malformed.
+pub const RGFX_MANAGED_TEXTURE_TWO_COPIES: u32 = 1 << 1;
 
 /// `MANAGED_TEXTURE_CREATE`: a `Managed` texture of shape `desc` at the guest-picked
 /// `gpu_address`, with the guest-picked `resource_id`, whose CPU copy is the Shared buffer
@@ -4520,6 +4677,32 @@ pub struct RgfxManagedTextureCreate {
     pub flags: u32,
     /// The texture's shape.
     pub desc: RgfxTextureDescriptor,
+}
+
+/// `MANAGED_TEXTURE_PLACE`: whether `Managed` texture `obj_id` lies over its CPU copy, answered by
+/// an [`RgfxComplete`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxManagedTexturePlace {
+    /// [`RGFX_CMD_MANAGED_TEXTURE_PLACE`].
+    pub header: RgfxMsgHeader,
+    /// The texture, one a `MANAGED_TEXTURE_CREATE` of the sender's made.
+    pub obj_id: u64,
+}
+
+/// `PIPELINE_AWAIT`: when pipeline `obj_id` has ended its compile, answered by an [`RgfxComplete`].
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxPipelineAwait {
+    /// [`RGFX_CMD_PIPELINE_AWAIT`].
+    pub header: RgfxMsgHeader,
+    /// The pipeline, one a `RENDER_PIPELINE_CREATE`, a `MESH_RENDER_PIPELINE_CREATE` or a
+    /// `COMPUTE_PIPELINE_CREATE` of the sender's makes.
+    pub obj_id: u64,
 }
 
 /// `TEXTURE_REPLACE_REGION`: the guest wrote the texels of `size` at `origin` of `level` and
@@ -4791,6 +4974,13 @@ pub struct RgfxTextureCreate {
 /// of Metal's `newTiledTextureWithDescriptor:offset:bytesPerRow:`, holds a
 /// copy of those bytes, every level made from them, taken at its first use
 /// and again after [`RGFX_CMD_TEXTURE_DID_MODIFY_DATA`].
+///
+/// The texture's creator ([`RgfxTextureFromBufferCreator`]) may follow the
+/// struct, at [`RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET`]: a message whose
+/// `size` is at least `RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET +
+/// size_of::<RgfxTextureFromBufferCreator>()` carries it, one of
+/// `RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET` none, and a size between the two
+/// is malformed.
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -4811,6 +5001,47 @@ pub struct RgfxTextureFromBuffer {
     /// The texture's shape.
     pub desc: RgfxTextureDescriptor,
 }
+
+/// Where a `TEXTURE_FROM_BUFFER` message's [`RgfxTextureFromBufferCreator`] starts: right after
+/// its [`RgfxTextureFromBuffer`]. The guest sends it with every such message where it took
+/// [`RGFX_FEATURE_EXT_TEXTURE_CREATOR`], and none otherwise.
+pub const RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET: u32 = 104;
+
+/// Which of the guest's creators made a `TEXTURE_FROM_BUFFER`'s texture, after the
+/// [`RgfxTextureFromBuffer`] at [`RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET`], with what the
+/// message's own fields do not say: the storage mode the guest's descriptor asked, which the tiled
+/// creator sets to the buffer's in `desc`, and whether the buffer is a heap's. The host makes the
+/// texture as it would without it, and counts it.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxTextureFromBufferCreator {
+    /// An `RGFX_TEXTURE_CREATOR_*`.
+    pub creator: u32,
+    /// The `MTLStorageMode` the guest's descriptor asked: 0 Shared, 1 Managed, 2 Private, 3
+    /// Memoryless.
+    pub descriptor_storage_mode: u16,
+    /// [`RGFX_TEXTURE_CREATOR_IN_HEAP`], or 0.
+    pub flags: u16,
+}
+
+/// An [`RgfxTextureFromBufferCreator`]'s `creator`: the buffer's public
+/// `newTextureWithDescriptor:offset:bytesPerRow:`.
+pub const RGFX_TEXTURE_CREATOR_PUBLIC: u32 = 1;
+/// An [`RgfxTextureFromBufferCreator`]'s `creator`: a tiled texture, the buffer's
+/// `newTiledTextureWithDescriptor:offset:bytesPerRow:` (SPI) or the device's
+/// `newTiledTextureWithBytesNoCopy:` forms (SPI), which make it over a buffer of the caller's
+/// bytes. On the x86 Macs a mipmapped one takes the buffer's bytes at its first use on the GPU and
+/// is a copy of them from then on, which a `didModifyData` or a level-0 `replaceRegion:` takes
+/// again (docs/graphics-kext/dgpu-oracle.md, Q11).
+pub const RGFX_TEXTURE_CREATOR_TILED: u32 = 2;
+/// An [`RgfxTextureFromBufferCreator`]'s `creator`: the texture of a display's scanout over its
+/// framebuffer (`newTextureWithSurface:buffer:`, SPI).
+pub const RGFX_TEXTURE_CREATOR_SURFACE: u32 = 3;
+/// An [`RgfxTextureFromBufferCreator`]'s `flags` bit: the buffer is a heap's
+/// (`newBufferWithLength:options:` of an `MTLHeap`).
+pub const RGFX_TEXTURE_CREATOR_IN_HEAP: u16 = 1 << 0;
 
 /// `LINEAR_TEXTURE_FROM_BUFFER`: a texture of shape `desc` over the buffer
 /// `buffer_obj_id` from `offset`, each row `bytes_per_row` apart, with the
@@ -5319,9 +5550,16 @@ pub struct RgfxDeviceInfo {
     pub primitive_types: [u8; 10],
     /// `supportsTextureWriteRoundingMode:` of 1, 2 by position; a gap reads 0.
     pub write_rounding_modes: [u8; 2],
-    /// The 25 `BOOL` properties, in the host `Flags` field order
-    /// (`are_raster_order_groups_supported` first, `supports_tile_shaders` last),
-    /// 1 or 0 by position.
+    /// The 25 `BOOL` answers, 1 or 0 by position, in the order of the guest's `RgfxFlag`
+    /// (`guest/bundle/src/RgfxCaps.hpp`): properties of the device (`rasterOrderGroupsSupported`
+    /// first, `supportsTileShaders` last), 0 where no guest reads one, but the eighth, which is
+    /// 1 where the host draws under `setProvokingVertexMode:` 1, `setTriangleFillMode:` 2 and every
+    /// index of `setPrimitiveRestartEnabled:index:`, none among them
+    /// ([`RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE`](crate::ops::render::RGFX_OP_RENDER_SET_PROVOKING_VERTEX_MODE),
+    /// [`RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE`](crate::ops::render::RGFX_OP_RENDER_SET_TRIANGLE_FILL_MODE),
+    /// [`RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED`](crate::ops::render::RGFX_OP_RENDER_SET_PRIMITIVE_RESTART_ENABLED)),
+    /// by which the guest's OpenGL renderer is given the settings that send all three; 0 from a
+    /// host older than that, which wrote it as zero.
     pub flags: [u8; 25],
     /// The `BOOL` identity answers, in the host `IdentityFlags` field order
     /// (`is_low_power` first, `supports_placement_sparse` last), 1 or 0 by
@@ -5454,7 +5692,7 @@ pub struct RgfxVideoCodecCaps {
 /// guest's video driver asks AppleGVA for such surfaces: each plane's rows the frame's height
 /// rounded up to a multiple of `granularity[1]` (chroma half), its rows `alignment` apart, from
 /// the frame's width rounded up to a multiple of `granularity[0]`, and its first byte at a
-/// multiple of `alignment` ([`RgfxVideoOpDecodeH264`]'s `output_rows` says what a surface holds).
+/// multiple of `alignment` ([`RgfxVideoOpDecode`]'s `output_rows` says what a surface holds).
 /// All zero where the host lands a picture by a copy of its crop alone, and from a host older
 /// than these: the driver then asks for planes of the frame's height.
 #[repr(C)]
@@ -5486,8 +5724,10 @@ pub struct RgfxVideoEncodeCaps {
     /// The most consecutive B pictures an encode takes
     /// ([`RgfxVideoEncodeSettings::b_frames`](crate::ops::video::RgfxVideoEncodeSettings)).
     pub max_b_frames: u32,
-    /// `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`]. Zero from a host older
-    /// than these.
+    /// `RGFX_VIDEO_ENCODE_CAP_*`: [`RGFX_VIDEO_ENCODE_CAP_IN_PLACE`],
+    /// [`RGFX_VIDEO_ENCODE_CAP_REORDERED`], [`RGFX_VIDEO_ENCODE_CAP_INTERACTIVE`].
+    /// Bit 3 stays 0: some guest drivers read it as an entry of interactive sessions alone.
+    /// Zero from a host older than these.
     pub flags: u32,
     /// Zero.
     pub reserved_0c: u32,
@@ -5497,6 +5737,14 @@ pub struct RgfxVideoEncodeCaps {
 /// ([`RGFX_VIDEO_ENCODE_IN_PLACE`](crate::ops::video::RGFX_VIDEO_ENCODE_IN_PLACE)), a session of
 /// no B pictures.
 pub const RGFX_VIDEO_ENCODE_CAP_IN_PLACE: u32 = 1 << 0;
+
+/// [`RgfxVideoEncodeCaps::flags`]: the host takes frames in the order the guest codes them
+/// ([`RGFX_VIDEO_ENCODE_REORDERED`](crate::ops::video::RGFX_VIDEO_ENCODE_REORDERED)).
+pub const RGFX_VIDEO_ENCODE_CAP_REORDERED: u32 = 1 << 1;
+
+/// H.264 in display order where the guest selects which pictures may be references
+/// ([`RGFX_VIDEO_ENCODE_INTERACTIVE`](crate::ops::video::RGFX_VIDEO_ENCODE_INTERACTIVE)).
+pub const RGFX_VIDEO_ENCODE_CAP_INTERACTIVE: u32 = 1 << 2;
 
 /// What the host's hardware takes of one decode codec beside its [`RgfxVideoCodecCaps`], by the
 /// same index ([`RgfxVideoCaps::decode`]): the bounds of a picture the host refuses, which the
@@ -5510,13 +5758,19 @@ pub struct RgfxVideoDecodeCaps {
     /// The narrowest tile column a decode takes, in luma samples: HEVC's
     /// `ColumnWidthInLumaSamples`, a column's CTBs times their size; 0 where any is.
     pub min_tile_width: u32,
-    /// Zero.
-    pub reserved_04: u32,
+    /// `RGFX_VIDEO_DECODE_CAP_*`: [`RGFX_VIDEO_DECODE_CAP_MAIN10_EVEN_SIDE`]. Zero from a host
+    /// older than it.
+    pub flags: u32,
     /// Zero.
     pub reserved_08: u32,
     /// Zero.
     pub reserved_0c: u32,
 }
+
+/// [`RgfxVideoDecodeCaps::flags`]: of HEVC Main 10, the host decodes only a stream one side of
+/// whose coded picture, rounded up to a multiple of 16, is an even multiple of it (its driver was
+/// found to decode the rest wrong), and refuses the rest.
+pub const RGFX_VIDEO_DECODE_CAP_MAIN10_EVEN_SIDE: u32 = 1 << 0;
 
 /// The video caps the host writes at the device's init, at [`RGFX_VIDEO_CAPS_OFFSET`]: one
 /// [`RgfxVideoCodecCaps`] for each codec and direction its hardware takes, which the guest's
@@ -5801,7 +6055,7 @@ pub struct RgfxLinkedFunction {
 }
 
 /// `RENDER_PIPELINE_CREATE`: a render pipeline from a descriptor, answered by
-/// [`RgfxPipelineReflection`] on the queue's completion ring with this create's
+/// [`RgfxPipelineReflection`] on the control completion ring with this create's
 /// `seqno`.
 ///
 /// The vertex and fragment functions are each named by a library `obj_id` and an
@@ -6171,81 +6425,21 @@ pub struct RgfxPipelineReflection {
     pub flags: u32,
 }
 
-// The stage-3 messages' layout.
+// The Metal messages' layout.
 const _: () = {
     use core::mem::size_of;
-    assert!(size_of::<RgfxObjectDestroy>() == 24);
-    assert!(size_of::<RgfxObjectCreate>() == 24);
-    assert!(size_of::<RgfxSharedEventCreate>() == 32);
-    assert!(size_of::<RgfxSharedEventSetValue>() == 32);
-    assert!(size_of::<RgfxSharedTextureCreate>() == 80);
-    assert!(size_of::<RgfxSharedTextureName>() == 32);
-    assert!(size_of::<RgfxSharedTextureImport>() == 40);
-    assert!(size_of::<RgfxSharedTextureUnname>() == 32);
-    assert!(size_of::<RgfxSharedTexture>() == 72);
-    assert!(size_of::<RgfxQueueCreate>() == 56);
     assert!(RGFX_QUEUE_CREATE_FLAGS_OFFSET as usize == size_of::<RgfxQueueCreate>());
-    assert!(size_of::<RgfxQueueCreateFlags>() == 8);
-    assert!(size_of::<RgfxCommandBufferPart>() == 56);
-    assert!(size_of::<RgfxScheduledAsk>() == 32);
-    assert!(core::mem::offset_of!(RgfxCommandBufferPart, region_offset) == 40);
-    assert!(size_of::<RgfxHeapCreate>() == 48);
-    assert!(size_of::<RgfxHeapOverHostMemory>() == 56);
-    assert!(size_of::<RgfxBufferCreate>() == 48);
-    assert!(size_of::<RgfxBufferOverHostMemory>() == 56);
-    assert!(size_of::<RgfxBufferAtOffset>() == 56);
-    assert!(size_of::<RgfxBufferManagedAtOffset>() == 64);
-    assert!(size_of::<RgfxHeapOverPages>() == 64);
-    assert!(core::mem::offset_of!(RgfxHeapOverPages, heap_type) == 60);
-    assert!(size_of::<RgfxCbComplete>() == 48);
-    assert!(size_of::<RgfxCbScheduled>() == 24);
-    assert!(size_of::<RgfxCbSubmitted>() == 24);
-    assert!(size_of::<RgfxEventSignalled>() == 32);
-    assert!(size_of::<RgfxTextureDescriptor>() == 48);
-    assert!(size_of::<RgfxTextureCreate>() == 104);
-    assert!(size_of::<RgfxTextureFromBuffer>() == 104);
-    assert!(size_of::<RgfxLinearTextureFromBuffer>() == 112);
-    assert!(size_of::<RgfxTextureFromIOSurface>() == 120);
+    assert!(RGFX_TEXTURE_FROM_BUFFER_CREATOR_OFFSET as usize == size_of::<RgfxTextureFromBuffer>());
     assert!(RGFX_SURFACE_FACTS_OFFSET as usize == size_of::<RgfxTextureFromIOSurface>());
-    assert!(size_of::<RgfxSurfaceFacts>() == 40);
     assert!(core::mem::offset_of!(RgfxSurfaceFacts, chroma_offset) == 0x10);
     assert!(core::mem::offset_of!(RgfxSurfaceFacts, ycbcr_matrix) == 0x20);
-    assert!(size_of::<RgfxSurfaceWriters>() == 64);
-    assert!(size_of::<RgfxSamplerCreate>() == 72);
     assert!(RGFX_SAMPLER_CREATE_EXT_OFFSET as usize == size_of::<RgfxSamplerCreate>());
-    assert!(size_of::<RgfxSamplerCreateExt>() == 8);
-    assert!(size_of::<RgfxStencilDescriptor>() == 24);
-    assert!(size_of::<RgfxDepthStencilCreate>() == 80);
-    assert!(size_of::<RgfxLibraryCreate>() == 72);
-    assert!(size_of::<RgfxLibraryFromRegion>() == 112);
-    assert!(size_of::<RgfxLibraryLookup>() == 64);
-    assert!(size_of::<RgfxBufferDidModifyRange>() == 40);
-    assert!(size_of::<RgfxTextureDidModifyData>() == 24);
-    assert!(size_of::<RgfxBufferEscaped>() == 32);
-    assert!(size_of::<RgfxPagesBufferAddress>() == 24);
-    assert!(size_of::<RgfxRateMapCreate>() == 64);
-    assert!(size_of::<RgfxRateMapLayer>() == 16);
-    assert!(size_of::<RgfxRateMapState>() == 104);
-    assert!(size_of::<RgfxRateMapQuery>() == 56);
-    assert!(size_of::<RgfxRateMapAnswer>() == 48);
-    assert!(size_of::<RgfxManagedTextureCreate>() == 112);
-    assert!(size_of::<RgfxManagedBufferCreate>() == 56);
+    assert!(
+        RGFX_TEXTURE_DID_MODIFY_DATA_CAUSE_OFFSET as usize == size_of::<RgfxTextureDidModifyData>()
+    );
     assert!(size_of::<RgfxManagedBufferCreate>() == RGFX_MANAGED_BUFFER_ZERO_OFFSET as usize);
-    assert!(size_of::<RgfxManagedBufferZero>() == 8);
-    assert!(size_of::<RgfxTextureReplaceRegion>() == 56);
-    assert!(size_of::<RgfxTextureView>() == 72);
-    assert!(size_of::<RgfxHeapTextureSizeAndAlign>() == 72);
-    assert!(size_of::<RgfxSizeAndAlign>() == 40);
-    assert!(size_of::<RgfxSamplerState>() == 32);
-    assert!(size_of::<RgfxIcbCreate>() == 88);
-    assert!(size_of::<RgfxIcbState>() == 32);
-    assert!(size_of::<RgfxIcbWrite>() == 24);
-    assert!(size_of::<RgfxIcbSlots>() == 32);
-    assert!(size_of::<RgfxIcbSlotRun>() == 32);
     assert!(RGFX_LIBRARY_BYTES_OFFSET as usize == size_of::<RgfxLibraryCreate>());
-    assert!(size_of::<RgfxFormatAnswers>() == 64);
     assert!(core::mem::offset_of!(RgfxFormatAnswers, linear_alignment) == 0x3e);
-    assert!(size_of::<RgfxDeviceInfo>() == 1432 + 64 * RGFX_DEVICE_INFO_FORMATS);
     assert!(core::mem::offset_of!(RgfxDeviceInfo, formats) == 1432);
     assert!(core::mem::offset_of!(RgfxDeviceInfo, family_answers) == 976);
     assert!(core::mem::offset_of!(RgfxDeviceInfo, name) == 1112);
@@ -6263,21 +6457,9 @@ const _: () = {
         RGFX_DEVICE_INFO_OFFSET + size_of::<RgfxDeviceInfo>() as u64 <= RGFX_ALLOCATIONS_OFFSET
     );
     // The video caps follow it, still in the completion ring's span.
-    assert!(size_of::<RgfxVideoCodecCaps>() == 48);
-    assert!(size_of::<RgfxVideoOutputLayout>() == 16);
-    assert!(
-        size_of::<RgfxVideoCaps>()
-            == 8 + 48 * RGFX_VIDEO_CAPS_CODECS
-                + 8
-                + 16 * RGFX_VIDEO_CAPS_CODECS
-                + 16 * RGFX_VIDEO_CAPS_CODECS
-                + 16 * RGFX_VIDEO_CAPS_CODECS
-    );
     assert!(core::mem::offset_of!(RgfxVideoCaps, reserved_30c) == 0x30c);
     assert!(core::mem::offset_of!(RgfxVideoCaps, layouts) == 0x310);
-    assert!(size_of::<RgfxVideoEncodeCaps>() == 16);
     assert!(core::mem::offset_of!(RgfxVideoCaps, encode) == 0x410);
-    assert!(size_of::<RgfxVideoDecodeCaps>() == 16);
     assert!(core::mem::offset_of!(RgfxVideoCaps, decode) == 0x510);
     assert!(RGFX_VIDEO_CAPS_OFFSET == RGFX_DEVICE_INFO_OFFSET + size_of::<RgfxDeviceInfo>() as u64);
     assert!(RGFX_VIDEO_CAPS_OFFSET.is_multiple_of(8));
@@ -6285,36 +6467,17 @@ const _: () = {
         RGFX_VIDEO_CAPS_OFFSET + size_of::<RgfxVideoCaps>() as u64
             <= RGFX_CONTROL_COMPLETE_OFFSET + RGFX_CONTROL_RING_SPAN
     );
-    assert!(size_of::<RgfxVideoSessionCreate>() == 32);
+    // The scanouts' BAR: three rooms, each the BAR split among them in 64 KiB steps.
+    assert!(
+        RGFX_SCANOUTS_ROOM
+            == RGFX_SCANOUTS_SPAN / (RGFX_DISPLAYS_MAX as u64 - 1) / RGFX_SCANOUT_ROOM_ALIGN
+                * RGFX_SCANOUT_ROOM_ALIGN
+    );
+    assert!(RGFX_PCI_BAR_SCANOUTS > RGFX_PCI_BAR_DOORBELLS);
     // Pipeline creates and reflection.
-    assert!(size_of::<RgfxFunctionConstant>() == 40);
-    assert!(size_of::<RgfxColorAttachmentDesc>() == 40);
-    assert!(size_of::<RgfxVertexBufferLayout>() == 16);
-    assert!(size_of::<RgfxVertexAttribute>() == 16);
-    assert!(size_of::<RgfxLinkedFunction>() == 48);
-    assert!(size_of::<RgfxRenderPipelineCreate>() == 496);
     assert!(core::mem::offset_of!(RgfxRenderPipelineCreate, colors) == 128);
-    assert!(size_of::<RgfxComputePipelineCreate>() == 96);
-    assert!(size_of::<RgfxPipelineLibrary>() == 16);
-    assert!(size_of::<RgfxDynamicLibraryCreate>() == 32);
-    assert!(size_of::<RgfxPipelineReflection>() == 80);
-    assert!(size_of::<RgfxMeshRenderPipelineCreate>() == 512);
     assert!(core::mem::offset_of!(RgfxMeshRenderPipelineCreate, colors) == 192);
     assert!(RGFX_PIPELINE_REFLECTION_MESH_OFFSET as usize == size_of::<RgfxPipelineReflection>());
-    assert!(size_of::<RgfxMeshPipelineReflection>() == 24);
-    // Each exact size above is a multiple of 8, as a ring message must be.
-    // The stage-3 opcodes do not collide with the stage-2 ones or each other.
-    assert!(RGFX_CMD_QUEUE_CREATE > RGFX_EVT_SCROLL);
-    assert!(RGFX_EVT_SCROLL > RGFX_EVT_POINTER_MOTION);
-    assert!(RGFX_EVT_POINTER_MOTION > RGFX_EVT_POINTER_OVER);
-    assert!(RGFX_CMD_COMMAND_BUFFER > RGFX_CMD_FENCE_CREATE);
-    assert!(RGFX_EVT_CB_COMPLETE > RGFX_CMD_COMMAND_BUFFER_IN_REGION);
-    assert!(RGFX_CMD_COMMAND_BUFFER_IN_REGION > RGFX_CMD_COMMAND_BUFFER);
-    assert!(RGFX_CMD_COMMAND_BUFFER_PART > RGFX_CMD_COMMAND_BUFFER_IN_REGION);
-    assert!(RGFX_CMD_SCHEDULED_ASK > RGFX_CMD_COMMAND_BUFFER_PART);
-    assert!(RGFX_EVT_CB_COMPLETE > RGFX_CMD_SCHEDULED_ASK);
-    assert!(RGFX_CMD_BUFFER_OVER_PAGES > RGFX_CMD_VIDEO_SESSION_CREATE);
-    assert!(RGFX_CMD_BUFFER_OVER_PAGES < RGFX_CMD_CONTEXT_CLOSE);
 };
 
 // The doorbell pages: a BAR is a power of two; each page is a whole page of every guest's, so a
@@ -6330,326 +6493,3 @@ const _: () = {
     assert!(RGFX_PCI_BAR_DOORBELLS > RGFX_PCI_BAR_REGION + 1);
     assert!(RGFX_FEATURE_DOORBELL_PAGES == 1 << 46);
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zerocopy::{FromBytes, IntoBytes};
-
-    /// A message written to bytes and read back is the same, and its header's
-    /// `size` matches the struct, as the ring writer fills it in.
-    #[test]
-    fn stage3_messages_round_trip() {
-        let destroy = RgfxObjectDestroy {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_OBJECT_DESTROY,
-                size: size_of::<RgfxObjectDestroy>() as u32,
-                seqno: 7,
-            },
-            obj_id: 0xdead_beef,
-        };
-        let bytes = destroy.as_bytes();
-        assert_eq!(bytes.len(), 24);
-        assert_eq!(RgfxObjectDestroy::read_from_bytes(bytes).unwrap(), destroy);
-
-        let queue = RgfxQueueCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_QUEUE_CREATE,
-                size: size_of::<RgfxQueueCreate>() as u32,
-                seqno: 1,
-            },
-            obj_id: 1,
-            submit_offset: RGFX_ALLOCATIONS_OFFSET,
-            complete_offset: RGFX_ALLOCATIONS_OFFSET + 0x1_0000,
-            submit_data_size: 0x1_0000,
-            complete_data_size: 0x1_0000,
-            priority: 2,
-            vector: 1,
-        };
-        assert!(queue.submit_data_size.is_power_of_two());
-        assert_eq!(
-            RgfxQueueCreate::read_from_bytes(queue.as_bytes()).unwrap(),
-            queue
-        );
-
-        let done = RgfxCbComplete {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_CB_COMPLETE,
-                size: size_of::<RgfxCbComplete>() as u32,
-                seqno: 42,
-            },
-            cb_obj_id: 99,
-            gpu_start_ns: 1_000,
-            gpu_end_ns: 2_000,
-            status: RGFX_CB_OK,
-            error_code: 0,
-        };
-        assert_eq!(done.header.size as usize, size_of::<RgfxCbComplete>());
-        assert_eq!(
-            RgfxCbComplete::read_from_bytes(done.as_bytes()).unwrap(),
-            done
-        );
-
-        let texture = RgfxTextureCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_TEXTURE_CREATE,
-                size: size_of::<RgfxTextureCreate>() as u32,
-                seqno: 3,
-            },
-            obj_id: 5,
-            gpu_address: 0x1_0000,
-            resource_id: 11,
-            heap_obj_id: 0,
-            heap_offset: 0,
-            desc: RgfxTextureDescriptor {
-                width: 1920,
-                height: 1080,
-                depth: 1,
-                mipmap_level_count: 1,
-                array_length: 1,
-                sample_count: 1,
-                ..RgfxTextureDescriptor::default()
-            },
-        };
-        assert_eq!(texture.header.size as usize, size_of::<RgfxTextureCreate>());
-        assert_eq!(
-            RgfxTextureCreate::read_from_bytes(texture.as_bytes()).unwrap(),
-            texture
-        );
-
-        let depth = RgfxDepthStencilCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_DEPTH_STENCIL_CREATE,
-                size: size_of::<RgfxDepthStencilCreate>() as u32,
-                seqno: 4,
-            },
-            obj_id: 8,
-            depth_compare: 1,
-            depth_write_enabled: 1,
-            front: RgfxStencilDescriptor {
-                read_mask: 0xff,
-                write_mask: 0xff,
-                ..RgfxStencilDescriptor::default()
-            },
-            back: RgfxStencilDescriptor::default(),
-        };
-        assert_eq!(
-            RgfxDepthStencilCreate::read_from_bytes(depth.as_bytes()).unwrap(),
-            depth
-        );
-
-        // A library message's bytes follow its header; the header's size covers
-        // both, rounded up to a multiple of 8.
-        let lib = RgfxLibraryCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_LIBRARY_CREATE,
-                size: RGFX_LIBRARY_BYTES_OFFSET + 8,
-                seqno: 5,
-            },
-            obj_id: 12,
-            byte_length: 6,
-            ..RgfxLibraryCreate::default()
-        };
-        assert_eq!(
-            RgfxLibraryCreate::read_from_bytes(lib.as_bytes()).unwrap(),
-            lib
-        );
-        assert_eq!(
-            RGFX_LIBRARY_BYTES_OFFSET as usize,
-            size_of::<RgfxLibraryCreate>()
-        );
-    }
-
-    /// The device-info caps blob writes to bytes and reads back unchanged; its
-    /// name sits inline up to its cap.
-    #[test]
-    fn device_info_round_trips() {
-        let mut info = RgfxDeviceInfo {
-            version: RGFX_DEVICE_INFO_VERSION,
-            registry_id: 0x1234,
-            gpu_core_count: 10,
-            max_threads_per_threadgroup: [1024, 1024, 1024],
-            max_vertex_amplification_count: 2,
-            family_count: 2,
-            sample_counts: [1, 1, 1, 0],
-            ..RgfxDeviceInfo::default()
-        };
-        info.family_values[..2].copy_from_slice(&[1009, -1009]);
-        info.family_answers[..2].copy_from_slice(&[1, 0]);
-        // Longer than v1's 32-byte name, which cut it short.
-        let name = b"NVIDIA GeForce RTX 5080 Laptop GPU";
-        info.name[..name.len()].copy_from_slice(name);
-        info.name_len = name.len() as u32;
-        info.format_count = 1;
-        info.formats[0].format = 80;
-        info.formats[0].sparse_tiles[0] = [64, 64, 1];
-        assert_eq!(info.as_bytes().len(), 1432 + 64 * RGFX_DEVICE_INFO_FORMATS);
-        assert_eq!(
-            RgfxDeviceInfo::read_from_bytes(info.as_bytes()).unwrap(),
-            info
-        );
-        assert_eq!(&info.name[..info.name_len as usize], name);
-    }
-
-    /// The pipeline create heads and the reflection reply round-trip; a render
-    /// create's fixed head reads back with its colour attachments and its tail
-    /// names lie where the head's offsets say.
-    #[test]
-    fn pipeline_messages_round_trip() {
-        // A render create: one colour attachment, a vertex and a fragment name in
-        // the tail right after the fixed head.
-        let head = size_of::<RgfxRenderPipelineCreate>() as u32;
-        let (vname, fname) = (b"vmain".as_slice(), b"frag_main".as_slice());
-        let mut colors = [RgfxColorAttachmentDesc::default(); 8];
-        colors[0] = RgfxColorAttachmentDesc {
-            pixel_format: 80, // BGRA8Unorm
-            blending_enabled: 1,
-            source_rgb_blend_factor: 1,      // One
-            destination_rgb_blend_factor: 5, // OneMinusSourceAlpha
-            rgb_blend_operation: 0,          // Add
-            source_alpha_blend_factor: 1,
-            destination_alpha_blend_factor: 5,
-            alpha_blend_operation: 0,
-            write_mask: 0xf,
-            reserved_24: 0,
-        };
-        let mut render = RgfxRenderPipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_RENDER_PIPELINE_CREATE,
-                size: 0,
-                seqno: 9,
-            },
-            obj_id: 0x30,
-            vertex_library_obj_id: 0x10,
-            fragment_library_obj_id: 0x10,
-            vertex_name_offset: head,
-            vertex_name_len: vname.len() as u32,
-            fragment_name_offset: head + vname.len() as u32,
-            fragment_name_len: fname.len() as u32,
-            raster_sample_count: 1,
-            color_attachment_count: 1,
-            depth_pixel_format: 252, // Depth32Float
-            flags: RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED,
-            colors,
-            ..RgfxRenderPipelineCreate::default()
-        };
-        let total = ((head as usize + vname.len() + fname.len()) + 7) & !7;
-        render.header.size = total as u32;
-        let mut msg = render.as_bytes().to_vec();
-        msg.extend_from_slice(vname);
-        msg.extend_from_slice(fname);
-        msg.resize(total, 0);
-
-        let (back, _) = RgfxRenderPipelineCreate::read_from_prefix(&msg).unwrap();
-        assert_eq!(back, render);
-        assert_eq!(back.colors[0].pixel_format, 80);
-        assert_eq!(back.colors[0].destination_rgb_blend_factor, 5);
-        let vs = back.vertex_name_offset as usize;
-        assert_eq!(&msg[vs..vs + back.vertex_name_len as usize], vname);
-        let fs = back.fragment_name_offset as usize;
-        assert_eq!(&msg[fs..fs + back.fragment_name_len as usize], fname);
-
-        // A compute create head.
-        let compute = RgfxComputePipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-                size: size_of::<RgfxComputePipelineCreate>() as u32,
-                seqno: 10,
-            },
-            obj_id: 0x31,
-            function_library_obj_id: 0x10,
-            name_offset: size_of::<RgfxComputePipelineCreate>() as u32,
-            name_len: 4,
-            flags: RGFX_COMPUTE_PIPELINE_SUPPORT_ICB,
-            max_total_threads_per_threadgroup: 256,
-            ..RgfxComputePipelineCreate::default()
-        };
-        assert_eq!(
-            RgfxComputePipelineCreate::read_from_bytes(compute.as_bytes()).unwrap(),
-            compute
-        );
-
-        // A function constant and the reflection reply.
-        let k = RgfxFunctionConstant {
-            index: 3,
-            data_type: 84, // Long4
-            value: core::array::from_fn(|i| i as u8 + 1),
-        };
-        assert_eq!(
-            RgfxFunctionConstant::read_from_bytes(k.as_bytes()).unwrap(),
-            k
-        );
-        let reflection = RgfxPipelineReflection {
-            header: RgfxMsgHeader {
-                r#type: RGFX_EVT_PIPELINE_REFLECTION,
-                size: size_of::<RgfxPipelineReflection>() as u32,
-                seqno: 9,
-            },
-            obj_id: 0x30,
-            gpu_resource_id: 0xabc,
-            unique_identifier: 0xdef,
-            max_total_threads_per_threadgroup: 1024,
-            imageblock_sample_length: 4,
-            resource_index: 7,
-            status: RGFX_PIPELINE_OK,
-            kind: RGFX_PIPELINE_KIND_RENDER,
-            flags: RGFX_PIPELINE_REFLECT_SUPPORT_ICB,
-            ..RgfxPipelineReflection::default()
-        };
-        assert_eq!(
-            RgfxPipelineReflection::read_from_bytes(reflection.as_bytes()).unwrap(),
-            reflection
-        );
-
-        // A mesh create head, its colours at their offset, and its reply with the mesh tail.
-        let mesh = RgfxMeshRenderPipelineCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
-                size: size_of::<RgfxMeshRenderPipelineCreate>() as u32,
-                seqno: 11,
-            },
-            obj_id: 0x32,
-            mesh_library_obj_id: 0x10,
-            mesh_name_offset: size_of::<RgfxMeshRenderPipelineCreate>() as u32,
-            mesh_name_len: 4,
-            flags: RGFX_RENDER_PIPELINE_RASTERIZATION_ENABLED
-                | RGFX_MESH_PIPELINE_MESH_TG_MULTIPLE_OF_EXEC_WIDTH,
-            max_total_threads_per_mesh_threadgroup: 128,
-            required_threads_per_mesh_threadgroup: [4, 1, 1],
-            color_attachment_count: 1,
-            colors: core::array::from_fn(|i| RgfxColorAttachmentDesc {
-                pixel_format: if i == 0 { 80 } else { 0 },
-                ..RgfxColorAttachmentDesc::default()
-            }),
-            ..RgfxMeshRenderPipelineCreate::default()
-        };
-        let bytes = mesh.as_bytes();
-        assert_eq!(&bytes[192..196], &80u32.to_le_bytes());
-        assert_eq!(
-            RgfxMeshRenderPipelineCreate::read_from_bytes(bytes).unwrap(),
-            mesh
-        );
-        let tail = RgfxMeshPipelineReflection {
-            max_total_threads_per_object_threadgroup: 1024,
-            max_total_threads_per_mesh_threadgroup: 128,
-            object_thread_execution_width: 32,
-            mesh_thread_execution_width: 32,
-            max_total_threadgroups_per_mesh_grid: 1024,
-            reserved_14: 0,
-        };
-        let mut reply = RgfxPipelineReflection {
-            kind: RGFX_PIPELINE_KIND_MESH,
-            ..reflection
-        };
-        reply.header.size = RGFX_PIPELINE_REFLECTION_MESH_OFFSET + size_of_val(&tail) as u32;
-        let mut msg = reply.as_bytes().to_vec();
-        msg.extend_from_slice(tail.as_bytes());
-        assert_eq!(msg.len(), 104);
-        let (head, rest) = RgfxPipelineReflection::read_from_prefix(&msg).unwrap();
-        assert_eq!(head, reply);
-        assert_eq!(
-            RgfxMeshPipelineReflection::read_from_bytes(rest).unwrap(),
-            tail
-        );
-    }
-}

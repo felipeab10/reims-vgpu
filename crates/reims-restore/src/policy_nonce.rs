@@ -30,7 +30,7 @@
 
 use anyhow::{Result, ensure};
 
-use crate::anchors::BOOT_POLICY;
+use crate::anchors::{BOOT_POLICY, count_in, patched_segments};
 use crate::kernelcache::FileSet;
 
 /// The patch's length: the six instructions of the update's state checks.
@@ -84,12 +84,7 @@ fn begins_update(b: &[u8], at: usize) -> bool {
 /// The collection has no boot policy kext, the kext holds no such place or more than one, or
 /// the place's bytes occur more than once in the segments Ambrosia patches.
 pub fn refusal(fs: &FileSet) -> Result<Refusal> {
-    let segments: Vec<&[u8]> = fs
-        .segments(BOOT_POLICY)?
-        .into_iter()
-        .filter(|(n, _)| n != "__LINKEDIT")
-        .map(|(_, b)| b)
-        .collect();
+    let segments = patched_segments(fs, BOOT_POLICY)?;
     let mut found = Vec::new();
     for s in &segments {
         for at in (0..s.len().saturating_sub(LEN - 1)).step_by(4) {
@@ -104,10 +99,7 @@ pub fn refusal(fs: &FileSet) -> Result<Refusal> {
         found.len()
     );
     let find = found.remove(0);
-    let n: usize = segments
-        .iter()
-        .map(|s| s.windows(LEN).filter(|w| *w == find.as_slice()).count())
-        .sum();
+    let n = count_in(&segments, &find);
     ensure!(
         n == 1,
         "{BOOT_POLICY} holds its local nonce update's checks {n} times, not once"
@@ -117,44 +109,15 @@ pub fn refusal(fs: &FileSet) -> Result<Refusal> {
     Ok(Refusal { find, replace })
 }
 
-/// Add `r`'s `Kernel > Patch` entry, expecting one replacement, after `config`'s others.
-pub fn add_to(config: &mut plist::Dictionary, r: &Refusal) {
-    let mut d = plist::Dictionary::new();
-    d.insert(
-        "Identifier".into(),
-        plist::Value::String(BOOT_POLICY.into()),
-    );
-    d.insert("Find".into(), plist::Value::Data(r.find.clone()));
-    d.insert("Replace".into(), plist::Value::Data(r.replace.clone()));
-    d.insert("Expect".into(), plist::Value::Integer(1.into()));
-    if config.get("Kernel").is_none() {
-        config.insert("Kernel".into(), plist::Dictionary::new().into());
-    }
-    let kernel = config
-        .get_mut("Kernel")
-        .and_then(plist::Value::as_dictionary_mut)
-        .expect("the configuration's Kernel is a dictionary");
-    if kernel.get("Patch").is_none() {
-        kernel.insert("Patch".into(), plist::Value::Array(Vec::new()));
-    }
-    kernel
-        .get_mut("Patch")
-        .and_then(plist::Value::as_array_mut)
-        .expect("the configuration's Kernel > Patch is an array")
-        .push(plist::Value::Dictionary(d));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::kernelcache::tests::fileset;
-
-    fn words(ws: &[u32]) -> Vec<u8> {
+/// The update's code, of the tests' own.
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) mod testkit {
+    pub(crate) fn words(ws: &[u32]) -> Vec<u8> {
         ws.iter().flat_map(|w| w.to_le_bytes()).collect()
     }
 
     /// The six checks on wT and xN, the first branch `first` instructions on, the second far.
-    fn checks(t: u32, n: u32, first: u32) -> Vec<u32> {
+    pub(crate) fn checks(t: u32, n: u32, first: u32) -> Vec<u32> {
         vec![
             0x3940_0000 | (n << 5) | t,
             0x7100_081f | (t << 5),
@@ -169,7 +132,7 @@ mod tests {
     /// instructions on, three instructions of logging, the interrupted mark, and the new nonce
     /// `nonce` made by a call. The branch lands on the `mov w0, #nonce`, the ninth instruction
     /// after it, so the logging is three instructions and the mark one.
-    fn begin(t: u32, n: u32, nonce: u32) -> Vec<u32> {
+    pub(crate) fn begin(t: u32, n: u32, nonce: u32) -> Vec<u32> {
         let mut w = checks(t, n, 8);
         w.extend([0x9000_0000, 0x9100_0000, 0x9400_0010]); // adrp x0; add x0, x0, #0; bl (the log)
         w.push(0x3900_0c1f | (n << 5)); // strb wzr, [xN, #3]
@@ -177,6 +140,13 @@ mod tests {
         w.push(0x9400_0020); // bl
         w
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testkit::*;
+    use super::*;
+    use crate::kernelcache::testkit::fileset;
 
     /// A boot policy kext of `code`, after other bytes so the code isn't at the segment's start.
     fn kernel(code: &[u32]) -> Vec<u8> {
@@ -225,40 +195,5 @@ mod tests {
         let b = kernel(&code);
         let e = refusal(&FileSet::parse(&b).unwrap()).unwrap_err();
         assert!(e.to_string().contains("2 times"), "{e}");
-    }
-
-    #[test]
-    fn the_patch_goes_after_the_configurations_others() {
-        let mut config = plist::Dictionary::new();
-        let mut kernel = plist::Dictionary::new();
-        kernel.insert(
-            "Patch".into(),
-            plist::Value::Array(vec![plist::Value::String("an anchor's patch".into())]),
-        );
-        config.insert("Kernel".into(), plist::Value::Dictionary(kernel));
-        let r = Refusal {
-            find: vec![1; LEN],
-            replace: vec![2; LEN],
-        };
-        add_to(&mut config, &r);
-        let patches = config["Kernel"].as_dictionary().unwrap()["Patch"]
-            .as_array()
-            .unwrap();
-        assert_eq!(patches.len(), 2);
-        let p = patches[1].as_dictionary().unwrap();
-        assert_eq!(p["Identifier"].as_string(), Some(BOOT_POLICY));
-        assert_eq!(p["Find"].as_data(), Some(&[1u8; LEN][..]));
-        assert_eq!(p["Replace"].as_data(), Some(&[2u8; LEN][..]));
-        assert_eq!(p["Expect"].as_unsigned_integer(), Some(1));
-        // A configuration without patches gets the list.
-        let mut empty = plist::Dictionary::new();
-        add_to(&mut empty, &r);
-        assert_eq!(
-            empty["Kernel"].as_dictionary().unwrap()["Patch"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
     }
 }

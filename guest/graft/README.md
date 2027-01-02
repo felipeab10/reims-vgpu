@@ -42,17 +42,47 @@ own.
 
 ## Status
 
-This is release 0.4.0. It passes the host tests and the build checks
-([CONTRIBUTING.md](CONTRIBUTING.md#checks)). On arm64e a client can now route a
-MAC policy's `policy_syscall`, the policy's `mac_syscall(2)` entry, beside the
-three admission operations it could already route; a client can answer or
-observe the queries a policy serves through that syscall and pass every other
-call to the policy. The SDK's `IOMobileFramebufferLegacy` stand-in also declares
-`set_block`, so a synthesized arm64 display can override the framebuffer call
-that carries a display's ICC curves and colour matrices — the colour profile,
-Night Shift and True Tone — which the live class otherwise refuses. The arm64e
-kext gains the one operation; the x86-64 kext is byte for byte release 0.3.1's
-but for the version it carries.
+This is release 0.5.0. It passes the host tests and the build checks
+([CONTRIBUTING.md](CONTRIBUTING.md#checks)). A class a consumer derives from can
+name a sibling, a concrete Apple subclass, and Graft then checks at bind that
+each method the class leaves pure is still in the slot the consumer implements
+it in ([docs/manifest.md](docs/manifest.md#siblings)). The manifest format
+changed, so every bound consumer is rebuilt with this release's SDK.
+
+reims-vgpu verified it on x86-64 macOS 26.7.2 with SIP on, with a kext that
+derives from two classes whose siblings are in a boot-collection kext that was
+not loaded. Graft found the kext's method in every pure slot of both classes,
+bound it and opened its gate, and the kext ran. Built with two of those methods
+declared in the wrong order, it was refused by class, slot and both methods'
+names, and the guest went on to its desktop.
+On arm64e macOS 27.3 its display driver, rebuilt with this release's SDK, bound
+and drew as with release 0.4.1, beside a client that was not rebuilt. That
+driver names no sibling on a class it derives from, so the check itself has not
+run in an arm64e guest.
+
+In release 0.4.1 the SDK's `IOMobileFramebufferLegacy` stand-in reserves twice the room for the live
+class's fields. On macOS 27.3 the live class had outgrown the old reserve, so
+Graft refused a synthesized arm64 display's bind by name; a display built
+against that SDK or a later one binds on 27.3 as on earlier releases.
+
+reims-vgpu verified 0.4.1 with its arm64 kexts rebuilt against its SDK, with its
+paravirtual GPU and SIP on. On macOS 27.3, under Ambrosia 0.1.3, Graft bound the
+display driver where 0.4.0 had refused it, and the driver started on its device
+and drew the desktop and a fullscreen Metal application's frames. On macOS
+27.0.1 the driver bound and started as before, and its display drew.
+Graft alone, with `tests/kexts/route-probe` and `tests/kexts/gate-probe`, also
+passed on 27.3 under a development build of Ambrosia: Graft routed AMFI's three
+admission operations and two of the Sandbox policy's, each of which the system
+then called, and bound the gate probe and opened its gate.
+
+Release 0.4.0 added, on arm64e, routing a MAC policy's `policy_syscall`, the
+policy's `mac_syscall(2)` entry, beside the three admission operations; a client
+can answer or observe the queries a policy serves through that syscall and pass
+every other call to the policy. Its SDK's `IOMobileFramebufferLegacy` stand-in
+also declares `set_block`, so a synthesized arm64 display can override the
+framebuffer call that carries a display's ICC curves and colour matrices — the
+colour profile, Night Shift and True Tone — which the live class otherwise
+refuses.
 
 Release 0.3.1 binds, on x86-64, a consumer whose call cannot reach its import
 with the call's 32-bit displacement, by writing the call to a branch island
@@ -78,8 +108,8 @@ profile otherwise refuses to map executable then loaded, so Safari's WebGL ran
 where it had been dead, and a control mapping the profile denies stayed denied.
 
 Release 0.2.0's kexts, which later releases leave unchanged but for 0.3.0's route
-layer, 0.3.1's branch islands, 0.4.0's arm64e `policy_syscall` operation and the
-version they carry, passed the boots
+layer, 0.3.1's branch islands, 0.4.0's arm64e `policy_syscall` operation, 0.5.0's
+sibling check and manifest format, and the version they carry, passed the boots
 below, with SIP on (`csr-active-config`
 0) and no boot-arg for Graft or the kexts it serves. Several used the guest
 kexts of reims-vgpu: its display and Metal driver is a bound consumer, and the

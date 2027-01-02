@@ -9,89 +9,39 @@
 // waits between the version check and that read. A kext that reordered its start, or waited there,
 // would make the host tell a healthy guest that its drivers are old: this test fails first.
 //
-// The starts are read from the kext's sources (RGFX_KEXT_SRC, the Makefile's).
+// The starts are read from the kext's sources (RGFX_KEXT_SRC, the Makefile's), with the two steps
+// they share (RgfxDeviceBars.hpp) in the place of their calls.
+#include "check.hpp"
+#include "kext_source.hpp"
+
 #include <cstdio>
-#include <cstdlib>
-#include <fstream>
 #include <regex>
-#include <sstream>
 #include <string>
 #include <vector>
 
-#ifndef RGFX_KEXT_SRC
-#error "RGFX_KEXT_SRC, the kext's src directory, comes from the Makefile"
-#endif
-
 namespace {
-int checks = 0;
-
-void check(bool ok, const std::string &what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "start_order_test: FAILED: %s\n", what.c_str());
-		std::exit(1);
-	}
-}
-
-std::string source(const char *file)
-{
-	std::ifstream in(std::string(RGFX_KEXT_SRC) + "/" + file);
-	check(in.good(), std::string("read ") + file);
-	std::stringstream text;
-	text << in.rdbuf();
-	return text.str();
-}
-
-// The body of the function whose definition starts with `head`, braces balanced; comments and
-// string literals are dropped, so a word in either is not taken for a call.
-std::string body(const std::string &text, const std::string &head)
-{
-	const size_t at = text.find(head);
-	check(at != std::string::npos, head + " is defined");
-	size_t open = text.find('{', at);
-	check(open != std::string::npos, head + " has a body");
-	std::string out;
-	int depth = 0;
-	for (size_t i = open; i < text.size(); i++) {
-		if (text.compare(i, 2, "//") == 0) {
-			i = text.find('\n', i);
-			if (i == std::string::npos)
-				break;
-			out += '\n';
-			continue;
-		}
-		if (text.compare(i, 2, "/*") == 0) {
-			i = text.find("*/", i + 2) + 1;
-			continue;
-		}
-		if (text[i] == '"') {
-			for (i++; i < text.size() && text[i] != '"'; i++)
-				if (text[i] == '\\')
-					i++;
-			out += "\"\"";
-			continue;
-		}
-		out += text[i];
-		if (text[i] == '{')
-			depth++;
-		else if (text[i] == '}' && --depth == 0)
-			break;
-	}
-	return out;
-}
-
 struct Access {
 	size_t at;
 	std::string call;
 	std::string reg;
 };
 
-// The register accesses in `text`, in order: readRegister or writeRegister, and the register.
+// `text` with the body of `step`, one of RgfxDeviceBars.hpp's, in the place of its call's name.
+std::string spliced(const std::string &text, const std::string &step, const std::string &caller)
+{
+	const size_t at = text.find(step + "(");
+	check(at != std::string::npos, caller + " calls " + step);
+	return text.substr(0, at) + body(source("RgfxDeviceBars.hpp"), "bool " + step + "(") +
+	       text.substr(at + step.size());
+}
+
+// The register accesses in `text`, in order: the call, and the register, an offset from the
+// mapping's address where the call takes an address.
 std::vector<Access> accesses(const std::string &text)
 {
 	static const std::regex call(
-	    R"(\b(readRegister|writeRegister|rgfxRegisterRead32|rgfxRegisterWrite32)\s*\(\s*(\w*))");
+	    R"(\b(readRegister|writeRegister|rgfxRegisterRead32|rgfxRegisterWrite32)\s*\(\s*)"
+	    R"((?:\w+\s*\+\s*)?(\w*))");
 	std::vector<Access> out;
 	for (auto it = std::sregex_iterator(text.begin(), text.end(), call); it != std::sregex_iterator();
 	     ++it)
@@ -105,15 +55,21 @@ const std::regex kWaits(R"(\b(IOSleep\w*|IODelay|IOPause|IOLockSleep\w*|commandS
                         R"(waitForService|waitForMatchingService\w*|waitForIdle|semaphore_wait\w*|)"
                         R"(lck_mtx_sleep\w*|IOLockWait\w*)\s*\()");
 
+bool reads(const Access &a)
+{
+	return a.call == "readRegister" || a.call == "rgfxRegisterRead32";
+}
+
 void checkStart(const char *file, const char *head)
 {
-	const std::string start = body(source(file), head);
 	const std::string name = head;
+	const std::string start =
+	    spliced(spliced(body(source(file), head), "rgfxMapRegisters", name), "rgfxFindRegion", name);
 	const std::vector<Access> all = accesses(start);
 	check(!all.empty(), name + " reads the device's registers");
-	check(all[0].call == "readRegister" && all[0].reg == "RGFX_REG_MAGIC",
+	check(reads(all[0]) && all[0].reg == "RGFX_REG_MAGIC",
 	      name + " reads MAGIC first (it reads " + all[0].reg + ")");
-	// MAGIC and VERSION, each read again only for its log line, then REGION_SIZE_HI.
+	// MAGIC and VERSION, then REGION_SIZE_HI.
 	size_t version = 0, region = 0;
 	for (size_t i = 0; i < all.size(); i++) {
 		const Access &a = all[i];
@@ -121,15 +77,14 @@ void checkStart(const char *file, const char *head)
 			region = i;
 			break;
 		}
-		check(a.call == "readRegister" &&
-		          (a.reg == "RGFX_REG_MAGIC" || a.reg == "RGFX_REG_VERSION"),
+		check(reads(a) && (a.reg == "RGFX_REG_MAGIC" || a.reg == "RGFX_REG_VERSION"),
 		      name + " touches only MAGIC and VERSION before REGION_SIZE_HI (it " + a.call + "s " +
 		          a.reg + ")");
 		if (a.reg == "RGFX_REG_VERSION" && version == 0)
 			version = i;
 	}
 	check(version > 0, name + " reads VERSION after MAGIC");
-	check(region > version && all[region].call == "readRegister",
+	check(region > version && reads(all[region]),
 	      name + " reads REGION_SIZE_HI after VERSION");
 	// The version check's block: from the first read of VERSION to the end of its if, which
 	// leaves; then nothing that waits before REGION_SIZE_HI.

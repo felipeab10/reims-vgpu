@@ -7,13 +7,21 @@
 //! against the installed headers and runs it; the program prints what C
 //! sees and the test compares that with what Rust declares, line for line.
 //! It is ignored by default, since it needs the headers and a C compiler:
-//! run it on the NVIDIA test host.
+//! run it on the NVIDIA test host. The compiler takes the headers from its
+//! include path, so `CPATH` names another set (`CPATH=DIR`, `DIR/ffnvcodec`).
+//!
+//! The headers are ffnvcodec-headers 13.1.15.0, whose NVENC API is 13.1,
+//! and NVENC sessions ask 13.0 (`nvenc::ffi`). The program keeps the
+//! header's `NVENCAPI_MINOR_VERSION`, which must equal the binding's
+//! `CHECKED_HEADER_NVENCAPI_MINOR_VERSION`, then defines it as the minor
+//! version sessions ask, so `NVENCAPI_VERSION` and every `NV_ENC_*_VER` are
+//! the header's own macros at the version the binding sends, compared
+//! exactly. 13.0.19.0's `NV_ENC_*_VER` macros are 13.1.15.0's, line for line.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::mem::{offset_of, size_of};
-use std::process::{Command, Stdio};
 
+use crate::c_layout::check_program;
 use crate::nvidia::cuda::ffi as cu;
 use crate::nvidia::dl::Signature;
 use crate::nvidia::nvdec::ffi as dec;
@@ -595,6 +603,26 @@ fn nvenc_checks(checks: &mut Checks) {
         "NV_ENC_CODEC_PIC_PARAMS",
         size_of::<enc::NV_ENC_CODEC_PIC_PARAMS>(),
     );
+    checks.offset(
+        "NV_ENC_PIC_PARAMS_H264",
+        "displayPOCSyntax",
+        enc::H264_DISPLAY_POC_SYNTAX,
+    );
+    checks.offset(
+        "NV_ENC_PIC_PARAMS_H264",
+        "refPicFlag",
+        enc::H264_REF_PIC_FLAG,
+    );
+    checks.offset(
+        "NV_ENC_PIC_PARAMS_HEVC",
+        "displayPOCSyntax",
+        enc::HEVC_DISPLAY_POC_SYNTAX,
+    );
+    checks.offset(
+        "NV_ENC_PIC_PARAMS_HEVC",
+        "refPicFlag",
+        enc::HEVC_REF_PIC_FLAG,
+    );
     layout!(checks, enc::NV_ENC_PIC_PARAMS, "NV_ENC_PIC_PARAMS" {
         version, inputWidth, inputHeight, inputPitch, encodePicFlags, frameIdx, inputTimeStamp,
         inputDuration, inputBuffer, outputBitstream, completionEvent, bufferFmt, pictureStruct,
@@ -657,7 +685,12 @@ fn nvenc_checks(checks: &mut Checks) {
 
     for (name, value) in [
         ("NVENCAPI_MAJOR_VERSION", enc::NVENCAPI_MAJOR_VERSION),
-        ("NVENCAPI_MINOR_VERSION", enc::NVENCAPI_MINOR_VERSION),
+        // The header's own minor version, kept before the program defines
+        // `NVENCAPI_MINOR_VERSION` as the one sessions ask (`program`).
+        (
+            "header_nvencapi_minor_version",
+            enc::CHECKED_HEADER_NVENCAPI_MINOR_VERSION,
+        ),
         ("NVENCAPI_VERSION", enc::NVENCAPI_VERSION),
         ("NV_ENC_CAPS_PARAM_VER", enc::NV_ENC_CAPS_PARAM_VER),
         (
@@ -715,7 +748,6 @@ fn nvenc_checks(checks: &mut Checks) {
             "NV_ENC_PIC_FLAG_OUTPUT_SPSPPS",
             enc::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS,
         ),
-        ("NV_ENC_PIC_FLAG_EOS", enc::NV_ENC_PIC_FLAG_EOS),
         (
             "NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE",
             enc::NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE,
@@ -726,10 +758,6 @@ fn nvenc_checks(checks: &mut Checks) {
     }
     for (name, value) in [
         ("NV_ENC_SUCCESS", enc::NV_ENC_SUCCESS),
-        (
-            "NV_ENC_ERR_NEED_MORE_INPUT",
-            enc::NV_ENC_ERR_NEED_MORE_INPUT,
-        ),
         ("NV_ENC_DEVICE_TYPE_CUDA", enc::NV_ENC_DEVICE_TYPE_CUDA),
         ("NV_ENC_BUFFER_FORMAT_NV12", enc::NV_ENC_BUFFER_FORMAT_NV12),
         (
@@ -908,14 +936,24 @@ fn all_checks() -> Checks {
     checks
 }
 
-/// The C program: the headers, a byte dumper for bit-fields, and every
-/// check's statement.
+/// The C program: the headers, the header's NVENC minor version kept and
+/// the one sessions ask put in its place, a byte dumper for bit-fields, and
+/// every check's statement.
 fn program(checks: &Checks) -> String {
     let mut c = String::from(
         "#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\
          #include <ffnvcodec/dynlink_cuda.h>\n#include <ffnvcodec/dynlink_cuviddec.h>\n\
          #include <ffnvcodec/nvEncodeAPI.h>\n\
-         static void dump(const char *name, const unsigned char *p, size_t n) {\n\
+         static const long long header_nvencapi_minor_version = NVENCAPI_MINOR_VERSION;\n\
+         #undef NVENCAPI_MINOR_VERSION\n",
+    );
+    let _ = writeln!(
+        c,
+        "#define NVENCAPI_MINOR_VERSION {}",
+        enc::NVENCAPI_MINOR_VERSION
+    );
+    c.push_str(
+        "static void dump(const char *name, const unsigned char *p, size_t n) {\n\
          \tprintf(\"%s\", name);\n\
          \tfor (size_t i = 0; i < n; i++) if (p[i]) printf(\" %zu=%02x\", i, p[i]);\n\
          \tprintf(\"\\n\");\n}\nint main(void) {\n",
@@ -944,6 +982,23 @@ fn every_check_has_a_c_statement() {
     assert!(program(&checks).contains("sizeof(CUVIDPICPARAMS)"));
 }
 
+/// The program keeps the header's NVENC minor version, then evaluates the
+/// struct versions at the minor version sessions ask.
+#[test]
+fn the_program_asks_the_struct_versions_at_the_binding_s_minor_version() {
+    let program = program(&all_checks());
+    let kept = program
+        .find("header_nvencapi_minor_version = NVENCAPI_MINOR_VERSION;")
+        .expect("the header's minor version kept");
+    let defined = program
+        .find("#define NVENCAPI_MINOR_VERSION 0\n")
+        .expect("the asked minor version defined");
+    let used = program
+        .find("(long long)(NV_ENC_PIC_PARAMS_VER)")
+        .expect("a struct version checked");
+    assert!(kept < defined && defined < used);
+}
+
 /// Compiles the checks against the installed headers (`CC`, `cc` by
 /// default, with the headers in its include path) and compares what the C
 /// program prints with what Rust declares.
@@ -951,46 +1006,7 @@ fn every_check_has_a_c_statement() {
 #[ignore = "needs ffnvcodec's headers and a C compiler: run on the NVIDIA host"]
 fn layouts_match_nvidia_headers() -> Result<(), Box<dyn std::error::Error>> {
     let checks = all_checks();
-    let dir = std::env::temp_dir().join(format!("rvgv-nvidia-layout-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)?;
-    let binary = dir.join("layout");
-    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
-    let mut compile = Command::new(cc)
-        .args(["-Wno-overflow", "-x", "c", "-", "-o"])
-        .arg(&binary)
-        .stdin(Stdio::piped())
-        .spawn()?;
-    compile
-        .stdin
-        .take()
-        .ok_or("no stdin")?
-        .write_all(program(&checks).as_bytes())?;
-    let compiled = compile.wait()?.success();
-    let output = if compiled {
-        Some(Command::new(&binary).output()?)
-    } else {
-        None
-    };
-    std::fs::remove_dir_all(&dir)?;
-    let output = output.ok_or("the C compiler failed")?;
-    let c_lines: Vec<String> = String::from_utf8(output.stdout)?
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let rust_lines: Vec<String> = checks.0.into_iter().map(|check| check.expected).collect();
-    let differences: Vec<String> = rust_lines
-        .iter()
-        .zip(&c_lines)
-        .filter(|(rust, c)| rust != c)
-        .map(|(rust, c)| format!("rust: {rust}\n   c: {c}"))
-        .collect();
-    assert!(
-        differences.is_empty() && rust_lines.len() == c_lines.len(),
-        "{} of {} lines differ ({} printed):\n{}",
-        differences.len(),
-        rust_lines.len(),
-        c_lines.len(),
-        differences.join("\n")
-    );
-    Ok(())
+    let program = program(&checks);
+    let rust: Vec<String> = checks.0.into_iter().map(|check| check.expected).collect();
+    check_program("nvidia-layout", &program, &rust)
 }

@@ -25,14 +25,20 @@
 //! (below, "Zeros ahead"). A piece's source says nothing of its block's bytes as it hands it
 //! out, so every other byte of a carve is zeroed at its take.
 //!
+//! A take the pool's range holds no room for, no free address of the range holding a block of its
+//! length, is refused before its worker asks the source for a block
+//! ([`super::FULL_REFUSED_BYTES_CODE`]; the pool's module doc, "Growth").
+//!
 //! Each answered take's wait, from its carry-out to its answer, is counted by its cause
 //! ([`super::TAKE_WAIT_CODES`]): behind its context's earlier takes (its worker's start among
 //! them), for a piece of its own, and its worker's zeroing, which for a piece of its own runs
 //! while the host maps it and is left out of the wait for the piece; the whole wait apart, as the
 //! three leave out the waits for the pool's lock; and, of the wait for a piece, the source's take
 //! of its block. Each is counted in nanoseconds in all and at its longest, and a take whose whole
-//! wait is the longest yet is logged with its parts. Where the trace is on, each answered take
-//! is an event of it, `pooltake`, with its parts.
+//! wait is the longest yet is logged with its parts. A take whose worker wrote zeros is counted
+//! as one that waited for zeroing ([`super::TAKE_ZERO_WAITS_CODE`]); one whose bytes all read zero
+//! already writes none. Where the trace is on, each answered take is an event of it, `pooltake`,
+//! with its parts.
 //!
 //! # Zeros ahead
 //!
@@ -49,8 +55,9 @@
 //! the chunk's zeros through the piece's mapping, then, the lock held again, records the chunk in
 //! the piece as reading zero ([`Ranges`]) and lets the claim and the piece go ([`State::zeroed`]),
 //! and wakes the pool's waiters, where one waits for a mark, once the lock is let go of again.
-//! Counted: its bytes ([`super::ZEROED_AHEAD_BYTES_CODE`]), its writes' nanoseconds in all and the
-//! longest ([`super::ZERO_WRITE_NS_CODE`]), the longest it held the lock for a chunk
+//! Counted: its bytes ([`super::ZEROED_AHEAD_BYTES_CODE`]), its writes, one a chunk
+//! ([`super::ZERO_WRITES_CODE`]), and their nanoseconds in all and the longest
+//! ([`super::ZERO_WRITE_NS_CODE`]), the longest it held the lock for a chunk
 //! ([`super::ZERO_HOLD_MAX_NS_CODE`]) with the longest of each of its parts, the pick and the mark,
 //! and each hold longer than [`super::ZERO_HOLD_LONG`] with its parts' time
 //! ([`super::ZERO_HOLDS_LONG_CODE`]).
@@ -62,18 +69,20 @@
 //! the pool's lock only to pick and to mark a chunk, never for its write: no holder of the lock
 //! waits for its write, the take workers among them, nor does any of the Private blocks'
 //! ([`super::private_blocks`], whose ledger, lock and workers it shares nothing with). One take
-//! may: where a take's first fit holds bytes of the claimed chunk, its worker waits for the chunk's
-//! write and mark, the zeroer claiming no other chunk meanwhile, and then carves the first fit it
-//! finds then, counted with its wait, in all and at its longest ([`super::TAKE_CLAIM_WAITS_CODE`]):
-//! one chunk's write at most. Every block is a first fit over the carves at the moment it is
-//! carved, but not always where it would lie with no zeroer: the zeroer lets its claim go before
-//! it wakes the waiting take, and a later take, of the waiting take's context or another's,
-//! carried out between the claim's end and that wake carves that first fit at once, so the
-//! waiting take's block lies past it. A context's takes are still answered in its order, by its
-//! one worker. The device's release ends the zeroer once its chunk is written, and
-//! waits for it and for the take workers to let go of the pool ([`super::Threads`]). The guest
-//! writes no freed carve's bytes: the kext takes a block's mapping out of the process before its
-//! give, and the device frees it once the context's command buffers have finished.
+//! may: where a take's first fit holds bytes of the claimed chunk, its worker waits for the
+//! chunk's write and mark, the zeroer claiming no other chunk meanwhile, and then carves the first
+//! fit it finds then, counted with its wait, in all and at its longest
+//! ([`super::TAKE_CLAIM_WAITS_CODE`]): one chunk's write at most. Every block is a first fit over
+//! the carves at the moment it is carved, but not always where it would lie with no zeroer: a
+//! later take, of the waiting take's context or another's, may be carved in the waiting take's
+//! first fit before it, so the waiting take's block lies past it. A shorter one is, while the
+//! claim stands, where its own first fit lies clear of the chunk; and any that fits there is
+//! between the claim's end and the waiting take's wake, as the zeroer lets its claim go before it
+//! wakes that take. A context's takes are still answered in its order, by its one worker. The
+//! device's release ends the zeroer once its chunk is written, and waits for it and for the take
+//! workers to let go of the pool ([`super::Threads`]). The guest writes no freed carve's bytes:
+//! the kext takes a block's mapping out of the process before its give, and the device frees it
+//! once the context's command buffers have finished.
 //!
 //! The zeroer touches no memory the pool does not hold already: the blocks of its pieces alone,
 //! and of those the headroom's and the pieces the guest uses.
@@ -99,10 +108,8 @@
 //! # Its GPU address
 //!
 //! Each carve has a GPU address from its carving, which its take's answer gives the guest
-//! (`POOL_ADDRESSES`): where its piece's block has one (metal2vulkan-runtime's), the block's
-//! address at the carve's offset in it, so a heap the guest places there is a range of the block;
-//! where it has none (`HostBlocks`), the host's pick ([`super::addresses`]), freed with the carve.
-//! A carve with no room left for its pick is not carved, as one with no room in a piece.
+//! (`POOL_ADDRESSES`): its piece's block's address at the carve's offset in it, so a heap the guest
+//! places there is a range of the block.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
@@ -112,16 +119,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
-use reims_vgpu_vulkan::answer::count_kind_by;
+use reims_vgpu_vulkan::answer::{Counter, Most, Timed, count_measure_by};
 use reims_vgpu_vulkan::core::trace;
 
 use super::{
-    Error, Live, Mapped, MemoryClass, MonoTime, Own, OwnTake, Piece, PieceKeep, Placed, Shared,
-    State, TAKE_CLAIM_WAIT_MAX_NS_CODE, TAKE_CLAIM_WAIT_NS_CODE, TAKE_CLAIM_WAITS_CODE,
-    TAKE_WAIT_CODES, TAKE_WAITS_CODE, TAKE_ZERO_PREZEROED_BYTES_CODE, TAKE_ZEROED_BYTES_CODE,
-    ZERO_HOLD_LONG, ZERO_HOLD_MAX_NS_CODE, ZERO_HOLD_PART_MAX_NS_CODES, ZERO_HOLDS_LONG_CODE,
-    ZERO_LONG_HOLD_PART_NS_CODES, ZERO_WRITE_MAX_NS_CODE, ZERO_WRITE_NS_CODE,
-    ZEROED_AHEAD_BYTES_CODE,
+    Error, FULL_REFUSED_BYTES_CODE, Live, Mapped, MemoryClass, MonoTime, Own, OwnTake, Piece,
+    PieceKeep, Placed, Shared, State, TAKE_CLAIM_WAIT_MAX_NS_CODE, TAKE_CLAIM_WAIT_NS_CODE,
+    TAKE_CLAIM_WAITS_CODE, TAKE_WAIT_CODES, TAKE_WAITS_CODE, TAKE_ZERO_PREZEROED_BYTES_CODE,
+    TAKE_ZERO_WAITS_CODE, TAKE_ZEROED_BYTES_CODE, ZERO_HOLD_LONG, ZERO_HOLD_MAX_NS_CODE,
+    ZERO_HOLD_PART_MAX_NS_CODES, ZERO_HOLDS_LONG_CODE, ZERO_LONG_HOLD_PART_NS_CODES,
+    ZERO_WRITE_MAX_NS_CODE, ZERO_WRITE_NS_CODE, ZERO_WRITES_CODE, ZEROED_AHEAD_BYTES_CODE,
+    first_fit,
 };
 
 /// A block's alignment and its length's granule: 64 KiB, the wire's `RGFX_POOL_BLOCK_ALIGN`.
@@ -176,31 +184,48 @@ pub(super) struct Carve {
     serial: u64,
     state: Carving,
     /// The GPU address of its first byte (the module doc's "Its GPU address").
-    gpu_address: GpuAddress,
+    gpu_address: u64,
     /// The bytes its worker zeroes, by offset from its first byte: those the zeroer did not zero
     /// ahead of its take (the module doc's "Zeros ahead").
     zero: Vec<Range<u64>>,
 }
 
-/// Where a carve's GPU address comes from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum GpuAddress {
-    /// Its piece's block's address, at the carve's offset in it.
-    OfBlock(u64),
-    /// The host's pick, freed with the carve ([`super::addresses`]).
-    Picked(u64),
+pub(super) fn export_carves(carves: &BTreeMap<u64, Carve>) -> Vec<super::PoolCarveSnapshot> {
+    carves
+        .iter()
+        .filter(|(_, c)| matches!(c.state, Carving::Held))
+        .map(|(&gpa, c)| super::PoolCarveSnapshot {
+            gpa,
+            context: c.context,
+            len: c.len,
+            serial: c.serial,
+            gpu_address: c.gpu_address,
+        })
+        .collect()
 }
 
-impl GpuAddress {
-    fn get(self) -> u64 {
-        match self {
-            GpuAddress::OfBlock(a) | GpuAddress::Picked(a) => a,
-        }
+/// The carves of a load's snapshot `snap` in place of `carves`, each its context's as it was
+/// saved.
+pub(super) fn import_carves(carves: &mut BTreeMap<u64, Carve>, snap: &[super::PoolCarveSnapshot]) {
+    carves.clear();
+    for c in snap {
+        carves.insert(
+            c.gpa,
+            Carve {
+                context: c.context,
+                len: c.len,
+                serial: c.serial,
+                state: Carving::Held,
+                gpu_address: c.gpu_address,
+                zero: Vec::new(),
+            },
+        );
     }
 }
 
 /// What came of a give ([`PoolLedger::give`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
 pub(crate) enum Give {
     /// The block is going, to be freed under this name.
     Given(CarveRef),
@@ -245,21 +270,22 @@ struct Job {
     asked: MonoTime,
 }
 
-/// The longest the zeroer held the pool's lock for a chunk so far, in nanoseconds, which
-/// [`ZERO_HOLD_MAX_NS_CODE`]'s count rises to.
-static ZERO_HOLD_MAX_NS: AtomicU64 = AtomicU64::new(0);
+/// What the zeroer counts at each chunk it writes, with no lock (`reims_vgpu_vulkan::answer`):
+/// the bytes, the write, the longest hold of the pool's lock and the longest of each of its parts.
+static ZEROED_AHEAD_BYTES: Counter = Counter::new(ZEROED_AHEAD_BYTES_CODE);
+static ZERO_WRITE: Timed = Timed::new(ZERO_WRITES_CODE, ZERO_WRITE_NS_CODE, ZERO_WRITE_MAX_NS_CODE);
+static ZERO_HOLD: Most = Most::new(ZERO_HOLD_MAX_NS_CODE);
+static ZERO_HOLD_PARTS: [Most; 2] = [
+    Most::new(ZERO_HOLD_PART_MAX_NS_CODES[0]),
+    Most::new(ZERO_HOLD_PART_MAX_NS_CODES[1]),
+];
 
-/// The longest of each part of the zeroer's hold so far, in nanoseconds, which
-/// [`ZERO_HOLD_PART_MAX_NS_CODES`]' counts rise to.
-static ZERO_HOLD_PART_MAX_NS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-/// The longest write of one chunk's zeros by the zeroer so far, in nanoseconds, which
-/// [`ZERO_WRITE_MAX_NS_CODE`]'s count rises to.
-static ZERO_WRITE_MAX_NS: AtomicU64 = AtomicU64::new(0);
-
-/// The longest wait of a take for the zeroer's claimed chunk so far, in nanoseconds, which
-/// [`TAKE_CLAIM_WAIT_MAX_NS_CODE`]'s count rises to.
-static TAKE_CLAIM_WAIT_MAX_NS: AtomicU64 = AtomicU64::new(0);
+/// The takes' waits for the zeroer's claimed chunk ([`TAKE_CLAIM_WAITS_CODE`]).
+static TAKE_CLAIM_WAIT: Timed = Timed::new(
+    TAKE_CLAIM_WAITS_CODE,
+    TAKE_CLAIM_WAIT_NS_CODE,
+    TAKE_CLAIM_WAIT_MAX_NS_CODE,
+);
 
 /// The longest of each of [`TAKE_WAIT_CODES`]' waits so far, in nanoseconds, which their
 /// `-max-ns` codes' counts rise to.
@@ -267,18 +293,19 @@ static TAKE_WAIT_MAX_NS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// Counts an answered take's wait ([`TAKE_WAIT_CODES`]): its whole, then behind its context's
 /// earlier takes, for a piece of its own, zeroing, and of the wait for a piece the source's take;
-/// the take itself last ([`TAKE_WAITS_CODE`]), once its waits are counted. Logs the take, `len`
-/// bytes of context `context`'s, where its whole wait is the longest yet, and writes it to the
-/// trace where that is on.
-fn count_wait(context: u32, len: u64, waits: [Duration; 5]) {
+/// the take as one that waited for zeroing where its worker `wrote` zeros
+/// ([`TAKE_ZERO_WAITS_CODE`]); the take itself last ([`TAKE_WAITS_CODE`]), once its waits are
+/// counted. Logs the take, `len` bytes of context `context`'s, where its whole wait is the longest
+/// yet, and writes it to the trace where that is on.
+fn count_wait(context: u32, len: u64, waits: [Duration; 5], wrote: bool) {
     let ns = waits.map(|wait| u64::try_from(wait.as_nanos()).unwrap_or(u64::MAX));
     let mut longest = false;
     for (i, &ns) in ns.iter().enumerate() {
         let (all, max) = TAKE_WAIT_CODES[i];
-        count_kind_by(all, ns);
+        count_measure_by(all, ns);
         let was = TAKE_WAIT_MAX_NS[i].fetch_max(ns, Ordering::Relaxed);
         if ns > was {
-            count_kind_by(max, ns.saturating_sub(was));
+            count_measure_by(max, ns.saturating_sub(was));
             longest |= i == 0;
         }
     }
@@ -303,31 +330,23 @@ fn count_wait(context: u32, len: u64, waits: [Duration; 5]) {
             ms(3)
         );
     }
-    count_kind_by(TAKE_WAITS_CODE, 1);
+    if wrote {
+        count_measure_by(TAKE_ZERO_WAITS_CODE, 1);
+    }
+    count_measure_by(TAKE_WAITS_CODE, 1);
 }
 
 /// A take's wait, `waited` long, for the zeroer's claimed chunk: counted, in all and at its
 /// longest ([`TAKE_CLAIM_WAITS_CODE`], [`TAKE_CLAIM_WAIT_NS_CODE`],
 /// [`TAKE_CLAIM_WAIT_MAX_NS_CODE`]).
 fn claim_waited(waited: Duration) {
-    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-    count_kind_by(TAKE_CLAIM_WAITS_CODE, 1);
-    count_kind_by(TAKE_CLAIM_WAIT_NS_CODE, ns);
-    let was = TAKE_CLAIM_WAIT_MAX_NS.fetch_max(ns, Ordering::Relaxed);
-    if ns > was {
-        count_kind_by(TAKE_CLAIM_WAIT_MAX_NS_CODE, ns.saturating_sub(was));
-    }
+    TAKE_CLAIM_WAIT.took(u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX));
 }
 
-/// The zeroer's write of one chunk's zeros, `written` long: counted in all and at its longest
-/// ([`ZERO_WRITE_NS_CODE`], [`ZERO_WRITE_MAX_NS_CODE`]).
+/// The zeroer's write of one chunk's zeros, `written` long: counted, and its time in all and at
+/// its longest ([`ZERO_WRITES_CODE`], [`ZERO_WRITE_NS_CODE`], [`ZERO_WRITE_MAX_NS_CODE`]).
 fn zero_written(written: Duration) {
-    let ns = u64::try_from(written.as_nanos()).unwrap_or(u64::MAX);
-    count_kind_by(ZERO_WRITE_NS_CODE, ns);
-    let was = ZERO_WRITE_MAX_NS.fetch_max(ns, Ordering::Relaxed);
-    if ns > was {
-        count_kind_by(ZERO_WRITE_MAX_NS_CODE, ns.saturating_sub(was));
-    }
+    ZERO_WRITE.took(u64::try_from(written.as_nanos()).unwrap_or(u64::MAX));
 }
 
 /// The zeroer's holds of the pool's lock for a chunk, in its `parts`: the chunk's pick and claim
@@ -340,21 +359,14 @@ pub(super) fn zero_held(parts: [Duration; 2]) {
         .iter()
         .fold(0, |all: u64, &part| all.saturating_add(part))
         .max(1);
-    let was = ZERO_HOLD_MAX_NS.fetch_max(held, Ordering::Relaxed);
-    if held > was {
-        count_kind_by(ZERO_HOLD_MAX_NS_CODE, held.saturating_sub(was));
-    }
-    let mosts = ns.iter().zip(&ZERO_HOLD_PART_MAX_NS);
-    for ((&part, most), code) in mosts.zip(ZERO_HOLD_PART_MAX_NS_CODES) {
-        let was = most.fetch_max(part, Ordering::Relaxed);
-        if part > was {
-            count_kind_by(code, part.saturating_sub(was));
-        }
+    ZERO_HOLD.told(held);
+    for (longest, &part) in ZERO_HOLD_PARTS.iter().zip(&ns) {
+        longest.told(part);
     }
     if u128::from(held) > ZERO_HOLD_LONG.as_nanos() {
-        count_kind_by(ZERO_HOLDS_LONG_CODE, 1);
+        count_measure_by(ZERO_HOLDS_LONG_CODE, 1);
         for (&part, code) in ns.iter().zip(ZERO_LONG_HOLD_PART_NS_CODES) {
-            count_kind_by(code, part);
+            count_measure_by(code, part);
         }
     }
 }
@@ -367,16 +379,28 @@ pub(super) struct Taker {
     jobs: VecDeque<Job>,
     /// Whether its worker runs.
     working: bool,
+    /// Whether its worker carries a take out.
+    busy: bool,
 }
 
 /// What came of a carve that waited for the pool to grow.
 enum Grown {
     /// Carved at this address, under this number; how long the take waited for a piece of its
-    /// own where it asked for one; how long its worker zeroed it for, where it zeroed it while
-    /// the host mapped the piece; and how long the source's takes of its blocks took.
-    At(u64, u64, Option<Duration>, Option<Duration>, Duration),
-    /// The pool has no room for it.
+    /// own where it asked for one; how long its worker zeroed it for, and whether it wrote zeros,
+    /// where it zeroed it while the host mapped the piece; and how long the source's takes of its
+    /// blocks took.
+    At(
+        u64,
+        u64,
+        Option<Duration>,
+        Option<(Duration, bool)>,
+        Duration,
+    ),
+    /// The pool has no room for it: the source refused its block, or the block was not one the
+    /// host maps.
     NoRoom,
+    /// The pool's range holds no room for its block ([`super::PoolConfig::sized`]).
+    Full,
     /// The take ended unanswered: its context closed, the device was reset or released.
     Stale,
 }
@@ -449,6 +473,25 @@ impl PoolLedger {
         asked
     }
 
+    /// The guest presents a surface: the empty pieces above the headroom stay while it draws (the
+    /// pool's module doc, "While the guest draws"). Takes no lock.
+    pub(crate) fn presented(&self) {
+        self.shared.presented.set((self.shared.now)());
+    }
+
+    /// The guest committed a command buffer: the empty pieces above the headroom go back one at
+    /// a time while it works (the pool's module doc, "While the guest draws"). Takes no lock.
+    pub(crate) fn committed(&self) {
+        self.shared.committed.set((self.shared.now)());
+    }
+
+    /// Whether the guest presented a surface yet, and whether it committed a command buffer.
+    #[cfg(test)]
+    pub(crate) fn told(&self) -> (bool, bool) {
+        let told = |last: &super::Last| last.0.load(std::sync::atomic::Ordering::Relaxed) != 0;
+        (told(&self.shared.presented), told(&self.shared.committed))
+    }
+
     /// The pool's first guest physical address, which a block's offset counts from.
     fn base(&self) -> u64 {
         self.shared.range.physical_address
@@ -479,6 +522,7 @@ impl PoolLedger {
                     life,
                     jobs: VecDeque::new(),
                     working: false,
+                    busy: false,
                 },
             );
         }
@@ -504,9 +548,10 @@ impl PoolLedger {
         // The carve may have asked the pool's thread for a block, as headroom.
         self.shared.wake();
         let hold = ThreadHold::of(&self.shared);
-        let spawned = std::thread::Builder::new()
-            .name("reims-vgpu.graphics-pool-take".into())
-            .spawn(move || hold.work(context));
+        let spawned =
+            crate::singleton::spawn_off_wake_path("reims-vgpu.graphics-pool-take", move || {
+                hold.work(context);
+            });
         if spawned.is_err() {
             log::warn!("pool: no thread for context {context}'s takes: they are refused");
             let mut st = self.shared.state.lock();
@@ -675,12 +720,6 @@ impl PoolLedger {
         let bytes = st.carves.values().map(|c| c.len).sum();
         (st.carves.len(), bytes)
     }
-
-    /// The GPU addresses the host picked and has not freed (for the tests).
-    #[cfg(test)]
-    pub(crate) fn picked(&self) -> usize {
-        self.shared.state.lock().addresses.held()
-    }
 }
 
 impl State {
@@ -715,13 +754,7 @@ impl State {
         if self.carves.get(&at).is_none_or(|c| c.serial != serial) {
             return;
         }
-        if let Some(Carve {
-            gpu_address: GpuAddress::Picked(address),
-            ..
-        }) = self.carves.remove(&at)
-        {
-            self.addresses.free(address);
-        }
+        self.carves.remove(&at);
         let Some((&start, p)) = self.pieces.range_mut(..=at).next_back() else {
             return;
         };
@@ -734,8 +767,9 @@ impl State {
 
     /// Where `len` bytes of a carve go, first fit: the live piece with room for them at the
     /// lowest address, and the lowest address in it where they overlap no carve. `Err(true)`
-    /// where they overlap the zeroer's claimed chunk, whose write the take waits for, so a carve
-    /// lies where it would with no zeroer; `Err(false)` where no piece has room.
+    /// where they overlap the zeroer's claimed chunk, whose write the take waits for, a later take
+    /// maybe carved there before it (the module doc, "Zeros ahead"); `Err(false)` where no piece
+    /// has room.
     fn spot(&self, len: u64) -> Result<(u64, u64), bool> {
         for (&start, p) in &self.pieces {
             if p.mapped != Mapped::Live || p.block.len < len {
@@ -793,8 +827,8 @@ impl State {
     /// marks the piece used where it was empty: the carve's number.
     fn carve_in(&mut self, context: u32, len: u64, start: u64, at: u64) -> Option<u64> {
         let piece = self.pieces.get_mut(&start)?;
-        let block = piece.block.gpu_address;
         let offset = at.checked_sub(start)?;
+        let gpu_address = piece.block.gpu_address.checked_add(offset)?;
         let end = offset.checked_add(len)?;
         // Of the carve's bytes, those the zeroer zeroed since an earlier carve's free are zero;
         // the rest its worker zeroes. They are the carve's now, out of the record.
@@ -803,11 +837,6 @@ impl State {
             .map(|r| r.start.saturating_sub(offset)..r.end.saturating_sub(offset))
             .collect();
         remove(&mut piece.zeros, offset..end);
-        let gpu_address = if block != 0 {
-            GpuAddress::OfBlock(block.checked_add(offset)?)
-        } else {
-            GpuAddress::Picked(self.addresses.pick(len)?)
-        };
         let serial = self.next_serial();
         self.carves.insert(
             at,
@@ -850,7 +879,16 @@ impl State {
             .map(|(at, _, _)| at)
     }
 
+    /// Whether a take is carried out or waits for its worker, or the zeroer writes a chunk or has
+    /// one to claim. A worker or a zeroer that waits for its next work changes nothing.
+    pub(super) fn takes_busy(&self) -> bool {
+        self.takers.values().any(|t| t.busy || !t.jobs.is_empty())
+            || self.claim.is_some()
+            || (self.zeroer && self.zero_waiting())
+    }
+
     /// Whether bytes may wait for the zeroer: a piece it zeroes has some pending.
+    #[must_use]
     fn zero_waiting(&self) -> bool {
         let top = self.headroom_top();
         (self.pieces.iter()).any(|(&at, p)| p.zero_pending && zeroes_ahead(at, p, top))
@@ -980,7 +1018,11 @@ impl Shared {
             if st.closed {
                 break;
             }
-            let job = st.takers.get_mut(&context).and_then(|t| t.jobs.pop_front());
+            let job = st.takers.get_mut(&context).and_then(|t| {
+                let job = t.jobs.pop_front();
+                t.busy = job.is_some();
+                job
+            });
             let Some(job) = job else {
                 let idle = (self.now)().saturating_duration_since(idle_since);
                 match WORKER_IDLE.checked_sub(idle).filter(|left| !left.is_zero()) {
@@ -1013,6 +1055,31 @@ impl Shared {
                     idle_since = (self.now)();
                     continue;
                 }
+                Grown::Full => {
+                    // The pool's first with a line, every one counted by the byte.
+                    let first = !std::mem::replace(&mut st.full_logged, true);
+                    MutexGuard::unlocked(&mut st, || {
+                        if first {
+                            let bound = match self.guest_ram.map(|ram| ram >> 20) {
+                                Some(mib) => format!("at most the guest's {mib} MiB of RAM"),
+                                None => "the GPU's memory heaps".to_owned(),
+                            };
+                            log::warn!(
+                                "pool: the Shared pool's {} MiB of guest addresses at {:#x}, \
+                                 {bound}, hold no room for context {context}'s block of {} \
+                                 bytes: the take is refused, and every later one counted \
+                                 ({FULL_REFUSED_BYTES_CODE})",
+                                self.range.physical_length >> 20,
+                                self.range.physical_address,
+                                job.len
+                            );
+                        }
+                        count_measure_by(FULL_REFUSED_BYTES_CODE, job.len);
+                        (job.answer)(None);
+                    });
+                    idle_since = (self.now)();
+                    continue;
+                }
                 Grown::Stale => {
                     idle_since = (self.now)();
                     continue;
@@ -1020,8 +1087,8 @@ impl Shared {
             };
             // Where its worker zeroed it while the host mapped its piece, that time is its
             // zeroing's, not its growth's.
-            let (grown, zeroed) = match zeroed {
-                Some(zeroed) => (grown.saturating_sub(zeroed), zeroed),
+            let (grown, (zeroed, wrote)) = match zeroed {
+                Some((zeroed, wrote)) => (grown.saturating_sub(zeroed), (zeroed, wrote)),
                 None => (grown, self.zero_carve(&mut st, at, serial, job.len)),
             };
             let stands = st.stands(context, job.life);
@@ -1033,13 +1100,14 @@ impl Shared {
                 let taken = Taken {
                     offset: at.saturating_sub(self.range.physical_address),
                     length: job.len,
-                    gpu_address: c.gpu_address.get(),
+                    gpu_address: c.gpu_address,
                 };
                 MutexGuard::unlocked(&mut st, || {
                     let whole = (self.now)().saturating_duration_since(job.asked);
                     let queued = started.saturating_duration_since(job.asked);
                     (job.answer)(Some(taken));
-                    count_wait(context, job.len, [whole, queued, grown, zeroed, sourced]);
+                    let waits = [whole, queued, grown, zeroed, sourced];
+                    count_wait(context, job.len, waits, wrote);
                     // Each wait for a piece, in every boot's log: the first line, then a count.
                     if let Some(waited) = waited {
                         log::info!(
@@ -1083,7 +1151,8 @@ impl Shared {
     /// take waits for its allocation, and hands it to the pool's thread to place. Where the
     /// pool's thread carved the take at the piece's first byte, zeroes the carve while the host
     /// maps the piece and waits for its map; otherwise waits for its place and the host's map and
-    /// carves again; until a carve is mapped, no piece comes, or the take is stale. Where the
+    /// carves again; until a carve is mapped, no piece comes, the pool's range holds no room for
+    /// the block, before the source is asked or at its place, or the take is stale. Where the
     /// zeroer's claimed chunk alone keeps it out, it waits for the chunk's write instead, counted
     /// (the module doc's "Zeros ahead").
     fn carve_grown(
@@ -1116,6 +1185,12 @@ impl Shared {
                 // The zeroer claims nothing until the take is carved, with the lock held from here.
                 st.claim_waits = st.claim_waits.saturating_sub(1);
                 continue;
+            }
+            if first_fit(self.range, &st.pieces, len).is_none() {
+                // The range holds no room for a piece of its length: refused with no block of
+                // the source's. A block taken past here may still find the range full at its
+                // place, filled while the source made it, and goes back ([`Placed::Full`]).
+                return Grown::Full;
             }
             asked = asked.or_else(|| Some((self.now)()));
             let Some(source) = st.source.clone() else {
@@ -1163,13 +1238,14 @@ impl Shared {
                 self.changed.wait(st);
             };
             let piece = match placed {
+                Placed::Full if st.stands(context, life) => return Grown::Full,
                 Placed::Nowhere if st.stands(context, life) => return Grown::NoRoom,
-                Placed::Nowhere => return Grown::Stale,
+                Placed::Full | Placed::Nowhere => return Grown::Stale,
                 Placed::At(piece, None) => piece,
                 Placed::At(piece, Some(serial)) => {
                     // Carved at its piece's first byte: zeroed while the host maps the piece, and
                     // answered once it mapped it.
-                    let zeroed = self.zero_carve(st, piece, serial, len);
+                    let (zeroed, wrote) = self.zero_carve(st, piece, serial, len);
                     while st.stands(context, life)
                         && (st.pieces.get(&piece)).is_some_and(|p| p.mapped == Mapped::Adding)
                     {
@@ -1181,7 +1257,7 @@ impl Shared {
                             let all = (self.now)().saturating_duration_since(since);
                             all.saturating_sub(zeroed)
                         });
-                        return Grown::At(piece, serial, waited, Some(zeroed), sourced);
+                        return Grown::At(piece, serial, waited, Some((zeroed, wrote)), sourced);
                     }
                     // Its take ended, or the host took the piece out unmapped: the carve goes,
                     // and a take that stands carves again.
@@ -1208,17 +1284,18 @@ impl Shared {
     /// Zeroes the `len` bytes of the carve at `at` numbered `serial` that its piece's record
     /// lacks, all of them where it is no longer carved, through the piece's host mapping, with
     /// the lock `st` holds let go of, and counts them and the rest (the module doc's "A take"):
-    /// how long it took.
+    /// how long it took, and whether it wrote zeros.
     fn zero_carve(
         &self,
         st: &mut MutexGuard<'_, State>,
         at: u64,
         serial: u64,
         len: u64,
-    ) -> Duration {
+    ) -> (Duration, bool) {
         let host = st.host_of(at);
         let carve = st.carves.get(&at).filter(|c| c.serial == serial);
         let zero = carve.map_or_else(|| std::iter::once(0..len).collect(), |c| c.zero.clone());
+        let wrote = host.is_some() && total(&zero) > 0;
         let zeroing = (self.now)();
         MutexGuard::unlocked(st, || {
             let Some(host) = host else {
@@ -1232,10 +1309,10 @@ impl Shared {
             unsafe { write_zeros(host, &zero) };
             let zeroes = total(&zero);
             if zeroes > 0 {
-                count_kind_by(TAKE_ZEROED_BYTES_CODE, zeroes);
+                count_measure_by(TAKE_ZEROED_BYTES_CODE, zeroes);
             }
             if len > zeroes {
-                count_kind_by(TAKE_ZERO_PREZEROED_BYTES_CODE, len.saturating_sub(zeroes));
+                count_measure_by(TAKE_ZERO_PREZEROED_BYTES_CODE, len.saturating_sub(zeroes));
             }
         });
         let zeroed = (self.now)().saturating_duration_since(zeroing);
@@ -1243,7 +1320,7 @@ impl Shared {
         {
             st.zeroed_by[0] = st.zeroed_by[0].saturating_add(total(&zero));
         }
-        zeroed
+        (zeroed, wrote)
     }
 
     /// The pool's zeroer (the module doc's "Zeros ahead"): claims a chunk with the pool's lock
@@ -1304,7 +1381,7 @@ impl Shared {
                 if wake {
                     self.wake();
                 }
-                count_kind_by(ZEROED_AHEAD_BYTES_CODE, len);
+                ZEROED_AHEAD_BYTES.count_by(len);
                 zero_written(written);
                 zero_held(parts);
             });
@@ -1359,9 +1436,10 @@ impl ThreadHold {
 /// no thread is made, the bytes waiting wait for the next, and a take over them zeroes them.
 pub(super) fn spawn_zeroer(shared: &Arc<Shared>) {
     let hold = ThreadHold::of(shared);
-    let spawned = std::thread::Builder::new()
-        .name("reims-vgpu.graphics-pool-zero".into())
-        .spawn(move || hold.zero());
+    let spawned =
+        crate::singleton::spawn_off_wake_path("reims-vgpu.graphics-pool-zero", move || {
+            hold.zero();
+        });
     if spawned.is_err() {
         log::warn!("pool: no thread to zero the pool ahead of its takes: the takes zero it");
         let mut st = shared.state.lock();
@@ -1427,6 +1505,10 @@ pub(super) unsafe fn write_zeros(host: NonNull<u8>, zero: &[Range<u64>]) -> usiz
     std::thread::scope(|scope| {
         let mut made = 1;
         while made < hands {
+            #[expect(
+                clippy::disallowed_types,
+                reason = "no driver runs on it: it zeroes a take's bytes"
+            )]
             let spawned = std::thread::Builder::new()
                 .name("reims-vgpu.graphics-pool-zero-hand".into())
                 .spawn_scoped(scope, write);

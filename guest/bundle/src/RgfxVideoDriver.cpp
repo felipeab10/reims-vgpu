@@ -40,6 +40,8 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <numeric>
+#include <utility>
 #include <vector>
 
 #include "RgfxLog.hpp"
@@ -145,6 +147,7 @@ constexpr uint64_t kCodecHevc = 0x800;
 // the encode function, 0x800 is H.264 (an HEVC encode is 0x1000), where under the decode function
 // it is HEVC.
 constexpr uint64_t kEncodeH264 = 0x800;
+constexpr uint64_t kAnalyzeH264 = 0x40, kInteractiveH264 = 0x80, kProcessH264 = 0x800;
 // An encode's sub-ID for HEVC, which the guest's HEVC encoder plug-in (AppleGVAHEVCEncoder) looks
 // up through the accelerator's Intel nub, and the sub-ID of the frame statistics (the process
 // function) it looks up beside it, which it makes no context of.
@@ -180,25 +183,59 @@ void addDecoder(CapabilityBlock &b, uint64_t codec, std::initializer_list<uint32
 }
 
 // The host's HEVC encoder where the guest's HEVC encoder plug-in can drive it, as the kext
-// publishes it (RgfxVideoCodecs.hpp's rgfxHevcEncode): Main from NV12 and Main 10 from P010, with a
-// constant QP among its rate controls, since the plug-in's rate control picks each frame's QP, and
-// one that codes a frame in place of the last (RGFX_VIDEO_ENCODE_CAP_IN_PLACE), since the plug-in
-// codes a frame again where it came out over its data rate limit (encodeHevcFrame). Both
-// profiles: a session may be of either, and the driver learns which only from its first frame's
-// source, past its create. Null otherwise.
+// publishes it (RgfxVideoCodecs.hpp's rgfxHevcEncode): Main from NV12, with a constant QP among
+// its rate controls, since the plug-in's rate control picks each frame's QP, and one that codes a
+// frame in place of the last (RGFX_VIDEO_ENCODE_CAP_IN_PLACE), since the plug-in codes a frame
+// again where it came out over its data rate limit (encodeHevcFrame). Main 10 from P010 may be
+// beside it: the kext tells the plug-in whether it is, and the plug-in asks VideoToolbox for no
+// 10-bit frame where it is not (RgfxAccelerator.cpp, publishHevcEncoder). Null otherwise.
 const RgfxVideoCodecCaps *hevcEncoder()
 {
 	const RgfxVideoCodecCaps *caps =
 	    rgfx::video::hostCodec(RGFX_VIDEO_CODEC_HEVC, RGFX_VIDEO_ENCODE);
-	const uint32_t profiles = RGFX_VIDEO_HEVC_MAIN | RGFX_VIDEO_HEVC_MAIN_10;
-	const uint32_t formats = RGFX_VIDEO_FORMAT_NV12 | RGFX_VIDEO_FORMAT_P010;
 	const RgfxVideoEncodeCaps encode = rgfx::video::encodeCaps(RGFX_VIDEO_CODEC_HEVC);
 	const bool cqp = (encode.rate_controls & (1u << RGFX_VIDEO_RATE_CQP)) != 0;
 	const bool inPlace = (encode.flags & RGFX_VIDEO_ENCODE_CAP_IN_PLACE) != 0;
-	return caps && (caps->profiles & profiles) == profiles &&
-	               (caps->formats & formats) == formats && cqp && inPlace
+	return caps && (caps->profiles & RGFX_VIDEO_HEVC_MAIN) &&
+	               (caps->formats & RGFX_VIDEO_FORMAT_NV12) && cqp && inPlace
 	           ? caps
 	           : nullptr;
+}
+
+// The first Darwin release whose AppleGVA is offered the H.264 low-latency pair (kAnalyzeH264,
+// kInteractiveH264, kProcessH264): 21, macOS 12, the oldest that makes such a session; its final
+// pass is laid out as encodeInteractive reads it. macOS 11.7.11 refuses the session itself, with
+// the pair offered (-12902), and asks for neither command. A release is keyed as the kexts key one
+// (rgfxVtServesRelease in guest/kext/src/RgfxVtRoutes.hpp): by its major, never by a build, and
+// each schedule checks the block's layout itself. x86-64 alone: an arm64 guest is never offered
+// the pair.
+#if defined(__x86_64__)
+constexpr int kInteractiveFirstDarwin = 21;
+
+// Whether Darwin release `darwinMajor` (kern.osrelease's major) is offered the low-latency pair.
+bool interactiveRelease(int darwinMajor) { return darwinMajor >= kInteractiveFirstDarwin; }
+#endif
+
+// The host's H.264 encoder where the low-latency pair is offered: on an x86-64 guest of a release
+// interactiveRelease takes, where the host lists H.264 of Baseline, Main or High from NV12, with
+// constant QP and guest-chosen references (RGFX_VIDEO_ENCODE_CAP_INTERACTIVE); else null.
+const RgfxVideoCodecCaps *interactiveEncoder()
+{
+#if defined(__x86_64__)
+	if (interactiveRelease(rgfx::video::darwinRelease())) {
+		const auto *caps = rgfx::video::hostCodec(RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_ENCODE);
+		const auto encode = rgfx::video::encodeCaps(RGFX_VIDEO_CODEC_H264);
+		if (!(encode.flags & RGFX_VIDEO_ENCODE_CAP_INTERACTIVE))
+			return nullptr;
+		const bool cqp = (encode.rate_controls & (1u << RGFX_VIDEO_RATE_CQP)) != 0;
+		constexpr uint32_t profiles = RGFX_VIDEO_H264_BASELINE | RGFX_VIDEO_H264_MAIN |
+		                              RGFX_VIDEO_H264_HIGH;
+		if (caps && (caps->profiles & profiles) &&
+		    (caps->formats & RGFX_VIDEO_FORMAT_NV12) && cqp)
+			return caps;
+	}
+#endif
+	return nullptr;
 }
 
 void fillCapabilities(CapabilityBlock &b)
@@ -232,10 +269,21 @@ void fillCapabilities(CapabilityBlock &b)
 	}
 	// H.264 encode, where the host's hardware takes it (an encoder with a rate control,
 	// RgfxVideoEncodeCaps), from NV12 frames: one function, as AMD's driver lists it, with no
-	// pipeline.
+	// pipeline. Without it and with the pair below, macOS codes low-latency sessions here and
+	// every other in its own software.
 	if (rgfx::video::hostCodec(RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_ENCODE) &&
 	    rgfx::video::encodeCaps(RGFX_VIDEO_CODEC_H264).rate_controls != 0)
 		addFunction(b, kFunctionEncode, kEncodeH264, 'NV12', {'rawb'});
+	if (interactiveEncoder()) {
+		addFunction(b, kFunctionEncode, kAnalyzeH264, 'NV12', {'rawb'});
+		addFunction(b, kFunctionEncode, kInteractiveH264, 'NV12', {'rawb'});
+		// The frame processing beside them, which the driver carries none of out: without it
+		// AppleGVA makes no low-latency session, though it schedules none for one. It is listed
+		// from BGRA and 2vuy, never from NV12: VideoToolbox would hand it its copies and scales
+		// from 420v to 420v, which it does itself, on Metal, where NV12 is not listed.
+		Function &process = addFunction(b, kFunctionProcess, kProcessH264, 'BGRA', {'NV12', 'rawb'});
+		process.inputs[process.input_count++] = {'2vuy', 1};
+	}
 	// HEVC encode, where the plug-in can drive the host's encoder (hevcEncoder), and the frame
 	// statistics the plug-in looks up beside it.
 	if (hevcEncoder()) {
@@ -327,7 +375,7 @@ static_assert(offsetof(BitstreamPool, addresses) == 0x18, "bitstream pool layout
 // the driver does not answer whole is refused, its record untouched. The answer does not lay out
 // the IOSurfaces AppleGVA decodes into: CoreVideo lays them out itself, rows on 32 bytes and the
 // first plane 32 bytes in. Measured on an x86-64 macOS 26.7.2 guest over an RX 550 (2026-11-21,
-// walk m3-max-65786, `pixelInfoSaid` and `outputSaid`, the host answering its cached layout at
+// walk 65786, `pixelInfoSaid` and `outputSaid`, the host answering its cached layout at
 // 256): an H.264 decoder's request (function 1, sub-ID 0x8, 1920x1088 NV12, 2 planes) was answered
 // pitches of 2048 bytes at an alignment of 256, and its outputs' rows were 1920 bytes, its planes
 // at bytes 32 and 2088992; HEVC decoders made no request, and their 1080p outputs lay alike.
@@ -374,7 +422,7 @@ struct PixelPool {
 static_assert(offsetof(PixelPool, records) == 0x18, "pixel pool layout");
 
 // The pool kinds AllocatePixelBufferPool takes, AMD's driver's.
-constexpr uint32_t kPixelPoolKinds[] = {0xe, 0x1b};
+constexpr uint32_t kPixelPoolKinds[] = {0xe, 0x10, 0x1b};
 
 // ScheduleAVDCommands: a list of commands, and a list the driver fills with a token per command,
 // which AppleGVA hands back in its status queries.
@@ -569,6 +617,73 @@ bool hevcCodesAgain(const HevcLast &last, uint32_t poc, uint32_t source, bool ke
 	return !keyframe && last.sent && last.poc == poc && last.source == source;
 }
 
+// An encode context's frames' places in display order (Context::order), which the encoders above
+// the driver give each picture as its order count: whether its stream sends frames in the order
+// they are coded (RGFX_VIDEO_ENCODE_REORDERED), which its first frame and each keyframe decide
+// (decideOrder), whether a frame was sent, its last keyframe's place and order count, the last
+// frame's order count, and the highest place sent.
+struct EncodeOrder {
+	bool decided;
+	bool reordered;
+	bool sent;
+	uint64_t key;
+	int64_t keyCount;
+	int64_t count;
+	uint64_t top;
+};
+
+// The place in display order of the next frame of `order`'s stream, a keyframe where `keyframe`,
+// whose order count is `count`: HEVC's whole PicOrderCntVal where `wrap` is 0, else H.264's
+// pic_order_cnt_lsb, which wraps at `wrap`, taken as the count nearest the last frame's (as H.264
+// derives PicOrderCntMsb). `scale` counts make a place (H.264's 2, AppleGVA writing each frame's
+// count twice its place from its IDR picture's). A keyframe comes after every frame sent, the
+// encoders above the driver coding each frame before a keyframe ahead of it, and another frame
+// its count's distance after its keyframe, or at it where its count falls before it.
+uint64_t placeOf(EncodeOrder &order, bool keyframe, uint32_t count, uint32_t wrap, uint32_t scale)
+{
+	int64_t c = wrap == 0 ? (int64_t)(int32_t)count : (int64_t)(count % wrap);
+	if (wrap != 0 && order.sent && !keyframe) {
+		const int64_t w = wrap;
+		c += order.count - (((order.count % w) + w) % w);
+		if (c - order.count > w / 2)
+			c -= w;
+		else if (order.count - c >= w / 2)
+			c += w;
+	}
+	if (keyframe || !order.sent) {
+		order.key = order.sent ? order.top + 1 : 0;
+		order.keyCount = c;
+	}
+	order.count = c;
+	const uint64_t place =
+	    order.key + (uint64_t)(std::max<int64_t>(c - order.keyCount, 0) / std::max(scale, 1u));
+	order.top = order.sent ? std::max(order.top, place) : place;
+	order.sent = true;
+	return place;
+}
+
+// The place of the next frame of `order`'s stream where its order count is not known: after
+// every frame sent.
+uint64_t placeAfter(EncodeOrder &order)
+{
+	order.top = order.sent ? order.top + 1 : 0;
+	order.sent = true;
+	return order.top;
+}
+
+// Decides at a keyframe of `order`'s stream, or at its first frame, whether its frames are sent in
+// the order they are coded: where the host takes them so (RGFX_VIDEO_ENCODE_CAP_REORDERED) for
+// `codec`, and the stream says it `reorders`. Places go on from `frames`, the frames the context
+// sent before.
+void decideOrder(EncodeOrder &order, uint32_t codec, bool reorders, uint64_t frames)
+{
+	order.decided = true;
+	order.reordered =
+	    reorders && (rgfx::video::encodeCaps(codec).flags & RGFX_VIDEO_ENCODE_CAP_REORDERED) != 0;
+	order.sent = frames > 0;
+	order.top = frames - 1;
+}
+
 struct Context {
 	// The driver AppleGVA made the context on, whose bitstream buffers its pictures name.
 	Driver *driver;
@@ -587,15 +702,24 @@ struct Context {
 	// Held across a schedule of its pictures (ScheduleCommands): one list of the context's at a
 	// time, so they reach its session in AppleGVA's order, while other contexts' lists go on.
 	std::mutex schedule{};
-	// An encode context's: the frames it sent, in display order, and whether the host failed one
-	// since its last schedule, which fails its next (RgfxVideoStatus.hpp).
+	// An encode context's: the frames it sent, in display order (one past the highest place sent,
+	// where they are sent in the order they are coded), and whether the host failed one since its
+	// last schedule, which fails its next (RgfxVideoStatus.hpp).
 	uint64_t frames = 0;
 	std::atomic<bool> encode_failed{false};
 	// An HEVC encode context's last frame sent, which the plug-in may code again in its place
 	// (hevcCodesAgain); none before its first, and after a frame the host failed.
 	HevcLast hevc_last{};
+	// An encode context's frames' places in display order (placeOf).
+	EncodeOrder order{};
+	// An HEVC encode context's source size (width << 16 | height), and whether it codes the alpha
+	// layer of an HEVC-with-alpha stream (hevcAlphaLayer), both as of its last frame sent.
+	std::atomic<uint32_t> hevc_size{0};
+	std::atomic<bool> hevc_alpha{false};
 	// Whether its first output surface's layout was logged (outputSaid).
 	std::atomic<bool> output_said{false};
+	// The work that carried `sent`, held until it is seen done or failed (commitPicture).
+	void *sent_work = nullptr;
 };
 
 // The live sessions, whose output textures go when AppleGVA frees its frames' pool. Never
@@ -681,6 +805,33 @@ void freePool(BitstreamBuffers &b)
 	b = {};
 }
 
+// `count` buffers of `size` bytes, in whole pages, as the pool of type `pool` among `pools`, in
+// place of the one of that type; null where no pool is free or no memory is.
+const BitstreamBuffers *allocatePool(BitstreamBuffers (&pools)[kMaxPools], uint32_t pool, uint64_t size,
+                                     uint32_t count)
+{
+	BitstreamBuffers *slot = nullptr;
+	for (BitstreamBuffers &b : pools)
+		if (b.count && b.pool == pool)
+			freePool(*(slot = &b));
+	for (BitstreamBuffers &b : pools)
+		if (!slot && !b.count)
+			slot = &b;
+	if (!slot)
+		return nullptr;
+	slot->pool = pool;
+	slot->bytes = (size + pageSize() - 1) & ~(pageSize() - 1);
+	for (uint32_t i = 0; i < count; i++) {
+		void *cpu = mmap(nullptr, slot->bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (cpu == MAP_FAILED) {
+			freePool(*slot);
+			return nullptr;
+		}
+		slot->buffers[slot->count++] = (uint8_t *)cpu;
+	}
+	return slot;
+}
+
 // Tokens of scheduled commands; AppleGVA holds a token only until its command is done. Each
 // holds its work on the host, if any, until it is answered done or the slot comes round again.
 struct Token {
@@ -700,6 +851,12 @@ uint64_t g_seqno;
 constexpr uint32_t kOk = 0, kUnsupported = 1, kUnsupportedFormat = 3, kBadArgument = 5,
 		   kNoMemory = 7;
 
+// The codec AppleGVA's decode function of sub-ID `sub` decodes; 0 where it is neither of ours.
+uint32_t decodedCodec(uint64_t sub)
+{
+	return sub == kCodecH264 ? RGFX_VIDEO_CODEC_H264 : sub == kCodecHevc ? RGFX_VIDEO_CODEC_HEVC : 0;
+}
+
 // The alignment the host's decoder of AppleGVA's function sub-ID `sub` reads an access unit in
 // place at (RgfxVideoCodecCaps::bitstream_alignment), the larger of the two decoders' for a
 // function of neither; 1 where the host answers none.
@@ -707,9 +864,7 @@ uint32_t bitstreamAlignment(uint64_t sub)
 {
 	uint32_t alignment = 1;
 	for (uint32_t codec : {RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_CODEC_HEVC}) {
-		const bool its = (codec == RGFX_VIDEO_CODEC_H264 && sub == kCodecH264) ||
-		                 (codec == RGFX_VIDEO_CODEC_HEVC && sub == kCodecHevc);
-		if ((sub == kCodecH264 || sub == kCodecHevc) && !its)
+		if (decodedCodec(sub) != 0 && decodedCodec(sub) != codec)
 			continue;
 		const RgfxVideoCodecCaps *caps = rgfx::video::hostCodec(codec, RGFX_VIDEO_DECODE);
 		if (caps && caps->bitstream_alignment > alignment)
@@ -736,6 +891,8 @@ void deleteContext(Context *context)
 		}
 		rgfx::video::closeSession(context->session);
 	}
+	if (context)
+		rgfx::video::releaseToken(context->sent_work);
 	delete context;
 }
 
@@ -766,12 +923,33 @@ void notSent(std::atomic<bool> &said, const char *why)
 		os_log_error(rgfxLog(), "RGFX: video: a picture not sent: %{public}s", why);
 }
 
-// Logs, once a process, that a schedule failed for a decode (RgfxVideoStatus.hpp), `why`.
+// Logs command `c` (null: none), which the driver carries out nowhere: each function and sub-ID once
+// a process.
+void notCarriedOut(const Command *c)
+{
+	const std::pair<uint32_t, uint64_t> kind =
+	    c ? std::pair(c->function_id, c->sub_id) : std::pair(0u, uint64_t{0});
+	// Never destroyed, as another thread may schedule while the process exits.
+	static std::mutex &lock = *new std::mutex;
+	static auto &said = *new std::vector<std::pair<uint32_t, uint64_t>>;
+	{
+		std::lock_guard<std::mutex> hold(lock);
+		// The kinds AppleGVA has are few; a caller that makes them up is not logged without end.
+		if (said.size() >= 32 || std::find(said.begin(), said.end(), kind) != said.end())
+			return;
+		said.push_back(kind);
+	}
+	os_log_error(rgfxLog(),
+	             "RGFX: video: a command the driver does not carry out: function 0x%x, sub-ID 0x%llx",
+	             kind.first, (unsigned long long)kind.second);
+}
+
+// Logs the first failed video schedule and its reason.
 void scheduleFailed(const char *why)
 {
 	static std::atomic<bool> said;
 	if (!said.exchange(true))
-		os_log_error(rgfxLog(), "RGFX: video: a decode reported to AppleGVA as failed: %{public}s",
+		os_log_error(rgfxLog(), "RGFX: video: a command reported to AppleGVA as failed: %{public}s",
 		             why);
 }
 
@@ -991,13 +1169,19 @@ uint32_t pixelInfoSaid(const PixelRequirement &r, uint32_t status, uint32_t code
 
 // Commits `sets` and the access unit at `bytes` on `context`'s session, into `output` at `place`
 // (`width` by `height` of it there; RgfxVideoChannel.hpp), the sets sent only where they changed
-// since the session's last: the work on the host, or null.
+// since the session's last, or where the work that carried those failed, as it may have reached no
+// ring: the work on the host, or null. The host takes the sets it has again.
 void *commitPicture(Context *context, std::vector<uint8_t> &sets, const uint8_t *bytes,
                     size_t size, IOSurfaceRef output, Place place = {0, 0}, uint32_t width = 0,
                     uint32_t height = 0)
 {
 	if (!context->output_said.exchange(true))
 		outputSaid(context, output);
+	if (const int status = context->sent_work ? rgfx::video::tokenStatus(context->sent_work) : 0) {
+		if (status == -1)
+			context->sent.clear();
+		rgfx::video::releaseToken(std::exchange(context->sent_work, nullptr));
+	}
 	const bool changed = sets != context->sent;
 	rgfx::video::Decode d = {};
 	d.bytes = bytes;
@@ -1010,8 +1194,10 @@ void *commitPicture(Context *context, std::vector<uint8_t> &sets, const uint8_t 
 	d.width = width;
 	d.height = height;
 	void *work = rgfx::video::decode(context->session, d);
-	if (work && changed)
+	if (work && changed) {
 		context->sent = std::move(sets);
+		rgfx::video::releaseToken(std::exchange(context->sent_work, rgfx::video::retainToken(work)));
+	}
 	if (!work) {
 		static std::atomic<bool> said;
 		notSent(said, "no texture over its output, or no command buffer");
@@ -1044,6 +1230,11 @@ bool hevcTaken(const rgfx::video::h265::Sps &sps, const rgfx::video::h265::Pps &
 			return false;
 		}
 	const RgfxVideoDecodeCaps bounds = rgfx::video::decodeCaps(RGFX_VIDEO_CODEC_HEVC);
+	if (sps.bit_depth_luma_minus8 && !rgfx::video::main10SizeTaken(bounds, coded[0], coded[1])) {
+		static std::atomic<bool> said;
+		notSent(said, "the host's driver decodes 10-bit pictures of its size with wrong colours");
+		return false;
+	}
 	uint32_t narrowest;
 	if (bounds.min_tile_width && rgfx::video::h265::narrowestTileColumn(sps, pps, &narrowest) &&
 	    narrowest != 0 && narrowest < bounds.min_tile_width) {
@@ -1299,9 +1490,20 @@ constexpr size_t kEncodePool = 0x000, kEncodeIndex = 0x004, kEncodeCapacity = 0x
                  kEncodeStart = 0x00c, kEncodeEnd = 0x010, kEncodeSource = 0x020,
                  kEncodeSps = 0x2f0, kEncodePps = 0x2f8, kEncodeNal = 0x310, kEncodeRate = 0x328,
                  kEncodeLength = 0x330;
-// The picture's NAL header (the record at P+0x310): its nal_unit_type, 5 for an IDR picture.
-constexpr size_t kNalUnitType = 0x0c;
+// The picture's NAL header (the record at P+0x310): its nal_ref_idc, and its nal_unit_type, 5 for
+// an IDR picture.
+constexpr size_t kNalRefIdc = 0x08, kNalUnitType = 0x0c;
 constexpr uint32_t kNalIdr = 5;
+// The picture's slice headers as AppleGVA writes them: their count at P+0x308, and at P+0x318 a
+// table of where each lies, a pointer a slice header, the slice header's pic_order_cnt_lsb at
+// +0x20. AppleGVA writes the order count twice the frame's place in display order from its IDR
+// picture's (POC type 0).
+constexpr size_t kEncodeSliceCount = 0x308, kEncodeSlices = 0x318, kSlicePocLsb = 0x20;
+// AppleGVA's SPS record's VUI, which follows its vui_parameters_present_flag (RgfxVideoH264.hpp):
+// its bitstream_restriction_flag at +0x3a4 and max_num_reorder_frames at +0x3bc. A stream that
+// codes frames in display order says 1 and 0 there; one that may code a frame ahead of its place
+// leaves the flag 0 or says more frames.
+constexpr size_t kVuiBitstreamRestriction = 0x3a4, kVuiMaxNumReorderFrames = 0x3bc;
 // The rate control (the record at P+0x328): its mode, 0 for a QP of AppleGVA's own a frame, and
 // that QP. What the other modes and the other fields hold is not read yet. The driver forwards the
 // words at +0x24 and +0x28, whose meaning nothing states, as the host's frame rate (numerator and
@@ -1318,11 +1520,20 @@ constexpr uint32_t kRateConstantQp = 0;
 // 2026-11-16).
 constexpr size_t kLengthBits = 0x6c, kLengthField3c = 0x3c;
 
+// The SPS profile maps to one bit of the host's profile mask.
+uint32_t h264Profile(uint32_t idc)
+{
+	return idc == 66 ? RGFX_VIDEO_H264_BASELINE
+	     : idc == 77 ? RGFX_VIDEO_H264_MAIN
+	     : idc == 100 ? RGFX_VIDEO_H264_HIGH
+	                  : 0;
+}
+
 // The settings the host encodes the frame of command parameters `P` with, from the source
 // `source` and AppleGVA's records of its stream, into `out`; false, logged once a reason, where
 // they ask what the host does not encode.
 bool encodeSettings(Context *context, const uint8_t *P, IOSurfaceRef source,
-                    RgfxVideoEncodeSettings *out)
+                    RgfxVideoEncodeSettings *out, rgfx::video::h264::Sps *spsOut)
 {
 	const RgfxVideoCodecCaps *caps = hostEncoder(RGFX_VIDEO_CODEC_H264);
 	const uint8_t *spsRecord = (const uint8_t *)u64At(P, kEncodeSps);
@@ -1339,10 +1550,7 @@ bool encodeSettings(Context *context, const uint8_t *P, IOSurfaceRef source,
 	rgfx::video::h264::Sps sps;
 	if (!h264Sps(context, spsRecord, pps->seq_parameter_set_id, width, height, &sps))
 		return false;
-	const uint32_t profile = sps.profile_idc == 66    ? RGFX_VIDEO_H264_BASELINE
-	                         : sps.profile_idc == 77  ? RGFX_VIDEO_H264_MAIN
-	                         : sps.profile_idc == 100 ? RGFX_VIDEO_H264_HIGH
-	                                                  : 0;
+	const uint32_t profile = h264Profile(sps.profile_idc);
 	if (!(caps->profiles & profile) || width % 2 || height % 2 ||
 	    !rgfx::video::sizeTaken(caps, width, height)) {
 		static std::atomic<bool> said;
@@ -1376,6 +1584,61 @@ bool encodeSettings(Context *context, const uint8_t *P, IOSurfaceRef source,
 	s.rate_control = RGFX_VIDEO_RATE_CQP;
 	s.qp_i = s.qp_p = s.qp_b = qp;
 	*out = s;
+	*spsOut = sps;
+	return true;
+}
+
+// Where the VUI follows the SPS in an SPS record of `context`'s layout.
+size_t h264VuiAt(const Context *context)
+{
+	using rgfx::video::h264::SpsLayout;
+	return context->h264_sps_layout.load() == (uint8_t)SpsLayout::kFourConstraintFlags
+	           ? sizeof(rgfx::video::h264::Sps) - 8
+	           : sizeof(rgfx::video::h264::Sps);
+}
+
+// Whether AppleGVA's H.264 stream of SPS record `record`, of `context`'s layout, codes frames out
+// of display order (kVuiBitstreamRestriction): POC type 0, which the driver reads places from, and
+// a VUI that does not say none.
+bool h264Reorders(const Context *context, const uint8_t *record,
+                  const rgfx::video::h264::Sps &sps)
+{
+	const size_t vui = h264VuiAt(context);
+	const bool none = sps.vui_parameters_present_flag == 1 &&
+	                  u32At(record, vui + kVuiBitstreamRestriction) == 1 &&
+	                  u32At(record, vui + kVuiMaxNumReorderFrames) == 0;
+	return sps.pic_order_cnt_type == 0 && !none;
+}
+
+// Logs, once a context, at its first frame, whether its H.264 frames go in the order they are
+// coded (decideOrder) and what decided it: the host's answer (RGFX_VIDEO_ENCODE_CAP_REORDERED),
+// and the stream's POC type, VUI, bitstream restriction and reorder frames (h264Reorders), from
+// SPS record `record` of the context's layout.
+void h264OrderSaid(const Context *context, const uint8_t *record,
+                   const rgfx::video::h264::Sps &sps)
+{
+	const size_t vui = h264VuiAt(context);
+	const bool cap = (rgfx::video::encodeCaps(RGFX_VIDEO_CODEC_H264).flags &
+	                  RGFX_VIDEO_ENCODE_CAP_REORDERED) != 0;
+	os_log(rgfxLog(),
+	       "RGFX: video: an H.264 encode context's frames in coding order: %{public}s (the host "
+	       "takes them so: %{public}s; POC type %u, VUI %u, bitstream restriction %u, reorder "
+	       "frames %u, SPS layout %u)",
+	       context->order.reordered ? "yes" : "no", cap ? "yes" : "no", sps.pic_order_cnt_type,
+	       sps.vui_parameters_present_flag, u32At(record, vui + kVuiBitstreamRestriction),
+	       u32At(record, vui + kVuiMaxNumReorderFrames),
+	       (unsigned)context->h264_sps_layout.load());
+}
+
+// The pic_order_cnt_lsb of the first slice header of command parameters `P` (kEncodeSlices), in
+// `lsb`; false where it names none.
+bool h264PocLsb(const uint8_t *P, uint32_t *lsb)
+{
+	const uint8_t *table = (const uint8_t *)u64At(P, kEncodeSlices);
+	const uint8_t *first = table ? (const uint8_t *)u64At(table, 0) : nullptr;
+	if (!first || u32At(P, kEncodeSliceCount) == 0)
+		return false;
+	*lsb = u32At(first, kSlicePocLsb);
 	return true;
 }
 
@@ -1398,6 +1661,43 @@ bool encodeSettings(Context *context, const uint8_t *P, IOSurfaceRef source,
 // then carries.
 constexpr size_t kHevcPoc = 0x004, kHevcSource = 0x010, kHevcNalType = 0x33c, kHevcBegin = 0x3a0,
                  kHevcEnd = 0x3a8, kHevcQp = 0x3d8;
+// An IRAP picture's command names the plug-in's own parsed SPS at +0x320 (other pictures' name
+// none): its sps_max_sub_layers_minus1 at +0x4, and its sps_max_num_reorder_pics of each sub-layer
+// from +0xf3c, a word each.
+constexpr size_t kHevcSps = 0x320, kHevcSpsSubLayers = 0x004, kHevcSpsReorder = 0xf3c;
+// Two words the plug-in writes in each colour layer's command, 3 and 0x0101, and leaves 0 in an
+// HEVC-with-alpha stream's alpha layer's (hevcAlphaLayer); what they mean is not known.
+constexpr size_t kHevcField3cc = 0x3cc, kHevcField42c = 0x42c;
+
+// Whether the plug-in's HEVC stream codes frames out of display order, as the SPS an IRAP
+// picture's parameters `P` name says (kHevcSps): its highest sub-layer's reorder count above 0,
+// or no SPS the driver reads, where it takes the plug-in's frames in the order they come, at
+// their places, as a stream that may reorder.
+bool hevcReorders(const uint8_t *P)
+{
+	const uint8_t *sps = (const uint8_t *)u64At(P, kHevcSps);
+	const uint32_t top = sps ? u32At(sps, kHevcSpsSubLayers) : 7;
+	return top > 6 || u32At(sps, kHevcSpsReorder + 4 * top) > 0;
+}
+
+// Logs, once a context, at its first frame, whether its HEVC frames go in the order they are coded
+// (decideOrder) and what decided it: the host's answer (RGFX_VIDEO_ENCODE_CAP_REORDERED), and the
+// SPS command parameters `P` name (hevcReorders): whether they name one, its highest sub-layer and
+// that sub-layer's reorder count; with the picture's NAL type and order count.
+void hevcOrderSaid(const Context *context, const uint8_t *P)
+{
+	const uint8_t *sps = (const uint8_t *)u64At(P, kHevcSps);
+	const uint32_t top = sps ? u32At(sps, kHevcSpsSubLayers) : 0;
+	const bool cap = (rgfx::video::encodeCaps(RGFX_VIDEO_CODEC_HEVC).flags &
+	                  RGFX_VIDEO_ENCODE_CAP_REORDERED) != 0;
+	os_log(rgfxLog(),
+	       "RGFX: video: an HEVC encode context's frames in coding order: %{public}s (the host "
+	       "takes them so: %{public}s; SPS named %{public}s, highest sub-layer %u, its reorder "
+	       "pictures %u; NAL type %u, order count %d)",
+	       context->order.reordered ? "yes" : "no", cap ? "yes" : "no", sps ? "yes" : "no", top,
+	       sps && top <= 6 ? u32At(sps, kHevcSpsReorder + 4 * top) : 0, u32At(P, kHevcNalType),
+	       (int32_t)u32At(P, kHevcPoc));
+}
 constexpr uint32_t kHevcBitstreamPool = 0;
 
 // The settings the host encodes the HEVC frame of command parameters `P` with, from its source
@@ -1435,6 +1735,18 @@ bool encodeHevcSettings(const uint8_t *P, IOSurfaceRef source, RgfxVideoEncodeSe
 	return true;
 }
 
+// Whether the HEVC encode of parameters `P` from `source` codes the alpha layer of an HEVC-with-
+// alpha stream. **Measured** (macOS 26.7.3's plug-in, 2026-12-06): AVAssetWriter's HEVC with
+// alpha opens two encode contexts, the colour one fed '420v' surfaces and the alpha one '420f'
+// surfaces (the alpha plane as luma), and the alpha one's P+0x3cc and +0x42c are 0 where every
+// colour context's seen, plain HEVC's too, holds 3 and 0x0101. (+0x3d0, 0x1b in a colour
+// context's, the plug-in leaves unwritten in the alpha one's: 0 mostly, stale bytes now and then.)
+bool hevcAlphaLayer(const uint8_t *P, IOSurfaceRef source)
+{
+	return IOSurfaceGetPixelFormat(source) == '420f' && u32At(P, kHevcField3cc) == 0 &&
+	       u32At(P, kHevcField42c) == 0;
+}
+
 // Commits the HEVC encode of parameters `P` on `context`'s session: its work on the host, or null
 // where it could not be sent.
 void *encodeHevcFrame(Context *context, const uint8_t *P)
@@ -1453,6 +1765,8 @@ void *encodeHevcFrame(Context *context, const uint8_t *P)
 	e.source = source;
 	if (!encodeHevcSettings(P, source, &e.settings))
 		return nullptr;
+	context->hevc_size = e.settings.width << 16 | e.settings.height;
+	context->hevc_alpha = hevcAlphaLayer(P, source);
 	// An IRAP picture (BLA, IDR or CRA) the plug-in asks for is a keyframe; the host makes no other.
 	const uint32_t nal = u32At(P, kHevcNalType);
 	e.forceKeyframe = nal >= 16 && nal <= 21;
@@ -1460,7 +1774,19 @@ void *encodeHevcFrame(Context *context, const uint8_t *P)
 	// place in display order, unless it is a keyframe (hevcCodesAgain).
 	const uint32_t poc = u32At(P, kHevcPoc), id = IOSurfaceGetID(source);
 	e.inPlace = hevcCodesAgain(context->hevc_last, poc, id, e.forceKeyframe);
-	e.frameIndex = e.inPlace ? context->frames - 1 : context->frames;
+	// A stream that codes frames out of display order (hevcReorders) sends each at its place, the
+	// order count after its keyframe's; another counts its frames.
+	const bool first = !context->order.decided;
+	if (e.forceKeyframe || first)
+		decideOrder(context->order, RGFX_VIDEO_CODEC_HEVC, hevcReorders(P), context->frames);
+	if (first)
+		hevcOrderSaid(context, P);
+	if (context->order.reordered) {
+		e.settings.flags |= RGFX_VIDEO_ENCODE_REORDERED;
+		e.frameIndex = placeOf(context->order, e.forceKeyframe, poc, 0, 1);
+	} else {
+		e.frameIndex = e.inPlace ? context->frames - 1 : context->frames;
+	}
 	// The host's access unit is never longer than the wire's bound for its size; the start codes
 	// made 4 bytes long add one a NAL unit at most, which the pool's buffer has room for.
 	const uint64_t bound = (uint64_t)e.settings.width * e.settings.height *
@@ -1473,7 +1799,9 @@ void *encodeHevcFrame(Context *context, const uint8_t *P)
 		notSent(said, "a source of no format the host reads, or no command buffer");
 		return nullptr;
 	}
-	if (!e.inPlace)
+	if (context->order.reordered)
+		context->frames = context->order.top + 1;
+	else if (!e.inPlace)
 		context->frames++;
 	context->hevc_last = {true, poc, id};
 	return work;
@@ -1517,6 +1845,77 @@ uint64_t hevcAccessUnit(const uint8_t *in, uint64_t size, uint8_t *out, uint64_t
 	return slices ? written : 0;
 }
 
+// What withAlphaVps did with an access unit: its VPS written as two layers; its VPS left as the
+// host wrote it, of a form not written again, or with no room for the one written again; or no VPS
+// of layer 0 in it.
+enum class AlphaVps { kWritten, kOtherForm, kNoRoom, kNone };
+
+// An HEVC-with-alpha stream's VPS. The plug-in makes the stream of two contexts' access units,
+// the colour one's as layer 0 and the alpha one's as layer 1 (it rewrites their NAL units' layer
+// IDs), and takes the stream's VPS from the colour one's as the host wrote it: of one layer, which
+// a decoder reads as no alpha, every pixel opaque, a real Mac's too. The access unit `au` (`size`
+// bytes of `room`, each NAL unit after a 4-byte start code, as hevcAccessUnit writes it) with its
+// VPS written as a two-layer one (h265::alphaVps), `size` its new size; what it did, `size` left
+// as it was where it holds no VPS of layer 0, its VPS has no SPS of layer 0 beside it or is of a
+// form not written again, or the new one does not fit.
+AlphaVps withAlphaVps(uint8_t *au, uint64_t &size, uint64_t room)
+{
+	struct Unit {
+		uint64_t begin = 0, end = 0;
+	} vps, sps;
+	for (uint64_t i = 0; i + 4 + 2 <= size;) {
+		const uint64_t begin = i + 4;
+		uint64_t end = begin;
+		while (end + 4 <= size && !(au[end] == 0 && au[end + 1] == 0 && au[end + 2] == 0 &&
+		                            au[end + 3] == 1))
+			end++;
+		if (end + 4 > size)
+			end = size;
+		const uint32_t type = (au[begin] >> 1) & 0x3f;
+		const uint32_t layer = (au[begin] & 1) << 5 | au[begin + 1] >> 3;
+		Unit *unit = layer != 0 ? nullptr : type == 32 ? &vps : type == 33 ? &sps : nullptr;
+		if (unit && unit->end == 0)
+			*unit = {begin, end};
+		i = end;
+	}
+	std::vector<uint8_t> made;
+	if (vps.end == 0)
+		return AlphaVps::kNone;
+	if (sps.end == 0 ||
+	    !rgfx::video::h265::alphaVps(au + vps.begin, vps.end - vps.begin, au + sps.begin,
+	                                 sps.end - sps.begin, made))
+		return AlphaVps::kOtherForm;
+	// `made` is the VPS after its own start code, in place of the old one's.
+	const uint64_t from = vps.begin - 4, grown = size - (vps.end - from) + made.size();
+	if (grown > room)
+		return AlphaVps::kNoRoom;
+	memmove(au + from + made.size(), au + vps.end, size - vps.end);
+	memcpy(au + from, made.data(), made.size());
+	size = grown;
+	return AlphaVps::kWritten;
+}
+
+// Whether HEVC encode context `c` codes the colour layer of an HEVC-with-alpha stream: it codes
+// no alpha layer itself, and a live HEVC encode context of its source size codes one beside it.
+// The plug-in takes the stream's VPS from the colour layer's access unit alone, so the alpha
+// layer's is left as the host wrote it, and so is a lone context's, whatever hevcAlphaLayer said.
+// Nothing but the size pairs the two: a plain HEVC encode of that size beside such a stream is
+// taken for its colour layer too (docs/video/bugs.md, B104). The other contexts are read as of
+// their last frames sent: the colour layer's first access unit finds its alpha layer because the
+// plug-in sends each frame's alpha layer before its colour layer.
+bool hevcWithAlpha(const Context *c)
+{
+	if (c->hevc_alpha)
+		return false;
+	const uint32_t size = c->hevc_size;
+	std::lock_guard<std::mutex> hold(g_sessionLock);
+	for (const Context *other : g_sessions)
+		if (other != c && other->function_id == kFunctionEncode && other->sub_id == kEncodeHevc &&
+		    other->hevc_alpha && other->hevc_size == size)
+			return true;
+	return false;
+}
+
 // Publishes the done HEVC encode of token `t` to the plug-in: its access unit at the start of the
 // bitstream pool's buffer (hevcAccessUnit), and its length as the words at +0x3a0 (0) and +0x3a8.
 // A frame the host did not encode, or whose access unit does not fit, publishes a length of 0,
@@ -1531,8 +1930,20 @@ void publishHevcEncoded(Token *t)
 	const bool done = rgfx::video::encodeResult(t->work, &result, &bytes) &&
 	                  result.status == RGFX_VIDEO_ENCODE_OK && result.bitstream_size > 0 &&
 	                  bitstreamBuffer(t->encode->driver, kHevcBitstreamPool, 0, &buffer, &room);
-	const uint64_t size =
+	uint64_t size =
 	    done ? hevcAccessUnit(bytes, result.bitstream_size, const_cast<uint8_t *>(buffer), room) : 0;
+	if (size > 0 && hevcWithAlpha(t->encode)) {
+		// Logged once a process for each outcome, at the first access unit with a VPS of that
+		// outcome; an access unit with no VPS logs nothing.
+		const AlphaVps did = withAlphaVps(const_cast<uint8_t *>(buffer), size, room);
+		static std::atomic<bool> said[3];
+		static const char *const outcome[3] = {
+		    "written with its alpha layer", "left of one layer: of a form not written again",
+		    "left of one layer: the bitstream buffer has no room for the one written again"};
+		if (did != AlphaVps::kNone && !said[(int)did].exchange(true))
+			os_log(rgfxLog(), "RGFX: video: an HEVC-with-alpha stream's VPS %{public}s",
+			       outcome[(int)did]);
+	}
 	if (size == 0) {
 		t->encode->encode_failed = true;
 		static std::atomic<bool> said;
@@ -1543,6 +1954,167 @@ void publishHevcEncoded(Token *t)
 	const uint64_t begin = 0;
 	memcpy(P + kHevcBegin, &begin, sizeof begin);
 	memcpy(P + kHevcEnd, &size, sizeof size);
+}
+
+// The macOS 26.7.3 x86-64 interactive encoder matches the whole NAL header,
+// including nal_ref_idc. Keep non-reference pictures non-reference, and use
+// priority 1 for every reference. The RBSP, including all slice data, is unchanged.
+uint32_t interactiveAccessUnit(const uint8_t *in, size_t size, uint8_t *out, size_t room)
+{
+	if (!in || !out || size > UINT32_MAX || size > room)
+		return 0;
+	auto start = [&](size_t i) {
+		return i + 3 <= size && !in[i] && !in[i + 1] && in[i + 2] == 1;
+	};
+	bool slice = false;
+	size_t written = 0, i = 0;
+	while (i < size && !start(i)) {
+		if (in[i++] != 0)
+			return 0;
+	}
+	while (i < size) {
+		const size_t begin = i + 3;
+		size_t end = begin;
+		while (end < size && !start(end))
+			end++;
+		i = end;
+		while (end > begin && !in[end - 1])
+			end--;
+		if (end <= begin + 1 || (in[begin] & 0x80))
+			return 0;
+		const unsigned type = in[begin] & 31;
+		if (type == 6 || type == 9 || type == 12)
+			continue;
+		if (type != 1 && type != 5 && type != 7 && type != 8)
+			return 0;
+		if (type != 1 && !(in[begin] & 0x60))
+			return 0;
+		if ((type == 7 || type == 8) && end - begin > 252)
+			return 0;
+		const size_t prefix = (begin >= 4 && in[begin - 4] == 0) ? 4 : 3;
+		memcpy(out + written, in + begin - prefix, prefix + end - begin);
+		out[written + prefix] = (in[begin] & 0x60 ? 0x20 : 0) | type;
+		written += prefix + end - begin;
+		slice = slice || type == 1 || type == 5;
+	}
+	return slice ? (uint32_t)written : 0;
+}
+
+// The split H.264 encoder in the x86-64 25G342 guest consumes its final pass at
+// Schedule's return. There is no subsequent status query for that command.
+// The host does one encode, using the QP selected by the guest rate controller.
+// The final pass's block is laid out as measured on macOS 26.7.3 (25G342) and found again on
+// 15.8.2, 14.8.9, 13.7.8 and 12.7.6, and each block is taken as that layout only where its own
+// values agree with it, checked in an order that reads no pointer of it before the block names one
+// of this driver's own bitstream buffers: its pool and index (+0x20, +0x24) one of the driver's
+// buffers (bitstreamBuffer, which reads no pointer of the block); +0x40 an IOSurface (CFGetTypeID)
+// of a format and size the host encodes; a slice table (+0x478) of at least one slice (+0x468), a
+// length (+0x488); the NAL record (+0x470) a coded slice's (nal_unit_type 1 or 5, nal_ref_idc 0 to
+// 3); a QP of 0 to 51 (the first slice's +0xdf4 over the PPS's pic_init_qp); and an SPS record
+// (+0x458) that h264Sps reads as that surface's picture, under the PPS (+0x460) it names, of a
+// profile the host encodes. A block that fails is refused, logged once, and nothing is written into
+// it; one that passes has its length written: the access unit's bytes, 0 where none is published.
+constexpr size_t kLivePool = 0x20, kLiveIndex = 0x24, kLiveSource = 0x40,
+                 kLiveSps = 0x458, kLivePps = 0x460, kLiveCount = 0x468,
+                 kLiveNal = 0x470, kLiveSlices = 0x478, kLiveLength = 0x488,
+                 kLiveSliceQpDelta = 0xdf4;
+
+bool encodeInteractive(Context *context, const uint8_t *p)
+{
+	if (!p || !context->session || context->function_id != kFunctionEncode)
+		return false;
+	const auto *caps = interactiveEncoder();
+	const uint32_t pool = u32At(p, kLivePool), index = u32At(p, kLiveIndex);
+	const uint8_t *ring = nullptr;
+	size_t capacity = 0;
+	if (!caps || !bitstreamBuffer(context->driver, pool, index, &ring, &capacity) || !capacity) {
+		static std::atomic<bool> said;
+		notSent(said, "its final pass names no bitstream buffer of the driver's (+0x20, +0x24)");
+		return false;
+	}
+	auto source = (IOSurfaceRef)u64At(p, kLiveSource);
+	auto sps = (const uint8_t *)u64At(p, kLiveSps);
+	auto pps = (const rgfx::video::h264::Pps *)u64At(p, kLivePps);
+	auto nal = (const uint8_t *)u64At(p, kLiveNal);
+	auto slices = (const uint8_t *)u64At(p, kLiveSlices);
+	auto length = (uint32_t *)u64At(p, kLiveLength);
+	if (!source || CFGetTypeID(source) != IOSurfaceGetTypeID() || !sps || !pps || !nal ||
+	    !slices || !u32At(p, kLiveCount) || !length) {
+		static std::atomic<bool> said;
+		notSent(said, "its final pass names no source surface (+0x40), SPS, PPS, NAL record or "
+		              "slice table (+0x458 to +0x478), or length (+0x488)");
+		return false;
+	}
+	auto slice = (const uint8_t *)u64At(slices, 0);
+	const uint32_t width = (uint32_t)IOSurfaceGetWidth(source);
+	const uint32_t height = (uint32_t)IOSurfaceGetHeight(source);
+	const uint32_t format = IOSurfaceGetPixelFormat(source);
+	const uint32_t nalType = u32At(nal, kNalUnitType);
+	const int64_t qp =
+	    slice ? 26LL + pps->pic_init_qp_minus26 + (int32_t)u32At(slice, kLiveSliceQpDelta) : -1;
+	rgfx::video::h264::Sps parsed = {};
+	if (!slice || (format != '420v' && format != '420f') || (width | height) % 2 ||
+	    !rgfx::video::sizeTaken(caps, width, height) || (nalType != 1 && nalType != kNalIdr) ||
+	    u32At(nal, kNalRefIdc) > 3 || qp < 0 || qp > 51 || pps->entropy_coding_mode_flag > 1 ||
+	    !h264Sps(context, sps, pps->seq_parameter_set_id, width, height, &parsed) ||
+	    !(caps->profiles & h264Profile(parsed.profile_idc))) {
+		static std::atomic<bool> said;
+		notSent(said, "its final pass is not of the layout measured on macOS 12 to 26: no slice, or "
+		              "a source, NAL record, QP or SPS of no picture the host encodes");
+		return false;
+	}
+	// The block is of the layout measured: its length is AppleGVA's, 0 until an access unit is
+	// published in its buffer.
+	const uint32_t zero = 0;
+	memcpy(length, &zero, sizeof zero);
+	const uint32_t profile = h264Profile(parsed.profile_idc);
+	rgfx::video::Encode e = {};
+	e.source = source;
+	e.settings.width = width;
+	e.settings.height = height;
+	e.settings.format = RGFX_VIDEO_FORMAT_NV12;
+	e.settings.profile = profile;
+	e.settings.level = parsed.level_idc;
+	// Baseline never uses CABAC. Main and High follow the requested PPS.
+	e.settings.entropy = profile != RGFX_VIDEO_H264_BASELINE && pps->entropy_coding_mode_flag
+	                         ? RGFX_VIDEO_ENTROPY_CABAC
+	                         : RGFX_VIDEO_ENTROPY_CAVLC;
+	e.settings.full_range = format == '420f';
+	e.settings.key_frame_interval = UINT32_MAX;
+	e.settings.rate_control = RGFX_VIDEO_RATE_CQP;
+	e.settings.qp_i = e.settings.qp_p = e.settings.qp_b = (uint32_t)qp;
+	e.settings.quality = 50;
+	e.forceKeyframe = u32At(nal, kNalUnitType) == kNalIdr;
+	// The NAL record gives nal_ref_idc just before nal_unit_type. The host
+	// codes a disposable P picture against the last reference, in one session.
+	e.settings.flags = RGFX_VIDEO_ENCODE_INTERACTIVE;
+	if (!e.forceKeyframe && u32At(nal, kNalRefIdc) == 0)
+		e.settings.flags |= RGFX_VIDEO_ENCODE_NON_REFERENCE;
+	e.frameIndex = context->frames;
+	e.capacity = capacity;
+	void *work = rgfx::video::encode(context->session, e);
+	if (!work)
+		return false;
+	++context->frames;
+	RgfxVideoEncodeResult result = {};
+	const uint8_t *bytes = nullptr;
+	uint32_t size = 0;
+	if (rgfx::video::waitToken(work) == 1 && rgfx::video::encodeResult(work, &result, &bytes) &&
+	    result.status == RGFX_VIDEO_ENCODE_OK && result.bitstream_size <= capacity &&
+	    result.frame_index == e.frameIndex) {
+		// The output pool may have been retired while the host was encoding.
+		std::lock_guard<std::mutex> hold(g_poolLock);
+		if (Driver *driver = liveDriver((uint64_t)context->driver))
+			for (const auto &b : driver->pools)
+				if (b.pool == pool && index < b.count && b.buffers[index] == ring) {
+					size = interactiveAccessUnit(bytes, result.bitstream_size,
+					                            b.buffers[index], b.bytes);
+					break;
+				}
+	}
+	rgfx::video::releaseToken(work);
+	memcpy(length, &size, sizeof size);
+	return size != 0;
 }
 
 // Commits the encode command `c`'s frame on its context's session: its work on the host, or null
@@ -1574,10 +2146,30 @@ void *encodeFrame(const Command *c)
 	}
 	rgfx::video::Encode e = {};
 	e.source = source;
-	if (!encodeSettings(context, P, source, &e.settings))
+	rgfx::video::h264::Sps sps;
+	if (!encodeSettings(context, P, source, &e.settings, &sps))
 		return nullptr;
-	e.frameIndex = context->frames;
 	e.forceKeyframe = u32At(nal, kNalUnitType) == kNalIdr;
+	// A stream that codes frames out of display order (h264Reorders) sends each at its place, from
+	// its slice header's order count (h264PocLsb); another counts its frames.
+	const uint8_t *record = (const uint8_t *)u64At(P, kEncodeSps);
+	const bool first = !context->order.decided;
+	if (e.forceKeyframe || first)
+		decideOrder(context->order, RGFX_VIDEO_CODEC_H264, h264Reorders(context, record, sps),
+		            context->frames);
+	if (first)
+		h264OrderSaid(context, record, sps);
+	uint32_t lsb = 0;
+	if (context->order.reordered) {
+		e.settings.flags |= RGFX_VIDEO_ENCODE_REORDERED;
+		const uint32_t wrap = 1u << (std::min(sps.log2_max_pic_order_cnt_lsb_minus4, 12u) + 4);
+		// A picture whose slice headers it does not name comes after every frame sent.
+		e.frameIndex = h264PocLsb(P, &lsb)
+		                   ? placeOf(context->order, e.forceKeyframe, lsb, wrap, 2)
+		                   : placeAfter(context->order);
+	} else {
+		e.frameIndex = context->frames;
+	}
 	// The ring holds the access unit; it never fills, as its cursors would then meet.
 	e.capacity = capacity - 1;
 	void *work = rgfx::video::encode(context->session, e);
@@ -1586,7 +2178,7 @@ void *encodeFrame(const Command *c)
 		notSent(said, "a source of no format the host reads, or no command buffer");
 		return nullptr;
 	}
-	context->frames++;
+	context->frames = context->order.reordered ? context->order.top + 1 : context->frames + 1;
 	return work;
 }
 
@@ -1653,27 +2245,39 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 	}
 	case 2: { // CreateContexts
 		ContextInit *ci = (ContextInit *)a1;
-		if (!ci || !ci->info)
+		if (!ci || !ci->info || (ci->info->count && (!ci->info->functions || !ci->info->contexts)))
 			return kBadArgument;
+		// The contexts made before the refused one go with their sessions, which leave the live
+		// ones.
+		const auto refuse = [ci](uint32_t made, Context *refused) {
+			for (uint32_t i = 0; i < made; i++) {
+				deleteContext((Context *)ci->info->contexts[i]);
+				ci->info->contexts[i] = nullptr;
+			}
+			delete refused;
+			return kUnsupported;
+		};
 		for (uint32_t i = 0; i < ci->info->count; i++) {
 			const FunctionInfo *fi = ci->info->functions[i];
 			Context *context = fi ? new Context{(Driver *)a0, fi->function_id, fi->sub_id,
 							    fi->width, fi->height, nullptr, {}}
 					      : nullptr;
-			const bool encode = context && fi->function_id == kFunctionEncode;
-			const uint32_t codec = encode ? (fi->sub_id == kEncodeH264   ? RGFX_VIDEO_CODEC_H264
+			const bool encode = context && fi->function_id == kFunctionEncode &&
+			                    fi->sub_id != kAnalyzeH264;
+			const uint32_t codec = encode ? ((fi->sub_id == kEncodeH264 || fi->sub_id == kInteractiveH264)
+			                                     ? RGFX_VIDEO_CODEC_H264
 			                                 : fi->sub_id == kEncodeHevc ? RGFX_VIDEO_CODEC_HEVC
 			                                                             : 0)
-			                       : !context || fi->function_id != kFunctionDecode ? 0
-			                       : fi->sub_id == kCodecH264                       ? RGFX_VIDEO_CODEC_H264
-			                       : fi->sub_id == kCodecHevc                       ? RGFX_VIDEO_CODEC_HEVC
-			                                                                        : 0;
+			                       : context && fi->function_id == kFunctionDecode
+			                           ? decodedCodec(fi->sub_id)
+			                           : 0;
 			if (encode) {
 				// An encode of a coded size the host does not encode is refused here, where
 				// VideoToolbox hears of it at its session's create.
 				// An HEVC encode takes the host's encoder only where the plug-in can drive it
 				// (hevcEncoder).
-				const RgfxVideoCodecCaps *caps = codec == RGFX_VIDEO_CODEC_HEVC ? hevcEncoder()
+				const RgfxVideoCodecCaps *caps = fi->sub_id == kInteractiveH264 ? interactiveEncoder()
+				                                 : codec == RGFX_VIDEO_CODEC_HEVC ? hevcEncoder()
 				                                 : codec                       ? hostEncoder(codec)
 				                                                               : nullptr;
 				const bool sized = caps && rgfx::video::sizeTaken(caps, fi->width, fi->height);
@@ -1690,12 +2294,7 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 						             !caps    ? "the host has no encoder the driver drives"
 						             : !sized ? "the host encodes no picture of its size"
 						                      : "no session opened");
-					for (uint32_t j = 0; j < i; j++) {
-						deleteContext((Context *)ci->info->contexts[j]);
-						ci->info->contexts[j] = nullptr;
-					}
-					delete context;
-					return kUnsupported;
+					return refuse(i, context);
 				}
 				std::lock_guard<std::mutex> hold(g_sessionLock);
 				g_sessions.push_back(context);
@@ -1713,18 +2312,24 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 						             "RGFX: video: an %s decode of %ux%u refused at its create: "
 						             "the host decodes no picture of its coded size",
 						             hevc ? "HEVC" : "H.264", fi->width, fi->height);
+				} else if (codec == RGFX_VIDEO_CODEC_HEVC &&
+				           rgfx::video::main10Output(fi->output.fourcc) &&
+				           !rgfx::video::main10SizeTaken(rgfx::video::decodeCaps(codec), fi->width,
+				                                         fi->height)) {
+					// A stream that changes to such a size comes here too: VideoToolbox makes a
+					// session anew for its new format.
+					static std::atomic<bool> said;
+					if (!said.exchange(true))
+						os_log_error(rgfxLog(),
+						             "RGFX: video: a 10-bit HEVC decode of %ux%u refused at its "
+						             "create: the host's driver decodes pictures of its size with "
+						             "wrong colours",
+						             fi->width, fi->height);
 				} else {
 					context->session = rgfx::video::openSession(codec, RGFX_VIDEO_DECODE);
 				}
 				if (!context->session) {
-					// The contexts made before it go with their sessions, which leave the
-					// live ones.
-					for (uint32_t j = 0; j < i; j++) {
-						deleteContext((Context *)ci->info->contexts[j]);
-						ci->info->contexts[j] = nullptr;
-					}
-					delete context;
-					return kUnsupported;
+					return refuse(i, context);
 				}
 				std::lock_guard<std::mutex> hold(g_sessionLock);
 				g_sessions.push_back(context);
@@ -1761,27 +2366,11 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 		Driver *driver = liveDriver(a0);
 		if (!driver)
 			return kBadArgument;
-		BitstreamBuffers *slot = nullptr;
-		for (BitstreamBuffers &b : driver->pools)
-			if (b.count && b.pool == p->pool)
-				freePool(*(slot = &b));
-		for (BitstreamBuffers &b : driver->pools)
-			if (!slot && !b.count)
-				slot = &b;
-		if (!slot)
+		const BitstreamBuffers *made = allocatePool(driver->pools, p->pool, p->size, p->count);
+		if (!made)
 			return kNoMemory;
-		slot->pool = p->pool;
-		slot->bytes = (p->size + pageSize() - 1) & ~(pageSize() - 1);
-		for (uint32_t i = 0; i < p->count; i++) {
-			void *cpu = mmap(nullptr, slot->bytes, PROT_READ | PROT_WRITE,
-					 MAP_ANON | MAP_PRIVATE, -1, 0);
-			if (cpu == MAP_FAILED) {
-				freePool(*slot);
-				return kNoMemory;
-			}
-			slot->buffers[slot->count++] = (uint8_t *)cpu;
-			p->addresses[i] = (uint64_t)cpu;
-		}
+		for (uint32_t i = 0; i < p->count; i++)
+			p->addresses[i] = (uint64_t)made->buffers[i];
 		return kOk;
 	}
 	case 6: { // FreeBitstreamBufferPool
@@ -1803,10 +2392,7 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 		// as AMD's driver on a Mac answers (rows of whole macroblocks, at 256 bytes): the planes'
 		// rows those, the frame's width as it is, and AppleGVA extends the planes below the
 		// frame by the rows past it.
-		const uint32_t codec = r->function_id == kFunctionEncode ? 0
-		                       : r->sub_id == kCodecHevc         ? RGFX_VIDEO_CODEC_HEVC
-		                       : r->sub_id == kCodecH264         ? RGFX_VIDEO_CODEC_H264
-		                                                         : 0;
+		const uint32_t codec = r->function_id == kFunctionEncode ? 0 : decodedCodec(r->sub_id);
 		const RgfxVideoOutputLayout layout = rgfx::video::outputLayout(codec);
 		// Two planes, of a byte a sample (NV12) or two (P010).
 		uint32_t sampleBytes;
@@ -1840,13 +2426,7 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 			codedWidth = roundUp(r->width, layout.granularity[0]);
 			codedHeight = roundUp(r->height, layout.granularity[1]);
 			// A multiple of both: the textures' and the host's.
-			uint32_t a = alignment, b = layout.alignment;
-			while (b != 0) {
-				const uint32_t t = a % b;
-				a = b;
-				b = t;
-			}
-			alignment = alignment / a * layout.alignment;
+			alignment = std::lcm(alignment, layout.alignment);
 		}
 		const uint32_t chromaWidth = (r->width + 1) / 2, chromaHeight = (codedHeight + 1) / 2;
 		const uint32_t codedChroma = (codedWidth + 1) / 2;
@@ -1906,6 +2486,10 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 				holds.emplace_back(context->schedule);
 			for (uint32_t i = 0; i < cl->count && sent; i++) {
 				const Command *decode = workCommand(cl->commands[i]);
+				// A command the driver carries out nowhere fails its schedule: answered done, its
+				// caller would take a surface nothing was written into for its result.
+				if (!decode)
+					notCarriedOut(cl->commands[i]);
 				Context *context = decode ? (Context *)decode->context : nullptr;
 				const bool encode = decode && decode->function_id == kFunctionEncode;
 				// An encode the host failed since this context's last schedule fails this one
@@ -1915,7 +2499,17 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 				// The host holds no frame of this context's to code again in place.
 				if (failed)
 					context->hevc_last = {};
-				void *work = !decode || failed ? nullptr
+				// Analysis has no separate host work. AppleGVA consumes the second
+				// pass before returning to its caller, without querying its token.
+				const bool split = encode && context && (context->sub_id == kAnalyzeH264 ||
+				                                          context->sub_id == kInteractiveH264);
+				if (split && !failed) {
+					sent = decode->sub_id == context->sub_id &&
+					       (context->sub_id == kAnalyzeH264 || encodeInteractive(context, decode->parameters));
+					if (!sent)
+						break;
+				}
+				void *work = !decode || failed || split ? nullptr
 				             : encode          ? encodeFrame(decode)
 				                               : decodePicture(decode);
 				{
@@ -1927,7 +2521,7 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 					      encode && work ? const_cast<uint8_t *>(decode->parameters) : nullptr, false};
 					tl->tokens[i] = t;
 				}
-				sent = !decode || work || failed;
+				sent = work || failed || split;
 				if (work && context && !encode &&
 				    rgfx::video::waitsForHost(context->sub_id == kCodecHevc))
 					verdicts.push_back(rgfx::video::retainToken(work));
@@ -1985,6 +2579,8 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 		        std::end(kPixelPoolKinds))
 			return kBadArgument;
 		const uint64_t asked = (uint64_t)p->size_factors[0] * p->size_factors[1];
+		if (p->pool == 0x10 && (p->count > 4 || asked > (64ull << 20) || !interactiveEncoder()))
+			return kBadArgument;
 		if (asked == 0 || asked > (1ull << 32))
 			return kBadArgument;
 		for (uint32_t i = 0; i < p->count; i++)
@@ -1994,27 +2590,11 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 		Driver *driver = liveDriver(a0);
 		if (!driver)
 			return kBadArgument;
-		BitstreamBuffers *slot = nullptr;
-		for (BitstreamBuffers &b : driver->pixelPools)
-			if (b.count && b.pool == p->pool)
-				freePool(*(slot = &b));
-		for (BitstreamBuffers &b : driver->pixelPools)
-			if (!slot && !b.count)
-				slot = &b;
-		if (!slot)
+		const BitstreamBuffers *made = allocatePool(driver->pixelPools, p->pool, asked, p->count);
+		if (!made)
 			return kNoMemory;
-		slot->pool = p->pool;
-		slot->bytes = (asked + pageSize() - 1) & ~(pageSize() - 1);
-		for (uint32_t i = 0; i < p->count; i++) {
-			void *cpu = mmap(nullptr, slot->bytes, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-			if (cpu == MAP_FAILED) {
-				freePool(*slot);
-				return kNoMemory;
-			}
-			slot->buffers[slot->count++] = (uint8_t *)cpu;
-		}
 		for (uint32_t i = 0; i < p->count; i++)
-			*p->records[i].address = (uint64_t)slot->buffers[i];
+			*p->records[i].address = (uint64_t)made->buffers[i];
 		return kOk;
 	}
 	case 15: { // GetDriverParameter
@@ -2056,9 +2636,7 @@ uint64_t answer(int entry, uint64_t a0, uint64_t a1, uint64_t a2)
 			// 2026-12-03).
 			if (param.id != kParamTileInfo)
 				continue;
-			const uint32_t codec = param.sub_id == kCodecH264   ? RGFX_VIDEO_CODEC_H264
-			                       : param.sub_id == kCodecHevc ? RGFX_VIDEO_CODEC_HEVC
-			                                                    : 0;
+			const uint32_t codec = decodedCodec(param.sub_id);
 			// The tile parameter is refused where the driver cannot write it whole: not a
 			// decoder's, no record, or no decoder of the codec on the host (no device of ours in
 			// the process, or caps without it).

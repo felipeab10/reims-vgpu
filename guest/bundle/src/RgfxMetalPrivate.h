@@ -8,8 +8,8 @@
  *
  * This header declares ONLY the private names our shell names: the base class we
  * subclass, the one base initialiser we call `super` on, and the private
- * protocols our classes adopt, each with ONLY the private selectors a slice
- * actually overrides. It is authored by us from a measured enumeration of the
+ * protocols our classes adopt, each with ONLY the private selectors they
+ * actually override. It is authored by us from a measured enumeration of the
  * macOS 27 Metal.framework runtime; it is NOT a copy of any Apple header, and no
  * Apple header or SPI dump is committed to this repository. Every private
  * declaration is tagged `measured` per docs/testing.md's tag convention.
@@ -99,7 +99,7 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 // measured: macOS 27.0.1 Metal.framework, `v20@0:8c16` on the x86-64 slice and `v20@0:8B16` on
-// arm64, implemented only by _MTLDevice (m3-max-64488): MTLDevice's setter of
+// arm64, implemented only by _MTLDevice (job 64488): MTLDevice's setter of
 // shouldMaximizeConcurrentCompilation, which the device's own setter passes on to its base.
 @interface IOGPUMetalDevice (RgfxConcurrentCompilation)
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)maximize;
@@ -187,9 +187,8 @@ NS_ASSUME_NONNULL_END
 
 // measured: macOS 27 Metal.framework — the private device SPI our MTLDevice must
 // conform to. Metal's CoreImage/GL/OpenCL/WindowServer layers call ~439 selectors
-// on it; this forward-declaration lists ONLY the ones a slice overrides, answered
-// from the host caps blob. A later slice that overrides more SPI adds its
-// selectors here, each tagged measured. (All four below are NSUInteger getters,
+// on it; this forward-declaration lists ONLY the ones the device overrides, answered
+// from the host caps blob, each tagged measured. (All four below are NSUInteger getters,
 // type-encoding `Q16@0:8`; `-supportsPrimitiveType:` is `B24@0:8Q16`.) The base
 // classes' creators the device answers that nothing in the bundle calls or types
 // are tagged where they are implemented instead (RgfxMetalDevice+*.mm), and
@@ -238,7 +237,7 @@ NS_ASSUME_NONNULL_END
 @end
 
 // measured: macOS 27 Metal.framework — the private command-buffer SPI our command
-// buffer wrapper will conform to (the command-buffer/encoders slice), with the selectors it
+// buffer wrapper will conform to (RgfxCommandObjects.h), with the selectors it
 // overrides.
 @protocol MTLCommandBufferSPI <MTLCommandBuffer>
 // measured: macOS 26 Metal.framework, optional, `v24@0:8Q16` and `Q16@0:8`.
@@ -271,6 +270,19 @@ NS_ASSUME_NONNULL_END
 - (BOOL)disableCrossQueueHazardTracking;
 - (BOOL)isOpenGLQueue;
 - (nullable dispatch_queue_t)completionQueue;
+@end
+
+// macOS 27.0.1 Metal.framework — whether a render pass is in OpenGL's mode, which the system's
+// OpenGL renderer sets on the pass descriptors it makes (RgfxCommandObjects.mm's openGLPass).
+@protocol RgfxOpenGLPassDescriptor <NSObject>
+- (BOOL)openGLModeEnabled;
+@end
+
+// macOS 27.0.1 Metal.framework — whether a texture has the GPU make its mipmap levels, which the
+// system's OpenGL renderer asks each mipmapped texture it fills: on YES it makes them with the CPU,
+// beside its encoding (RgfxCommandObjects.mm, PASSES IN PARTS).
+@protocol RgfxMipmapLevels <NSObject>
+- (BOOL)canGenerateMipmapLevels;
 @end
 
 // measured: macOS 27 Metal.framework — the initialisers of Metal's own IO command queue
@@ -348,7 +360,8 @@ NS_ASSUME_NONNULL_BEGIN
                                              bytesPerRow:(NSUInteger)bytesPerRow
                                            bytesPerImage:(NSUInteger)bytesPerImage;
 // `@40@0:8@16Q24Q32` (Metal's validation layer's MTLDebugBuffer): a texture over a Shared
-// buffer's bytes from a Managed descriptor, rows `bytesPerRow` apart (RgfxBuffer.mm).
+// buffer's bytes from a Shared, Managed or Private descriptor, rows `bytesPerRow` apart
+// (RgfxBuffer.mm).
 - (nullable id<MTLTexture>)newTiledTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                                  offset:(NSUInteger)offset
                                             bytesPerRow:(NSUInteger)bytesPerRow;
@@ -421,29 +434,18 @@ NS_ASSUME_NONNULL_BEGIN
                                                             resourceIndex:(NSUInteger)index;
 @end
 
-// measured: macOS 27 Metal.framework: the members of MTLBufferDescriptor (an NSObject) that
-// newBufferWithDescriptor: reads here, with their type encodings: `length`, `alignment`,
-// `pinnedGPUAddress` and `parentGPUAddress` `Q16@0:8`, `placementSparsePageSize` `q16@0:8`,
-// `contents` `^v16@0:8`, `noCopy` `B16@0:8`, `iosurface` `^{__IOSurface=}16@0:8` and
-// `addressRanges` `@16@0:8`. A new descriptor's alignment is 1, and every other member is 0, NO
-// or nil.
-@protocol RgfxMetalBufferDescriptor <NSObject>
-- (NSUInteger)length;
-- (NSUInteger)alignment;
-- (uint64_t)pinnedGPUAddress;
-- (uint64_t)parentGPUAddress;
-- (NSInteger)placementSparsePageSize;
-- (nullable void *)contents;
-- (BOOL)noCopy;
-- (nullable IOSurfaceRef)iosurface;
-- (nullable id)addressRanges;
-@end
 // measured: macOS 27 and 26.7.1 Metal.framework: MTLTextureDescriptor's private
 // `framebufferOnly` (`B16@0:8` on arm64, `c16@0:8` on x86-64; NO in a new descriptor), which a
 // CAMetalLayer sets on its drawables' descriptors from its own framebufferOnly. Metal's textures
 // answer it as isFramebufferOnly, and so do their views (M3 Max and AMD 5300M).
+// measured: its private `isDrawable` (`setIsDrawable:` sets it; NO in a new descriptor), which a
+// CAMetalLayer sets on its drawables' descriptors (macOS 26.7.2 guest; the pair is in macOS 27's
+// Metal.framework too). Metal's textures answer it as isDrawable: YES for a CAMetalLayer
+// drawable's texture, NO for the textures an app makes, and their views answer their texture's
+// (AMD 5300M and Intel UHD 630, 26.7.1).
 @protocol RgfxMetalTextureDescriptor <NSObject>
 - (BOOL)framebufferOnly;
+- (BOOL)isDrawable;
 @end
 NS_ASSUME_NONNULL_END
 

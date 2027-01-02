@@ -2,22 +2,12 @@
 // answered its release OK, a pinned block is not freed, and a client's blocks go at its close only
 // where the close was answered.
 #include "RgfxBlockTable.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
+#include <vector>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "blocks_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 constexpr uint64_t kStart = 0x10000;
 constexpr uint64_t kEnd = 0x20000;
 
@@ -29,10 +19,94 @@ struct Table {
 const char kA = 0, kB = 0;
 const void *const a = &kA;
 const void *const b = &kB;
+// The walk rgfxBlockPin and rgfxBlockPinAny made before rgfxBlockHolding's binary search, kept
+// as the test's oracle: the first block from the first that holds the span, or -1 where a block
+// that starts past `offset` comes first.
+int64_t walkHolding(const RgfxBlockTable &t, uint64_t offset, uint64_t length)
+{
+	for (uint32_t i = 0; i < t.count; i++) {
+		const RgfxBlock &blk = t.blocks[i];
+		if (blk.offset > offset)
+			return -1;
+		if (offset - blk.offset <= blk.size && length <= blk.size - (offset - blk.offset))
+			return static_cast<int64_t>(i);
+	}
+	return -1;
+}
 } // namespace
+
+// rgfxBlockHolding finds, in a table of 4096 blocks of many sizes, with gaps between some and
+// none between others, the block the old walk found for every span: each block's whole span, a
+// byte inside it, the empty span at its end (the block's own, though the next starts there), a
+// span across its end, the gap after it; before the first block and past the last. And
+// rgfxBlockPin and rgfxBlockPinAny answer by it: the first block, the last, one in the middle,
+// another owner's, one not live, and a miss.
+void block_pin_finds_every_entry_of_a_large_table()
+{
+	constexpr uint32_t kBlocks = 4096;
+	constexpr uint64_t kPage = kRgfxBlockPage;
+	std::vector<RgfxBlock> blocks(kBlocks);
+	RgfxBlockTable t = {blocks.data(), 0, kBlocks, kStart, 0, 0, 0, 0, 0, 0, 0, 0};
+	uint64_t at = kStart;
+	for (uint32_t i = 0; i < kBlocks; i++) {
+		RgfxBlock &blk = blocks[i];
+		blk.offset = at;
+		blk.size = kPage * (1 + (i * 7) % 13);
+		blk.owner = i % 5 == 3 ? b : a;
+		blk.serial = i + 1;
+		blk.state = i % 11 == 6 ? kRgfxBlockFreed : kRgfxBlockLive;
+		at += blk.size + (i % 3 == 0 ? kPage * (i % 4) : 0);
+		t.count++;
+	}
+	t.end = at + kPage;
+	uint64_t spans = 0;
+	auto same = [&](uint64_t offset, uint64_t length) {
+		spans++;
+		return rgfxBlockHolding(t, offset, length) == walkHolding(t, offset, length);
+	};
+	bool all = same(0, 1) && same(kStart - 1, 1) && same(at, 0) && same(at + kPage, 1) &&
+	           same(UINT64_MAX, 1);
+	for (uint32_t i = 0; i < kBlocks && all; i++) {
+		const RgfxBlock &blk = blocks[i];
+		const uint64_t end = blk.offset + blk.size;
+		all = same(blk.offset, blk.size) && same(blk.offset, 0) &&
+		      same(blk.offset + blk.size / 2, 1) && same(end - 1, 1) && same(end, 0) &&
+		      same(end - 1, 2) && same(end, 1) && same(blk.offset, blk.size + 1);
+	}
+	check(all, "the binary search finds the block the walk found, for every span");
+	check(spans > 8 * kBlocks, "every span looked at");
+	check(rgfxBlockHolding(t, blocks[0].offset, 1) == 0, "the first block");
+	check(rgfxBlockHolding(t, blocks[kBlocks - 1].offset + 1, 1) == kBlocks - 1, "the last block");
+	check(rgfxBlockHolding(t, blocks[2048].offset + 5, 3) == 2048, "a block in the middle");
+	check(rgfxBlockHolding(t, blocks[3].offset + blocks[3].size, kPage) == -1,
+	      "a miss: the gap after a block");
+	check(rgfxBlockHolding(t, blocks[0].offset + blocks[0].size, 0) == 0,
+	      "an empty span at a block's end is that block's");
+
+	RgfxBlockPin pin = {};
+	check(rgfxBlockPin(t, a, blocks[0].offset, kPage, &pin) && pin.offset == blocks[0].offset &&
+	          pin.serial == 1 && blocks[0].pins == 1,
+	      "the first block pinned");
+	check(rgfxBlockPin(t, a, blocks[kBlocks - 1].offset, blocks[kBlocks - 1].size, &pin) &&
+	          pin.serial == kBlocks,
+	      "the last block pinned");
+	check(rgfxBlockPin(t, a, blocks[2047].offset + kPage / 2, 8, &pin) && pin.serial == 2048,
+	      "a block in the middle pinned");
+	check(!rgfxBlockPin(t, a, blocks[3].offset, kPage, &pin) && blocks[3].pins == 0,
+	      "another owner's block is not pinned");
+	check(rgfxBlockPinAny(t, blocks[3].offset, kPage, &pin) && blocks[3].pins == 1,
+	      "but pinned for anyone");
+	check(!rgfxBlockPin(t, a, blocks[6].offset, kPage, &pin) &&
+	          !rgfxBlockPinAny(t, blocks[6].offset, kPage, &pin) && blocks[6].pins == 0,
+	      "a block not live is pinned by neither");
+	check(!rgfxBlockPin(t, a, blocks[3].offset + blocks[3].size, kPage, &pin) &&
+	          !rgfxBlockPinAny(t, at, kPage, &pin),
+	      "a miss pins nothing");
+}
 
 int main()
 {
+	block_pin_finds_every_entry_of_a_large_table();
 	{
 		Table x;
 		uint64_t first = 0, second = 0, third = 0;
@@ -56,10 +130,10 @@ int main()
 		          third == kStart + 0x3000,
 		      "a freed block is not given out");
 		RgfxBlock release;
-		check(rgfxBlockNextRelease(x.t, &release) && release.offset == first &&
+		check(rgfxBlockNextRelease(x.t, &release, nullptr) && release.offset == first &&
 		          release.context == 1 && release.size == 0x1000,
 		      "its release is to be posted");
-		check(!rgfxBlockNextRelease(x.t, &release), "once");
+		check(!rgfxBlockNextRelease(x.t, &release, nullptr), "once");
 		// An answer for another allocation at the offset finds nothing.
 		rgfxBlockReleased(x.t, first, release.serial + 100, true);
 		check(rgfxBlockIndex(x.t, first) == 0, "a stale answer keeps the block");
@@ -71,12 +145,47 @@ int main()
 
 		// A refused release keeps the block.
 		check(rgfxBlockFree(x.t, a, third) == kRgfxBlockOk, "a free");
-		check(rgfxBlockNextRelease(x.t, &release) && release.offset == third, "its release");
+		check(rgfxBlockNextRelease(x.t, &release, nullptr) && release.offset == third, "its release");
 		rgfxBlockReleased(x.t, third, release.serial, false);
 		check(rgfxBlockIndex(x.t, third) >= 0 &&
 		          x.t.blocks[rgfxBlockIndex(x.t, third)].state == kRgfxBlockKept,
 		      "a refused release keeps it");
-		check(!rgfxBlockNextRelease(x.t, &release), "and is not posted again");
+		check(!rgfxBlockNextRelease(x.t, &release, nullptr), "and is not posted again");
+	}
+	{
+		// Memory a pages block wires already (rgfxBlockWiresPages): the same first page and bytes,
+		// any process's, until its last block is out of the table.
+		Table x;
+		int wire = 0;
+		uint64_t mine = 0, theirs = 0;
+		rgfxBlockAlloc(x.t, a, 1, 0x1000, 0x1000, &mine);
+		check(!rgfxBlockWiresPages(x.t, 0, 0), "a block of no pages wires none");
+		rgfxBlockSetPages(x.t, mine, 0x400000, 0x8000);
+		check(!rgfxBlockWiresPages(x.t, 0x400000, 0x8000), "nor one whose pages are not wired yet");
+		rgfxBlockSetWired(x.t, mine, &wire);
+		check(rgfxBlockWiresPages(x.t, 0x400000, 0x8000), "a live block's pages are wired");
+		check(!rgfxBlockWiresPages(x.t, 0x400000, 0x9000) &&
+		          !rgfxBlockWiresPages(x.t, 0x401000, 0x8000),
+		      "more of them, or others, are not known to be");
+		rgfxBlockAlloc(x.t, b, 2, 0x1000, 0x1000, &theirs);
+		rgfxBlockSetPages(x.t, theirs, 0x400000, 0x8000);
+		rgfxBlockSetWired(x.t, theirs, &wire);
+		RgfxBlock release;
+		rgfxBlockFree(x.t, a, mine);
+		rgfxBlockNextRelease(x.t, &release, nullptr);
+		rgfxBlockReleased(x.t, mine, release.serial, true);
+		check(rgfxBlockWiresPages(x.t, 0x400000, 0x8000), "the other's block keeps them wired");
+		const char closing = 0;
+		rgfxBlockHand(x.t, b, &closing);
+		while (rgfxBlockTakeWired(x.t, &closing)) {
+		}
+		check(!rgfxBlockWiresPages(x.t, 0x400000, 0x8000), "until its process's end unwires them");
+		// The offset's next block is a new one, of no pages.
+		uint64_t again = 0;
+		check(rgfxBlockAlloc(x.t, a, 1, 0x1000, 0x1000, &again) == kRgfxBlockOk && again == mine,
+		      "the offset is given out again");
+		rgfxBlockSetWired(x.t, again, &wire);
+		check(!rgfxBlockWiresPages(x.t, 0x400000, 0x8000), "with none of the old block's pages");
 	}
 	{
 		// A pinned block is not freed; an unpin of a block gone since touches nothing.
@@ -103,7 +212,7 @@ int main()
 		check(rgfxBlockFreeable(x.t, a, at, &size) == kRgfxBlockBadArgument,
 		      "freed, it may not be freed again");
 		RgfxBlock release;
-		check(rgfxBlockNextRelease(x.t, &release), "its release");
+		check(rgfxBlockNextRelease(x.t, &release, nullptr), "its release");
 		rgfxBlockReleased(x.t, at, release.serial, true);
 		uint64_t next = 0;
 		check(rgfxBlockAlloc(x.t, b, 2, 0x2000, 0x1000, &next) == kRgfxBlockOk && next == at,
@@ -126,7 +235,7 @@ int main()
 		rgfxBlockAlloc(x.t, b, 2, 0x1000, 0x1000, &other);
 		rgfxBlockFree(x.t, a, releasing);
 		RgfxBlock release;
-		check(rgfxBlockNextRelease(x.t, &release) && release.offset == releasing, "releasing");
+		check(rgfxBlockNextRelease(x.t, &release, nullptr) && release.offset == releasing, "releasing");
 		rgfxBlockFree(x.t, a, freed);
 
 		// Pages blocks of each client's hold their wired pages: the answered close's are taken
@@ -175,7 +284,7 @@ int main()
 		      "whose offset is given out again only then");
 		rgfxBlockFree(x.t, b, reused);
 		RgfxBlock newer;
-		check(rgfxBlockNextRelease(x.t, &newer) && newer.offset == releasing &&
+		check(rgfxBlockNextRelease(x.t, &newer, nullptr) && newer.offset == releasing &&
 		          newer.serial != release.serial,
 		      "the new block's release, of another serial");
 		rgfxBlockReleased(x.t, releasing, release.serial, true, &wired);
@@ -185,7 +294,7 @@ int main()
 		check(rgfxBlockKeepOwner(y.t, a) == 3 && y.t.count == 4, "an unanswered close keeps them");
 		RgfxBlockPin pin;
 		check(!rgfxBlockPin(y.t, a, live, 0x10, &pin), "kept blocks are no one's");
-		check(!rgfxBlockNextRelease(y.t, &release), "and not released");
+		check(!rgfxBlockNextRelease(y.t, &release, nullptr), "and not released");
 		uint64_t at = 0;
 		check(rgfxBlockAlloc(y.t, b, 2, 0x1000, 0x1000, &at) == kRgfxBlockOk &&
 		          at == kStart + 0x4000,
@@ -242,7 +351,7 @@ int main()
 		check(rgfxBlockFree(x.t, a, at) == kRgfxBlockOk, "unpinned, it is");
 		check(!rgfxBlockPinAny(x.t, at, 0x10, &pin), "a freed block is not pinned");
 		RgfxBlock release;
-		check(rgfxBlockNextRelease(x.t, &release) && release.context == 9,
+		check(rgfxBlockNextRelease(x.t, &release, nullptr) && release.context == 9,
 		      "its release names the context set");
 		uint64_t kept = 0;
 		check(rgfxBlockAlloc(x.t, b, 2, 0x1000, 0x1000, &kept) == kRgfxBlockOk, "another");
@@ -250,7 +359,7 @@ int main()
 		check(rgfxBlockFree(x.t, b, kept) == kRgfxBlockBadArgument &&
 		          !rgfxBlockPinAny(x.t, kept, 0x10, &pin),
 		      "a kept block is no one's");
-		check(!rgfxBlockNextRelease(x.t, &release), "nor released");
+		check(!rgfxBlockNextRelease(x.t, &release, nullptr), "nor released");
 	}
 	{
 		// An in-place block's wired pages are held by the block until its release is answered
@@ -272,14 +381,14 @@ int main()
 		// The first block's release is answered OK: the block goes and hands back its wire.
 		check(rgfxBlockFree(x.t, a, a1) == kRgfxBlockOk, "a free");
 		RgfxBlock rel;
-		check(rgfxBlockNextRelease(x.t, &rel) && rel.offset == a1, "its release");
+		check(rgfxBlockNextRelease(x.t, &rel, nullptr) && rel.offset == a1, "its release");
 		void *got = reinterpret_cast<void *>(0x1);
 		rgfxBlockReleased(x.t, a1, rel.serial, true, &got);
 		check(got == wireA && rgfxBlockIndex(x.t, a1) < 0, "OK hands back the wire and frees it");
 
 		// The second block's release is refused: it is kept, marked refused, and keeps its wire.
 		check(rgfxBlockFree(x.t, b, b1) == kRgfxBlockOk, "a free");
-		check(rgfxBlockNextRelease(x.t, &rel) && rel.offset == b1, "its release");
+		check(rgfxBlockNextRelease(x.t, &rel, nullptr) && rel.offset == b1, "its release");
 		got = reinterpret_cast<void *>(0x1);
 		rgfxBlockReleased(x.t, b1, rel.serial, false, &got);
 		int64_t bi = rgfxBlockIndex(x.t, b1);
@@ -287,18 +396,49 @@ int main()
 		          x.t.blocks[bi].wired == wireB,
 		      "a refused release keeps the block, marks it refused and keeps its wire");
 		check(got == nullptr, "and hands back no wire");
-		check(!rgfxBlockNextRelease(x.t, &rel), "it is not posted again on its own");
+		check(!rgfxBlockNextRelease(x.t, &rel, nullptr), "it is not posted again on its own");
 
 		// A context close posts refused releases again; this time OK frees it and hands the wire.
 		check(rgfxBlockRetryRefused(x.t) == 1, "a close posts the refused release again");
 		bi = rgfxBlockIndex(x.t, b1);
 		check(bi >= 0 && x.t.blocks[bi].state == kRgfxBlockFreed && !x.t.blocks[bi].refused,
 		      "the refused block is freed again, no longer refused");
-		check(rgfxBlockNextRelease(x.t, &rel) && rel.offset == b1, "its release once more");
+		check(rgfxBlockNextRelease(x.t, &rel, nullptr) && rel.offset == b1, "its release once more");
 		got = reinterpret_cast<void *>(0x1);
 		rgfxBlockReleased(x.t, b1, rel.serial, true, &got);
 		check(got == wireB && rgfxBlockIndex(x.t, b1) < 0, "OK hands back the wire and frees it");
 		check(rgfxBlockRetryRefused(x.t) == 0, "no refused blocks are left");
+	}
+	{
+		// A release answered with the GPU lost keeps its block for good: it holds the wire its
+		// surface's cache gave it, or its own, no close posts its release again or takes its wire,
+		// and its span goes to no other block.
+		Table x;
+		int cachePages = 0, ownPages = 0;
+		uint64_t cached = 0, own = 0, none = 0;
+		for (uint64_t *at : {&cached, &own, &none})
+			check(rgfxBlockAlloc(x.t, a, 1, 0x1000, 0x1000, at) == kRgfxBlockOk, "a block");
+		check(rgfxBlockSetWired(x.t, own, &ownPages), "its own wire");
+		RgfxBlock rel;
+		for (const uint64_t at : {cached, own, none}) {
+			check(rgfxBlockFree(x.t, a, at) == kRgfxBlockOk &&
+			          rgfxBlockNextRelease(x.t, &rel, nullptr) && rel.offset == at,
+			      "its release");
+			void *wire = at == none ? nullptr : &cachePages;
+			check(!rgfxBlockLost(x.t, at, rel.serial + 1, wire), "another block's answer");
+			check(rgfxBlockLost(x.t, at, rel.serial, wire) == (at == cached),
+			      "the cache's wire is kept where the block has none of its own");
+			const RgfxBlock &b = x.t.blocks[rgfxBlockIndex(x.t, at)];
+			check(b.state == kRgfxBlockKept && !b.refused &&
+			          b.wired == (at == cached ? static_cast<void *>(&cachePages)
+			                      : at == own  ? static_cast<void *>(&ownPages)
+			                                   : nullptr),
+			      "a block kept with the GPU lost keeps its wire");
+		}
+		check(rgfxBlockRetryRefused(x.t) == 0, "no close posts its release again");
+		check(rgfxBlockTakeWired(x.t, a) == nullptr && rgfxBlockFreeOwner(x.t, a) == 0 &&
+		          x.t.count == 3,
+		      "nor lets it go");
 	}
 	{
 		// Before a client's close is posted its blocks are held: a freed one is not released, a
@@ -311,13 +451,13 @@ int main()
 			check(rgfxBlockAlloc(x.t, a, 1, 0x1000, 0x1000, at) == kRgfxBlockOk, "a block");
 		RgfxBlock rel, posted;
 		rgfxBlockFree(x.t, a, refused);
-		check(rgfxBlockNextRelease(x.t, &rel) && rel.offset == refused, "posted");
+		check(rgfxBlockNextRelease(x.t, &rel, nullptr) && rel.offset == refused, "posted");
 		rgfxBlockReleased(x.t, refused, rel.serial, false);
 		rgfxBlockFree(x.t, a, releasing);
-		check(rgfxBlockNextRelease(x.t, &posted) && posted.offset == releasing, "posted too");
+		check(rgfxBlockNextRelease(x.t, &posted, nullptr) && posted.offset == releasing, "posted too");
 		rgfxBlockFree(x.t, a, freed);
 		check(rgfxBlockHand(x.t, a, a) == 4, "the client's four blocks held for its close");
-		check(!rgfxBlockNextRelease(x.t, &rel), "its freed block is not released behind the close");
+		check(!rgfxBlockNextRelease(x.t, &rel, nullptr), "its freed block is not released behind the close");
 		check(rgfxBlockRetryRefused(x.t) == 0, "nor its refused one posted again by another close");
 		rgfxBlockReleased(x.t, releasing, posted.serial, true);
 		check(rgfxBlockIndex(x.t, releasing) < 0, "a release posted before goes at its answer");
@@ -343,7 +483,7 @@ int main()
 		check(!rgfxBlockHoldWire(x.t, dormant, &other), "and keeps it: a second is not taken");
 		rgfxBlockUnpin(x.t, pin);
 		RgfxBlock rel;
-		check(!rgfxBlockNextRelease(x.t, &rel), "its release is never posted");
+		check(!rgfxBlockNextRelease(x.t, &rel, nullptr), "its release is never posted");
 		check(rgfxBlockRetryRefused(x.t) == 0, "nor posted again by a close");
 		void *got = reinterpret_cast<void *>(0x1);
 		for (uint64_t serial = 0; serial < 64; serial++)
@@ -378,7 +518,7 @@ int main()
 		rgfxBlockAlloc(x.t, b, 2, 0x1000, 0x1000, &b1);
 		rgfxBlockFree(x.t, b, b1);
 		RgfxBlock rel;
-		rgfxBlockNextRelease(x.t, &rel);
+		rgfxBlockNextRelease(x.t, &rel, nullptr);
 		rgfxBlockReleased(x.t, b1, rel.serial, false);
 		check(x.t.blocks[rgfxBlockIndex(x.t, b1)].refused, "refused first");
 		check(rgfxBlockKeepOwner(x.t, b) == 1, "then its owner's close is not answered");
@@ -412,7 +552,7 @@ int main()
 		// Its block leaves the table at its release: no longer counted, the peak kept.
 		check(rgfxBlockFree(x.t, a, o[3]) == kRgfxBlockOk, "WindowServer frees its block");
 		RgfxBlock rel;
-		check(rgfxBlockNextRelease(x.t, &rel) && rel.offset == o[3], "its release is posted");
+		check(rgfxBlockNextRelease(x.t, &rel, nullptr) && rel.offset == o[3], "its release is posted");
 		rgfxBlockReleased(x.t, o[3], rel.serial, true);
 		check(x.t.reservedCount == 1 && x.t.reservedBytes == 0x4000 &&
 		          x.t.reservedPeakCount == 2 && x.t.reservedPeakBytes == 0x8000,
@@ -495,11 +635,11 @@ int main()
 		check(!rgfxBlockEndUnshare(x.t, first), "one posted, the block not freed: no release due");
 		check(rgfxBlockFree(x.t, a, at) == kRgfxBlockOk, "an unshare does not keep the free back");
 		RgfxBlock next = {};
-		check(!rgfxBlockNextRelease(x.t, &next), "but the release waits for the other unshare");
+		check(!rgfxBlockNextRelease(x.t, &next, nullptr), "but the release waits for the other unshare");
 		check(rgfxBlockEndUnshare(x.t, second) && !rgfxBlockUnsharing(x.t, at),
 		      "the last posted: the release is due");
 		check(!rgfxBlockEndUnshare(x.t, second), "a mark ends once");
-		check(rgfxBlockNextRelease(x.t, &next) && next.offset == at, "and is posted");
+		check(rgfxBlockNextRelease(x.t, &next, nullptr) && next.offset == at, "and is posted");
 		rgfxBlockReleased(x.t, at, next.serial, true);
 		uint64_t again = 0;
 		check(rgfxBlockAlloc(x.t, b, 2, 0x1000, 0x1000, &again) == kRgfxBlockOk && again == at &&

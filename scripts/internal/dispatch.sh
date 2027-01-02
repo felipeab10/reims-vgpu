@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# `potluck dispatch`, where the job names its machine and that machine takes our jobs:
+#
+#   scripts/internal/dispatch.sh DISPATCH-ARGS... -- COMMAND...
+#
+# Some machines of a cluster take no job of ours: they do another person's work. git's configuration
+# of the checkout names them, one value each, and the word `none` where there is none:
+#
+#   git config --add land.never NAME
+#
+# Potluck gives a job that asks for `linux`, or for a GPU alone, to any machine that has it. So a job
+# is sent only with `--on node=NAME`, or into a workspace of a named machine; `macos` and `windows` do
+# without a name where the cluster has one machine of it. It exits with 64, and sends nothing, where the
+# machine is one of land.never's, where none is named, and where there is no land.never.
+#
+# A program that lists the Vulkan drivers opens every card of the machine, one that another job holds
+# or that no job may touch among them. So a job that asks for no card (--gpu, --exclusive) is given no
+# driver: VK_DRIVER_FILES and VK_ICD_FILENAMES name a file that is not there, and CUDA sees no card. A
+# test that needs a card then fails at once. A job that runs on a software renderer names its driver
+# (--env VK_DRIVER_FILES=PATH, or in its own command), which stands.
+#
+# A card that no job of ours may touch, on a machine that takes our jobs, is one value each, the
+# machine and the card's PCI vendor:
+#
+#   git config --add land.never-gpu "NAME VENDOR"
+#
+# There --gpu is refused where it can mean a card of that vendor, and the command of a job with another
+# card is run by without-card.sh beside this, whose text goes along: no process of the job can open the
+# barred card, and it is shown the drivers of the other cards alone. A job that asks for a card elsewhere
+# sees what a user's programs see.
+#
+# A machine that a person works at takes one job of ours at a time. git's configuration names it, one
+# value each:
+#
+#   git config --add land.onejob NAME
+#
+# A job for it that reserves 1 GiB or more, or names no --ram, is refused with 64 while another such job
+# of this repository runs or waits there. Not refused: a call that joins the job of its own --key, and a
+# job in the workspace of the one there, behind which it waits. Another project's jobs do not count.
+# Two calls at once look and send one after the other: the second is refused as if the first's job were there.
+set -uo pipefail
+
+refuse() { echo "dispatch: refused: $*" >&2; exit 64; }
+
+never=$(git config --get-all land.never) || refuse "git's configuration names no land.never (or none): the machines that take no job of ours"
+nodes=() gpus=() system='' exclusive='' drivers='' ram='' key='' workspace=''
+args=("$@") options=()
+while [ $# -gt 0 ]; do
+  value=
+  case $1 in
+    --) break ;;
+    --on=* | --workspace=* | --gpu=* | --env=* | --ram=* | --key=*) value=${1#*=} ;;
+    --on | --workspace | --gpu | --env | --ram | --key) value=${2:-} ;;
+  esac
+  case $1 in
+    --on | --on=*)
+      case $value in
+        node=*) nodes+=("${value#node=}") ;;
+        macos | macos=* | os=macos) system=macos ;;
+        windows | windows=* | os=windows) system=windows ;;
+      esac
+      ;;
+    # A workspace is NODE-wNUMBER.
+    --workspace | --workspace=*)
+      [ -n "$value" ] && nodes+=("${value%-w*}")
+      workspace=$value
+      ;;
+    --gpu | --gpu=*) gpus+=("$value") ;;
+    --exclusive) exclusive=yes ;;
+    --ram | --ram=*) ram=$value ;;
+    --key | --key=*) key=$value ;;
+    --env | --env=*) case $value in VK_DRIVER_FILES=*) drivers=own ;; esac ;;
+  esac
+  options+=("$1")
+  case $1 in
+    --on | --workspace | --gpu | --env | --ram | --key)
+      [ $# -gt 1 ] && shift && options+=("$1")
+      ;;
+  esac
+  shift
+done
+
+if [ ${#nodes[@]} -eq 0 ] && [ -n "$system" ]; then
+  # The one machine of that system.
+  found=$(potluck nodes --json | python3 -I -c '
+import json, sys
+said = json.load(sys.stdin)
+said = said.get("nodes", said) if isinstance(said, dict) else said
+for node in said:
+    facts = node.get("facts", node)
+    if facts["os"] == sys.argv[1]:
+        print(facts["node"])' "$system") || refuse "potluck did not say which machines run $system"
+  [ "$(wc -l <<< "$found")" -eq 1 ] && [ -n "$found" ] || refuse "several machines run $system, or none: name one with --on node=NAME"
+  nodes=("$found")
+fi
+[ ${#nodes[@]} -gt 0 ] || refuse "the job names no machine (--on node=NAME), and potluck would choose any"
+for node in "${nodes[@]}"; do
+  if grep -qixF -- "$node" <<< "$never"; then
+    refuse "$node takes no job of ours (land.never)"
+  fi
+done
+
+# there NODE: "small" where this job is, what NODE has where that keeps this job from it, or nothing.
+there() {
+  potluck status --json | python3 -I -c '
+import json, re, sys
+node, source, ram, key, workspace = sys.argv[1:]
+said = json.load(sys.stdin)
+asked = re.fullmatch(r"([0-9.]+) *(?:(g)|(m))?(?:i?b)?", ram.lower())
+if asked and float(asked[1]) / (1024 if asked[3] else 1) < 1:
+    print("small")
+    sys.exit()
+systems = {n["facts"]["os"] for n in said["nodes"] if n["facts"]["node"].lower() == node.lower()}
+for state, does in ("running", "runs"), ("queued", "waits"):
+    for job in said[state]:
+        spec = job["spec"]
+        at = job.get("node") or spec["on"].get("node") or (spec.get("workspace") or "").rpartition("-w")[0]
+        if not (at.lower() == node.lower() or not at and systems & set(spec["on"])):
+            continue
+        if spec["repo"].get("source") != source or spec["request"]["ram_mib"] < 1024:
+            continue
+        if key and spec.get("key") == key or workspace and workspace in (spec.get("workspace"), job.get("workspace")):
+            continue
+        labels = " ".join(f"{k}={v}" for k, v in spec["labels"].items())
+        print(job["id"], f"({labels}) {does}")
+        sys.exit()' "$1" "$common" "$ram" "$key" "$workspace"
+}
+
+# The machines that take one job of ours at a time.
+one=$(git config --get-all land.onejob)
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+for node in "${nodes[@]}"; do
+  if [ -z "$one" ] || ! grep -qixF -- "$node" <<< "$one"; then
+    continue
+  fi
+  said=$(there "$node") || refuse "potluck did not say which jobs $node has"
+  if [ -z "$said" ]; then
+    # Held until potluck has the job: exec hands the open file on, and its lock ends with the last to have it.
+    exec 9> "$common/onejob-$(tr '[:upper:]' '[:lower:]' <<< "$node").lock"
+    if python3 -I -c '
+import fcntl, sys, time
+for _ in range(100):
+    try:
+        sys.exit(fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB))
+    except BlockingIOError:
+        time.sleep(0.1)
+sys.exit(1)'; then
+      said=$(there "$node") || refuse "potluck did not say which jobs $node has"
+    else
+      said="another call is sending one"
+    fi
+  fi
+  case $said in
+    "" | small) ;;
+    *)
+      refuse "$node takes one job of ours at a time (land.onejob), and $said there. Send yours again once that" \
+        "ended (potluck wait, with its id), or send it to a Linux machine: mac-lints.sh lints for a Mac there"
+      ;;
+  esac
+done
+
+# The vendors of the cards that no job may touch there.
+barred=$(git config --get-all land.never-gpu | while read -r name vendor; do
+  for node in "${nodes[@]}"; do
+    [ "$(tr '[:upper:]' '[:lower:]' <<< "$name")" = "$(tr '[:upper:]' '[:lower:]' <<< "$node")" ] &&
+      tr '[:upper:]' '[:lower:]' <<< "$vendor"
+  done
+done | sort -u)
+
+none=/nonexistent/this-job-asked-for-no-gpu.json
+if [ ${#gpus[@]} -eq 0 ] && [ -z "$exclusive" ]; then
+  if [ -z "$drivers" ]; then
+    options+=(--env "VK_DRIVER_FILES=$none" --env "VK_ICD_FILENAMES=$none")
+  fi
+  options+=(--env CUDA_VISIBLE_DEVICES=-1)
+  [ -z "$barred" ] || options+=(--env "__EGL_VENDOR_LIBRARY_FILENAMES=$none")
+  exec potluck dispatch "${options[@]}" "$@"
+fi
+[ -n "$barred" ] || exec potluck dispatch "${args[@]}"
+
+if [ ${#gpus[@]} -gt 0 ]; then
+  # What --gpu can call them by: any, their vendor's name, their id, with or without the address, and alias.
+  names=$(potluck nodes --json | python3 -I -c '
+import json, sys
+node, barred = sys.argv[1].lower(), sys.argv[2].split()
+said = json.load(sys.stdin)
+said = said.get("nodes", said) if isinstance(said, dict) else said
+print("any")
+for facts in (n.get("facts", n) for n in said):
+    for gpu in facts.get("gpus") or [] if facts["node"].lower() == node else []:
+        if gpu["vendor"].lower() in barred:
+            print(gpu["vendor"], {"10de": "nvidia", "1002": "amd", "8086": "intel"}.get(gpu["vendor"].lower(), ""),
+                  gpu["alias"], gpu["id"], gpu["id"].split("@")[0], sep="\n")' "${nodes[0]}" "$barred") ||
+    refuse "potluck did not say which cards ${nodes[0]} has"
+  for gpu in "${gpus[@]}"; do
+    if grep -qixF -- "$gpu" <<< "$names" || grep -qixF -- "${gpu%%:*}" <<< "$barred"; then
+      refuse "--gpu $gpu can be a card of ${nodes[0]} that no job of ours may touch (land.never-gpu)"
+    fi
+  done
+fi
+[ "${1:-}" = -- ] && [ $# -gt 1 ] ||
+  refuse "${nodes[0]} has a card that no job of ours may touch (land.never-gpu): give the job's command after --"
+shift
+cover=$(< "$(dirname "${BASH_SOURCE[0]}")/without-card.sh") || refuse "without-card.sh cannot be read"
+exec potluck dispatch "${options[@]}" -- bash -c "$cover" without-card.sh "$(paste -sd ' ' - <<< "$barred")" "$@"

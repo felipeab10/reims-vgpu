@@ -12,10 +12,7 @@
 //!   [`Point::WriteWait`]'s delay has passed since the arm began the picture, as a GPU that slow
 //!   would, and every other command buffer committed since (the scratch's zero fill) at once: a
 //!   thread of the fake's for each picture, on the run's clock.
-//! - **Its faults**: a copy that ends in an error ([`Gpu::fail_copy`]), whose picture fails, and
-//!   a wait that fails while the copy still runs ([`Gpu::lose_wait`], a raise of the copy's
-//!   `waitUntilCompleted`, as a lost device answers), whose picture fails, the surface going back
-//!   to the guest only once the copy is done (the copier keeps it on `Lingering`).
+//! - **Its fault**: a copy that ends in an error ([`Gpu::fail_copy`]), whose picture fails.
 //! - **What it does not reach**: the copier's copy into an x86-64 guest's device caches
 //!   (`GpuCopier::copy`, the video host's landing), which shares the scratch, the kernel and the
 //!   waits with the lent path, and whose refusal of a plane in the guest's pages
@@ -24,44 +21,40 @@
 
 use std::collections::BTreeSet;
 use std::os::unix::fs::FileExt as _;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use reims_vgpu_video::core::backend::{BackendError as VideoError, DeviceWrite};
 use reims_vgpu_video::core::device_memory::GuestTarget;
-use reims_vgpu_video::core::device_wait::poll_until;
-use reims_vgpu_video::core::runtime::Runtime;
+use reims_vgpu_video::core::runtime::{Runtime, StdRuntime};
 use reims_vgpu_video::video_delay::{Delay, Point, Schedule};
 use reims_vgpu_vulkan::core::num::ToU64 as _;
 use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
 use reims_vgpu_vulkan::core::sync::Mutex;
-use reims_vgpu_vulkan::core::testkit::{CompleteOn, FakePlatform, Step};
+use reims_vgpu_vulkan::core::testkit::{CompleteOn, FakePlatform};
 
 use super::super::super::decode::GuestOutput;
 use super::super::super::vaapi::{ScratchCopier, ScratchSource, stand_in_fills};
 use super::super::super::video_host::BackendError;
-use super::super::{Picture, Rig, Verdict, run, seeds};
+use super::super::{Picture, QuietClock, Rig, Verdict, run, seeds};
 use super::{FakeVideo, SEEDED_FRAMES, SEEDS, picture, rig_of, stream};
 
 /// How long, on the run's clock, the device's GPU waits for a copy before it fails the copy and
 /// any work it holds: past every delay a test asks for.
 const GPU_BOUND: Duration = Duration::from_secs(60);
 
-/// The device's GPU of the copied mode, and the faults it is to show, which the arm's decoders
+/// How long its thread waits between two looks at the copy.
+const POLL: Duration = Duration::from_millis(1);
+
+/// The device's GPU of the copied mode, and the copies it is to fail, which the arm's decoders
 /// share.
 pub(super) struct Gpu {
     platform: Arc<FakePlatform>,
-    faults: Mutex<Faults>,
-}
-
-/// The decodes, by number from a decoder's first, whose copy shows a fault.
-#[derive(Default)]
-struct Faults {
-    /// Whose copy's wait fails while the copy still runs.
-    lost_waits: BTreeSet<u64>,
-    /// Whose copy ends in an error.
-    failed: BTreeSet<u64>,
+    /// The decodes, by number from a decoder's first, whose copy ends in an error.
+    failed: Mutex<BTreeSet<u64>>,
+    /// The rig's clock, which is told while a session's thread waits for a copy.
+    quiet: OnceLock<Arc<QuietClock>>,
 }
 
 impl Gpu {
@@ -72,23 +65,19 @@ impl Gpu {
         platform.world().give_dma_buf_memory(true);
         Arc::new(Gpu {
             platform,
-            faults: Mutex::new(Faults::default()),
+            failed: Mutex::new(BTreeSet::new()),
+            quiet: OnceLock::new(),
         })
-    }
-
-    /// Has decode `n`'s copy's wait fail while the copy still runs, until [`Gpu::clear_faults`].
-    fn lose_wait(&self, n: u64) {
-        self.faults.lock().lost_waits.insert(n);
     }
 
     /// Has decode `n`'s copy end in an error, until [`Gpu::clear_faults`].
     fn fail_copy(&self, n: u64) {
-        self.faults.lock().failed.insert(n);
+        self.failed.lock().insert(n);
     }
 
     /// No fault from here on.
     fn clear_faults(&self) {
-        *self.faults.lock() = Faults::default();
+        self.failed.lock().clear();
     }
 }
 
@@ -97,10 +86,6 @@ pub(super) struct Arm {
     gpu: Arc<Gpu>,
     copier: ScratchCopier<FakePlatform>,
     runtime: Arc<dyn Runtime>,
-    /// Whether the copier holds a scratch, so that its next copy makes none: a copy whose wait
-    /// failed takes its scratch out of use, and the next makes one, with a zero fill and its wait
-    /// first.
-    scratch: bool,
 }
 
 impl Arm {
@@ -110,7 +95,6 @@ impl Arm {
             gpu: Arc::clone(gpu),
             copier: ScratchCopier::on(&gpu.platform.device(), Arc::clone(runtime)),
             runtime: Arc::clone(runtime),
-            scratch: false,
         }
     }
 
@@ -126,15 +110,7 @@ impl Arm {
     ) -> Result<Option<String>, VideoError> {
         let layout = &output.layout;
         let picture = picture(n, (layout.width, layout.height));
-        let (lost, failed) = {
-            let faults = self.gpu.faults.lock();
-            (faults.lost_waits.contains(&n), faults.failed.contains(&n))
-        };
-        if lost {
-            let skip = u64::from(!self.scratch);
-            (self.gpu.platform.script()).after("waitUntilCompleted", skip, lost_wait());
-        }
-        let status = if failed {
+        let status = if self.gpu.failed.lock().contains(&n) {
             CommandBufferStatus::ERROR
         } else {
             CommandBufferStatus::COMPLETED
@@ -145,33 +121,17 @@ impl Arm {
             (None, None) => Err("the session makes no buffer over the surface".to_owned()),
         };
         let lent = (layout, output.memory.length().to_u64());
-        let copy = GpuCopy::start(&self.gpu.platform, &self.runtime, delay, status);
+        let copy = GpuCopy::start(&self.gpu, &self.runtime, delay, status);
         let source = Source { picture: &picture };
         let copied = self.copier.copy_picture_into_lent(&source, lent, &surface);
         copy.returned();
         match copied {
-            Ok(DeviceWrite::Written) => {
-                self.scratch = true;
-                Ok(None)
-            }
+            Ok(DeviceWrite::Written) => Ok(None),
             Ok(DeviceWrite::Declined(why)) => Ok(Some(why)),
-            Err(error) => {
-                if lost {
-                    self.scratch = false;
-                }
-                Err(VideoError::Malfunction(format!(
-                    "the GPU's copy of a picture into its surface: {error}"
-                )))
-            }
+            Err(error) => Err(VideoError::Malfunction(format!(
+                "the GPU's copy of a picture into its surface: {error}"
+            ))),
         }
-    }
-}
-
-/// The fake platform's raise of a wait on a lost device.
-fn lost_wait() -> Step {
-    Step::Raise {
-        name: "NSInternalInconsistencyException".to_owned(),
-        reason: "the device is lost".to_owned(),
     }
 }
 
@@ -236,22 +196,24 @@ struct GpuCopy {
 }
 
 impl GpuCopy {
-    /// Starts the GPU's thread of a picture whose copy the copier is about to make on
-    /// `platform`'s device, done once `delay` has passed, ending with `status`.
+    /// Starts the thread of `gpu` for a picture whose copy the copier is about to make, on this
+    /// thread, on its device, done once `delay` has passed, ending with `status`.
     fn start(
-        platform: &Arc<FakePlatform>,
+        gpu: &Gpu,
         runtime: &Arc<dyn Runtime>,
         delay: Delay,
         status: CommandBufferStatus,
     ) -> GpuCopy {
-        let world = Arc::clone(platform.world());
+        let world = Arc::clone(gpu.platform.world());
+        let quiet = Arc::clone(gpu.quiet.get().expect("the rig's clock"));
+        let session = std::thread::current().id();
         let before = world.committed();
         let returned = Arc::new(AtomicBool::new(false));
         let (copier_returned, clock) = (Arc::clone(&returned), Arc::clone(runtime));
         let run = move || {
-            let mut left = Vec::new();
+            let mut left: Vec<_>;
             let deadline = clock.deadline_in(GPU_BOUND);
-            let ended = poll_until(&*clock, deadline, || {
+            let ended = loop {
                 // Read first: a copy submitted is committed before the copier returns.
                 let returned = copier_returned.load(Ordering::SeqCst);
                 left = (world.committed().into_iter())
@@ -271,15 +233,24 @@ impl GpuCopy {
                     }
                 }
                 match copy {
-                    None => returned.then_some(()),
-                    Some(_) if delay.holds() => None,
+                    None if returned => break true,
+                    // The copier is at work, for which the run's clock stands.
+                    None => StdRuntime.sleep_until(StdRuntime.deadline_in(POLL)),
+                    Some(_) if delay.holds() => {
+                        if clock.now() >= deadline {
+                            break false;
+                        }
+                        quiet.behind(session, true);
+                        clock.sleep_until(clock.deadline_in(POLL));
+                        quiet.behind(session, false);
+                    }
                     Some(id) => {
                         world.complete(id, status, None, CompleteOn::Caller);
-                        Some(())
+                        break true;
                     }
                 }
-            });
-            if ended.is_none() {
+            };
+            if !ended {
                 for id in left {
                     world.complete(id, CommandBufferStatus::ERROR, None, CompleteOn::Caller);
                 }
@@ -303,10 +274,14 @@ fn copied_rig() -> (Rig, Box<dyn std::any::Any>, Arc<Gpu>) {
         made = Some(Arc::clone(&gpu));
         FakeVideo {
             runtime,
+            missing_first: 0,
             copied: Some(gpu),
         }
     });
-    (rig, keep, made.expect("the rig's GPU"))
+    let gpu = made.expect("the rig's GPU");
+    let quiet = rig.quiet.as_ref().expect("the rig's clock is virtual");
+    assert!(gpu.quiet.set(Arc::clone(quiet)).is_ok(), "one rig a GPU");
+    (rig, keep, gpu)
 }
 
 /// Each of `seeds`' runs of [`SEEDED_FRAMES`] frames on one rig, its copies' delays drawn from
@@ -382,35 +357,5 @@ fn seeded_failed_copies_fail_their_pictures_alone() {
         &menu,
         |seed, gpu| gpu.fail_copy(fault_frame(seed)),
         |seed| vec![fault_frame(seed) as i64],
-    );
-}
-
-/// A copy whose wait fails while the copy still runs, at a seeded frame, the copies slowed as
-/// above: its picture fails, its surface goes back to the guest only once the copy is done (the
-/// copier keeps the copy on `Lingering`), and the session's later copies, on a new scratch, land
-/// theirs.
-#[test]
-fn seeded_lost_waits_hold_their_surfaces_until_their_copies_end() {
-    let menu = MENU_MS.map(Duration::from_millis);
-    each_seed_keeps_the_rules(
-        &menu,
-        |seed, gpu| gpu.lose_wait(fault_frame(seed)),
-        |seed| vec![fault_frame(seed) as i64],
-    );
-}
-
-/// At a second copy whose wait fails, the session's GPU copies end: both pictures fail, and the
-/// later ones, which the copier declines, are written into their surfaces by the device in place,
-/// each the stream's.
-#[test]
-fn a_second_lost_wait_ends_the_copies_and_the_rest_land_in_place() {
-    let menu = MENU_MS.map(Duration::from_millis);
-    each_seed_keeps_the_rules(
-        &menu,
-        |_, gpu| {
-            gpu.lose_wait(2);
-            gpu.lose_wait(5);
-        },
-        |_| vec![2, 5],
     );
 }

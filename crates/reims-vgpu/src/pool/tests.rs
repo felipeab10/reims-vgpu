@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 use parking_lot::{Condvar, Mutex};
 
 use super::*;
+use crate::platform::counted;
+use crate::refused::kind;
 
 const BASE: u64 = 52 << 30;
 const MIB: u64 = 1 << 20;
@@ -102,7 +104,7 @@ fn pool_at(
 ) -> (Pool, Arc<HostBlocks>) {
     let blocks = Arc::new(HostBlocks::new());
     let source: Arc<dyn BlockSource> = Arc::clone(&blocks) as _;
-    let pool = Pool::with_delay(range, host.pool_host(), delay, clock, source).unwrap();
+    let pool = Pool::with_delay(range, None, host.pool_host(), delay, clock, source).unwrap();
     (pool, blocks)
 }
 
@@ -240,6 +242,7 @@ fn a_range_must_be_whole_large_pages_and_not_empty() {
     assert_eq!(
         Pool::new(
             PoolConfig::default(),
+            None,
             host.pool_host(),
             now(),
             Arc::new(HostBlocks::new())
@@ -256,7 +259,7 @@ fn a_range_must_be_whole_large_pages_and_not_empty() {
 fn a_range_is_the_memory_heaps_rounded_to_large_pages_at_most_the_room() {
     let room = range(43);
     let sized = |heaps: u64| {
-        room.sized(heaps)
+        room.sized(heaps, None)
             .map(|r| (r.physical_address, r.physical_length))
     };
     assert_eq!(sized(24 << 30), Some((BASE, 24 << 30)));
@@ -268,8 +271,96 @@ fn a_range_is_the_memory_heaps_rounded_to_large_pages_at_most_the_room() {
     assert_eq!(sized(u64::MAX), Some((BASE, 43 << 30)));
     assert_eq!(sized(0), None);
     for heaps in [1, (24 << 30) - MIB, 64 << 30, u64::MAX] {
-        assert!(room.sized(heaps).unwrap().is_valid(), "{heaps:#x}");
+        assert!(room.sized(heaps, None).unwrap().is_valid(), "{heaps:#x}");
     }
+}
+
+/// A pool's range is the GPU's memory heaps at most the guest's RAM, rounded up to whole large
+/// pages: an RTX 2080's 30,826 MiB of heaps and a 780M's 16,972 MiB each take 8 GiB for a guest
+/// of 8 GiB, heaps that hold less than the guest's RAM take the heaps, and a GPU with no memory
+/// heaps gives no range whatever the guest's RAM
+#[test]
+fn a_range_is_the_memory_heaps_at_most_the_guest_s_ram() {
+    let room = range(256);
+    let length = |heaps: u64, ram: u64| room.sized(heaps, Some(ram)).unwrap().physical_length;
+    assert_eq!(length(30_826 * MIB, 8 << 30), 8 << 30);
+    assert_eq!(length(16_972 * MIB, 8 << 30), 8 << 30);
+    assert_eq!(length(16_972 * MIB, 64 << 30), 16_972 * MIB);
+    assert_eq!(length(64 << 30, (8 << 30) + 1), (8 << 30) + 2 * MIB);
+    assert_eq!(length(u64::MAX, MIB), 2 * MIB);
+    // Past the room: the room.
+    assert_eq!(length(u64::MAX, u64::MAX), 256 << 30);
+    assert_eq!(room.sized(0, Some(8 << 30)), None);
+}
+
+/// On a GPU whose memory heaps hold more than the guest's RAM, a take past the guest's RAM is
+/// refused, as the pool's range holds no room for it: answered no block, its bytes counted under
+/// `pool-full-refused-bytes`; the pool's first such take with a line that states the range, the
+/// guest's RAM, the context and the bytes refused, every later one counted alone
+#[test]
+fn a_take_past_the_guest_s_ram_is_refused() {
+    let host = Arc::new(Host::default());
+    // Two pieces of the guest's RAM, of 1 GiB of heaps.
+    let ram = Some(2 * BLOCK_LEN);
+    let bounded = range(64).sized(1 << 30, ram).unwrap();
+    let source = Arc::new(HostBlocks::new());
+    let pool = Pool::with_delay(bounded, ram, host.pool_host(), LONG, now(), source).unwrap();
+    let ledger = pool.ledger();
+    let refused = counted(FULL_REFUSED_BYTES_CODE);
+    let logs = reims_vgpu_vulkan::core::testkit::logs::capture();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        // The host: maps every piece the pool asks for at once.
+        s.spawn(|| {
+            let mut seen = 0;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let calls = host.calls();
+                for call in &calls[seen..] {
+                    if let Call::Add(at, _) = *call {
+                        let _ = pool.added(at);
+                    }
+                }
+                seen = calls.len();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        // The host stops as the test's thread leaves the scope, a failed assertion's too.
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let _stop = Stop(&stop);
+        assert!(ledger.keep_headroom());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.live().len() < 2 {
+            assert!(Instant::now() < deadline, "{:?}", pool.live());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(answer(&take(&ledger, 1, BLOCK_LEN)), Some((0, BLOCK_LEN)));
+        assert_eq!(
+            answer(&take(&ledger, 1, BLOCK_LEN)),
+            Some((BLOCK_LEN, BLOCK_LEN))
+        );
+        assert_eq!(answer(&take(&ledger, 1, BLOCK_LEN)), None);
+        assert_eq!(answer(&take(&ledger, 2, BLOCK_LEN)), None);
+    });
+    assert_eq!(counted(FULL_REFUSED_BYTES_CODE) - refused, 2 * BLOCK_LEN);
+    let lines: Vec<_> = (logs.take().into_iter())
+        .filter(|(_, _, line)| line.contains("hold no room for context"))
+        .map(|(level, _, line)| (level, line))
+        .collect();
+    assert_eq!(
+        lines,
+        [(
+            log::Level::Warn,
+            "pool: the Shared pool's 32 MiB of guest addresses at 0xd00000000, at most the guest's \
+             32 MiB of RAM, hold no room for context 1's block of 16777216 bytes: the take is \
+             refused, and every later one counted (pool-full-refused-bytes)"
+                .to_owned()
+        )]
+    );
 }
 
 #[test]
@@ -482,26 +573,151 @@ fn the_release_gives_a_held_piece_back_only_once_its_hold_ends() {
     assert_eq!(host.calls().len(), 1);
 }
 
+/// An ask's block the source made while the range filled finds the range full at its place: it
+/// goes back, and the host is asked to map nothing. Here the ask's block waits at the source,
+/// the range having room for it as the pool's taker asked, while a take's own block takes the
+/// range's room
 #[test]
 fn a_full_range_gives_the_block_back() {
     let host = Arc::new(Host::default());
-    let (pool, blocks) = pool(
-        PoolConfig {
-            physical_address: BASE,
-            physical_length: BLOCK_LEN + 2 * MIB,
-        },
-        &host,
-        LONG,
-    );
+    let source = Held::new(|len| len <= BLOCK_LEN);
+    let own = BLOCK_LEN + 2 * MIB;
+    let pool = source.pool_over(own, &host);
+    let _open = source.opener();
     pool.grow(BLOCK_LEN);
-    host.wait_for(1);
-    pool.grow(BLOCK_LEN);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while blocks.counts() != (1, 1) {
-        assert!(Instant::now() < deadline, "{:?}", blocks.counts());
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    source.wait_waiting(1);
+    let ledger = pool.ledger();
+    let long = BLOCK_LEN + TAKE_ALIGN;
+    let rx = take(&ledger, 1, long);
+    // [`HostBlocks`] rounds a block longer than a unit up to 2 MiB: the range's every byte.
+    assert_eq!(host.wait_for(1), [Call::Add(BASE, own)]);
+    pool.added(BASE).unwrap();
+    assert_eq!(answer(&rx), Some((0, long)));
+    source.open();
+    wait_counts(&source.blocks, 1, 1);
+    settled(&pool);
+    assert_eq!(source.blocks.counts(), (1, 1));
     assert_eq!(host.calls().len(), 1);
+}
+
+/// A take's own block the source made while the range filled finds the range full at its place:
+/// it goes back, the host is asked to map nothing for it, and the take is refused as one the
+/// range holds no room for. Here the take's block waits at the source, the range having room for
+/// it as its worker asked, while the host's ask for a piece takes the range's room
+#[test]
+fn a_take_whose_range_filled_while_its_block_was_made_is_refused() {
+    let host = Arc::new(Host::default());
+    let source = Held::new(|len| len > BLOCK_LEN);
+    let pool = source.pool_over(BLOCK_LEN + 2 * MIB, &host);
+    let _open = source.opener();
+    let ledger = pool.ledger();
+    let rx = take(&ledger, 1, BLOCK_LEN + TAKE_ALIGN);
+    source.wait_waiting(1);
+    pool.grow(BLOCK_LEN);
+    assert_eq!(host.wait_for(1), [Call::Add(BASE, BLOCK_LEN)]);
+    source.open();
+    assert_eq!(answer(&rx), None);
+    // The source frees a block longer than a unit at once as it comes back.
+    wait_counts(&source.blocks, 1, 0);
+    assert_eq!(host.calls().len(), 1);
+}
+
+/// A source that counts its takes; its blocks are [`HostBlocks`]'.
+struct Counted {
+    blocks: HostBlocks,
+    takes: std::sync::atomic::AtomicUsize,
+}
+
+impl Counted {
+    fn new() -> Arc<Counted> {
+        Arc::new(Counted {
+            blocks: HostBlocks::new(),
+            takes: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Its takes so far.
+    fn takes(&self) -> usize {
+        self.takes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl BlockSource for Counted {
+    fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
+        self.takes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.blocks.take_block(class, len)
+    }
+
+    fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
+        self.blocks.release_block(block)
+    }
+}
+
+/// Waits until the pool's taker took up every ask and the pool's thread placed every block
+/// taken, or the test fails after 10 s: every take of the source's they make is made by then.
+fn settled(pool: &Pool) {
+    spin_until("the pool's asks taken up and its blocks placed", || {
+        let st = pool.shared.state.lock();
+        st.asks.is_empty() && st.serving == 0 && st.ahead.is_empty() && st.own.is_empty()
+    });
+}
+
+/// A pool whose range holds two pieces, its blocks from a [`Counted`], with both pieces live and
+/// filled by context 1's takes, and the asks for more pool their use made taken up: the range is
+/// full. A ledger of it.
+fn full_pool(host: &Arc<Host>) -> (Pool, Arc<Counted>, PoolLedger) {
+    let source = Counted::new();
+    let range = PoolConfig {
+        physical_address: BASE,
+        physical_length: 2 * BLOCK_LEN,
+    };
+    let blocks: Arc<dyn BlockSource> = Arc::clone(&source) as _;
+    let pool = Pool::with_delay(range, None, host.pool_host(), LONG, now(), blocks).unwrap();
+    pool.grow(BLOCK_LEN);
+    pool.grow(BLOCK_LEN);
+    let second = BASE + BLOCK_LEN;
+    assert_eq!(
+        host.wait_for(2),
+        [Call::Add(BASE, BLOCK_LEN), Call::Add(second, BLOCK_LEN)]
+    );
+    pool.added(BASE).unwrap();
+    pool.added(second).unwrap();
+    assert_eq!(source.takes(), 2);
+    let ledger = pool.ledger();
+    assert_eq!(answer(&take(&ledger, 1, BLOCK_LEN)), Some((0, BLOCK_LEN)));
+    let filled = Some((BLOCK_LEN, BLOCK_LEN));
+    assert_eq!(answer(&take(&ledger, 1, BLOCK_LEN)), filled);
+    settled(&pool);
+    (pool, source, ledger)
+}
+
+/// A take a full range holds no room for is refused before the source is asked for its block:
+/// the source makes no block for it, so a guest that keeps asking at the bound makes the driver
+/// allocate nothing
+#[test]
+fn a_take_a_full_range_holds_no_room_for_takes_no_block_of_the_source() {
+    let host = Arc::new(Host::default());
+    let (_pool, source, ledger) = full_pool(&host);
+    let takes = source.takes();
+    for context in [1, 2, 1] {
+        assert_eq!(answer(&take(&ledger, context, BLOCK_LEN)), None);
+    }
+    assert_eq!(source.takes(), takes);
+    assert_eq!(host.calls().len(), 2);
+}
+
+/// The headroom's asks and the host's at a full range take no block of the source: the pool's
+/// taker lets go of each ask the range holds no room for before it asks the source
+#[test]
+fn an_ask_at_a_full_range_takes_no_block_of_the_source() {
+    let host = Arc::new(Host::default());
+    let (pool, source, ledger) = full_pool(&host);
+    // Its pieces are used: the headroom asks a block for each of its pieces, and the host one.
+    assert!(ledger.keep_headroom());
+    pool.grow(BLOCK_LEN);
+    settled(&pool);
+    assert_eq!(source.takes(), 2);
+    assert_eq!(host.calls().len(), 2);
 }
 
 /// Waits until the source holds `out` blocks handed out and `ready` ready.
@@ -765,13 +981,6 @@ fn zeroed_by(pool: &Pool) -> [u64; 2] {
     pool.shared.state.lock().zeroed_by
 }
 
-/// The count of `code` so far.
-fn counted(code: &str) -> u64 {
-    (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-        .find(|(c, _)| *c == code)
-        .map_or(0, |(_, n)| n)
-}
-
 type Answers = std::sync::mpsc::Receiver<Option<Taken>>;
 
 /// Context `context`'s take of `length` bytes, its answer sent to the receiver returned.
@@ -847,12 +1056,14 @@ fn a_take_over_a_given_back_carve_and_past_it_zeroes_all_of_it() {
 }
 
 /// A freed block's bytes, in a piece another block still holds, are zeroed by the pool's zeroer
-/// with no take, and the carved block beside them is left as it is; a take over them then finds
-/// them zero and leaves them, counted as zeroed ahead
+/// with no take, and the carved block beside them is left as it is, the zeroer's write counted;
+/// a take over them then finds them zero and leaves them, counted as zeroed ahead and not as a
+/// take that waited for zeroing
 #[test]
 fn a_freed_blocks_bytes_are_zeroed_ahead_and_a_take_over_them_leaves_them() {
     let host = Arc::new(Host::default());
     let (pool, _blocks, ledger) = live_pool(&host, LONG);
+    let takes = counted(TAKE_WAITS_CODE);
     assert_eq!(answer(&take(&ledger, 1, TAKE_ALIGN)), Some((0, TAKE_ALIGN)));
     assert_eq!(
         answer(&take(&ledger, 1, TAKE_ALIGN)),
@@ -861,6 +1072,7 @@ fn a_freed_blocks_bytes_are_zeroed_ahead_and_a_take_over_them_leaves_them() {
     fill(&pool, 0, TAKE_ALIGN, 0xa5);
     fill(&pool, TAKE_ALIGN, TAKE_ALIGN, 0x5a);
     let zeroed = counted(ZEROED_AHEAD_BYTES_CODE);
+    let writes = counted(ZERO_WRITES_CODE);
     let Give::Given(carve) = ledger.give(1, 0, TAKE_ALIGN, |_, _| false) else {
         panic!("not given");
     };
@@ -877,18 +1089,50 @@ fn a_freed_blocks_bytes_are_zeroed_ahead_and_a_take_over_them_leaves_them() {
         assert!(start.elapsed() < Duration::from_secs(10), "counted");
         std::thread::sleep(Duration::from_millis(1));
     }
+    while counted(ZERO_WRITES_CODE) == writes {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the zeroer's write counted"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert!(
         counted(ZERO_HOLD_MAX_NS_CODE) > 0,
         "the zeroer's hold counted"
     );
     assert!(all(&pool, TAKE_ALIGN, TAKE_ALIGN, 0x5a));
+    // The first two takes, which waited for zeroing, are counted on their workers just after their
+    // answers too: in before the last take's counts are told from theirs.
+    while counted(TAKE_WAITS_CODE) < takes + 2 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the first takes are counted"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
     // A byte the pool's record says reads zero, made 0x77 here: the take leaves it.
     fill(&pool, 0, 1, 0x77);
     let prezeroed = counted(TAKE_ZERO_PREZEROED_BYTES_CODE);
+    let waits = counted(TAKE_WAITS_CODE);
+    let zero_waits = counted(TAKE_ZERO_WAITS_CODE);
     assert_eq!(answer(&take(&ledger, 2, TAKE_ALIGN)), Some((0, TAKE_ALIGN)));
     assert!(all(&pool, 0, 1, 0x77));
     assert!(all(&pool, 1, TAKE_ALIGN - 1, 0));
     assert!(counted(TAKE_ZERO_PREZEROED_BYTES_CODE) >= prezeroed + TAKE_ALIGN);
+    // Counted on the take's worker, just after its answer: as a take, and not as one that waited
+    // for zeroing.
+    while counted(TAKE_WAITS_CODE) == waits {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the take is counted"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        counted(TAKE_ZERO_WAITS_CODE),
+        zero_waits,
+        "no zeroing waited"
+    );
 }
 
 /// The device's release returns once neither a take worker nor the zeroer holds the pool: their
@@ -975,10 +1219,91 @@ fn a_take_of_no_bytes_or_past_the_longest_is_an_invalid_argument() {
     assert_eq!(ledger.counts(), (0, 0));
 }
 
+/// A take that waits for a piece is answered while the file stderr is takes nothing: the host's
+/// word that the piece is mapped is logged, and neither the thread that logs it nor the take
+/// waits for the line's write. In a child process whose stderr is a pipe nobody reads until the
+/// child said its take is answered, and which another thread's line has filled by then, as a debug
+/// line's write that stood for 270 ms held a game's take. The lines are all there once the pipe is
+/// read
 #[test]
-fn a_contexts_takes_are_answered_in_its_order_and_share_a_piece_first_fit() {
-    let host = Arc::new(Host::default());
-    let (_pool, _blocks, ledger) = live_pool(&host, LONG);
+fn a_take_waits_for_no_write_of_the_log() {
+    use std::io::{BufRead as _, Read as _};
+    use std::process::{Command, Stdio};
+    const CHILD: &str = "RVG_POOL_LOG_CHILD";
+    const ANSWERED: &str = "the take is answered";
+    if std::env::var_os(CHILD).is_some() {
+        reims_vgpu_vulkan::core::logging::init();
+        // Far past what a pipe holds. The log has it once the thread's call returns, which is
+        // waited for but not without end: one that wrote it itself would stand until the parent
+        // reads.
+        let line = format!("{}\n", "x".repeat(4 << 20));
+        let (logged, taken) = std::sync::mpsc::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's thread, which only logs"
+        )]
+        std::thread::spawn(move || {
+            reims_vgpu_vulkan::core::logging::write_stderr(&line);
+            let _ = logged.send(());
+        });
+        let _ = taken.recv_timeout(Duration::from_secs(2));
+        let host = Arc::new(Host::default());
+        let (pool, _, ledger) = live_pool(&host, LONG);
+        let calls = host.calls().len();
+        let rx = take(&ledger, 1, BLOCK_LEN + TAKE_ALIGN);
+        let asked = host.wait_for(calls + 1);
+        let Call::Add(at, _) = asked[calls] else {
+            panic!("{asked:?}");
+        };
+        pool.added(at).unwrap();
+        assert!(answer(&rx).is_some());
+        println!("{ANSWERED}");
+        return;
+    }
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pool::tests::a_take_waits_for_no_write_of_the_log",
+        ])
+        .args(["--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env(reims_vgpu_vulkan::core::logging::ENV_VAR, "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test's thread, which only reads a pipe"
+    )]
+    let reader = std::thread::spawn(move || {
+        for line in stdout.lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut answered = false;
+    while !answered && let Ok(line) = rx.recv_timeout(deadline - Instant::now()) {
+        answered = line.contains(ANSWERED);
+    }
+    let mut stderr = String::new();
+    let read = child.stderr.take().unwrap().read_to_string(&mut stderr);
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    assert!(answered, "the take waited for the log");
+    assert!(status.success() && read.is_ok(), "{status:?} {read:?}");
+    let line = stderr.find("xxxx").expect("the long line");
+    let mapped = stderr
+        .rfind("mapped into the guest")
+        .expect("the piece's line");
+    assert!(line < mapped, "the lines are in their order");
+}
+
+/// Context 1's takes of one, two and one [`TAKE_ALIGN`], all in flight at once: a receiver of each
+/// one's number, offset and length, in the order they are answered.
+fn three_takes(ledger: &PoolLedger) -> std::sync::mpsc::Receiver<(usize, Option<(u64, u64)>)> {
     let (tx, rx) = std::sync::mpsc::channel();
     for (n, length) in [TAKE_ALIGN, 2 * TAKE_ALIGN, TAKE_ALIGN]
         .into_iter()
@@ -990,9 +1315,26 @@ fn a_contexts_takes_are_answered_in_its_order_and_share_a_piece_first_fit() {
         });
         ledger.take(1, length, answer).unwrap();
     }
-    let got: Vec<_> = (0..3)
+    rx
+}
+
+/// The next three answers of [`three_takes`], or the test fails after 10 s.
+fn three_answers(
+    rx: &std::sync::mpsc::Receiver<(usize, Option<(u64, u64)>)>,
+) -> Vec<(usize, Option<(u64, u64)>)> {
+    (0..3)
         .map(|_| rx.recv_timeout(Duration::from_secs(10)).unwrap())
-        .collect();
+        .collect()
+}
+
+/// A context's takes in flight at once are answered in its order, and each is carved at its first
+/// fit. The zeroer is shut: a take whose first fit holds bytes of its claimed chunk is carved
+/// after a later one (`a_contexts_take_waiting_for_the_zeroers_claim_is_answered_in_its_order`)
+#[test]
+fn a_contexts_takes_are_answered_in_its_order_and_share_a_piece_first_fit() {
+    let host = Arc::new(Host::default());
+    let (_pool, _blocks, ledger) = live_pool_unzeroed(&host, LONG);
+    let got = three_answers(&three_takes(&ledger));
     assert_eq!(
         got,
         [
@@ -1005,6 +1347,38 @@ fn a_contexts_takes_are_answered_in_its_order_and_share_a_piece_first_fit() {
     assert_eq!(
         answer(&take(&ledger, 2, TAKE_ALIGN)),
         Some((4 * TAKE_ALIGN, TAKE_ALIGN))
+    );
+}
+
+/// A context's take whose first fit holds bytes of the zeroer's claimed chunk waits for the chunk,
+/// and a shorter take of the context after it, which fits below the chunk, is carved there
+/// meanwhile, so the waiting take's block lies past it; the two are still answered in the
+/// context's order
+#[test]
+fn a_contexts_take_waiting_for_the_zeroers_claim_is_answered_in_its_order() {
+    let host = Arc::new(Host::default());
+    let (pool, _blocks, ledger) = live_pool_unzeroed(&host, LONG);
+    // The zeroer's claim, set here with its zeroer shut, so it stands until the test ends it: the
+    // second half of the second take's first fit.
+    pool.shared.state.lock().claim = Some((BASE, 2 * TAKE_ALIGN..3 * TAKE_ALIGN));
+    let rx = three_takes(&ledger);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while pool.shared.state.lock().claim_waits == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the second take did not wait for the chunk"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    pool.shared.state.lock().claim = None;
+    pool.shared.wake();
+    assert_eq!(
+        three_answers(&rx),
+        [
+            (0, Some((0, TAKE_ALIGN))),
+            (1, Some((2 * TAKE_ALIGN, 2 * TAKE_ALIGN))),
+            (2, Some((TAKE_ALIGN, TAKE_ALIGN))),
+        ]
     );
 }
 
@@ -1283,7 +1657,8 @@ fn a_take_only_the_claimed_chunk_keeps_out_waits_for_its_write_and_asks_no_piece
 /// its waits are: a take that fits no piece waits for one of its own, which the host maps 50 ms
 /// after its ask, and that wait, but for the zeroing its worker does meanwhile, is its growth
 /// part's and at most the longest's; its parts lie within its whole wait, and the source's take
-/// of its block within its growth part
+/// of its block within its growth part; its worker zeroed its new piece's bytes, so it is counted
+/// as a take that waited for zeroing
 #[test]
 fn a_takes_wait_is_counted_by_its_cause() {
     let codes = || {
@@ -1295,6 +1670,7 @@ fn a_takes_wait_is_counted_by_its_cause() {
             TAKE_WAIT_CODES[3].0,
             TAKE_WAIT_CODES[2].1,
             TAKE_WAIT_CODES[4].0,
+            TAKE_ZERO_WAITS_CODE,
         ]
         .map(counted)
     };
@@ -1334,6 +1710,7 @@ fn a_takes_wait_is_counted_by_its_cause() {
         grew(6),
         grew(3)
     );
+    assert!(grew(7) >= 1, "the take waited for its worker's zeroes");
 }
 
 /// The guest's driver's take of the pool asks for the headroom's pieces ahead of the first take,
@@ -1371,7 +1748,7 @@ fn a_take_that_uses_a_headroom_piece_has_the_next_made_at_once() {
     let still = (now())();
     let clock: PoolNow = Box::new(move || still);
     let source: Arc<dyn BlockSource> = Arc::new(HostBlocks::new());
-    let pool = Pool::with_delay(range(64), host.pool_host(), LONG, clock, source).unwrap();
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, clock, source).unwrap();
     let ledger = pool.ledger();
     assert!(ledger.keep_headroom());
     assert_eq!(host.wait_for(KEPT_CALLS), headroom_adds());
@@ -1429,7 +1806,18 @@ impl Held {
     /// The pool over `range(64)` on `host` and `clock`, its blocks from `self`.
     fn pool(self: &Arc<Self>, host: &Arc<Host>, delay: Duration, clock: PoolNow) -> Pool {
         let source: Arc<dyn BlockSource> = Arc::clone(self) as _;
-        Pool::with_delay(range(64), host.pool_host(), delay, clock, source).unwrap()
+        Pool::with_delay(range(64), None, host.pool_host(), delay, clock, source).unwrap()
+    }
+
+    /// The pool over `length` bytes from [`BASE`] on `host`, its pieces kept, its blocks from
+    /// `self`.
+    fn pool_over(self: &Arc<Self>, length: u64, host: &Arc<Host>) -> Pool {
+        let range = PoolConfig {
+            physical_address: BASE,
+            physical_length: length,
+        };
+        let source: Arc<dyn BlockSource> = Arc::clone(self) as _;
+        Pool::with_delay(range, None, host.pool_host(), LONG, now(), source).unwrap()
     }
 
     /// Waits until `n` takes wait at the gate, or the test fails after 10 s.
@@ -1567,7 +1955,7 @@ fn a_block_made_during_the_release_goes_back_with_no_add() {
         opened: Condvar::new(),
     });
     let source: Arc<dyn BlockSource> = Arc::clone(&gated) as _;
-    let pool = Pool::with_delay(range(64), host.pool_host(), LONG, now(), source).unwrap();
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, now(), source).unwrap();
     pool.grow(BLOCK_LEN);
     // The pool's thread waits in the source's take.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1722,6 +2110,50 @@ fn the_release_gives_a_kept_piece_back_only_once_its_keep_goes() {
     drop(keep);
     release.join().unwrap();
     assert_eq!(blocks.counts(), (0, 2));
+}
+
+/// The release has the source's device free what it was given back before it waits for the keeps,
+/// so one whose import only waits to be freed holds the release's end not at all; the clock
+/// stands, so no bound could end it
+#[test]
+fn the_release_has_the_imports_given_back_freed_before_it_waits() {
+    /// Host blocks, with a keep an import given back holds until it is freed.
+    struct Late {
+        blocks: HostBlocks,
+        keep: Mutex<Option<PieceKeep>>,
+    }
+    impl BlockSource for Late {
+        fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
+            self.blocks.take_block(class, len)
+        }
+        fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
+            self.blocks.release_block(block)
+        }
+        fn free_given_back(&self) {
+            drop(self.keep.lock().take());
+        }
+    }
+    let host = Arc::new(Host::default());
+    let late = Arc::new(Late {
+        blocks: HostBlocks::new(),
+        keep: Mutex::new(None),
+    });
+    let source: Arc<dyn BlockSource> = Arc::clone(&late) as _;
+    let clock = Hand::default().clock();
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, clock, source).unwrap();
+    pool.grow(BLOCK_LEN);
+    host.wait_for(1);
+    pool.added(BASE).unwrap();
+    let ledger = pool.ledger();
+    answer(&take(&ledger, 1, TAKE_ALIGN)).unwrap();
+    let keep = ledger.over_held(1, 0, TAKE_ALIGN, |_, keep| keep);
+    *late.keep.lock() = Some(keep.expect("a keep of the block"));
+    host.wait_for(KEPT_CALLS + 1);
+    drop(pool);
+    let release = std::thread::spawn(move || drop(ledger));
+    spin_until("the release ends", || release.is_finished());
+    release.join().unwrap();
+    assert_eq!(late.blocks.counts().0, 0, "every block back");
 }
 
 /// A keep that never goes, as an import's whose GPU work never completes on a GPU that hung,
@@ -1903,44 +2335,16 @@ impl BlockSource for Addressed {
     }
 }
 
-/// On a source whose blocks have no GPU address, the host picks each block's from 2^45 up, next
-/// fit, each holding its pages and a guard page on the 32 KiB granule, and a freed block's
-/// address is not picked again before the picks wrap
+/// A block's GPU address is its piece's block's at the block's offset in the piece, so the guest's
+/// heap over it is a range of the source's block
 #[test]
-fn a_block_of_a_source_with_no_addresses_takes_the_hosts_next_pick() {
-    let host = Arc::new(Host::default());
-    let (_pool, _blocks, ledger) = live_pool(&host, LONG);
-    let first = taken(&take(&ledger, 1, 100 << 10)).unwrap();
-    assert_eq!((first.offset, first.gpu_address), (0, addresses::HOST_BASE));
-    let second = taken(&take(&ledger, 2, TAKE_ALIGN)).unwrap();
-    assert_eq!(second.offset, 2 * TAKE_ALIGN);
-    assert_eq!(second.gpu_address, addresses::HOST_BASE + 0x2_8000);
-    let Give::Given(carve) = ledger.give(1, 0, 2 * TAKE_ALIGN, |_, _| false) else {
-        panic!("not given");
-    };
-    ledger.free(&[carve]);
-    // The freed first block's bytes are carved again, at the next pick's address.
-    let third = taken(&take(&ledger, 3, TAKE_ALIGN)).unwrap();
-    assert_eq!(third.offset, 0);
-    assert_eq!(
-        third.gpu_address,
-        addresses::HOST_BASE + 0x2_8000 + 0x1_8000
-    );
-    // A reset frees every pick with its carve.
-    ledger.reset();
-    assert_eq!(ledger.picked(), 0);
-}
-
-/// On a source whose blocks have GPU addresses, a block's address is its piece's block's at the
-/// block's offset in the piece, so the guest's heap over it is a range of the source's block
-#[test]
-fn a_block_of_a_source_with_addresses_lies_at_its_offset_in_its_piece_s_block() {
+fn a_block_s_address_is_at_its_offset_in_its_piece_s_block() {
     let host = Arc::new(Host::default());
     let source = Arc::new(Addressed {
         blocks: HostBlocks::new(),
         handed: Mutex::new(0),
     });
-    let pool = Pool::with_delay(range(64), host.pool_host(), LONG, now(), source).unwrap();
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, now(), source).unwrap();
     pool.grow(BLOCK_LEN);
     host.wait_for(1);
     pool.added(BASE).unwrap();
@@ -1962,7 +2366,6 @@ fn a_block_of_a_source_with_addresses_lies_at_its_offset_in_its_piece_s_block() 
     let next = taken(&take(&ledger, 2, TAKE_ALIGN)).unwrap();
     assert_eq!(next.offset, BLOCK_LEN);
     assert_eq!(next.gpu_address, ADDRESSED + BLOCK_LEN);
-    assert_eq!(ledger.picked(), 0);
 }
 
 /// A source whose blocks' mappings start `skew` bytes into the host blocks', with the blocks given
@@ -1993,11 +2396,7 @@ impl BlockSource for Skewed {
 /// (`rt-pool-block-unaligned`), and the host is asked nothing; one at a page is mapped.
 #[test]
 fn a_block_off_the_host_s_pages_goes_back_unmapped() {
-    let counted = || {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(code, _)| code == UNALIGNED_CODE)
-            .map_or(0, |(_, n)| n)
-    };
+    let counted = || crate::platform::counted(UNALIGNED_CODE);
     for (skew, mapped) in [(64, false), (0, true)] {
         let host = Arc::new(Host::default());
         let source = Arc::new(Skewed {
@@ -2007,7 +2406,7 @@ fn a_block_off_the_host_s_pages_goes_back_unmapped() {
         });
         let before = counted();
         let given: Arc<dyn BlockSource> = Arc::clone(&source) as _;
-        let pool = Pool::with_delay(range(4), host.pool_host(), LONG, now(), given).unwrap();
+        let pool = Pool::with_delay(range(4), None, host.pool_host(), LONG, now(), given).unwrap();
         pool.grow(BLOCK_LEN);
         if mapped {
             assert_eq!(host.wait_for(1), [Call::Add(BASE, BLOCK_LEN)]);
@@ -2058,7 +2457,7 @@ fn a_piece_is_its_block_s_length_on_a_source_of_64_kib_blocks() {
         asked: Mutex::default(),
     });
     let given: Arc<dyn BlockSource> = Arc::clone(&source) as _;
-    let pool = Pool::with_delay(range(64), host.pool_host(), LONG, now(), given).unwrap();
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, now(), given).unwrap();
     pool.grow(1);
     pool.grow(BLOCK_LEN + 1);
     let grown = BLOCK_LEN + TAKE_ALIGN;
@@ -2118,4 +2517,480 @@ fn a_long_takes_zeros_are_written_in_parts_over_its_ranges_alone() {
     assert!(is(&bytes, 0..short.start, 0xa5));
     assert!(is(&bytes, short.clone(), 0));
     assert!(is(&bytes, short.end..bytes.len(), 0xa5));
+}
+
+/// A snapshot, and its check, of a live piece whose block has no capture is refused; with no
+/// piece, neither is.
+#[test]
+fn a_snapshot_of_a_piece_whose_block_has_no_capture_is_refused() {
+    let host = Arc::new(Host::default());
+    let (pool, _blocks) = pool(range(64), &host, LONG);
+    // No piece: nothing to refuse.
+    assert_eq!(pool.snapshot_check(), Ok(()));
+    assert!(pool.export_snapshot().unwrap().pieces.is_empty());
+    pool.grow(BLOCK_LEN);
+    host.wait_for(1);
+    pool.added(BASE).unwrap();
+    // The host's blocks give no capture, so no load could take the piece's block again at its
+    // GPU address.
+    assert_eq!(kind(pool.snapshot_check()), Err(Error::HostResources));
+    assert_eq!(
+        kind(pool.export_snapshot()).err(),
+        Some(Error::HostResources)
+    );
+}
+
+#[test]
+fn a_snapshot_load_of_a_piece_with_no_capture_is_refused_before_any_block_is_taken() {
+    let host = Arc::new(Host::default());
+    let (pool, blocks) = pool(range(64), &host, LONG);
+    let snap = PoolSnapshot {
+        serial: 1,
+        pieces: vec![PoolPieceSnapshot {
+            gpa: BASE,
+            len: BLOCK_LEN,
+            gpu_address: 1 << 40,
+            capture: None,
+        }],
+        carves: Vec::new(),
+    };
+    assert_eq!(
+        kind(pool.import_snapshot(&snap, IDENTITY)),
+        Err(Error::InvalidArgument)
+    );
+    assert_eq!(blocks.counts(), (0, 0));
+    assert!(host.calls().is_empty());
+    assert!(pool.live().is_empty());
+}
+
+/// The identity the tests' loads give, which a [`Replays`] expects.
+const IDENTITY: &[u8] = b"the test source";
+
+/// A source that takes `left` more blocks again at their addresses, then refuses: [`HostBlocks`]'
+/// blocks.
+struct Replays {
+    blocks: HostBlocks,
+    left: Mutex<usize>,
+}
+
+impl BlockSource for Replays {
+    fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
+        self.blocks.take_block(class, len)
+    }
+
+    fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
+        self.blocks.release_block(block)
+    }
+
+    fn take_block_replayed(
+        &self,
+        cap: BlockCapture,
+        identity: &[u8],
+    ) -> Result<BlockInfo, BlockError> {
+        assert_eq!(identity, IDENTITY);
+        let mut left = self.left.lock();
+        *left = left.checked_sub(1).ok_or(BlockError::OutOfMemory)?;
+        let mut block = self.blocks.take_block(cap.class, cap.len)?;
+        block.gpu_address = cap.gpu_address;
+        Ok(block)
+    }
+}
+
+/// A load whose second piece's block is not taken again gives the first one's back, asks the host
+/// for no add and leaves the pool empty; with both taken, each piece is asked for at its address
+#[test]
+fn a_snapshot_load_that_fails_part_way_gives_its_blocks_back() {
+    let piece = |n: u64| PoolPieceSnapshot {
+        gpa: BASE + n * BLOCK_LEN,
+        len: BLOCK_LEN,
+        gpu_address: ADDRESSED + n * BLOCK_LEN,
+        capture: Some(BlockCapture {
+            class: MemoryClass::Shared,
+            alloc_len: BLOCK_LEN,
+            offset: 0,
+            len: BLOCK_LEN,
+            gpu_address: ADDRESSED + n * BLOCK_LEN,
+            opaque_buffer_address: 0,
+            opaque_memory_address: 0,
+            imported: false,
+            buffers_only: false,
+        }),
+    };
+    let snap = PoolSnapshot {
+        serial: 1,
+        pieces: vec![piece(0), piece(1)],
+        carves: Vec::new(),
+    };
+    for (left, loaded) in [(1, Err(Error::HostResources)), (2, Ok(()))] {
+        let host = Arc::new(Host::default());
+        let source = Arc::new(Replays {
+            blocks: HostBlocks::new(),
+            left: Mutex::new(left),
+        });
+        let blocks: Arc<dyn BlockSource> = Arc::clone(&source) as _;
+        let pool =
+            Pool::with_delay(range(64), None, host.pool_host(), LONG, now(), blocks).unwrap();
+        assert!(!pool.holds_blocks());
+        assert_eq!(kind(pool.import_snapshot(&snap, IDENTITY)), loaded);
+        let held = if loaded.is_ok() { 2 } else { 0 };
+        assert_eq!(source.blocks.counts().0, held);
+        assert_eq!(host.calls().len(), held);
+        assert_eq!(pool.holds_blocks(), loaded.is_ok());
+    }
+}
+
+/// The pieces a load takes again wait for the zeroer once it read their bytes, and not before: a
+/// take after it finds its block zeroed ahead, as in a pool that was never saved
+#[test]
+fn a_loads_pieces_are_zeroed_ahead_once_their_bytes_are_read() {
+    let host = Arc::new(Host::default());
+    let source: Arc<dyn BlockSource> = Arc::new(Replays {
+        blocks: HostBlocks::new(),
+        left: Mutex::new(1),
+    });
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), LONG, now(), source).unwrap();
+    let snap = PoolSnapshot {
+        serial: 1,
+        pieces: vec![PoolPieceSnapshot {
+            gpa: BASE,
+            len: BLOCK_LEN,
+            gpu_address: ADDRESSED,
+            capture: Some(BlockCapture {
+                class: MemoryClass::Shared,
+                alloc_len: BLOCK_LEN,
+                offset: 0,
+                len: BLOCK_LEN,
+                gpu_address: ADDRESSED,
+                opaque_buffer_address: 0,
+                opaque_memory_address: 0,
+                imported: false,
+                buffers_only: false,
+            }),
+        }],
+        carves: Vec::new(),
+    };
+    assert_eq!(kind(pool.import_snapshot(&snap, IDENTITY)), Ok(()));
+    assert!(!pool.shared.state.lock().pieces[&BASE].zero_pending);
+
+    // The save's file: each chunk's mark, then its bytes, none of them zero.
+    let mut from = |into: &mut [u8]| {
+        into.fill(1);
+        true
+    };
+    let read = pool.read_bytes(&snap, &mut Reader::new(&mut from));
+    assert_eq!(kind(read), Ok(()));
+    pool.added(BASE).unwrap();
+    wait_zeroed(&pool, BASE, BLOCK_LEN);
+    assert!(all(&pool, 0, BLOCK_LEN, 0), "every byte of it is zero");
+}
+
+/// A load of one empty piece more than the headroom keeps, on a hand's clock: the pool, its
+/// source, the host, the hand and the snapshot.
+fn loaded_past_the_headroom() -> (Pool, Arc<Replays>, Arc<Host>, Hand, PoolSnapshot) {
+    let host = Arc::new(Host::default());
+    let hand = Hand::default();
+    let source = Arc::new(Replays {
+        blocks: HostBlocks::new(),
+        left: Mutex::new(KEPT_CALLS + 1),
+    });
+    let blocks: Arc<dyn BlockSource> = Arc::clone(&source) as _;
+    let (delay, clock) = (RELEASE_DELAY, hand.clock());
+    let pool = Pool::with_delay(range(64), None, host.pool_host(), delay, clock, blocks).unwrap();
+    let pieces = (0..=KEPT).map(|n| PoolPieceSnapshot {
+        gpa: BASE + n * BLOCK_LEN,
+        len: BLOCK_LEN,
+        gpu_address: ADDRESSED + n * BLOCK_LEN,
+        capture: Some(BlockCapture {
+            class: MemoryClass::Shared,
+            alloc_len: BLOCK_LEN,
+            offset: 0,
+            len: BLOCK_LEN,
+            gpu_address: ADDRESSED + n * BLOCK_LEN,
+            opaque_buffer_address: 0,
+            opaque_memory_address: 0,
+            imported: false,
+            buffers_only: false,
+        }),
+    });
+    let snap = PoolSnapshot {
+        serial: 1,
+        pieces: pieces.collect(),
+        carves: Vec::new(),
+    };
+    assert_eq!(kind(pool.import_snapshot(&snap, IDENTITY)), Ok(()));
+    for piece in &snap.pieces {
+        pool.added(piece.gpa).unwrap();
+    }
+    (pool, source, host, hand, snap)
+}
+
+/// Has the pool's thread look for the pieces due at the clock's time, and waits until it sleeps
+/// again. Twice, as the first sleep seen may be of a look begun before the first ring.
+fn look_for_due(pool: &Pool) {
+    for _ in 0..2 {
+        let slept = pool.shared.bell.slept();
+        pool.shared.wake();
+        spin_until("the pool's thread looked", || {
+            pool.shared.bell.slept() > slept
+        });
+    }
+}
+
+/// A load that takes longer than an empty piece's delay keeps every piece until its bytes are
+/// read, those above the headroom too; once the device goes on, those go back
+#[test]
+fn a_load_longer_than_the_release_delay_reads_every_piece() {
+    let (pool, source, host, hand, snap) = loaded_past_the_headroom();
+    hand.on(2 * RELEASE_DELAY);
+    look_for_due(&pool);
+
+    let mut from = |into: &mut [u8]| {
+        into.fill(1);
+        true
+    };
+    let read = pool.read_bytes(&snap, &mut Reader::new(&mut from));
+    assert_eq!(kind(read), Ok(()));
+    let adds = KEPT_CALLS + 1;
+    assert_eq!(host.calls().len(), adds, "the host is asked for no remove");
+
+    pool.go_on();
+    assert_eq!(host.wait_for(adds + 1)[adds], Call::Remove(PAST, BLOCK_LEN));
+    pool.removed(PAST).unwrap();
+    spin_until("its block goes back", || {
+        source.blocks.counts().0 == adds - 1
+    });
+}
+
+/// A save that takes longer than an empty piece's delay writes the bytes of every piece it names;
+/// once the device goes on, those above the headroom go back
+#[test]
+fn a_save_longer_than_the_release_delay_writes_every_piece() {
+    let (pool, _source, host, hand, snap) = loaded_past_the_headroom();
+    pool.go_on();
+    assert_eq!(pool.quiesce(), Ok(()));
+    hand.on(2 * RELEASE_DELAY);
+    look_for_due(&pool);
+
+    let mut written = 0u64;
+    let mut to = |bytes: &[u8]| {
+        written += bytes.len() as u64;
+        true
+    };
+    let wrote = pool.write_bytes(&snap, &mut Writer::new(&mut to));
+    assert_eq!(kind(wrote), Ok(()));
+    assert!(written > 0);
+
+    pool.go_on();
+    let adds = KEPT_CALLS + 1;
+    assert_eq!(host.wait_for(adds + 1)[adds], Call::Remove(PAST, BLOCK_LEN));
+}
+
+#[test]
+fn a_quiesce_that_finds_the_pool_still_busy_after_5_s_fails() {
+    let host = Arc::new(Host::default());
+    let hand = Arc::new(Hand::default());
+    let (pool, _blocks) = pool_at(range(64), &host, LONG, hand.clock());
+    // The source makes a block, as far as the pool knows, and the clock passes the 5 s.
+    pool.shared.state.lock().serving = BLOCK_LEN;
+    let mover = {
+        let hand = Arc::clone(&hand);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            hand.on(Duration::from_secs(6));
+        })
+    };
+    assert_eq!(kind(pool.quiesce()), Err(Error::HostResources));
+    mover.join().unwrap();
+    pool.shared.state.lock().serving = 0;
+    assert_eq!(pool.quiesce(), Ok(()));
+}
+
+/// A quiesce waits for a take under way and for the zeroer's bytes, not for their threads to go:
+/// on a clock that stands still, where a take's worker never goes, it returns
+#[test]
+fn a_quiesce_returns_while_a_take_s_worker_waits_for_its_next() {
+    let host = Arc::new(Host::default());
+    let hand = Arc::new(Hand::default());
+    let (pool, _blocks, ledger) = live_pool_at(&host, LONG, hand.clock());
+    assert_eq!(answer(&take(&ledger, 1, TAKE_ALIGN)), Some((0, TAKE_ALIGN)));
+    // Where the quiesce waits for the threads, the clock moves past its 5 s, and it fails.
+    let (returned, waits) = std::sync::mpsc::channel::<()>();
+    let mover = std::thread::spawn(move || {
+        if waits.recv_timeout(Duration::from_secs(5)).is_err() {
+            hand.on(Duration::from_secs(6));
+        }
+    });
+    let quiesced = pool.quiesce();
+    let workers = pool.shared.state.lock().workers;
+    let _ = returned.send(());
+    mover.join().unwrap();
+    assert_eq!(quiesced, Ok(()));
+    assert!(workers > 0, "the take's worker still runs");
+}
+
+/// A pool of `length` bytes whose clock the test moves, a headroom and `past` pieces above it live
+/// and empty since the clock's 0, and its delay [`RELEASE_DELAY`]: the clock stands at 0, so the
+/// pool's thread gives none back until the test moves it.
+fn emptied(host: &Arc<Host>, hand: &Hand, length: u64, past: u64) -> Pool {
+    let range = PoolConfig {
+        physical_address: BASE,
+        physical_length: length,
+    };
+    let (pool, _blocks) = pool_at(range, host, RELEASE_DELAY, hand.clock());
+    for i in 0..KEPT + past {
+        pool.grow(BLOCK_LEN);
+        host.wait_for(usize::try_from(i + 1).unwrap());
+        pool.added(BASE + i * BLOCK_LEN).unwrap();
+    }
+    pool
+}
+
+/// The clock at `d` past its 0.
+fn at(d: Duration) -> MonoTime {
+    MonoTime::from_nanos(u64::try_from(d.as_nanos()).unwrap())
+}
+
+const MS: Duration = Duration::from_millis(1);
+
+/// While the guest presents, an empty piece above the headroom stays past [`RELEASE_DELAY`]; the
+/// first [`GAP`] with nothing presented and nothing committed lets every one past the delay go
+#[test]
+fn a_drawing_guest_s_empty_pieces_go_back_at_its_first_pause() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 2);
+    let shared = &pool.shared;
+    let last = RELEASE_DELAY * 4;
+    shared.presented.set(at(last));
+    shared.committed.set(at(last));
+    let st = shared.state.lock();
+    // The pool's thread looks again as the pause would be long enough.
+    assert_eq!(shared.due(&st, at(last)), (None, Some(GAP)));
+    assert_eq!(shared.due(&st, at(last + GAP - MS)), (None, Some(MS)));
+    assert_eq!(shared.due(&st, at(last + GAP)), (Some(PAST), None));
+    drop(st);
+    // The pool's thread gives both back at once, neither waiting for the other's turn or remove.
+    hand.on(last + GAP);
+    shared.wake();
+    let n = KEPT_CALLS + 2;
+    assert_eq!(
+        host.wait_for(n + 2)[n..],
+        [
+            Call::Remove(PAST, BLOCK_LEN),
+            Call::Remove(PAST + BLOCK_LEN, BLOCK_LEN)
+        ]
+    );
+    assert_eq!(pool.live(), headroom_pieces());
+}
+
+/// A piece emptied just before a pause still stands empty for [`RELEASE_DELAY`]
+#[test]
+fn a_pause_takes_back_no_piece_within_the_delay() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 1);
+    pool.shared.presented.set(at(MS));
+    let st = pool.shared.state.lock();
+    let left = RELEASE_DELAY - GAP * 2;
+    assert_eq!(pool.shared.due(&st, at(GAP * 2)), (None, Some(left)));
+}
+
+/// A guest that draws with no pause gives back a piece that stood empty for [`DRAWING_DELAY`], and
+/// the next one [`RELEASE_DELAY`] after it
+#[test]
+fn a_guest_that_never_pauses_gives_its_pieces_back_one_at_a_time() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 2);
+    let shared = &pool.shared;
+    let mut st = shared.state.lock();
+    let due = |st: &State, now: Duration| {
+        shared.presented.set(at(now));
+        shared.due(st, at(now))
+    };
+    let first = DRAWING_DELAY;
+    assert_eq!(due(&st, first - MS), (None, Some(MS)));
+    assert_eq!(due(&st, first), (Some(PAST), None));
+    st.send_back(PAST, at(first));
+    st.last_back = Some(at(first));
+    assert_eq!(due(&st, first), (None, Some(GAP)));
+    assert_eq!(due(&st, first + RELEASE_DELAY - MS), (None, Some(MS)));
+    let second = first + RELEASE_DELAY;
+    assert_eq!(due(&st, second), (Some(PAST + BLOCK_LEN), None));
+}
+
+/// A guest that commits command buffers and presents nothing, as a render with no window drawing
+/// does, however long ago its last present, gives its pieces back one at a time, a delay apart,
+/// never all at once; once it commits nothing for [`GAP`] the rest go
+#[test]
+fn a_guest_that_works_and_shows_nothing_gives_its_pieces_back_one_at_a_time() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 3);
+    let shared = &pool.shared;
+    shared.presented.set(at(MS));
+    let mut st = shared.state.lock();
+    let due = |st: &State, now: Duration| {
+        shared.committed.set(at(now));
+        shared.due(st, at(now))
+    };
+    let first = RELEASE_DELAY;
+    assert_eq!(due(&st, first - MS), (None, Some(MS)));
+    assert_eq!(due(&st, first), (Some(PAST), None));
+    st.send_back(PAST, at(first));
+    st.last_back = Some(at(first));
+    assert_eq!(due(&st, first), (None, Some(GAP)));
+    assert_eq!(due(&st, first * 2 - MS), (None, Some(MS)));
+    assert_eq!(due(&st, first * 2), (Some(PAST + BLOCK_LEN), None));
+    st.send_back(PAST + BLOCK_LEN, at(first * 2));
+    st.last_back = Some(at(first * 2));
+    assert_eq!(due(&st, first * 2), (None, Some(GAP)));
+    let paused = first * 2 + GAP;
+    let last = PAST + 2 * BLOCK_LEN;
+    assert_eq!(shared.due(&st, at(paused)), (Some(last), None));
+}
+
+/// Where the pieces fill more than half of the pool's range, the ones past [`RELEASE_DELAY`] go
+/// back at once though the guest draws, so that a longer take finds room; at half they stay
+#[test]
+fn a_drawing_guest_holds_no_more_than_half_the_range() {
+    for (length, stays) in [
+        (2 * (KEPT + 2) * BLOCK_LEN, true),
+        (2 * (KEPT + 2) * BLOCK_LEN - 2 * MIB, false),
+    ] {
+        let (host, hand) = (Arc::new(Host::default()), Hand::default());
+        let pool = emptied(&host, &hand, length, 2);
+        pool.shared.presented.set(at(RELEASE_DELAY));
+        let st = pool.shared.state.lock();
+        let due = pool.shared.due(&st, at(RELEASE_DELAY));
+        let want = if stays {
+            (None, Some(GAP))
+        } else {
+            (Some(PAST), None)
+        };
+        assert_eq!(due, want, "{length:#x}");
+    }
+}
+
+/// A piece longer than a unit that a drawing guest emptied takes the next ask of its length: no
+/// block of the source's is taken for it, and the host maps nothing more
+#[test]
+fn a_held_piece_longer_than_a_unit_is_used_again() {
+    let (host, hand) = (Arc::new(Host::default()), Hand::default());
+    let pool = emptied(&host, &hand, 64 << 30, 0);
+    let ledger = pool.ledger();
+    let long = 2 * BLOCK_LEN;
+    let rx = take(&ledger, 1, long);
+    let calls = host.wait_for(KEPT_CALLS + 1);
+    assert_eq!(calls[KEPT_CALLS], Call::Add(PAST, long));
+    pool.added(PAST).unwrap();
+    assert_eq!(answer(&rx), Some((PAST - BASE, long)));
+    let Give::Given(carve) = ledger.give(1, PAST - BASE, long, |_, _| false) else {
+        panic!("not given");
+    };
+    ledger.free(&[carve]);
+    // Well past the delay, the guest still draws: its present is told before the clock moves, as
+    // the pool's thread, woken by the free, may look between the two and give the piece back.
+    pool.shared.presented.set(at(RELEASE_DELAY * 4));
+    hand.on(RELEASE_DELAY * 4);
+    pool.shared.wake();
+    let rx = take(&ledger, 2, long);
+    assert_eq!(answer(&rx), Some((PAST - BASE, long)));
+    assert_eq!(host.calls().len(), KEPT_CALLS + 1);
 }

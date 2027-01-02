@@ -92,10 +92,8 @@ RgfxObjId RgfxIdSpace::allocObjId()
 	return m_nextObjId.fetch_add(1, std::memory_order_relaxed);
 }
 
-// A small chunk's free ids fit its 16-bit mask.
-static_assert(RGFX_RESOURCE_ID_SMALL_CHUNK == 16, "a small chunk is 16 ids");
-static_assert(RGFX_RESOURCE_ID_CHUNK % RGFX_RESOURCE_ID_SMALL_CHUNK == 0,
-              "a chunk is whole small chunks");
+// A chunk's free ids fit its 16-bit mask.
+static_assert(RGFX_RESOURCE_ID_SMALL_CHUNK == 16, "a chunk is 16 ids");
 
 uint64_t RgfxIdSpace::allocResourceId()
 {
@@ -109,49 +107,26 @@ uint64_t RgfxIdSpace::allocResourceId()
 	}
 	// Every id the process holds is in use: one more chunk. The source is called
 	// with the lock held, so two threads that run out at once take one chunk.
-	const uint64_t pool = uint64_t{RGFX_RESOURCE_ID_SMALL_CHUNKS} * RGFX_RESOURCE_ID_SMALL_CHUNK;
-	uint64_t size = m_chunkIds;
-	uint64_t first = 0;
+	uint32_t k = m_nextLocalChunk;
 	if (m_chunkSource != nullptr) {
-		uint64_t granted = 0;
-		if (!m_chunkSource(m_chunkSourceContext, &first, &granted))
+		uint64_t first = 0;
+		if (!m_chunkSource(m_chunkSourceContext, &first) || first == 0 ||
+		    (first - 1) % RGFX_RESOURCE_ID_SMALL_CHUNK != 0 ||
+		    (first - 1) / RGFX_RESOURCE_ID_SMALL_CHUNK >= RGFX_RESOURCE_ID_SMALL_CHUNKS)
 			return 0;
-		// The chunk holds the ids its grant says, whatever size this process took the
-		// device's features to give: a process whose features query a sandbox refused took
-		// chunks of 64 where the kext granted 16, and named ids no chunk of its held
-		// (measured: Safari's WebContent on macOS 12.7.6, BadResourceId at the host).
-		if (granted != 0) {
-			if (granted % RGFX_RESOURCE_ID_SMALL_CHUNK != 0 || granted > RGFX_RESOURCE_ID_CHUNK) {
-				os_log_error(rgfxLog(),
-				             "RGFX: a resource-id chunk of %llu ids from the kext is no chunk; "
-				             "no texture",
-				             (unsigned long long)granted);
-				return 0;
-			}
-			size = granted;
-		}
+		k = static_cast<uint32_t>((first - 1) / RGFX_RESOURCE_ID_SMALL_CHUNK);
 	} else {
-		if ((uint64_t{m_nextLocalChunk} + 1) * size > pool)
+		if (k == RGFX_RESOURCE_ID_SMALL_CHUNKS)
 			return 0;
-		first = 1 + uint64_t{m_nextLocalChunk++} * size;
+		m_nextLocalChunk++;
 	}
-	// A chunk the pool does not hold, or one with an id held already, is no chunk.
-	if (first == 0 || (first - 1) % size != 0 || first - 1 > pool - size)
+	if (m_heldChunks[k])
 		return 0;
-	const uint32_t k0 = static_cast<uint32_t>((first - 1) / RGFX_RESOURCE_ID_SMALL_CHUNK);
-	const uint32_t n = static_cast<uint32_t>(size / RGFX_RESOURCE_ID_SMALL_CHUNK);
-	for (uint32_t i = 0; i < n; i++) {
-		if (m_heldChunks[k0 + i])
-			return 0;
-	}
-	for (uint32_t i = 0; i < n; i++) {
-		m_heldChunks[k0 + i] = true;
-		m_chunks.push_back(k0 + i);
-		m_freeIds[k0 + i] = 0xffff;
-	}
+	m_heldChunks[k] = true;
+	m_chunks.push_back(k);
 	// Every id but the first, which is the caller's.
-	m_freeIds[k0] = 0xfffe;
-	return first;
+	m_freeIds[k] = 0xfffe;
+	return 1 + uint64_t{k} * RGFX_RESOURCE_ID_SMALL_CHUNK;
 }
 
 void RgfxIdSpace::freeResourceId(uint64_t id)
@@ -165,15 +140,11 @@ void RgfxIdSpace::freeResourceId(uint64_t id)
 		    m_freeIds[k] | (1u << ((id - 1) % RGFX_RESOURCE_ID_SMALL_CHUNK)));
 }
 
-void RgfxIdSpace::setResourceIdSource(ResourceIdChunkFn source, void *context, uint64_t chunk_ids)
+void RgfxIdSpace::setResourceIdSource(ResourceIdChunkFn source, void *context)
 {
 	std::lock_guard<std::mutex> hold(m_idsLock);
 	m_chunkSource = source;
 	m_chunkSourceContext = context;
-	// A size that is not whole small chunks, or more than a chunk, is a chunk's.
-	const bool whole = chunk_ids != 0 && chunk_ids % RGFX_RESOURCE_ID_SMALL_CHUNK == 0 &&
-	                   chunk_ids <= RGFX_RESOURCE_ID_CHUNK;
-	m_chunkIds = whole ? chunk_ids : RGFX_RESOURCE_ID_CHUNK;
 }
 
 uint64_t RgfxIdSpace::addressSpan(uint64_t size)
@@ -232,28 +203,29 @@ void RgfxIdSpace::freeAddress(uint64_t address)
 		auto pick = m_privatePicks.find(address);
 		if (pick == m_privatePicks.end())
 			return;
-		const uint64_t length = pick->second;
+		const uint64_t length = pick->second.span;
+		PrivateSet &set = privateSet(pick->second.holds);
 		m_privatePicks.erase(pick);
-		auto block = privateBlockOf(address);
-		if (block == m_privateBlocks.end())
+		auto block = set.blockOf(address);
+		if (block == set.blocks.end())
 			return;
 		const uint64_t lo = block->first, hi = block->first + block->second.length;
 		if (block->second.own) {
 			// One pick's own block, which holds no other pick and no free range: given back
 			// with its pick.
-			m_privateBlocks.erase(block);
+			set.blocks.erase(block);
 			giveAt = lo;
 			giveLength = hi - lo;
 		} else {
-			giveTo(m_privateFree, address, length, lo, hi);
+			giveTo(set.free, address, length, lo, hi);
 			if (--block->second.picks != 0)
 				return;
-			// Empty: kept where it is the only empty block, for the next picks; else given
+			// Empty: kept where it is its set's only empty block, for the next picks; else given
 			// back, its one free range taken out first so no pick lands in it.
-			for (const auto &other : m_privateBlocks)
+			for (const auto &other : set.blocks)
 				if (other.first != lo && other.second.picks == 0) {
-					m_privateFree.erase(lo);
-					m_privateBlocks.erase(block);
+					set.free.erase(lo);
+					set.blocks.erase(block);
 					giveAt = lo;
 					giveLength = hi - lo;
 					break;
@@ -266,14 +238,14 @@ void RgfxIdSpace::freeAddress(uint64_t address)
 		m_privateGive(m_privateContext, giveAt, giveLength);
 }
 
-std::map<uint64_t, RgfxIdSpace::PrivateBlock>::iterator RgfxIdSpace::privateBlockOf(
+std::map<uint64_t, RgfxIdSpace::PrivateBlock>::iterator RgfxIdSpace::PrivateSet::blockOf(
     uint64_t address)
 {
-	auto it = m_privateBlocks.upper_bound(address);
-	if (it == m_privateBlocks.begin())
-		return m_privateBlocks.end();
+	auto it = blocks.upper_bound(address);
+	if (it == blocks.begin())
+		return blocks.end();
 	--it;
-	return address - it->first < it->second.length ? it : m_privateBlocks.end();
+	return address - it->first < it->second.length ? it : blocks.end();
 }
 
 void RgfxIdSpace::setPrivateBlockSource(PrivateTakeFn take, PrivateGiveFn give, void *context)
@@ -284,27 +256,43 @@ void RgfxIdSpace::setPrivateBlockSource(PrivateTakeFn take, PrivateGiveFn give, 
 	m_privateContext = context;
 }
 
-uint64_t RgfxIdSpace::allocPrivateAddress(uint64_t size, uint64_t asked, uint64_t blockAlign)
+uint64_t RgfxIdSpace::allocPrivateAddress(RgfxPrivateHolds holds, uint64_t size, uint64_t asked,
+                                          uint64_t blockAlign, bool *elsewhere)
 {
 	if (m_privateTake == nullptr)
 		return allocAddress(size, asked);
+	auto inOwnRange = [&]() -> uint64_t {
+		if (elsewhere != nullptr)
+			*elsewhere = true;
+		return allocAddress(size, asked);
+	};
 	const uint64_t align = std::max({asked, blockAlign, kAddressGranule});
 	const uint64_t span = addressSpan(size);
-	// The address a free range is aligned from: 0, or with a `blockAlign` its block's first
-	// byte. Caller holds m_addressLock.
-	auto origin = [&](uint64_t at) -> uint64_t {
-		if (blockAlign == 0)
-			return 0;
-		const auto block = privateBlockOf(at);
-		return block == m_privateBlocks.end() ? 0 : block->first;
-	};
-	auto pick = [&]() -> uint64_t {
-		const uint64_t start = pickFrom(m_privateFree, m_privateCursor, span, align, origin);
+	// A pick in the blocks held for `kind`, 0 where none has room. Caller holds m_addressLock.
+	auto pickIn = [&](RgfxPrivateHolds kind) -> uint64_t {
+		PrivateSet &set = privateSet(kind);
+		// The address a free range is aligned from: 0, or with a `blockAlign` its block's first
+		// byte.
+		auto origin = [&](uint64_t at) -> uint64_t {
+			if (blockAlign == 0)
+				return 0;
+			const auto block = set.blockOf(at);
+			return block == set.blocks.end() ? 0 : block->first;
+		};
+		const uint64_t start = pickFrom(set.free, set.cursor, span, align, origin);
 		if (start != 0) {
-			m_privatePicks[start] = span;
-			privateBlockOf(start)->second.picks++;
+			m_privatePicks[start] = PrivatePick{span, kind};
+			set.blockOf(start)->second.picks++;
 		}
 		return start;
+	};
+	// A pick in the object's own kind of blocks, and for a buffer in those for anything where the
+	// host mixes. Caller holds m_addressLock.
+	auto pick = [&]() -> uint64_t {
+		const uint64_t start = pickIn(holds);
+		return start == 0 && holds == RgfxPrivateHolds::Buffers && m_privateMixes
+		           ? pickIn(RgfxPrivateHolds::Anything)
+		           : start;
 	};
 	{
 		std::lock_guard<std::mutex> hold(m_addressLock);
@@ -315,44 +303,49 @@ uint64_t RgfxIdSpace::allocPrivateAddress(uint64_t size, uint64_t asked, uint64_
 	// the host's answer), with room for the span at its alignment wherever the block starts:
 	// kPrivateBlockBytes, or where the span and its alignment are more, the pick's own block.
 	uint64_t at = 0, length = 0;
+	bool mixes = false;
 	const bool sized = span <= RGFX_PRIVATE_TAKE_MAX && align <= RGFX_PRIVATE_TAKE_MAX - span;
 	const uint64_t want =
 	    sized ? std::max(kPrivateBlockBytes, alignUp(span + align, RGFX_PRIVATE_BLOCK_ALIGN)) : 0;
 	if (!sized || want > RGFX_PRIVATE_TAKE_MAX ||
-	    !m_privateTake(m_privateContext, want, &at, &length) || at == 0 || length < want ||
-	    at > UINT64_MAX - length) {
+	    !m_privateTake(m_privateContext, want, holds, &at, &length, &mixes) || at == 0 ||
+	    length < want || at > UINT64_MAX - length) {
 		if (!m_privateRefused.exchange(true))
 			os_log_error(rgfxLog(),
 			             "RGFX: no Private block of %llu bytes for a pick of %llu bytes: "
 			             "Private objects the context's blocks have no room for lie in its own "
 			             "range",
 			             (unsigned long long)want, (unsigned long long)size);
-		return allocAddress(size, asked);
+		return inOwnRange();
 	}
 	{
 		std::lock_guard<std::mutex> hold(m_addressLock);
+		m_privateMixes = mixes;
+		// What the block holds: anything on a host that mixes, whatever it was taken for.
+		const RgfxPrivateHolds kind = mixes ? RgfxPrivateHolds::Anything : holds;
+		PrivateSet &set = privateSet(kind);
 		if (want > kPrivateBlockBytes) {
 			// The pick's own block: the pick at its first aligned byte, which the block's length
 			// leaves room for wherever it starts, and no free range for other picks.
 			const uint64_t base = blockAlign == 0 ? 0 : at;
 			const uint64_t start = base + alignUp(at - base, align);
-			m_privateBlocks[at] = PrivateBlock{length, 1, true};
-			m_privatePicks[start] = span;
+			set.blocks[at] = PrivateBlock{length, 1, true};
+			m_privatePicks[start] = PrivatePick{span, kind};
 			return start;
 		}
-		m_privateBlocks[at] = PrivateBlock{length, 0, false};
-		m_privateFree[at] = length;
+		set.blocks[at] = PrivateBlock{length, 0, false};
+		set.free[at] = length;
 		if (const uint64_t start = pick())
 			return start;
 	}
 	// Other threads' picks took the room first: the context's range, as for a refusal.
-	return allocAddress(size, asked);
+	return inOwnRange();
 }
 
 size_t RgfxIdSpace::privateBlocksHeld() const
 {
 	std::lock_guard<std::mutex> hold(m_addressLock);
-	return m_privateBlocks.size();
+	return m_privateBuffers.blocks.size() + m_privateAnything.blocks.size();
 }
 
 size_t RgfxIdSpace::privatePicksLive() const

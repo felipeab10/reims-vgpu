@@ -1,18 +1,21 @@
-//! A local HTTP/1.1 server for the tests of what the tool fetches (http.rs, catalog.rs,
-//! download.rs): each request is answered by a handler, one connection per request, and the
-//! requests are recorded.
+//! A local HTTP/1.1 server for the tests of what the tool fetches and sends (http.rs, catalog.rs,
+//! download.rs, signed.rs, tss.rs, aea.rs): each request is answered by a handler, one connection
+//! per request, and the requests are recorded. The `testkit` feature gives it to reims-ctl's tests of its updates.
 
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// An answer: its status, headers and body, and where the body is cut off by closing the
-/// connection (a download that drops part way).
+/// An answer: its status, headers and body, where the body is cut off by closing the
+/// connection (a download that drops part way), and how long the connection is held open after
+/// what is sent, the rest of the body never coming (a download that stalls part way).
 pub struct Reply {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub cut: Option<usize>,
+    pub hold: Option<Duration>,
 }
 
 impl From<(u16, Vec<(String, String)>, Vec<u8>)> for Reply {
@@ -22,15 +25,17 @@ impl From<(u16, Vec<(String, String)>, Vec<u8>)> for Reply {
             headers,
             body,
             cut: None,
+            hold: None,
         }
     }
 }
 
-/// A request as the server saw it: its path, and its headers with lowercased names.
+/// A request as the server saw it: its path, its headers with lowercased names, and its body.
 #[derive(Clone, Debug)]
 pub struct Seen {
     pub path: String,
     pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 impl Seen {
@@ -103,12 +108,27 @@ fn serve(mut s: TcpStream, handler: &Handler, log: &Mutex<Vec<Seen>>) {
         .and_then(|l| l.split(' ').nth(1))
         .unwrap_or_default()
         .to_owned();
-    let headers = lines
+    let headers: Vec<(String, String)> = lines
         .take_while(|l| !l.is_empty())
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))
         .collect();
-    let seen = Seen { path, headers };
+    let len = headers
+        .iter()
+        .find(|(k, _)| k == "content-length")
+        .map_or(0, |(_, v)| v.parse().unwrap());
+    let mut body = req.split_off(end);
+    while body.len() < len {
+        match s.read(&mut b) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => body.extend_from_slice(&b[..n]),
+        }
+    }
+    let seen = Seen {
+        path,
+        headers,
+        body,
+    };
     log.lock().unwrap().push(seen.clone());
     let r = handler(&seen.path, &seen);
     let mut out = format!("HTTP/1.1 {} X\r\n", r.status);
@@ -123,4 +143,7 @@ fn serve(mut s: TcpStream, handler: &Handler, log: &Mutex<Vec<Seen>>) {
     let body = &r.body[..r.cut.unwrap_or(r.body.len()).min(r.body.len())];
     let _ = s.write_all(body);
     let _ = s.flush();
+    if let Some(d) = r.hold {
+        std::thread::sleep(d);
+    }
 }

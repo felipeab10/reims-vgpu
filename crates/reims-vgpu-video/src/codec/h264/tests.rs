@@ -316,6 +316,8 @@ struct Recorder {
     concealed: Vec<(u32, u32)>,
     /// Each picture's role, as it was asked for.
     roles: Vec<PictureRole>,
+    /// Whether its decoder's late work is done, and the decoder not renewed since.
+    late_work_done: bool,
 }
 
 impl Accelerator for Recorder {
@@ -325,6 +327,10 @@ impl Accelerator for Recorder {
     fn configure(&mut self, _sps: &sps::Sps, _dpb_frames: usize) -> Result<(), Error> {
         self.configured += 1;
         Ok(())
+    }
+
+    fn renew(&mut self) -> bool {
+        std::mem::take(&mut self.late_work_done)
     }
 
     fn new_picture(&mut self, role: PictureRole) -> Result<u32, Error> {
@@ -449,6 +455,31 @@ fn b_frames_come_out_in_display_order_and_predict_from_both_sides() -> Result<()
     Ok(())
 }
 
+/// A decoder whose late work is done is made again at the next IDR picture, not before, and that
+/// picture and those after it predict from none before it.
+#[test]
+fn a_decoder_whose_late_work_is_done_is_made_again_at_the_next_idr_picture() -> Result<(), Error> {
+    let spec = SpsSpec::default();
+    let mut d = decoder(OutputOrder::Decode);
+    run(&mut d, &spec, &[idr(), p(1, 2)])?;
+    d.accelerator_mut().late_work_done = true;
+    d.decode(&sample(&[slice(&p(2, 4), &spec)]), 2)?;
+    assert_eq!(d.accelerator().configured, 1, "at a P picture");
+    for (id, s) in [idr(), p(1, 2)].iter().enumerate() {
+        d.decode(&sample(&[slice(s, &spec)]), 3 + id as u64)?;
+    }
+    let rec = d.accelerator();
+    assert_eq!(rec.configured, 2, "at the IDR picture");
+    let references = |n: usize| -> Vec<u32> {
+        (rec.submitted[n].references.iter())
+            .map(|&(picture, ..)| picture)
+            .collect()
+    };
+    assert_eq!(references(3), [0; 0]);
+    assert_eq!(references(4), [3]);
+    Ok(())
+}
+
 #[test]
 fn each_picture_is_asked_for_as_a_reference_or_not_as_its_nal_ref_idc_says() -> Result<(), Error> {
     let spec = SpsSpec::default();
@@ -464,6 +495,72 @@ fn each_picture_is_asked_for_as_a_reference_or_not_as_its_nal_ref_idc_says() -> 
         d.accelerator().roles,
         [Reference, Reference, Reference, NonReference, Reference]
     );
+    Ok(())
+}
+
+/// A decoder handed what a stream kept, written and read as a save and a load do, decodes what
+/// comes after as the first does: each picture's order counts and lists, by the pictures' order
+/// counts, across an IDR picture and past parameter sets that came in an access unit let go of.
+#[test]
+fn a_kept_stream_makes_the_decoders_state_again_at_every_picture() -> Result<(), Error> {
+    use crate::codec::kept::{KeptCodec, KeptStream, KeptUnit};
+
+    /// What each sample came to: its picture's order counts, and those its lists name.
+    fn each(d: &mut Decoder<Recorder>, samples: &[Vec<u8>]) -> Result<Vec<String>, Error> {
+        let mut came = Vec::new();
+        for sample in samples {
+            d.decode(sample, 0)?;
+            let decoded = &d.accelerator().submitted;
+            let poc = |picture: u32| {
+                let of = |s: &&Submitted| s.picture == picture;
+                decoded.iter().find(of).map(|s| s.pocs)
+            };
+            let last = decoded.last().expect("a picture decoded");
+            let lists = (last.lists.each_ref())
+                .map(|list| list.iter().map(|p| p.and_then(poc)).collect::<Vec<_>>());
+            came.push(format!("{:?} {lists:?}", last.pocs));
+        }
+        Ok(came)
+    }
+
+    let spec = SpsSpec::default();
+    let one = |s: SliceSpec| sample(&[slice(&s, &spec)]);
+    let first = sample(&[sps(&spec), pps(false), slice(&idr(), &spec)]);
+    let samples = [
+        first,
+        one(p(1, 8)),
+        one(b(2, 4, true)),
+        one(b(3, 2, false)),
+        one(b(3, 6, false)),
+        one(p(3, 12)),
+        one(idr()),
+        one(p(1, 4)),
+        one(b(2, 2, false)),
+        one(p(2, 8)),
+    ];
+    let whole = each(&mut decoder(OutputOrder::Decode), &samples)?;
+    let mut kept = KeptStream::new(KeptCodec::H264, 1 << 20);
+    let mut pictures = Vec::new();
+    for (at, au) in samples.iter().enumerate() {
+        kept.took(au);
+        let bytes = kept.write().expect("nothing was let go of for its size");
+        let read = KeptStream::read(KeptCodec::H264, 1 << 20, &bytes).expect("what was written");
+        assert_eq!(read.write(), Some(bytes));
+        let mut again = decoder(OutputOrder::Decode);
+        again.decode(&read.sets(), 0)?;
+        pictures.push(read.units().count());
+        for unit in read.units() {
+            let (KeptUnit::Sets(au) | KeptUnit::Picture(au)) = unit;
+            again.decode(au, 0)?;
+        }
+        assert_eq!(
+            each(&mut again, &samples[at + 1..])?,
+            whole[at + 1..],
+            "{at}"
+        );
+    }
+    // From the last IDR picture on, whose sets came in the first one's access unit.
+    assert_eq!(pictures, [1, 2, 3, 4, 5, 6, 1, 2, 3, 4]);
     Ok(())
 }
 
@@ -1174,7 +1271,7 @@ fn forbidden() -> Vec<u8> {
 fn after_a_sample_that_fails_the_pictures_after_it_come_out() -> Result<(), Error> {
     // A Mac's hardware decoder answers the pictures after a damaged one
     // with no error and an image, concealed, until the next IDR picture
-    // (the decoder's doc, held85's m3-max-60715).
+    // (the decoder's doc, held85's job 60715).
     let spec = SpsSpec::default();
     let mut d = decoder(OutputOrder::Decode);
     let units = [sps(&spec), pps(false), slice(&idr(), &spec)];
@@ -1308,7 +1405,9 @@ fn a_gap_the_sps_allows_is_not_concealed() -> Result<(), Error> {
 }
 
 /// A stream that starts at a P picture, as a session started or a seek at one: each picture
-/// before an I picture is refused with one picture's error ([`Error::is_picture_error`]), and the
+/// before an I picture is refused with one picture's error ([`Error::is_picture_error`]), a
+/// missing reference ([`Error::MissingReference`], which VideoToolbox's paravirtual decoders
+/// answer the guest as `kVTVideoDecoderReferenceMissingErr` with the frame dropped), and the
 /// decoder decodes from the I picture on, as a Mac's hardware decoder answers each such picture
 /// alone and decodes on.
 #[test]
@@ -1323,11 +1422,42 @@ fn a_stream_started_at_a_p_picture_answers_picture_errors_until_an_i_picture() -
             .err()
             .expect("a P picture with no reference is refused");
         assert!(error.is_picture_error(), "{error:?}");
+        assert_eq!(error, Error::MissingReference, "picture {n}");
     }
     let units = [sps(&spec), pps(false), slice(&idr(), &spec)];
     assert_eq!(d.decode(&sample(&units), 4)?.len(), 1);
     assert_eq!(d.decode(&sample(&[slice(&p(1, 2), &spec)]), 5)?.len(), 1);
     Ok(())
+}
+
+/// [`a_stream_started_at_a_p_picture_answers_picture_errors_until_an_i_picture`]'s stream as a
+/// guest's decoder session gets it: its `avcC`, and its samples, each a NAL unit behind a
+/// four-byte length: two P pictures that predict from pictures the session never had, the IDR
+/// picture, and a P picture from it.
+pub(crate) fn session_started_at_a_p_picture() -> (Vec<u8>, Vec<Vec<u8>>) {
+    let spec = SpsSpec::default();
+    let record = crate::codec::encode::h264::avcc(&sps(&spec), &pps(false));
+    let samples = [p(1, 2), p(2, 4), idr(), p(1, 2)]
+        .iter()
+        .map(|picture| {
+            let unit = slice(picture, &spec);
+            let mut sample = (unit.len() as u32).to_be_bytes().to_vec();
+            sample.extend_from_slice(&unit);
+            sample
+        })
+        .collect();
+    (record, samples)
+}
+
+/// A decoder of these tests' in decode order, as an arm drives one: each decode Annex B, its
+/// answer how many pictures it put out.
+pub(crate) fn session_decoder() -> impl FnMut(&[u8]) -> Result<usize, Error> + Send {
+    let mut d = decoder(OutputOrder::Decode);
+    let mut id = 0;
+    move |bytes| {
+        id += 1;
+        d.decode(bytes, id).map(|out| out.len())
+    }
 }
 
 /// One picture's errors are a picture's of the stream: its data and its references. What the

@@ -1,7 +1,7 @@
-//! Test-only delays at named points of the host's video: the hardware arms' writes into memory
-//! the guest reads, and a paravirtual decoder session's answers and releases ([`Point`]). The
-//! host-only harness (reims-vgpu's `graphics::video_harness`) schedules them to reach a bug's
-//! timing with our own streams and no guest.
+//! Test-only delays at named points of the host's video: the hardware arms' decodes into their
+//! own memory and writes into memory the guest reads, and a paravirtual decoder session's answers
+//! and releases ([`Point`]). The host-only harness (reims-vgpu's `graphics::video_harness`)
+//! schedules them to reach a bug's timing with our own streams and no guest.
 //!
 //! A `Schedule` names a delay for some calls of a point, by their order from 0 since it was put
 //! in force: written by hand (`Schedule::with`) or drawn from a seed (`Schedule::seeded`), a
@@ -11,9 +11,8 @@
 //! alone.
 //!
 //! Only test builds and the `testkit` feature have them. Every other build gets [`at`] as an
-//! empty inline function whose [`Delay`] holds nothing: no lock, atomic or environment read, and
-//! no code of this module's own (`cargo xtask hooks` checks that a default build of the crate
-//! has none of its symbols).
+//! empty inline function whose [`Delay`] holds nothing: no lock, atomic or environment read. `cargo
+//! xtask check` holds the feature to dev-dependencies, so no product build has them.
 
 #[cfg(not(any(test, feature = "testkit")))]
 pub use off::{Delay, at};
@@ -24,6 +23,14 @@ pub use on::{Delay, Hit, Installed, Schedule, at, install};
 /// kind, in each hardware arm (VA-API's, NVDEC's and VideoToolbox's) and each session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Point {
+    /// The wait for the hardware's decode of a picture into the arm's own memory, before any
+    /// write of it into memory the guest reads: NVDEC's wait on `cuvidGetDecodeStatus`, before
+    /// the frame's map and copies, and VA-API's sync of a decode surface (`vaSyncSurface2`), the
+    /// video-processing runs issued behind it waiting at [`Point::WriteWait`] as before. A Mac
+    /// host's VideoToolbox decode has no wait of ours to delay. The decode is answered done only
+    /// once the delay has passed since the wait began, by the arm's own wait and by the question
+    /// `Lingering` asks of the work kept past its deadline alike.
+    DecodeWait,
     /// The wait for the hardware's write into memory the guest reads: VA-API's video processing
     /// into an import of a guest buffer or a device cache, NVDEC's copies into registered guest
     /// pages or a device cache, the device's GPU copy of a Mac host's VideoToolbox picture into a
@@ -33,6 +40,11 @@ pub enum Point {
     /// `Lingering` asks of the work kept past its deadline alike, as a device that is that slow
     /// answers.
     WriteWait,
+    /// The wait for the hardware's encode of a picture: NVENC's lock of its bitstream buffer, and
+    /// VA-API's sync of its coded buffer. The encode is answered done only once the delay has
+    /// passed since the wait began, by the arm's own wait and to the work kept past its deadline
+    /// alike.
+    EncodeWait,
     /// Before a decoder session emits a picture's answer (`Demt`, a tile's `TDem`): the session's
     /// thread waits the delay out, as a slow host thread would.
     Answer,
@@ -43,12 +55,20 @@ pub enum Point {
 
 impl Point {
     /// Every point, in their order.
-    pub const ALL: [Point; 3] = [Point::WriteWait, Point::Answer, Point::Rels];
+    pub const ALL: [Point; 5] = [
+        Point::DecodeWait,
+        Point::WriteWait,
+        Point::EncodeWait,
+        Point::Answer,
+        Point::Rels,
+    ];
 
     /// Its name in a schedule's text.
     pub fn name(self) -> &'static str {
         match self {
+            Point::DecodeWait => "decode-wait",
             Point::WriteWait => "write-wait",
+            Point::EncodeWait => "encode-wait",
             Point::Answer => "answer",
             Point::Rels => "rels",
         }
@@ -63,6 +83,8 @@ mod off {
     /// No delay.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Delay;
+
+    const _: () = assert!(size_of::<Delay>() == 0);
 
     impl Delay {
         /// No delay.
@@ -391,7 +413,8 @@ mod tests {
         let _installed = install(schedule, Arc::clone(&clock) as Arc<dyn Runtime>);
         let delay = at(Point::Answer);
         let waited = StdRuntime::thread("delay-waiter", move || delay.wait()).unwrap();
-        std::thread::sleep(Duration::from_millis(20));
+        // It looked at the clock twice: it found its delay not passed, and waits on.
+        assert!(clock.wait_for_looks(2, Duration::from_secs(10), || waited.is_finished()));
         assert!(!waited.is_finished(), "ended before its delay");
         clock.advance(Duration::from_secs(6));
         waited.join().unwrap();

@@ -96,12 +96,17 @@ typedef uint32_t (*RgfxForwardBatch)(void *context, const void *messages, uint32
 /// A command queue's publish the kext makes after the held messages it posts (the accelerator's
 /// SubmitBatch with its publish): the queue, its submission ring's new producer, whether its
 /// command buffer is one the host answers at the doorbell (rung for a walking ring too), and
-/// whether that doorbell names RGFX_DOORBELL_ASKS.
+/// whether that doorbell names RGFX_DOORBELL_ASKS; and the buffer's seqno with the `writeCount`
+/// surfaces it writes, two words each at `writes` (RgfxRegion::noteSurfaceWrites), which the kext
+/// names once it has published.
 struct RgfxQueuePublish {
 	uint64_t queue;
 	uint64_t producer;
 	bool answered;
 	bool asks;
+	uint64_t seqno;
+	const uint64_t *writes;
+	uint32_t writeCount;
 };
 
 /// Hands `bytes` bytes of held messages to the kext as RgfxForwardBatch does, and with them
@@ -134,6 +139,11 @@ struct RgfxPublishVia {
 	RgfxRingWriter *control = nullptr;
 	uint64_t queue = 0;
 	bool refused = false;
+	/// The surfaces the buffer writes, for the publish to name (RgfxQueuePublish::writes), at most
+	/// kRgfxPublishWrites; `named` is set where the route published the buffer, and named them.
+	const uint64_t *writes = nullptr;
+	uint32_t writeCount = 0;
+	bool named = false;
 };
 
 /// How long a message RgfxRingWriter::postLater() holds waits at most for others to go with it:
@@ -141,24 +151,6 @@ struct RgfxPublishVia {
 constexpr uint64_t kRgfxLaterNs = 1000000;
 
 struct RgfxRingLater;
-
-/// While one lives on a thread, the postLater() calls the thread makes arm no timer: the timers
-/// they would have armed are armed as it ends, each then posting what is held setBatch's time
-/// later at most. A command buffer's delivery holds one from the release of what the buffer kept
-/// to its waiters' release, so the arm, a wake of the dispatch manager's thread (about 15 us of
-/// the delivery's on a 780M host, 11-14), comes after the waiters are let go, not before.
-class RgfxRingLaterArms {
-public:
-	RgfxRingLaterArms();
-	~RgfxRingLaterArms();
-	RgfxRingLaterArms(const RgfxRingLaterArms &) = delete;
-	RgfxRingLaterArms &operator=(const RgfxRingLaterArms &) = delete;
-
-private:
-	friend class RgfxRingWriter;
-	RgfxRingLaterArms *m_outer;
-	std::vector<std::shared_ptr<RgfxRingLater>> m_arms;
-};
 
 class RgfxRingWriter {
 public:
@@ -218,8 +210,11 @@ public:
 
 	/// Posts a texture over a pages buffer as tryPost does, through the answered route where one
 	/// is set (setAnswered), which returns once the device made the texture, so the process
-	/// writes the buffer's bytes only after the make; else as tryPost.
-	bool tryPostAnswered(uint32_t type, const void *message, uint32_t size, uint64_t *out_seqno);
+	/// writes the buffer's bytes only after the make, `*out_status` (when not null) the status of
+	/// the device's COMPLETE: RGFX_STATUS_OK where it made the texture, RGFX_STATUS_REFUSED where
+	/// it did not, kRgfxNoAnswer where no COMPLETE came back. Else as tryPost.
+	bool tryPostAnswered(uint32_t type, const void *message, uint32_t size, uint64_t *out_seqno,
+	                     uint32_t *out_status = nullptr);
 
 	/// Where a forwarding writer posts a known pipeline create (RgfxForwardDeferred) and takes
 	/// its answer (RgfxAwaitAnswer), both called with `context`: the kext's deferred submit,
@@ -249,7 +244,7 @@ public:
 	/// others where the writer batches (setBatch): held, to go in the order held before anything
 	/// the writer posts after it (each tryPost, tryPostKnown and tryPostShared posts the held first),
 	/// at flushLater(), once the held reach the batch's bytes, or setBatch's time after the first
-	/// held (after the end of the RgfxRingLaterArms the thread that held it was in, where it was).
+	/// held.
 	/// Else, or for a message larger than a batch, posted as tryPost() posts it. True once
 	/// held or posted; false, holding nothing more, where the held had to go first to make room
 	/// and the route refused them. A held message the route refuses stays held, first, and the
@@ -330,16 +325,12 @@ public:
 	uint32_t dataSize() const { return m_dataSize; }
 
 	/// The ring's room events, which the queue's reader hands over and stops at the device's
-	/// stop: set once, before the first post. `records` where the device's word holds
-	/// RGFX_FEATURE_SUBMIT_ROOM, so the host posts its room records there; without them a post
-	/// sleeps between looks, and the events only end its wait at the stop. A forwarding writer
-	/// takes none.
-	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room, bool records = true)
+	/// stop: set once, before the first post. A writer with none sleeps between looks. A
+	/// forwarding writer takes none.
+	void setRoomEvents(std::shared_ptr<RgfxRingRoomEvents> room)
 	{
-		if (m_header != nullptr) {
+		if (m_header != nullptr)
 			m_room = std::move(room);
-			m_roomRecords = records;
-		}
 	}
 
 	/// Where the device's word holds RGFX_FEATURE_DOORBELL_ASKS: a post that rings for a command
@@ -373,7 +364,7 @@ private:
 	                 const std::function<void(uint64_t)> &beforePublish);
 
 	// Counts one sleep of post's from `from` (byRecord: a room record ended it), and logs the
-	// counts at the first sleep and then at most every second.
+	// counts at the first sleep and then at most once a minute.
 	void noteSleep(std::chrono::steady_clock::time_point from, bool byRecord);
 	// The room line, with the counts `seen`.
 	void logSleeps(const RgfxRingRoomSleeps &seen) const;
@@ -383,8 +374,7 @@ private:
 	std::shared_ptr<RgfxRingLater> m_later;
 
 	std::shared_ptr<RgfxRingRoomEvents> m_room; // setRoomEvents'
-	bool m_roomRecords = false;                 // setRoomEvents': the host posts room records
-	// The posts' sleeps for room, under m_sleepsLock, logged at the first, at most every second
+	// The posts' sleeps for room, under m_sleepsLock, logged at the first, at most once a minute
 	// after it (post), and once more as the writer goes where sleeps came since the last line.
 	std::mutex m_sleepsLock;
 	RgfxRingRoomSleeps m_sleeps;

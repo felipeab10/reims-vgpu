@@ -19,13 +19,13 @@
  * so the host has long let the old pin go. Both start at the context's bases,
  * which the accelerator kext hands out. Where the device and the kext took
  * RGFX_FEATURE_PRIVATE_BLOCKS, a Private object's address lies instead in a
- * block of addresses the host gives the context (allocPrivateAddress): the
- * same rules hold inside the blocks. Texture resource ids are shared
+ * block of addresses the host gives the context (allocPrivateAddress), its
+ * buffers' and its heaps' in blocks apart: the same rules hold inside the
+ * blocks. Texture resource ids are shared
  * by every process on the host's one device, whose ids end below
  * RGFX_RESOURCE_ID_LIMIT, so they come in chunks the kext hands out on demand
- * from one pool for the guest (of RGFX_RESOURCE_ID_SMALL_CHUNK ids where it
- * took RGFX_FEATURE_SMALL_ID_CHUNKS, else RGFX_RESOURCE_ID_CHUNK), and an id
- * goes back to the process's chunks when its texture goes: Metal gives a
+ * from one pool for the guest, RGFX_RESOURCE_ID_SMALL_CHUNK ids each, and an
+ * id goes back to the process's chunks when its texture goes: Metal gives a
  * texture's id back as the texture goes too.
  *
  * This is our own code: it knows nothing of Apple's Metal SPI. The Metal device
@@ -51,19 +51,24 @@ typedef uint64_t RgfxObjId;
 /// device-placed texture's `heap_obj_id`, for one).
 static const RgfxObjId RGFX_OBJ_NONE = 0;
 
+/// What a Private block is taken to hold (RgfxPrivateTake::holds), which the host may give it
+/// memory for: buffers alone, or anything, a heap among it, whose textures the host lays out as
+/// its GPU likes them.
+enum class RgfxPrivateHolds : uint32_t {
+	Anything = RGFX_PRIVATE_HOLDS_ANYTHING,
+	Buffers = RGFX_PRIVATE_HOLDS_BUFFERS,
+};
+
 /// The three number lines one device's context hands out: object ids, GPU
 /// addresses and texture resource ids. Every method is safe to call from any
 /// thread (Metal creates objects on the app's threads).
 class RgfxIdSpace {
 public:
 	/// A source of chunks of texture resource ids: it hands `*first_id`, the
-	/// first id of a chunk the process holds from now on (the accelerator
-	/// kext's), and `*ids`, how many ids the chunk holds, or leaves `*ids` 0 for
-	/// a chunk of the source's size (setResourceIdSource); or it answers false
-	/// where none is left. Called with `context`. The grant's own size is the
-	/// chunk's, so a process names only the ids the kext granted it whatever it
-	/// took the device's features to be.
-	typedef bool (*ResourceIdChunkFn)(void *context, uint64_t *first_id, uint64_t *ids);
+	/// first id of a chunk of RGFX_RESOURCE_ID_SMALL_CHUNK ids the process holds
+	/// from now on (the accelerator kext's), or answers false where none is left.
+	/// Called with `context`.
+	typedef bool (*ResourceIdChunkFn)(void *context, uint64_t *first_id);
 
 	/// A space whose GPU addresses are the `address_span` bytes from
 	/// `address_base`. Object ids start at 1 (0 is [`RGFX_OBJ_NONE`]). Until a
@@ -84,14 +89,10 @@ public:
 	/// texture is gone. 0, and an id of no chunk the process holds, are ignored.
 	void freeResourceId(uint64_t id);
 
-	/// Where new chunks of texture resource ids come from from now on, each of
-	/// `chunk_ids` ids where the source does not say how many its chunk holds:
-	/// RGFX_RESOURCE_ID_SMALL_CHUNK, or RGFX_RESOURCE_ID_CHUNK. A chunk whose
-	/// first id is not a multiple of its size past 1, whose size is not whole
-	/// small chunks of at most RGFX_RESOURCE_ID_CHUNK ids, or that holds an id
-	/// the process holds or one past the pool, is no chunk.
-	void setResourceIdSource(ResourceIdChunkFn source, void *context,
-	                         uint64_t chunk_ids = RGFX_RESOURCE_ID_CHUNK);
+	/// Where new chunks of texture resource ids come from from now on. A first id
+	/// that is no chunk's of the pool, or one of a chunk the process holds, is no
+	/// chunk.
+	void setResourceIdSource(ResourceIdChunkFn source, void *context);
 
 	/// The GPU address of an object of `size` bytes the host pins there, aligned up
 	/// to `align` (a power of two, at least 1) and to a kAddressGranule. Each pick
@@ -107,16 +108,18 @@ public:
 	/// once its object's destroy has gone to the host (posted, or held to go before
 	/// anything the process posts after it). An address no live pick starts at, 0
 	/// included, is ignored. A Private block left with no pick is given back to the
-	/// source, past the one empty block the space keeps for its next picks.
+	/// source, past the one empty block the space keeps for the next picks of each kind
+	/// (RgfxPrivateHolds).
 	void freeAddress(uint64_t address);
 
 	/// A source of Private blocks (the accelerator kext's PrivateTake and
 	/// PrivateGive, RGFX_FEATURE_PRIVATE_BLOCKS): `take` hands a block of at least
-	/// `size` bytes, its GPU address and its length, or answers false where the
-	/// host has none; `give` hands one back, once no object lies in it. Called with
+	/// `size` bytes for what it `holds`, its GPU address and its length, and whether every block of
+	/// the host's holds anything all the same (`*mixes`, RGFX_PRIVATE_MIXES), or answers false where
+	/// the host has none; `give` hands one back, once no object lies in it. Called with
 	/// `context`, and never with the space's lock held.
-	typedef bool (*PrivateTakeFn)(void *context, uint64_t size, uint64_t *gpu_address,
-	                              uint64_t *length);
+	typedef bool (*PrivateTakeFn)(void *context, uint64_t size, RgfxPrivateHolds holds,
+	                              uint64_t *gpu_address, uint64_t *length, bool *mixes);
 	typedef void (*PrivateGiveFn)(void *context, uint64_t gpu_address, uint64_t length);
 
 	/// Where Private blocks come from from now on. Called once, before any
@@ -128,8 +131,15 @@ public:
 
 	/// The GPU address of a Private object of `size` bytes (a Private buffer, a heap
 	/// that is not Shared, a Managed buffer's GPU copy), as allocAddress picks one,
-	/// but in a Private block the context holds where a block source is set: next
-	/// fit through the blocks held, in address order, then round from the first;
+	/// but in a Private block the context holds where a block source is set. The object is one that
+	/// a block for what it `holds` takes: a heap, whose textures the host lays there, `Anything`,
+	/// and a buffer `Buffers`. The blocks taken for each are apart, so no heap ever lies in a block
+	/// of the buffers', which the host refuses, nor a buffer in one of the heaps', where the host
+	/// needs them so. Where the last block it gave came with its word that it mixes
+	/// (PrivateTakeFn), both kinds lie in the blocks for anything, that one among them, so the room
+	/// a heap leaves takes buffers. The word is the last answer's: a VM resumed on another host
+	/// learns it anew at its next take, and no pick made before moves. Next
+	/// fit through the blocks held for it, in address order, then round from the first;
 	/// where none has room, a new block of kPrivateBlockBytes. A pick whose span and
 	/// alignment are more than that takes a block of their own length, which holds
 	/// that pick alone and goes back at its free. With a `blockAlign`, the pick in a block
@@ -138,8 +148,11 @@ public:
 	/// own address is aligned only to the host's granule (a heap, whose textures the
 	/// host binds at their alignment in that memory). Where no source is set, or the
 	/// source has no block, allocAddress's pick in the context's range at `align`
-	/// alone (the refusal logged once). 0 where no address is left.
-	uint64_t allocPrivateAddress(uint64_t size, uint64_t align, uint64_t blockAlign = 0);
+	/// alone (the refusal logged once). 0 where no address is left. `*elsewhere`, where asked for,
+	/// is set where a source is set and the pick lies in none of its blocks: the host makes that
+	/// object at an address of its own, not at the pick.
+	uint64_t allocPrivateAddress(RgfxPrivateHolds holds, uint64_t size, uint64_t align,
+	                             uint64_t blockAlign = 0, bool *elsewhere = nullptr);
 
 	/// The bytes of addresses the space asks a Private block for: 16 MiB,
 	/// metal2vulkan-runtime's unit (`MemoryClass::block_len`), which rt's block maker
@@ -193,39 +206,51 @@ private:
 	// Whether a pick found no room, which is logged once.
 	bool m_addressesFull = false;
 
-	// The Private blocks, under m_addressLock: each held block by address, its length, its
-	// live picks and whether it is one pick's own; their free ranges by start, never joined
-	// across two blocks, none in a block of one pick's own; the live picks' spans by start; and
+	// The Private blocks taken for one kind of object (RgfxPrivateHolds), under m_addressLock: each
+	// held block by address, its length, its live picks and whether it is one pick's own; their
+	// free ranges by start, never joined across two blocks, none in a block of one pick's own; and
 	// where the next pick looks first.
 	struct PrivateBlock {
 		uint64_t length = 0;
 		uint64_t picks = 0;
 		bool own = false;
 	};
-	// The block `address` lies in, or end. Caller holds m_addressLock.
-	std::map<uint64_t, PrivateBlock>::iterator privateBlockOf(uint64_t address);
-	std::map<uint64_t, PrivateBlock> m_privateBlocks;
-	std::map<uint64_t, uint64_t> m_privateFree;
-	std::map<uint64_t, uint64_t> m_privatePicks;
-	uint64_t m_privateCursor = 0;
+	struct PrivateSet {
+		std::map<uint64_t, PrivateBlock> blocks;
+		std::map<uint64_t, uint64_t> free;
+		uint64_t cursor = 0;
+		// The block `address` lies in, or the blocks' end.
+		std::map<uint64_t, PrivateBlock>::iterator blockOf(uint64_t address);
+	};
+	// A live pick: its span, and the set whose block it lies in.
+	struct PrivatePick {
+		uint64_t span = 0;
+		RgfxPrivateHolds holds = RgfxPrivateHolds::Anything;
+	};
+	PrivateSet &privateSet(RgfxPrivateHolds holds)
+	{
+		return holds == RgfxPrivateHolds::Buffers ? m_privateBuffers : m_privateAnything;
+	}
+	PrivateSet m_privateBuffers, m_privateAnything;
+	// Whether the last take's answer said that the host mixes (PrivateTakeFn): a buffer's pick then
+	// looks through m_privateAnything's blocks too.
+	bool m_privateMixes = false;
+	std::map<uint64_t, PrivatePick> m_privatePicks;
 	PrivateTakeFn m_privateTake = nullptr;
 	PrivateGiveFn m_privateGive = nullptr;
 	void *m_privateContext = nullptr;
 	// Whether a take found no block, which is logged once.
 	std::atomic<bool> m_privateRefused{false};
 
-	// The texture resource ids, under m_idsLock, by small chunk (small chunk k
-	// holds ids 1 + k * 16 to 16 + k * 16; a chunk of 64 is four): those the
-	// process holds, in the order taken, and each one's free ids, bit i for its
-	// id 1 + k * 16 + i.
+	// The texture resource ids, under m_idsLock, by chunk (chunk k holds ids
+	// 1 + k * 16 to 16 + k * 16): those the process holds, in the order taken, and
+	// each one's free ids, bit i for its id 1 + k * 16 + i.
 	std::mutex m_idsLock;
 	std::vector<uint32_t> m_chunks;
 	uint16_t m_freeIds[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
 	bool m_heldChunks[RGFX_RESOURCE_ID_SMALL_CHUNKS] = {};
 	ResourceIdChunkFn m_chunkSource = nullptr;
 	void *m_chunkSourceContext = nullptr;
-	// How many ids each chunk from the source holds, or the pool's, with none.
-	uint64_t m_chunkIds = RGFX_RESOURCE_ID_CHUNK;
 	// With no source: the next chunk of the pool.
 	uint32_t m_nextLocalChunk = 0;
 };

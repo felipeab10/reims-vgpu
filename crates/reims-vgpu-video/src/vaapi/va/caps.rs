@@ -1,6 +1,5 @@
 //! What a VA driver says it can do: its profiles and entrypoints, and for
-//! each pair the render-target formats, sizes, surface formats and, for
-//! video processing, filters.
+//! each pair the render-target formats, sizes and surface formats.
 //!
 //! A display keeps the driver's first answer to each of these queries
 //! ([`Answers`]), and `Display::open` asks them all on the thread that
@@ -254,8 +253,6 @@ pub struct ConfigCapabilities {
     /// The surface attributes of a config of this pair, or the error
     /// making one gave.
     pub surfaces: Result<SurfaceCapabilities, String>,
-    /// For video processing, `vaQueryVideoProcFilters`.
-    pub proc_filters: Option<Result<Vec<i32>, String>>,
 }
 
 /// `vaQuerySurfaceAttributes` of one config.
@@ -316,7 +313,7 @@ const ATTRIBUTES: [ffi::VAConfigAttribType; 8] = [
 /// Every attribute any query of this crate asks of a pair: [`ATTRIBUTES`],
 /// the decoders', and the encoders' (`encoder::caps`),
 /// so that [`Display::prime`] has the answer to each before a session asks.
-const ASKED_ATTRIBUTES: [ffi::VAConfigAttribType; 18] = [
+const ASKED_ATTRIBUTES: [ffi::VAConfigAttribType; 11] = [
     ffi::VAConfigAttribRTFormat,
     ffi::VAConfigAttribMaxPictureWidth,
     ffi::VAConfigAttribMaxPictureHeight,
@@ -325,14 +322,7 @@ const ASKED_ATTRIBUTES: [ffi::VAConfigAttribType; 18] = [
     ffi::VAConfigAttribEncPackedHeaders,
     ffi::VAConfigAttribEncMaxRefFrames,
     ffi::VAConfigAttribEncMaxSlices,
-    enc::VAConfigAttribEncSliceStructure,
     enc::VAConfigAttribEncQualityRange,
-    enc::VAConfigAttribEncIntraRefresh,
-    enc::VAConfigAttribEncSkipFrame,
-    enc::VAConfigAttribEncROI,
-    enc::VAConfigAttribEncRateControlExt,
-    enc::VAConfigAttribMaxFrameSize,
-    enc::VAConfigAttribPredictionDirection,
     enc::VAConfigAttribEncHEVCFeatures,
     enc::VAConfigAttribEncHEVCBlockSizes,
 ];
@@ -538,9 +528,10 @@ impl Display {
     }
 
     /// Everything the driver reports: each profile's entrypoints with
-    /// their attributes, surface formats and filters, and the image
-    /// formats. Makes and destroys a config (and, for video processing, a
-    /// context) per pair.
+    /// their attributes and surface formats, and the image formats. Makes and
+    /// destroys a config per pair, and no context: a video-processing one makes
+    /// the driver's whole processor, which nothing here asks for
+    /// ([`Display::proc_filters`]).
     pub fn capabilities(&self) -> Result<Capabilities, Error> {
         let mut configs = Vec::new();
         for profile in self.profiles()? {
@@ -549,10 +540,6 @@ impl Display {
                 let surfaces = self
                     .surface_capabilities(profile, entrypoint)
                     .map_err(|e| e.to_string());
-                let proc_filters = (entrypoint == Entrypoint::VIDEO_PROC).then(|| {
-                    self.proc_filters(profile, entrypoint)
-                        .map_err(|e| e.to_string())
-                });
                 configs.push(ConfigCapabilities {
                     profile,
                     entrypoint,
@@ -565,7 +552,6 @@ impl Display {
                     max_ref_frames: values[6],
                     max_slices: values[7],
                     surfaces,
-                    proc_filters,
                 });
             }
         }
@@ -631,8 +617,12 @@ impl Display {
         Ok(caps)
     }
 
-    fn proc_filters(&self, profile: Profile, entrypoint: Entrypoint) -> Result<Vec<i32>, Error> {
-        let config = Config::new(self, profile, entrypoint, &mut [])?;
+    /// The driver's video-processing filters (`vaQueryVideoProcFilters`), as
+    /// `VAProcFilterType`s. It makes a video-processing context to ask, which
+    /// no device's open does: the arm uses no filter, and only the probe
+    /// (`examples/vaapi-probe.rs`) lists them.
+    pub fn proc_filters(&self) -> Result<Vec<i32>, Error> {
+        let config = Config::new(self, Profile::NONE, Entrypoint::VIDEO_PROC, &mut [])?;
         let context = Context::new(self, config, 1920, 1080, &mut [])?;
         // va_vpp.h: VAProcFilterCount entries are enough.
         let mut filters = vec![0; 16];
@@ -726,14 +716,13 @@ pub(crate) struct Context {
 }
 
 /// What a decoder's context is made of and for, which decides whether a context kept on
-/// Windows is taken back for it ([`Context::new_decoder`]): its config's profile and its
-/// attributes' types and values, in the order given, the format and size of its pool's
-/// surfaces, and the references its decoder is sized by.
+/// Windows is taken back for it ([`Context::new_decoder`]): its config's profile, the format of
+/// its pool's surfaces, which its config's render targets are of too, their depth and size, and
+/// the references its decoder is sized by.
 #[cfg(windows)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ContextShape {
     profile: Profile,
-    attribs: Vec<(ffi::VAConfigAttribType, u32)>,
     format: SurfaceFormat,
     bits: u8,
     width: u32,
@@ -762,18 +751,29 @@ pub(crate) struct KeptContext {
 impl KeptContext {
     /// Destroys the context, as [`Context`]'s drop does, behind the releases asked for before,
     /// and lets go of its config and its pool, whose teardowns are asked for behind it.
-    pub(super) fn destroy(self, display: &Display) {
+    pub(super) fn destroy(self) {
         let KeptContext {
             id, config, pool, ..
         } = self;
         // SAFETY: made by vaCreateContext on this display, destroyed once, here, before its
         // config and its pool's surfaces, whose teardowns are asked for behind this as they drop.
-        display.release(move |raw| unsafe {
+        config.display.end(move |raw| unsafe {
             ffi::vaDestroyContext(raw, id);
         });
         drop(config);
         drop(pool);
     }
+
+    /// The display it was made on.
+    pub(super) fn display(&self) -> &Display {
+        &self.config.display
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many contexts this thread asked a driver for.
+    static MADE_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Context {
@@ -786,6 +786,8 @@ impl Context {
         height: u32,
         render_targets: &mut [ffi::VASurfaceID],
     ) -> Result<Self, Error> {
+        #[cfg(test)]
+        MADE_HERE.with(|made| made.set(made.get() + 1));
         let config = config.into();
         let mut id = ffi::VA_INVALID_ID;
         let size = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
@@ -819,16 +821,15 @@ impl Context {
         })
     }
 
-    /// A decoder's context, on a config of `profile`, the entrypoint `VLD` and `attribs`, and
-    /// the pool of surfaces of `format`, holding samples of `bits` (`SurfacePool::new_of_depth`),
-    /// `width` by `height`, that its decoder decodes into. The
+    /// A decoder's context, on a config of `profile`, the entrypoint `VLD` and `format`'s
+    /// render targets, and the pool of surfaces of `format`, holding samples of `bits`
+    /// (`SurfacePool::new_of_depth`), `width` by `height`, that its decoder decodes into. The
     /// pool makes no surface until a picture needs one (`SurfacePool::get`), so the context has
     /// no render targets, and a decoder whose every picture is decoded into a target over the
     /// caller's memory makes no surface at all. On Windows the context is kept on drop, with its
     /// config and its pool, while another context lives or a decoder cache's idle epoch holds it
     /// (`Display::cache_decoders`), and taken back, with them, by a decoder of its shape
-    /// (`ContextShape`): the same profile and attributes, the
-    /// same format, depth and size, and the same `references`, the count the picture parameters carry
+    /// (`ContextShape`): the same profile, format, depth and size, and the same `references`, the count the picture parameters carry
     /// that the driver sizes its decoder by (H.264's `num_ref_frames`, HEVC's
     /// `sps_max_dec_pic_buffering_minus1`). So beside a live context a decoder of a shape kept
     /// makes no config, pool or context, and one let go destroys none
@@ -850,7 +851,6 @@ impl Context {
     pub(crate) fn new_decoder(
         display: &Display,
         profile: Profile,
-        attribs: &mut [ffi::VAConfigAttrib],
         (format, bits): (SurfaceFormat, u8),
         (width, height): (u32, u32),
         references: u32,
@@ -858,7 +858,6 @@ impl Context {
         #[cfg(windows)]
         let shape = ContextShape {
             profile,
-            attribs: attribs.iter().map(|a| (a.type_, a.value)).collect(),
             format,
             bits,
             width,
@@ -879,7 +878,11 @@ impl Context {
         }
         #[cfg(unix)]
         let _ = references;
-        let config = Config::new(display, profile, Entrypoint::VLD, attribs)?;
+        let mut attribs = [ffi::VAConfigAttrib {
+            type_: ffi::VAConfigAttribRTFormat,
+            value: format.rt_format(),
+        }];
+        let config = Config::new(display, profile, Entrypoint::VLD, &mut attribs)?;
         let pool =
             SurfacePool::new_of_depth(display, format, bits, width, height, made_with_context())?;
         let mut targets = pool.ids();
@@ -890,6 +893,11 @@ impl Context {
             context.decoder = Some((shape, pool.clone()));
         }
         Ok((context, pool))
+    }
+
+    /// Whether a picture of the context was ended ([`Self::first_end`]).
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
     }
 
     /// Whether no picture of the context was ended before: `true` once,
@@ -934,5 +942,30 @@ impl Drop for Context {
         // context's.
         #[cfg(windows)]
         drop(pool);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a device's open asks of the driver's capabilities makes no context, so it neither
+    /// waits for the driver to make a video processor nor meets what the driver does wrong there
+    /// (docs/video/bugs.md, U46). The probe's question makes one, and is answered.
+    #[test]
+    #[ignore = "needs a VA-API GPU: run on the VA-API host"]
+    fn asking_what_the_driver_does_makes_no_context() {
+        let display = crate::vaapi::va::teardown::display();
+        let made = || MADE_HERE.with(std::cell::Cell::get);
+        let before = made();
+        let capabilities = display.capabilities().expect("the driver's capabilities");
+        assert_eq!(made(), before, "the capabilities made a context");
+        if capabilities
+            .find(Profile::NONE, Entrypoint::VIDEO_PROC)
+            .is_some()
+        {
+            display.proc_filters().expect("the driver's filters");
+            assert_eq!(made(), before + 1);
+        }
     }
 }

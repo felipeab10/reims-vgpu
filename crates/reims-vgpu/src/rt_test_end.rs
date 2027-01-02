@@ -22,26 +22,33 @@
 //! failed test, running no exit handler: the test fails, rather than its process exiting with
 //! the device live.
 //!
+//! So a test takes the process's platform on its own thread first. A first use on another
+//! thread (one the test spawns) keeps no hold on the test's thread, and the device outlives the
+//! test: on an RTX 2080 (NVIDIA 620.85.02) under Khronos' validation layer 1.4.363.0,
+//! `graphics::decode::cmdbuf`'s test of a queue's 100 begun buffers, which took it on the thread
+//! that begins them, printed ok and then died of `SIGSEGV` in 2 of 5 processes, rt's reaper
+//! thread fetching an instruction from an unmapped address, and in none of 5 without the layer
+//! (**measured**, 2026-12-14). In a process run with `--exact`, [`process_platform`] fails such a
+//! test at that first use, with a panic naming the rule.
+//!
 //! The hold is strong, so that a platform's last hold is never a thread's that nothing joins: a
-//! thread the test's drops left holding the platform (a decoder's watch over its waiting
-//! command buffers, a VA display's call thread) drops it after the let-go, when its drop finds
-//! no device. Held weakly, the hold missed a drop already running elsewhere, as an `Arc`'s last
-//! drop takes its strong count to zero before the value's drop runs: on an RTX 3090 (NVIDIA
-//! 620.70.06), `graphics::decode::cmdbuf`'s test of the platform's own indices printed ok, then
-//! died of `SIGSEGV` with the decoder's `reims-vgpu.graphics-event-waits` thread inside
-//! `vkDestroyDevice`, in the platform's drop and its let-go, while the main thread ran
-//! `libEGL_nvidia.so.0`'s exit handler (**measured** from its core, 1 of 2440 tests under the
-//! suite's load, 2026-11-20); on a 780M, NVIDIA's driver installed beside RADV, the same test
-//! died after ok with its main thread fetching an instruction from an unmapped address
-//! (**measured**, the kernel's log, 1 of 2427 tests). And on an
-//! i9-13900H's Iris Xe, with NVIDIA 620.70.06 installed beside Mesa 26.2.6, a VA display's call
-//! thread so dropped the last hold of `graphics::vaapi`'s tests of writes into dma-buf caches,
-//! its let-go closing the Vulkan loader beside the exit's handlers: they printed ok and died of
-//! `SIGSEGV` in 3 of 9 processes, at `libEGL_nvidia.so.0` + 0xa28c2 after its link map was
-//! destroyed (**measured**, `LD_DEBUG=files`, 2026-11-20; docs/lessons.md). The NVIDIA crate
-//! keeps the first runtime it is opened with, and so the platform in it, for the process's life
-//! (its waits' `RUNTIME`): an NVDEC or NVENC test's platform is let go of here and never
-//! dropped.
+//! thread the test's drops left holding the platform (a VA display's call thread, say) drops it
+//! after the let-go, when its drop finds no device. Held weakly, the hold missed a drop already
+//! running elsewhere, as an `Arc`'s last drop takes its strong count to zero before the value's
+//! drop runs: on an RTX 3090 (NVIDIA 620.70.06), `graphics::decode::cmdbuf`'s test of the
+//! platform's own indices printed ok, then died of `SIGSEGV` with a thread of the decoder's, one
+//! since gone, inside `vkDestroyDevice`, in the platform's drop and its let-go, while the main
+//! thread ran `libEGL_nvidia.so.0`'s exit handler (**measured** from its core, 1 of 2440 tests
+//! under the suite's load, 2026-11-20); on a 780M, NVIDIA's driver installed beside RADV, the same
+//! test died after ok with its main thread fetching an instruction from an unmapped address
+//! (**measured**, the kernel's log, 1 of 2427 tests). And on an i9-13900H's Iris Xe, with NVIDIA
+//! 620.70.06 installed beside Mesa 26.2.6, a VA display's call thread so dropped the last hold of
+//! `graphics::vaapi`'s tests of writes into dma-buf caches, its let-go closing the Vulkan loader
+//! beside the exit's handlers: they printed ok and died of `SIGSEGV` in 3 of 9 processes, at
+//! `libEGL_nvidia.so.0` + 0xa28c2 after its link map was destroyed (**measured**, `LD_DEBUG=files`,
+//! 2026-11-20; docs/lessons.md). The NVIDIA crate keeps the first runtime it is opened with, and so
+//! the platform in it, for the process's life (its waits' `RUNTIME`): an NVDEC or NVENC test's
+//! platform is let go of here and never dropped.
 //!
 //! Unix only: Windows runs a thread's destructors under the loader lock, which a thread started
 //! or joined there waits for. There a test's process exits with the device as before.
@@ -68,6 +75,7 @@ pub(crate) fn platform() -> Arc<RtPlatform> {
 mod end {
     use std::cell::{Cell, RefCell};
     use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
@@ -79,6 +87,15 @@ mod end {
     /// The status the process ends with where a device outlived [`BOUND`]: libtest's for a
     /// failed test.
     const FAILED: i32 = 101;
+
+    /// The panic of a first use of the process's platform off the test's thread
+    /// ([`process_platform`]).
+    const OFF_THE_TEST_S_THREAD: &str = "reims-vgpu: the process's platform was first \
+        taken off the test's thread, so the test's end cannot let go of its device before the \
+        process exits: take it on the test's thread first (rt_test_end)";
+
+    /// Whether the test's thread kept the process's platform ([`process_platform`]).
+    static KEPT: AtomicBool = AtomicBool::new(false);
 
     thread_local! {
         /// The platforms whose devices go as this thread ends: the test's thread's alone.
@@ -123,12 +140,11 @@ mod end {
         }
     }
 
-    /// Whether this thread is the one libtest runs the process's test on: the process was run
-    /// with `--exact`, as nextest runs each test, and the thread is named as one of its
-    /// arguments.
-    fn is_the_test_s_thread() -> bool {
+    /// The process's arguments where it was run with `--exact`, as nextest runs each test; none
+    /// otherwise.
+    fn exact_args() -> &'static [String] {
         static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-        let names = NAMES.get_or_init(|| {
+        NAMES.get_or_init(|| {
             let args: Vec<String> = (std::env::args_os())
                 .filter_map(|arg| arg.into_string().ok())
                 .collect();
@@ -137,7 +153,14 @@ mod end {
             } else {
                 Vec::new()
             }
-        });
+        })
+    }
+
+    /// Whether this thread is the one libtest runs the process's test on: the process was run
+    /// with `--exact`, as nextest runs each test, and the thread is named as one of its
+    /// arguments.
+    fn is_the_test_s_thread() -> bool {
+        let names = exact_args();
         (std::thread::current().name()).is_some_and(|name| names.iter().any(|arg| arg == name))
     }
 
@@ -157,10 +180,18 @@ mod end {
     }
 
     /// The process's platform, at each use ([`crate::singleton::platform`]): kept at its first
-    /// use on the test's thread.
+    /// use on the test's thread. In a process run with `--exact`, a first use on another thread
+    /// before the test's thread kept it panics with [`OFF_THE_TEST_S_THREAD`]: nothing would let
+    /// go of its device before the process exits (the module docs).
     pub(crate) fn process_platform(platform: &Arc<RtPlatform>) {
-        if !LOOKED.replace(true) {
+        if LOOKED.replace(true) {
+            return;
+        }
+        if is_the_test_s_thread() {
             keep(platform);
+            KEPT.store(true, Ordering::SeqCst);
+        } else if !exact_args().is_empty() && !KEPT.load(Ordering::SeqCst) {
+            panic!("{OFF_THE_TEST_S_THREAD}");
         }
     }
 }
@@ -180,8 +211,7 @@ mod tests {
     use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CommandQueue as _};
     use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
     use reims_vgpu_vulkan::core::platform::types::NsRange;
-    use reims_vgpu_vulkan::core::raise::OnFault;
-    use reims_vgpu_vulkan::core::testkit::death::{exit_signal, no_core_at_spawn};
+    use reims_vgpu_vulkan::core::testkit::child::{exit_signal, no_core_at_spawn};
     use reims_vgpu_vulkan::rt_platform::{RtDevice, RtObj};
 
     use crate::platform::ApiPlatform;
@@ -190,6 +220,8 @@ mod tests {
         "rt_test_end::tests::on_vulkan_a_test_s_rt_device_goes_before_its_process_exits";
     const A_THREAD_S: &str =
         "rt_test_end::tests::on_vulkan_a_platform_a_thread_drops_last_has_no_device_by_the_exit";
+    const OFF_THREAD_S: &str =
+        "rt_test_end::tests::a_process_platform_first_taken_off_the_test_s_thread_fails_the_test";
     const CHILD: &str = "RVG_RT_TEST_END_CHILD";
     /// The child's line from its exit handler.
     const AT_EXIT: &str = "the rt device at the exit: torn down";
@@ -212,24 +244,19 @@ mod tests {
     fn worked(platform: &RtPlatform) -> RtObj<RtDevice> {
         const LEN: u64 = 1 << 20;
         let device = platform.metal_device(None).expect("the rt device");
-        let buffer = device
-            .new_buffer_of_length(OnFault::Die, LEN, 0)
-            .unwrap()
-            .unwrap();
+        let buffer = device.new_buffer_of_length(LEN, 0).unwrap();
         let queue = device.new_command_queue().unwrap();
-        let cb = queue.command_buffer(OnFault::Die).unwrap().unwrap();
-        let blit = cb.blit_encoder(OnFault::Die).unwrap().unwrap();
+        let cb = queue.command_buffer().unwrap();
+        let blit = cb.blit_encoder().unwrap();
         let fill = BlitCmd::FillBuffer {
             buffer: &buffer,
             range: NsRange::new(0, LEN),
             value: 0x5a,
         };
-        blit.encode(OnFault::Die, fill).unwrap().go_on();
-        blit.encode(OnFault::Die, BlitCmd::EndEncoding)
-            .unwrap()
-            .go_on();
-        cb.commit(OnFault::Die).unwrap();
-        cb.wait_until_completed(OnFault::Die).unwrap();
+        blit.encode(fill).go_on();
+        blit.encode(BlitCmd::EndEncoding).go_on();
+        cb.commit().unwrap();
+        cb.wait_until_completed();
         assert!(COUNTERS.set(device.rt().counters()).is_ok());
         // SAFETY: a handler that takes nothing and returns, as `atexit` asks.
         assert_eq!(unsafe { libc::atexit(at_exit) }, 0);
@@ -319,5 +346,36 @@ mod tests {
             return;
         }
         its_child_s_device_went_before_the_exit(A_THREAD_S);
+    }
+
+    /// A test whose spawned thread takes the process's platform before the test's thread did
+    /// fails, at that use, with the panic naming the rule (`end::process_platform`): the test's
+    /// end could not let go of the platform's device before the exit. The child is this test run
+    /// again as nextest runs it, whose spawned thread takes the platform; taking it makes no
+    /// device, so the test holds no GPU.
+    #[test]
+    fn a_process_platform_first_taken_off_the_test_s_thread_fails_the_test() {
+        if std::env::var_os(CHILD).is_some() {
+            let taken = std::thread::Builder::new()
+                .spawn(|| drop(<RtPlatform as ApiPlatform>::process()))
+                .unwrap()
+                .join();
+            if let Err(panic) = taken {
+                std::panic::resume_unwind(panic);
+            }
+            return;
+        }
+        let out = no_core_at_spawn(&mut Command::new(std::env::current_exe().unwrap()))
+            .args(["--exact", OFF_THREAD_S, "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("the process's platform was first taken off the test's thread"),
+            "the child failed at its thread's use: {:?}\n{stderr}",
+            out.status,
+        );
+        assert_eq!(out.status.code(), Some(101), "{stderr}");
     }
 }

@@ -1,9 +1,9 @@
 // Native tests of the order of the boot-time install's steps on a full system
 // (src/rgfx_place.h): the install, the placement, and what each leaves where
 // Metal looks for the bundle when a step fails or a pass ends early. Over real
-// directories in a scratch directory, with the calls a user process has in
-// place of the kext's VNOP calls, each of which a test can make fail. Build and
-// run with `make test`.
+// directories in a scratch directory, with the calls a user process has in place
+// of the kext's VNOP calls, each of which a test can make fail. Build and run
+// with `make test`.
 #include "rgfx_place.h"
 #include "rgfx_tree.h"
 
@@ -149,8 +149,8 @@ struct PosixPlace {
 	}
 };
 
-// One pass on a full system as RgfxGateInstall.cpp's doInstall runs it: the
-// install, then the placement whatever the install's outcome.
+// One pass on a full system as RgfxGateInstall.cpp's doInstall runs it where the bundle is
+// not current: the install, then the placement whatever the install's outcome.
 bool pass(PosixPlace &fs) {
 	const bool ok = rgfx_install(fs, container.c_str(), bundle.c_str(), stage.c_str(), placed.c_str());
 	rgfx_place(fs, placeDir.c_str(), bundle.c_str(), placed.c_str());
@@ -190,6 +190,7 @@ void reset() {
 	assert(rgfx_tree_remove(fs, p, sizeof(p)));
 	mkdir(p, 0755);
 	mkdir((scratch + "/sys/System").c_str(), 0755);
+	mkdir((scratch + "/sys/Elsewhere").c_str(), 0755);
 }
 
 } // namespace
@@ -236,6 +237,40 @@ int main() {
 		PosixPlace fs;
 		rgfx_place(fs, placeDir.c_str(), bundle.c_str(), placed.c_str());
 		assert(fs.noted(kRgfxNoteLinkInPlace) && isLink(bundle) && found() == "new");
+	}
+
+	// The place cleared under a placed system (an update removed the placed tree): the link
+	// dangles and Metal finds no bundle; the next pass, whose install the missing executable
+	// asks for (installNeeded), writes the tree at the link's path, places it and links it again.
+	{
+		TreeFs tfs;
+		char p[1024];
+		snprintf(p, sizeof(p), "%s", placeDir.c_str());
+		assert(rgfx_tree_remove(tfs, p, sizeof(p)));
+		assert(isLink(bundle) && found().empty());
+		PosixPlace fs;
+		fs.version = "again";
+		assert(pass(fs));
+		assert(isLink(bundle) && found() == "again");
+		assert(read(placed + "/Contents/MacOS/exec") == "again");
+		assert(fs.noted(kRgfxNotePlaced) && absent(stage));
+	}
+
+	// A link that names a tree outside the bundle's place: the install removes the link alone, and
+	// the new tree is placed and linked.
+	reset();
+	mkdir(container.c_str(), 0755);
+	{
+		const std::string other = scratch + "/sys/Elsewhere/reims-graphics.bundle";
+		PosixPlace old;
+		old.version = "old";
+		assert(old.stage(other.c_str()));
+		assert(::symlink(other.c_str(), bundle.c_str()) == 0 && found() == "old");
+		PosixPlace fs;
+		assert(pass(fs));
+		assert(fs.noted(kRgfxNotePlaced) && isLink(bundle) && found() == "new");
+		assert(read(placed + "/Contents/MacOS/exec") == "new" && absent(stage));
+		assert(read(other + "/Contents/MacOS/exec") == "old");
 	}
 
 	// A failed swap on a placed system: the same.

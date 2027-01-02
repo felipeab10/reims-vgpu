@@ -4,8 +4,8 @@
  * doorbell, the process's context and its window.
  *   - The window (RgfxAcceleratorUserClientWindow.cpp): the range of the process where its part
  *     of the region lies, each byte at the window's base plus its region offset. The kext maps
- *     in only what is the client's: its blocks, the shared blocks of the surface planes it
- *     holds and the scanout it is granted, and nothing of the rings, the device page or another
+ *     in only what is the client's: its blocks and the shared blocks of the surface planes it
+ *     holds, and nothing of the rings, the device page or another
  *     process's. The bundle's RgfxRegion and RgfxRingWriter write rings and resources there,
  *     in place in the device's memory. The device info comes from a selector.
  *   - externalMethod(kRgfxAccelMethodDoorbell): writes a ring id to RGFX_REG_DOORBELL
@@ -38,6 +38,10 @@ public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type,
 	                  OSDictionary *properties) override;
 	bool start(IOService *provider) override;
+	// The device is going (its PCI function pulled out): the completion waiters return now. IOKit
+	// stops a client only once its calls in flight have returned, and the bundle's completion
+	// thread sleeps in one (kRgfxAccelMethodWaitCompletions) until stop's releaseContext.
+	bool willTerminate(IOService *provider, IOOptionBits options) override;
 	void stop(IOService *provider) override;
 	IOReturn clientClose() override;
 	IOReturn clientDied() override;
@@ -58,11 +62,12 @@ public:
 	// (RgfxWindowSpans.hpp), before the process learns of it; unmapSpan maps the window's own
 	// bytes back over the span, read-only, before the span can be anyone else's. Any thread; the
 	// window's lock alone, which a caller may take under the accelerator's context or surface
-	// lock. mapSpan fails, the op it serves with it, where the window is closed or the span is not
-	// one; an unmapSpan that cannot map the window back closes the window. The span is mapped
-	// write-back, or write-combined where `writeCombined` (the bytes the process only writes,
-	// allocBlock's), from the region's descriptor for those spans
-	// (RgfxAccelerator::copyWriteCombinedRegion), and write-back where that is missing.
+	// lock. mapSpan fails, the op it serves with it, where the window is closed, or left to the
+	// process (leaveMappings), or the span is not one; an unmapSpan that cannot map the window back
+	// closes the window, and one with no window maps nothing back. The span is mapped write-back,
+	// or write-combined where `writeCombined` (the bytes the process only writes, allocBlock's),
+	// from the region's descriptor for those spans (RgfxAccelerator::copyWriteCombinedRegion), and
+	// write-back where that is missing.
 	IOReturn mapSpan(UInt64 offset, UInt64 length, bool writeCombined = false);
 	void unmapSpan(UInt64 offset, UInt64 length);
 
@@ -70,18 +75,16 @@ public:
 	// no other process is given (RgfxBlockTable).
 	bool isWindowServer() const { return windowServer; }
 
-	// A shared event's port's calls (RgfxSharedEventUserClient), for the port's caller `caller`
-	// in its context `ctx`: whether this client holds that context open for that task
-	// (rgfxPortCallerHolds); and the export and the import, each an ask of this client's, so its
-	// close waits for them, posted on the control ring and answered by the device: the export's
-	// SHARED_EVENT_NAME of the caller's shared event `eventId` as `name`, its status in
-	// `*status` and whether it was posted in `*posted`; the import's SHARED_EVENT_IMPORT of the
-	// caller's new shared event `eventId` from `name`, its status and the event's value in
-	// `*status` and `*value`, destroyed behind where the device did not answer in time. Each
-	// names the caller's queue `listen`, which must be one of this client's.
-	// kIOReturnBadArgument where the context is not this client's or is closing, or `listen` is no
-	// queue of it; else postLifecycle's return.
-	bool holdsContext(task_t caller, UInt64 ctx);
+	// A shared event's export and import in this client's context `ctx`
+	// (RgfxAccelerator::exportSharedEventToken and importSharedEventToken), each an ask of this
+	// client's, so its close waits for them, posted on the control ring and answered by the
+	// device: the export's SHARED_EVENT_NAME of the caller's shared event `eventId` as `name`, its
+	// status in `*status` and whether it was posted in `*posted`; the import's SHARED_EVENT_IMPORT
+	// of the caller's new shared event `eventId` from `name`, its status and the event's value in
+	// `*status` and `*value`, destroyed behind where the device did not answer in time. Each names
+	// the caller's queue `listen`, which must be one of this client's. kIOReturnBadArgument where
+	// the context is not this client's or is closing, or `listen` is no queue of it; else
+	// postLifecycle's return.
 	IOReturn exportSharedEvent(UInt64 ctx, UInt64 eventId, UInt64 listen, UInt64 name,
 	                           UInt32 *status, bool *posted);
 	IOReturn importSharedEvent(UInt64 ctx, UInt64 eventId, UInt64 listen, UInt64 name,
@@ -98,29 +101,11 @@ public:
 	                             bool *posted);
 	IOReturn importSharedTexture(UInt64 ctx, UInt64 objId, UInt64 resourceId, UInt64 name,
 	                             UInt32 *status, RgfxTextureDescriptor *desc);
-	// IOConnectAddClient(this client's connection, port), which the bundle calls before it calls
-	// on a port it was handed: kIOReturnSuccess where the port is a shared event's port of this
-	// client's accelerator (rgfxPortIsShareOf), kIOReturnBadArgument where it is another user
-	// client. The kernel looks the port up in the caller's space and sends it nothing, and
-	// answers kIOReturnBadArgument itself for a port that is no IOKit connection, so a send right
-	// of another process's own port is refused at once, where an IOKit call made on it kills the
-	// caller (measured on the 5300M and the 630, oracle_events connect). Connects nothing.
-	IOReturn connectClient(IOUserClient *client) override;
-
-	// A diagnostic's (RgfxAcceleratorContexts.cpp, nameAgedClients): the IOSurface of ID
-	// `surfaceId` as this client's process finds it (rgfxSurfaceLocksLookup), retained, or null.
-	// Inside an ask (beginAsk), which the close waits out, so the process's task outlives the
-	// lookup; null, `*asked` false, where the context is not open or its close has begun.
-	OSObject *lookupSurfaceOfProcess(uint32_t surfaceId, bool *asked);
 
 	// Dispatch our selectors (the doorbell).
 	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
 	                        IOExternalMethodDispatch *dispatch, OSObject *target,
 	                        void *reference) override;
-
-	// RGFX DIAG (Wall-2 trace; remove before merge): log the legacy dispatch paths.
-	IOExternalMethod *getTargetAndMethodForIndex(IOService **targetP, UInt32 index) override;
-	IOExternalTrap *getTargetAndTrapForIndex(IOService **targetP, UInt32 index) override;
 
 private:
 	static IOReturn doorbellMethod(OSObject *target, void *reference,
@@ -135,7 +120,16 @@ private:
 	IOReturn submitBatchMethod(IOExternalMethodArguments *arguments);
 	IOReturn takeAnswersMethod(IOExternalMethodArguments *arguments);
 	IOReturn waitCompletionsMethod(IOExternalMethodArguments *arguments);
-	void releaseContext();
+	// Charges `ns` of the process's GPU time (RgfxGpuTime.hpp), on its completion thread with no
+	// lock held: to the client's total, published as AppUsage at most once a second, and to the
+	// device's busy time.
+	void chargeGpu(uint64_t ns);
+	// The completion waiters return, and no ring of the client's wakes it any more.
+	void closeCompletions();
+	// Lets go of the context. Where the device went (`deviceGone`: stop, with the accelerator
+	// terminated under the client, its PCI function pulled out), every mapping the process has of
+	// the device goes to the process as it is (leaveMappings), and not out of it.
+	void releaseContext(bool deviceGone = false);
 	// An ask the close must not overtake begins (RgfxAskGate.hpp): false where the context is not
 	// open or its close has begun, else `*ctx` is the context it asks for. endAsk ends one begun,
 	// waking the close where it was the last. Under no lock; each takes listLock.
@@ -155,6 +149,16 @@ private:
 	// at the release, before the context's blocks go.
 	IOReturn openWindow();
 	void closeWindow();
+	// Where the device went (releaseContext): the window with every span in it, the pool blocks
+	// and the doorbell page go to the process itself, each mapping a send right of the task's
+	// (exportObjectToClient), and stay mapped until the process exits. IOKit lets go of a
+	// terminated client while its process still runs (seen at a withdrawal: the client's free
+	// came at once, and WindowServer then faulted reading a surface's header in its window), and
+	// the process goes on reading and writing there (a commit, a texture's release, a Shared
+	// buffer's contents). The device is spent for the boot, so nothing in them goes to another
+	// process. The client holds none of them from here: mapSpan finds no window, and unmapSpan,
+	// closeWindow, closeDoorbellPage and closePoolBlocks find nothing to take out.
+	void leaveMappings();
 	// Binds a doorbell page of BAR 4 to the context and maps it into the task at the context's
 	// open, where the bundle asks for it (kRgfxAccelMethodOpenContext's seventh output);
 	// closeDoorbellPage unmaps it at the release, with the window, and then has it unbound and
@@ -162,8 +166,6 @@ private:
 	void openDoorbellPage();
 	void closeDoorbellPage();
 	IOReturn deviceInfoMethod(IOExternalMethodArguments *arguments);
-	// Every CPU's PAT (kRgfxAccelMethodCpuPats), on x86-64.
-	IOReturn cpuPatsMethod(IOExternalMethodArguments *arguments);
 	// The Shared pool's blocks (kRgfxAccelMethodPoolTake, kRgfxAccelMethodPoolGive,
 	// RgfxPoolBlocks.hpp): a take maps a block into the process and lists it, a give takes it off
 	// the list and out of the process and gives it back; closePoolBlocks takes every one out of
@@ -210,7 +212,7 @@ private:
 	// them, never wait behind another thread's wait for the device.
 	//
 	// The asks a close must not overtake (a surface's block, a pages block, a block, a chunk of
-	// resource ids, a queue, the scanout's grant) are counted under listLock (`asks`,
+	// resource ids, a queue) are counted under listLock (`asks`,
 	// RgfxAskGate.hpp) and run beside each other, under no lock of the client's but a queue's
 	// create, which takes queueLock among the queue creates and destroys for the queue list. The
 	// close waits for those in flight before it takes queueLock, and none begins after.
@@ -250,9 +252,16 @@ private:
 	UInt64 completionCount;
 	bool completionsClosed;
 
+	// The process's GPU time charged so far (chargeGpu), added atomically; and, the completion
+	// thread's (its one caller in the bundle), the uptime in nanoseconds the charges have reached
+	// (rgfxGpuCharge) and that of the last AppUsage published, 0 before the first.
+	volatile SInt64 gpuChargedNs;
+	UInt64 gpuChargedUntilNs;
+	UInt64 gpuLastPublishNs;
+
 	// Under windowLock: the window's memory and its mapping in the task, its base there and its
-	// size, null and 0 while closed; how many spans were mapped in and taken back, and the time
-	// it took, logged at the close.
+	// size, null and 0 while closed or left to the process (leaveMappings); how many spans were
+	// mapped in and taken back, and the time it took, logged at the close.
 	IOLock *windowLock;
 	IOBufferMemoryDescriptor *windowMemory;
 	IOMemoryMap *windowMap;
@@ -260,9 +269,13 @@ private:
 	UInt64 windowSize;
 	UInt64 grants;
 	UInt64 grantNs;
+	UInt64 grantMaxNs;
 	UInt64 revokes;
 	UInt64 revokeNs;
+	UInt64 revokeMaxNs;
 
+	// The client's task, a reference of its own from initWithTask to free: leaveMappings may hand
+	// the task its mappings from the termination's thread, as the process exits.
 	task_t task;
 	// Whether the task is WindowServer (initWithTask), whose blocks may take the reserve the
 	// others are never given (RgfxBlockTable).

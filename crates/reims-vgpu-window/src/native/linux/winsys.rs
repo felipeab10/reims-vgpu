@@ -41,7 +41,6 @@ pub(crate) fn window_system(sink: Option<&dyn FrameSink>) -> Choice {
     };
     let choice = choose(Some(asked.answers()));
     log::info!(
-        target: "reims_vgpu_window",
         "the windows' GPU presents to a window of the Wayland compositor: {}; of the X server: \
          {}; the windows open through {}",
         said(asked.wayland.as_ref(), "no compositor"),
@@ -54,6 +53,7 @@ pub(crate) fn window_system(sink: Option<&dyn FrameSink>) -> Choice {
             Choice::Sdls => "SDL's own pick",
             Choice::X11 => "X11",
             Choice::Neither => "neither, so no window opens",
+            Choice::NoWindowSystem => "none, as there is no window system, so no window opens",
         }
     );
     choice

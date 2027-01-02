@@ -6,17 +6,33 @@
 //! # A block
 //!
 //! On a source that gives Private blocks (metal2vulkan-runtime's device), a take is one block of
-//! the source's ([`BlockSource::take_block`] of [`MemoryClass::Private`]): device memory no one
-//! maps, at the block's own GPU address, the whole of it the context's (the take's length rounded
-//! up to rt's 64 KiB, carved from one of its 16 MiB allocations where it fits, else the start of an
-//! allocation of its own: [`super::BLOCK_LEN`]). The guest asks for blocks of [`UNIT_LEN`], rt's
-//! allocation unit, each a range of an allocation rt's block maker may have made ahead of need; an
-//! object whose span is longer takes a block of its own length, which rt allocates in the take
-//! ([`SPAN_CODE`]). On a source with none (`HostBlocks`, the testkit platform's), a block is a
-//! range of addresses the host picks ([`HostAddresses::private`], `[2^44, 2^45)`) with no memory
-//! of its own, the take's length rounded up to [`TAKE_ALIGN`]: the platform makes each object the
-//! guest places there as it makes one at the guest's own picks, and pins it at its address.
-//! Nothing here zeroes anything: the decoder makes each Private buffer zeroed at its create.
+//! the source's ([`BlockSource::take_private_block`]): device memory no one maps, at the block's
+//! own GPU address, the whole of it the context's (the take's length rounded up to rt's 64 KiB,
+//! carved from one of its 16 MiB allocations where it fits, else the start of an allocation of its
+//! own: [`super::BLOCK_LEN`]). The guest asks for blocks of [`UNIT_LEN`], rt's allocation unit,
+//! each a range of an allocation rt's block maker may have made ahead of need; an object whose span
+//! is longer takes a block of its own length, which rt allocates in the take ([`SPAN_CODE`]). On a
+//! platform with no source (the testkit's), a block is a range of addresses the host picks
+//! ([`HostAddresses::private`], `[2^44, 2^45)`) with no memory of its own, the take's length
+//! rounded up to [`TAKE_ALIGN`]: the platform makes each object the guest places there as it makes
+//! one at the guest's own picks, and pins it at its address. Nothing here zeroes anything: the
+//! decoder makes each Private buffer zeroed at its create.
+//!
+//! # What a block holds
+//!
+//! A take says what the guest will place in its block ([`BlockHolds`]): anything, or buffers alone,
+//! whose block the source may give of memory no heap's texture can lie in
+//! ([`BlockSource::take_private_block`]). The ledger keeps the word with the block, and a heap is
+//! refused in a block of buffers ([`PrivateBlocks::buffers_alone`]).
+//!
+//! Few GPUs need the two kinds apart, and apart they cost memory: what a heap leaves free in its
+//! block takes no buffer. So a source whose memory is the same for both says that it mixes
+//! ([`BlockSource::mixes`]), the ledger then takes and keeps every block as one for anything,
+//! whatever the take said, and the answer tells the guest ([`PrivateBlocks::mixes`],
+//! `RGFX_PRIVATE_MIXES`), which lays both kinds in the same blocks from then on. A snapshot's
+//! blocks keep the words they were saved with, on a source that says otherwise too: a block that
+//! holds both goes on holding both, and one taken for buffers alone refuses heaps still. The host's
+//! own picks, where there is no source, are kept apart.
 //!
 //! # A take
 //!
@@ -39,12 +55,12 @@
 //! is no timeout. A take whose context closed, or that the reset or the release ended, before its
 //! answer is never answered, and the block its worker took goes back to the source.
 //!
-//! The device's degradation counts (docs/conventions.md) carry the takes by cause: those that
+//! The counts line (docs/conventions.md) carries the takes by cause: those that
 //! waited behind their context's earlier take ([`QUEUED_CODE`]), those taken from the source on
 //! their worker ([`SOURCED_CODE`], and [`SOURCED_US_CODE`], the source's time for them, summed),
 //! those of them longer than [`UNIT_LEN`] ([`SPAN_CODE`], and [`SPAN_US_CODE`], the source's
-//! time for them, summed), and the longest a take held the thread that carried it out
-//! ([`LANE_US_MOST_CODE`]).
+//! time for them, summed), those of them for buffers alone ([`BUFFERS_CODE`]), and the longest a
+//! take held the thread that carried it out ([`LANE_US_MOST_CODE`]).
 //!
 //! # A give, a close and a reset
 //!
@@ -58,15 +74,16 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use reims_vgpu_vulkan::answer::{count_kind, count_kind_by};
+use reims_vgpu_vulkan::answer::{Most, count_measure, count_measure_by};
 use reims_vgpu_vulkan::exit_gate;
 
 use super::addresses::HostAddresses;
-use super::{BlockId, BlockSource, Live, MemoryClass, PoolNow, Threads};
+use super::{BlockHolds, BlockId, BlockSource, Live, PoolNow, Threads};
+use crate::refused::Refused;
+use crate::snapshot_bytes::{Reader, Writer};
 
 /// A block's length is a multiple of this: 64 KiB, the wire's `RGFX_PRIVATE_BLOCK_ALIGN`.
 pub const TAKE_ALIGN: u64 = 64 << 10;
@@ -100,6 +117,11 @@ pub const SPAN_CODE: &str = "private-take-span";
 /// The code whose count is the source's time for the takes of [`SPAN_CODE`], in microseconds,
 /// summed.
 pub const SPAN_US_CODE: &str = "private-take-span-us";
+
+/// The code of a take for buffers alone ([`BlockHolds::Buffers`]) its worker took from the source,
+/// counted once each, among [`SOURCED_CODE`]'s; none where the source mixes
+/// ([`BlockSource::mixes`]).
+pub const BUFFERS_CODE: &str = "private-take-buffers";
 
 /// The code whose count is the longest a take held the thread that carried it out, in
 /// microseconds ([`PrivateBlocks::take`]'s own time, its answer's post among it where it answers
@@ -138,12 +160,33 @@ pub(crate) struct HeldRef {
     serial: u64,
 }
 
+/// A Private block as a snapshot's header carries it. The bytes of one a source gave follow the
+/// header ([`PrivateBlocks::write_bytes`]).
+#[derive(Clone, Debug)]
+pub(crate) struct PrivateBlockSnapshot {
+    pub(crate) gpu_address: u64,
+    pub(crate) context: u32,
+    pub(crate) len: u64,
+    pub(crate) serial: u64,
+    pub(crate) holds: BlockHolds,
+    pub(crate) capture: Option<super::BlockCapture>,
+}
+
+/// Complete snapshot of all contexts' Private blocks.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PrivateBlocksSnapshot {
+    pub(crate) serial: u64,
+    pub(crate) blocks: Vec<PrivateBlockSnapshot>,
+}
+
 /// A context's block.
 #[derive(Debug)]
 struct Held {
     context: u32,
     len: u64,
     serial: u64,
+    /// What its take said the guest places in it.
+    holds: BlockHolds,
     /// Given back or let go of at its context's close, freed once the device's answer is due.
     going: bool,
     /// The source's block it is, where the source gave one; `None` for the host's pick.
@@ -156,6 +199,7 @@ struct Job {
     life: u64,
     /// Its length, a multiple of [`TAKE_ALIGN`].
     len: u64,
+    holds: BlockHolds,
     answer: TakeAnswer,
 }
 
@@ -269,27 +313,31 @@ impl PrivateBlocks {
         }
     }
 
-    /// Context `context`'s new block of at least `length` bytes (the module doc's "A take"),
-    /// given to `answer`: its GPU address and its length, a multiple of [`TAKE_ALIGN`]: `length`
-    /// rounded up to it, or the source's block's whole length rounded down to it. Answered at
-    /// once for a length of 0 or past [`TAKE_MAX`] ([`TakeError::Invalid`]) and for the host's
-    /// pick; else on the context's worker, after its earlier takes. A take of a valid length
-    /// after the device's release is never answered.
-    pub(crate) fn take(&self, context: u32, length: u64, answer: TakeAnswer) {
+    /// Context `context`'s new block of at least `length` bytes (the module doc's "A take"), for
+    /// what it `holds`, given to `answer`: its GPU address and its length, a multiple of
+    /// [`TAKE_ALIGN`]: `length` rounded up to it, or the source's block's whole length rounded down
+    /// to it. Answered at once for a length of 0 or past [`TAKE_MAX`] ([`TakeError::Invalid`]) and
+    /// for the host's pick; else on the context's worker, after its earlier takes. A take of a
+    /// valid length after the device's release is never answered.
+    pub(crate) fn take(&self, context: u32, length: u64, holds: BlockHolds, answer: TakeAnswer) {
         let started = (self.inner.now)();
-        self.carry_out(context, length, answer);
+        self.carry_out(context, length, holds, answer);
         let took = (self.inner.now)().saturating_duration_since(started);
         lane_time(took);
     }
 
     /// [`Self::take`]'s work, untimed.
-    fn carry_out(&self, context: u32, length: u64, answer: TakeAnswer) {
+    fn carry_out(&self, context: u32, length: u64, holds: BlockHolds, answer: TakeAnswer) {
         let Some(len) = length
             .checked_next_multiple_of(TAKE_ALIGN)
             .filter(|_| length != 0 && length <= TAKE_MAX)
         else {
             answer(Err(TakeError::Invalid));
             return;
+        };
+        let holds = match self.mixes() {
+            true => BlockHolds::Anything,
+            false => holds,
         };
         let mut st = self.inner.state.lock();
         if st.closed {
@@ -298,7 +346,7 @@ impl PrivateBlocks {
         if self.inner.source.is_none() {
             let picked = (st.addresses.pick(len))
                 .map(|at| {
-                    st.hold(at, context, len, None);
+                    st.hold(at, context, len, holds, None);
                     (at, len)
                 })
                 .ok_or(TakeError::Refused);
@@ -314,11 +362,12 @@ impl PrivateBlocks {
             busy: false,
         });
         if taker.busy || !taker.jobs.is_empty() {
-            count_kind(QUEUED_CODE);
+            count_measure(QUEUED_CODE);
         }
         taker.jobs.push_back(Job {
             life: taker.life,
             len,
+            holds,
             answer,
         });
         if taker.working {
@@ -333,9 +382,10 @@ impl PrivateBlocks {
             _live: Live::new(&self.inner.threads),
         };
         drop(st);
-        let spawned = std::thread::Builder::new()
-            .name("reims-vgpu.graphics-private-take".into())
-            .spawn(move || hold.run(context));
+        let spawned =
+            crate::singleton::spawn_off_wake_path("reims-vgpu.graphics-private-take", move || {
+                hold.run(context);
+            });
         if spawned.is_err() {
             // The hold went with the thread's closure.
             log::warn!("private blocks: no thread for context {context}'s takes: they are refused");
@@ -378,6 +428,45 @@ impl PrivateBlocks {
             at: gpu_address,
             serial: held.serial,
         })
+    }
+
+    /// The number of the source's block that context `context` holds, going or not, and that the
+    /// `length` bytes at GPU address `at` lie in (a pin of the context's there is a range of it);
+    /// `None` where it holds none that does (another context's, or a range of no block), or where
+    /// the block is the host's pick, which has no number (a ledger with no source). With `None`
+    /// for the context, a block any context holds.
+    pub(crate) fn block_of(&self, context: Option<u32>, at: u64, length: u64) -> Option<BlockId> {
+        let state = self.inner.state.lock();
+        let (&start, held) = state.held.range(..=at).next_back()?;
+        let inside = at
+            .checked_sub(start)
+            .and_then(|offset| offset.checked_add(length))
+            .is_some_and(|end| end <= held.len);
+        let holder = context.is_none_or(|context| held.context == context);
+        held.block.filter(|_| inside && holder)
+    }
+
+    /// Whether every block this ledger takes holds anything, whatever its take said (the module
+    /// doc's "What a block holds"): what each take's answer tells the guest.
+    pub(crate) fn mixes(&self) -> bool {
+        self.inner
+            .source
+            .as_ref()
+            .is_some_and(|source| source.mixes())
+    }
+
+    /// Whether any of the `length` bytes at GPU address `at` lie in a block for buffers alone that
+    /// context `context` holds, going or not, or that any context does where it is `None`.
+    pub(crate) fn buffers_alone(&self, context: Option<u32>, at: u64, length: u64) -> bool {
+        let end = at.saturating_add(length);
+        let state = self.inner.state.lock();
+        // The blocks share no byte, so in address order their ends rise too.
+        (state.held.range(..end).rev())
+            .take_while(|&(&start, held)| start.saturating_add(held.len) > at)
+            .any(|(_, held)| {
+                held.holds == BlockHolds::Buffers
+                    && context.is_none_or(|context| held.context == context)
+            })
     }
 
     /// Context `context` closed: its takes not yet answered end unanswered, and every block it
@@ -433,6 +522,241 @@ impl PrivateBlocks {
             blocks: released,
             bytes,
         }
+    }
+
+    /// The capture of the held block at `gpu_address`, `block` the source's block it is, which a
+    /// load takes it again at that address by; `None` on a ledger with no source, whose block is
+    /// addresses alone, which a load keeps. A source's block is device memory at its own GPU
+    /// address, which the guest's objects in it hold, and a load that took another block would
+    /// hand them different addresses: refused, with an error line, where the source gives no
+    /// capture, or the block is none of the source's.
+    fn block_capture(
+        &self,
+        gpu_address: u64,
+        block: Option<BlockId>,
+    ) -> Result<Option<super::BlockCapture>, Refused> {
+        let Some(source) = &self.inner.source else {
+            return Ok(None);
+        };
+        match block.and_then(|block| source.capture_block(block)) {
+            Some(capture) => Ok(Some(capture)),
+            None => {
+                let why = format!(
+                    "the Private block at GPU address {gpu_address:#x} has no capture, so no load \
+                     could take it again at that address"
+                );
+                Err(Refused::save(super::Error::HostResources, why))
+            }
+        }
+    }
+
+    /// Whether the held blocks as they are now pass a snapshot's refusal of a block with no
+    /// capture ([`Self::export_snapshot`]): refused, with its error line, at the first. Waits for
+    /// the ledger's state lock alone.
+    pub(crate) fn snapshot_check(&self) -> Result<(), Refused> {
+        let st = self.inner.state.lock();
+        for (&gpu_address, held) in &st.held {
+            if !held.going {
+                self.block_capture(gpu_address, held.block)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Waits until in-flight private take workers are idle, then
+    /// exports all held Private blocks; [`Self::write_bytes`] writes their bytes.
+    pub(crate) fn export_snapshot(&self) -> Result<PrivateBlocksSnapshot, Refused> {
+        let deadline = (self.inner.now)().saturating_add(Duration::from_secs(5));
+        loop {
+            let busy = {
+                let st = self.inner.state.lock();
+                st.takers.values().any(|t| t.busy || !t.jobs.is_empty())
+            };
+            if !busy {
+                break;
+            }
+            if (self.inner.now)() >= deadline {
+                return Err(Refused::save(
+                    super::Error::HostResources,
+                    "the contexts' takes of Private blocks were still busy after 5 s".to_owned(),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (entries, serial) = {
+            let st = self.inner.state.lock();
+            let entries: Vec<(PrivateBlockSnapshot, Option<BlockId>)> = (st.held.iter())
+                .filter(|(_, held)| !held.going)
+                .map(|(&gpu_address, held)| {
+                    let block = PrivateBlockSnapshot {
+                        gpu_address,
+                        context: held.context,
+                        len: held.len,
+                        serial: held.serial,
+                        holds: held.holds,
+                        capture: None,
+                    };
+                    (block, held.block)
+                })
+                .collect();
+            (entries, st.serial)
+        };
+        // Every block's capture is read first, and where one has none the save is refused
+        // before any block is read back.
+        let mut blocks = Vec::with_capacity(entries.len());
+        for (mut block, id) in entries {
+            block.capture = self.block_capture(block.gpu_address, id)?;
+            blocks.push(block);
+        }
+        Ok(PrivateBlocksSnapshot { serial, blocks })
+    }
+
+    /// The source's identity ([`BlockSource::replay_identity`]) for a snapshot of its blocks and of
+    /// the pool's: empty on a ledger with no source, whose blocks are addresses alone. Refused as
+    /// `refuse` says, a save's or a load's, where the source takes no block again: a load could
+    /// not give the guest its GPU memory at the addresses it holds.
+    pub(crate) fn replay_identity(
+        &self,
+        refuse: fn(super::Error, String) -> Refused,
+    ) -> Result<super::ReplayIdentity, Refused> {
+        match &self.inner.source {
+            None => Ok(super::ReplayIdentity::default()),
+            Some(source) => {
+                (source.replay_identity()).map_err(|why| refuse(super::Error::HostResources, why))
+            }
+        }
+    }
+
+    /// The GPU range of each block a context holds: its first address and its length.
+    pub(crate) fn gpu_ranges(&self) -> Vec<(u64, u64)> {
+        let st = self.inner.state.lock();
+        (st.held.iter())
+            .filter(|(_, held)| !held.going)
+            .map(|(&at, held)| (at, held.len))
+            .collect()
+    }
+
+    /// Whether its source takes a block again at its address in another process
+    /// ([`BlockSource::replay_identity`]); not where it has none.
+    ///
+    /// [`BlockSource::replay_identity`]: super::BlockSource::replay_identity
+    pub(crate) fn replays(&self) -> bool {
+        (self.inner.source.as_ref()).is_some_and(|source| source.replay_identity().is_ok())
+    }
+
+    /// The blocks of its source's for the objects the guest picks no place for
+    /// ([`super::object_blocks`]); `None` where it has no source.
+    pub(crate) fn object_blocks(&self) -> Option<super::object_blocks::ObjectBlocks> {
+        let source = self.inner.source.clone()?;
+        Some(super::object_blocks::ObjectBlocks::new(source))
+    }
+
+    /// Whether a context holds a block.
+    pub(crate) fn holds_blocks(&self) -> bool {
+        !self.inner.state.lock().held.is_empty()
+    }
+
+    /// Restores Private blocks at their exact Vulkan BDAs; [`Self::read_bytes`] gives them their
+    /// bytes. `identity` is the saving source's ([`super::ReplayIdentity::bytes`]).
+    pub(crate) fn import_snapshot(
+        &self,
+        snap: &PrivateBlocksSnapshot,
+        identity: &[u8],
+    ) -> Result<(), Refused> {
+        // On a source that gives blocks, a block with no capture would come back at another GPU
+        // address than the one the guest's objects hold: refused before any block is taken.
+        if self.inner.source.is_some()
+            && let Some(b) = snap.blocks.iter().find(|b| b.capture.is_none())
+        {
+            return Err(Refused::load(
+                super::Error::InvalidArgument,
+                format!(
+                    "the Private block at GPU address {:#x} has no capture, so it cannot be \
+                     taken again at that address",
+                    b.gpu_address
+                ),
+            ));
+        }
+        let mut taken =
+            (self.inner.source.clone()).map(|source| super::Replayed::new(source, identity));
+        let mut restored = Vec::with_capacity(snap.blocks.len());
+        for b in &snap.blocks {
+            let block_id = match &mut taken {
+                Some(taken) => {
+                    let cap = b.capture.ok_or(super::Error::InvalidArgument)?;
+                    Some(taken.take(cap)?.id)
+                }
+                None => None,
+            };
+            restored.push((b, block_id));
+        }
+        if let Some(taken) = taken {
+            taken.keep();
+        }
+        let mut st = self.inner.state.lock();
+        st.serial = st.serial.max(snap.serial);
+        st.held.clear();
+        for (b, block_id) in restored {
+            st.held.insert(
+                b.gpu_address,
+                Held {
+                    context: b.context,
+                    len: b.len,
+                    serial: b.serial,
+                    holds: b.holds,
+                    going: false,
+                    block: block_id,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The source's blocks of `snap`, in its order: none on a ledger with no source, whose blocks
+    /// have no bytes. Refused where one is not held.
+    fn blocks_of(&self, snap: &PrivateBlocksSnapshot) -> Result<Vec<BlockId>, Refused> {
+        if self.inner.source.is_none() {
+            return Ok(Vec::new());
+        }
+        let st = self.inner.state.lock();
+        (snap.blocks.iter())
+            .map(|b| {
+                let held = st.held.get(&b.gpu_address).filter(|held| held.len == b.len);
+                let block = held.and_then(|held| held.block);
+                block.ok_or_else(|| Refused::from(super::Error::HostResources))
+            })
+            .collect()
+    }
+
+    /// Writes the bytes of `snap`'s blocks ([`Self::export_snapshot`]), in its order, holding no
+    /// lock of the ledger's over a write. The guest and the GPU write none of them meanwhile.
+    pub(crate) fn write_bytes(
+        &self,
+        snap: &PrivateBlocksSnapshot,
+        to: &mut Writer<'_>,
+    ) -> Result<(), Refused> {
+        for block in self.blocks_of(snap)? {
+            if let Some(source) = &self.inner.source {
+                source.read_private_block(block, &mut |bytes| to.memory(bytes))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the bytes [`Self::write_bytes`] wrote into `snap`'s blocks
+    /// ([`Self::import_snapshot`]): after the load's object replay, whose new buffers may zero
+    /// theirs.
+    pub(crate) fn read_bytes(
+        &self,
+        snap: &PrivateBlocksSnapshot,
+        from: &mut Reader<'_>,
+    ) -> Result<(), Refused> {
+        for block in self.blocks_of(snap)? {
+            if let Some(source) = &self.inner.source {
+                source.write_private_block(block, &mut |bytes| from.memory(bytes))?;
+            }
+        }
+        Ok(())
     }
 
     /// The device's reset: every take not yet answered ends unanswered, and every block is freed
@@ -501,9 +825,9 @@ impl State {
         self.serial
     }
 
-    /// Context `context` holds the block of `len` bytes at `at`, the source's `block` or the
-    /// host's pick.
-    fn hold(&mut self, at: u64, context: u32, len: u64, block: Option<BlockId>) {
+    /// Context `context` holds the block of `len` bytes at `at`, taken for what it `holds`, the
+    /// source's `block` or the host's pick.
+    fn hold(&mut self, at: u64, context: u32, len: u64, holds: BlockHolds, block: Option<BlockId>) {
         let serial = self.next_serial();
         self.held.insert(
             at,
@@ -511,6 +835,7 @@ impl State {
                 context,
                 len,
                 serial,
+                holds,
                 going: false,
                 block,
             },
@@ -583,14 +908,15 @@ impl Inner {
             if let Some(taker) = st.takers.get_mut(&context) {
                 taker.busy = true;
             }
-            let (taken, took) = MutexGuard::unlocked(&mut st, || self.take_block(job.len));
+            let (taken, took) =
+                MutexGuard::unlocked(&mut st, || self.take_block(job.len, job.holds));
             if let Some(taker) = st.takers.get_mut(&context) {
                 taker.busy = false;
             }
             let stands = st.stands(context, job.life);
             let answer = match taken {
                 Ok((block, at, whole)) if stands => {
-                    st.hold(at, context, whole, Some(block));
+                    st.hold(at, context, whole, job.holds, Some(block));
                     Some(Ok((at, whole)))
                 }
                 Ok((block, ..)) => {
@@ -603,7 +929,7 @@ impl Inner {
                 Some(answer) => MutexGuard::unlocked(&mut st, || {
                     // Counted before the answer, so whoever has the answer reads the count.
                     if answer.is_ok() {
-                        sourced(context, job.len, took);
+                        sourced(context, job.len, job.holds, took);
                     }
                     (job.answer)(answer);
                 }),
@@ -624,11 +950,15 @@ impl Inner {
         }
     }
 
-    /// The source's block of at least `len` bytes, as a step of the library's (it may call the
-    /// driver), and how long the source took: its number, GPU address and whole length rounded
-    /// down to [`TAKE_ALIGN`]. Refused where the source refuses, or gives a block no take could
-    /// hold, which goes back.
-    fn take_block(&self, len: u64) -> (Result<(BlockId, u64, u64), TakeError>, Duration) {
+    /// The source's block of at least `len` bytes, for what it `holds`, as a step of the library's
+    /// (it may call the driver), and how long the source took: its number, GPU address and whole
+    /// length rounded down to [`TAKE_ALIGN`]. Refused where the source refuses, or gives a block no
+    /// take could hold, which goes back.
+    fn take_block(
+        &self,
+        len: u64,
+        holds: BlockHolds,
+    ) -> (Result<(BlockId, u64, u64), TakeError>, Duration) {
         let Some(_step) = exit_gate::step() else {
             // The process is exiting: the worker parks for good, its hold kept, gone for the
             // release's wait.
@@ -639,7 +969,7 @@ impl Inner {
             return (Err(TakeError::Refused), Duration::ZERO);
         };
         let started = (self.now)();
-        let taken = source.take_block(MemoryClass::Private, len);
+        let taken = source.take_private_block(len, holds);
         let took = (self.now)().saturating_duration_since(started);
         let block = match taken {
             Ok(info) if info.gpu_address == 0 || info.len < len => {
@@ -659,12 +989,16 @@ impl Inner {
     }
 }
 
-/// Counts a take of `len` bytes for `context` its worker took from the source in `took`, as a
-/// span where it is longer than [`UNIT_LEN`], with the first such take's line of each kind in
+/// Counts a take of `len` bytes for `context` its worker took from the source in `took`, as one
+/// for buffers alone where that is what it `holds`, and as a span where it is longer than
+/// [`UNIT_LEN`], with the first such take's line of each kind in
 /// every boot's log.
-fn sourced(context: u32, len: u64, took: Duration) {
-    count_kind(SOURCED_CODE);
-    count_kind_by(SOURCED_US_CODE, micros(took));
+fn sourced(context: u32, len: u64, holds: BlockHolds, took: Duration) {
+    if holds == BlockHolds::Buffers {
+        count_measure(BUFFERS_CODE);
+    }
+    count_measure(SOURCED_CODE);
+    count_measure_by(SOURCED_US_CODE, micros(took));
     log::info!(
         kind:% = SOURCED_CODE;
         "private blocks: context {context}'s take of {} MiB took {:.1} ms from the source, on \
@@ -673,8 +1007,8 @@ fn sourced(context: u32, len: u64, took: Duration) {
         took.as_secs_f64() * 1000.0
     );
     if len > UNIT_LEN {
-        count_kind(SPAN_CODE);
-        count_kind_by(SPAN_US_CODE, micros(took));
+        count_measure(SPAN_CODE);
+        count_measure_by(SPAN_US_CODE, micros(took));
         log::info!(
             kind:% = SPAN_CODE;
             "private blocks: context {context}'s span take of {} KiB, longer than the {} MiB \
@@ -686,18 +1020,13 @@ fn sourced(context: u32, len: u64, took: Duration) {
     }
 }
 
-/// The longest a take held the thread that carried it out, in microseconds, counted as
-/// [`LANE_US_MOST_CODE`]'s rise to it.
-static LANE_US_MOST: AtomicU64 = AtomicU64::new(0);
+/// The longest a take held the thread that carried it out, in microseconds.
+static LANE_US_MOST: Most = Most::new(LANE_US_MOST_CODE);
 
 /// Counts a take that held the thread that carried it out for `took`, where it is the longest
 /// yet.
 fn lane_time(took: Duration) {
-    let us = micros(took).max(1);
-    let before = LANE_US_MOST.fetch_max(us, Ordering::Relaxed);
-    if us > before {
-        count_kind_by(LANE_US_MOST_CODE, us.saturating_sub(before));
-    }
+    LANE_US_MOST.told(micros(took).max(1));
 }
 
 /// `d` in whole microseconds, saturated.
@@ -712,17 +1041,22 @@ fn micros(d: Duration) -> u64 {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use std::sync::LazyLock;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::Ordering;
     use std::sync::mpsc::{Receiver, RecvTimeoutError};
     use std::time::Instant;
 
     use super::super::addresses::{PRIVATE_BASE, PRIVATE_END};
     use super::super::tests::Hand;
-    use super::super::{BlockError, BlockInfo, MonoTime};
+    use super::super::{BlockError, BlockInfo, MemoryClass, MonoTime};
     use super::*;
+    use crate::platform::counted;
+    use crate::refused::kind;
 
     /// The length of the takes a [`Source`] holds while its gate is shut: 16 MiB.
     const GATED: u64 = 16 << 20;
+
+    /// The identity the tests' loads give, which a [`Source`] expects.
+    const IDENTITY: &[u8] = b"the test source";
 
     /// The worker's thread's name.
     const WORKER: &str = "reims-vgpu.graphics-private-take";
@@ -732,12 +1066,18 @@ mod tests {
     /// given back; a take of [`GATED`] bytes waits while its gate is shut.
     #[derive(Default)]
     struct Source {
-        next: AtomicU32,
+        next: std::sync::atomic::AtomicU64,
         out: Mutex<Vec<BlockId>>,
         back: Mutex<Vec<BlockId>>,
+        /// What each block handed out was taken for.
+        holds: Mutex<Vec<BlockHolds>>,
         refuse: std::sync::atomic::AtomicBool,
         gate: Mutex<Gate>,
         changed: Condvar,
+        /// How many more blocks it takes again at their addresses before it refuses.
+        replays: Mutex<usize>,
+        /// What [`BlockSource::mixes`] answers.
+        mixes: std::sync::atomic::AtomicBool,
     }
 
     /// A [`Source`]'s gate: whether it is shut, and how many takes wait at it.
@@ -783,6 +1123,10 @@ mod tests {
     }
 
     impl BlockSource for Source {
+        fn mixes(&self) -> bool {
+            self.mixes.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
         fn take_block(&self, class: MemoryClass, len: u64) -> Result<BlockInfo, BlockError> {
             assert_eq!(class, MemoryClass::Private);
             if len == GATED {
@@ -804,14 +1148,75 @@ mod tests {
                 id,
                 class,
                 len: len.next_multiple_of(1 << 20) + 0x400,
-                gpu_address: (1 << 40) + u64::from(n) * (1 << 30),
+                gpu_address: (1 << 40) + n * (1 << 30),
                 contents: None,
             })
+        }
+        fn take_private_block(&self, len: u64, holds: BlockHolds) -> Result<BlockInfo, BlockError> {
+            let block = self.take_block(MemoryClass::Private, len)?;
+            self.holds.lock().push(holds);
+            Ok(block)
         }
         fn release_block(&self, block: BlockId) -> Result<(), BlockError> {
             self.back.lock().push(block);
             Ok(())
         }
+        fn take_block_replayed(
+            &self,
+            cap: super::super::BlockCapture,
+            identity: &[u8],
+        ) -> Result<BlockInfo, BlockError> {
+            assert_eq!(identity, IDENTITY);
+            let mut left = self.replays.lock();
+            *left = left.checked_sub(1).ok_or(BlockError::OutOfMemory)?;
+            let mut block = self.take_block(cap.class, cap.len)?;
+            block.gpu_address = cap.gpu_address;
+            Ok(block)
+        }
+    }
+
+    /// A load whose second block is not taken again gives the first one back and holds none; with
+    /// both taken, it holds both.
+    #[test]
+    fn a_snapshot_load_that_fails_part_way_gives_its_blocks_back() {
+        let block = |n: u64| PrivateBlockSnapshot {
+            gpu_address: (1 << 40) + (n << 30),
+            context: 3,
+            len: 0x10_0000,
+            serial: n,
+            holds: BlockHolds::Anything,
+            capture: Some(super::super::BlockCapture {
+                class: MemoryClass::Private,
+                alloc_len: 0x10_0000,
+                offset: 0,
+                len: 0x10_0000,
+                gpu_address: (1 << 40) + (n << 30),
+                opaque_buffer_address: 0,
+                opaque_memory_address: 0,
+                imported: false,
+                buffers_only: false,
+            }),
+        };
+        let snap = PrivateBlocksSnapshot {
+            serial: 2,
+            blocks: vec![block(1), block(2)],
+        };
+        let source = Arc::new(Source::default());
+        *source.replays.lock() = 1;
+        let blocks = ledger(Some(Arc::clone(&source)));
+        assert_eq!(
+            kind(blocks.import_snapshot(&snap, IDENTITY)),
+            Err(super::super::Error::HostResources)
+        );
+        assert_eq!(source.out.lock().len(), 1);
+        assert_eq!(*source.back.lock(), *source.out.lock());
+        assert!(!blocks.holds_blocks());
+
+        *source.replays.lock() = 2;
+        assert_eq!(blocks.import_snapshot(&snap, IDENTITY), Ok(()));
+        assert_eq!(source.back.lock().len(), 1);
+        assert_eq!(blocks.held().len(), 2);
+        assert!(blocks.holds_blocks());
     }
 
     /// The tests' monotonic clock: nanoseconds since its first reading.
@@ -835,10 +1240,16 @@ mod tests {
     /// Context `context`'s take of `length` bytes, its answer to come on the receiver, which
     /// disconnects where the take ends unanswered.
     fn take(blocks: &PrivateBlocks, context: u32, length: u64) -> Got {
+        take_for(blocks, context, length, BlockHolds::Anything)
+    }
+
+    /// [`take`], of a block for what it `holds`.
+    fn take_for(blocks: &PrivateBlocks, context: u32, length: u64, holds: BlockHolds) -> Got {
         let (tx, rx) = std::sync::mpsc::channel();
         blocks.take(
             context,
             length,
+            holds,
             Box::new(move |taken| {
                 let name = std::thread::current().name().map(str::to_owned);
                 let _ = tx.send((taken, name));
@@ -869,10 +1280,68 @@ mod tests {
         }
     }
 
-    fn counted(code: &str) -> u64 {
-        (reims_vgpu_vulkan::answer::counted_kinds().into_iter())
-            .find(|&(c, _)| c == code)
-            .map_or(0, |(_, n)| n)
+    /// The test source's blocks have no capture, as an imported one has none: a snapshot of the
+    /// ledger, and its check, while one is held is refused, and with none held is not.
+    #[test]
+    fn a_snapshot_of_a_source_block_with_no_capture_is_refused() {
+        let source = Arc::new(Source::default());
+        let blocks = ledger(Some(Arc::clone(&source)));
+        assert_eq!(blocks.snapshot_check(), Ok(()));
+        assert!(blocks.export_snapshot().unwrap().blocks.is_empty());
+        answered(&take(&blocks, 3, 0x1000)).unwrap();
+        assert_eq!(
+            kind(blocks.snapshot_check()),
+            Err(super::super::Error::HostResources)
+        );
+        assert_eq!(
+            kind(blocks.export_snapshot()).err(),
+            Some(super::super::Error::HostResources)
+        );
+    }
+
+    /// A source that takes no block again refuses a snapshot, holding a block or none, with the
+    /// reason in an error line; with no source, the identity is empty.
+    #[test]
+    fn a_snapshot_on_a_source_that_takes_no_block_again_is_refused() {
+        let lines = reims_vgpu_vulkan::core::testkit::logs::written(log::LevelFilter::Error);
+        let blocks = ledger(Some(Arc::new(Source::default())));
+        let refused = kind(blocks.replay_identity(Refused::save));
+        let lines = lines.end();
+        assert_eq!(refused, Err(super::super::Error::HostResources));
+        assert!(
+            (lines.iter())
+                .any(|line| line.starts_with("snapshot refused: the VM can't be suspended")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            ledger(None).replay_identity(Refused::save),
+            Ok(super::super::ReplayIdentity::default())
+        );
+    }
+
+    /// A load of a block with no capture is refused before any block is taken from the source;
+    /// with no source, a block is addresses alone, which the load keeps.
+    #[test]
+    fn a_snapshot_load_of_a_block_with_no_capture_is_refused_before_any_block_is_taken() {
+        let source = Arc::new(Source::default());
+        let blocks = ledger(Some(Arc::clone(&source)));
+        let snap = PrivateBlocksSnapshot {
+            serial: 1,
+            blocks: vec![PrivateBlockSnapshot {
+                gpu_address: 1 << 40,
+                context: 3,
+                len: 0x10_0000,
+                serial: 1,
+                holds: BlockHolds::Anything,
+                capture: None,
+            }],
+        };
+        assert_eq!(
+            kind(blocks.import_snapshot(&snap, IDENTITY)),
+            Err(super::super::Error::InvalidArgument)
+        );
+        assert!(source.out.lock().is_empty());
+        assert_eq!(ledger(None).import_snapshot(&snap, IDENTITY), Ok(()));
     }
 
     /// With no source, a take is the host's pick in the Private range, its length rounded up to
@@ -1173,6 +1642,167 @@ mod tests {
             drop(blocks);
             assert!(weak.upgrade().is_none(), "the source outlived the ledger");
         }
+    }
+
+    /// A range names the source's block a context holds that it lies in ([`PrivateBlocks::block_of`]),
+    /// for that context alone: not for another, not past the block's end or before its start, for
+    /// any context where none is asked; and a block of the host's pick has no number to name.
+    #[test]
+    fn a_range_names_its_holder_s_block_alone() {
+        let blocks = ledger(Some(Arc::new(Source::default())));
+        let (a, len) = answered(&take(&blocks, 3, 0x1_0000)).unwrap();
+        let id = blocks
+            .block_of(Some(3), a, 0x100)
+            .expect("context 3's block");
+        assert_eq!(blocks.block_of(Some(3), a + len - 0x100, 0x100), Some(id));
+        assert_eq!(blocks.block_of(None, a, 0x100), Some(id), "any context's");
+        assert_eq!(
+            blocks.block_of(Some(4), a, 0x100),
+            None,
+            "another context's"
+        );
+        let past = blocks.block_of(Some(3), a + len - 0x100, 0x200);
+        assert_eq!(past, None, "past its end");
+        assert_eq!(
+            blocks.block_of(Some(3), a - 0x100, 0x100),
+            None,
+            "before it"
+        );
+        blocks.close();
+        let picks = ledger(None);
+        let (taken, _) = (take(&picks, 3, 0x1_0000).recv_timeout(Duration::from_secs(10)))
+            .expect("answered at once");
+        let (b, _) = taken.expect("the host's pick");
+        assert_eq!(
+            picks.block_of(Some(3), b, 0x100),
+            None,
+            "a pick has no number"
+        );
+        picks.close();
+    }
+
+    /// What a take says its block holds goes to the source with it, and the ledger answers it for
+    /// any range that touches the block, of its context alone, on a source and on the host's picks
+    /// alike, until the block is freed.
+    #[test]
+    fn a_take_s_word_reaches_the_source_and_stays_with_its_block() {
+        let source = Arc::new(Source::default());
+        for blocks in [ledger(Some(Arc::clone(&source))), ledger(None)] {
+            let got = |holds| {
+                let got = take_for(&blocks, 3, 0x1_0000, holds);
+                let (taken, _) = got.recv_timeout(Duration::from_secs(10)).expect("answered");
+                taken.expect("a block")
+            };
+            let (any, any_len) = got(BlockHolds::Anything);
+            let (at, len) = got(BlockHolds::Buffers);
+            let alone = |context, at, length| blocks.buffers_alone(context, at, length);
+            assert!(!alone(Some(3), any, any_len) && !alone(None, any, any_len));
+            assert!(alone(Some(3), at, len) && alone(None, at, len));
+            assert!(!alone(Some(4), at, len), "another context's");
+            assert!(alone(Some(3), at - 0x100, 0x200), "over its start");
+            assert!(alone(Some(3), at + len - 0x100, 0x200), "over its end");
+            assert!(!alone(Some(3), at - 0x100, 0x100), "before it");
+            assert!(!alone(Some(3), at + len, 0x100), "past it");
+            let PrivateGive::Given(given) = blocks.give(3, at, len, |_, _| false) else {
+                panic!("given");
+            };
+            blocks.free(&[given]);
+            assert!(!alone(Some(3), at, len), "freed");
+            blocks.close();
+        }
+        assert_eq!(
+            *source.holds.lock(),
+            [BlockHolds::Anything, BlockHolds::Buffers]
+        );
+        assert_eq!(counted(SOURCED_CODE), 2);
+        assert_eq!(counted(BUFFERS_CODE), 1);
+    }
+
+    /// On a source that mixes, a take for buffers alone is one for anything, to the source, to the
+    /// ledger and in the counts. A VM goes on where the source says otherwise than the one it was
+    /// saved on: its next take for buffers is for buffers alone there, whatever the blocks it holds
+    /// were given as, which stay so; and the other way round the blocks for buffers alone stay
+    /// theirs while the next is for anything.
+    #[test]
+    fn a_source_that_mixes_takes_every_block_for_anything_and_a_load_keeps_the_saved_words() {
+        let of = |mixes| {
+            let source = Source {
+                replays: Mutex::new(2),
+                ..Source::default()
+            };
+            (source.mixes).store(mixes, std::sync::atomic::Ordering::Relaxed);
+            Arc::new(source)
+        };
+        let buffers = |blocks: &PrivateBlocks| {
+            let got = take_for(blocks, 3, 0x1_0000, BlockHolds::Buffers);
+            let (taken, _) = got.recv_timeout(Duration::from_secs(10)).expect("answered");
+            taken.expect("a block")
+        };
+        for mixes in [true, false] {
+            let saved = of(mixes);
+            let saver = ledger(Some(Arc::clone(&saved)));
+            assert_eq!(saver.mixes(), mixes);
+            let (at, len) = buffers(&saver);
+            assert_eq!(saver.buffers_alone(Some(3), at, len), !mixes);
+            let word = |mixes| match mixes {
+                true => BlockHolds::Anything,
+                false => BlockHolds::Buffers,
+            };
+            assert_eq!(*saved.holds.lock(), [word(mixes)]);
+            // As the saver's export has it, whose source gives no capture.
+            let snap = PrivateBlocksSnapshot {
+                serial: 1,
+                blocks: vec![PrivateBlockSnapshot {
+                    gpu_address: at,
+                    context: 3,
+                    len,
+                    serial: 1,
+                    holds: word(mixes),
+                    capture: Some(super::super::BlockCapture {
+                        class: MemoryClass::Private,
+                        alloc_len: len,
+                        offset: 0,
+                        len,
+                        gpu_address: at,
+                        opaque_buffer_address: 0,
+                        opaque_memory_address: 0,
+                        imported: false,
+                        buffers_only: !mixes,
+                    }),
+                }],
+            };
+            saver.close();
+
+            let other = of(!mixes);
+            // Its blocks lie past the saved one's.
+            (other.next).store(16, std::sync::atomic::Ordering::Relaxed);
+            let loader = ledger(Some(Arc::clone(&other)));
+            assert_eq!(loader.import_snapshot(&snap, IDENTITY), Ok(()));
+            assert_eq!(loader.buffers_alone(Some(3), at, len), !mixes, "as saved");
+            let (next, next_len) = buffers(&loader);
+            assert_eq!(loader.buffers_alone(Some(3), next, next_len), mixes);
+            assert_eq!(*other.holds.lock(), [word(!mixes)]);
+            loader.close();
+        }
+        assert_eq!(counted(SOURCED_CODE), 4);
+        assert_eq!(counted(BUFFERS_CODE), 2);
+    }
+
+    /// A block taken for buffers alone is so in the snapshot, and in the ledger that loads it.
+    #[test]
+    fn a_snapshot_carries_what_a_block_holds() {
+        let saver = ledger(None);
+        for holds in [BlockHolds::Buffers, BlockHolds::Anything] {
+            let taken = take_for(&saver, 3, 0x1_0000, holds).try_recv();
+            taken.expect("answered at once").0.expect("a block");
+        }
+        let snap = saver.export_snapshot().unwrap();
+        let loader = ledger(None);
+        assert_eq!(loader.import_snapshot(&snap, IDENTITY), Ok(()));
+        let alone: Vec<bool> = (loader.gpu_ranges().into_iter())
+            .map(|(at, len)| loader.buffers_alone(Some(3), at, len))
+            .collect();
+        assert_eq!(alone, [true, false]);
     }
 
     /// A set of known blocks that keeps none.

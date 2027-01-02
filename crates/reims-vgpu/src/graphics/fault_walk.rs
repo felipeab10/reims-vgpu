@@ -5,11 +5,14 @@
 //! names the contexts whose tables it did not have in time. Where the decoder goes during the
 //! walk, so the walk holds its state last, the state is let go of on a thread of its own, not on
 //! the walk's, which may be rt's completion thread (`decode::TableWalk::each`). A device of
-//! another platform is told nothing.
+//! another platform is told nothing. The walk's holder gives the device the decoder's record of
+//! its pipeline states' creates and ends too ([`super::makes`]).
 //!
 //! As a table stores a buffer, texture or heap, the object is told the guest's id for it
 //! ([`name`]), which the device's history of released ranges and its lines of the command buffers
-//! in flight name it by (`fault::Named`). As the host makes a buffer or texture of its own that a
+//! in flight name it by (`fault::Named`); as it stores a compute or render pipeline state, the
+//! state is told it too ([`name_pipeline`]), rt's tag, which rt's record of the command buffers
+//! that set it names it by. As the host makes a buffer or texture of its own that a
 //! display's draws use, or presents a guest's texture, the object is told what the host made it
 //! for ([`name_role`]: the scanout's import, a presented surface's texture and the display's view
 //! of it, the display colour's table and ramps, the guest cursor's glyph, the window overlay's
@@ -57,35 +60,48 @@ impl LiveObjects for Tables {
     fn live(&self) -> bool {
         self.0.is_live()
     }
+
+    fn pipelines(&self, used: &[u64], stopped: u64) -> Vec<String> {
+        self.0.pipelines(used, stopped)
+    }
+}
+
+/// Calls `tell` with `object` as the rt platform's object of type `T`, where it is one: a
+/// downcast, which each platform's build settles.
+fn on_rt<T: 'static>(object: &dyn Any, tell: impl FnOnce(&T)) {
+    if let Some(object) = object.downcast_ref::<T>() {
+        tell(object);
+    }
 }
 
 /// Tells `object`, which a decoder's table stores under `id`, that id (`fault::Named`), where the
 /// platform is the rt platform: a downcast, which each platform's build settles, and an atomic
 /// store, two for a `Managed` texture's CPU-copy buffer; nothing for any other platform.
 pub(super) fn name<P: Platform>(id: u64, object: TableObject<'_, P>) {
-    type Rt = RtPlatform;
     match object {
-        TableObject::Buffer(buffer) => {
-            if let Some(buffer) = (buffer as &dyn Any).downcast_ref::<<Rt as Platform>::Buffer>() {
-                fault::name_buffer(buffer, id);
-            }
-        }
-        TableObject::Texture(texture) => {
-            let texture = (texture as &dyn Any).downcast_ref::<<Rt as Platform>::Texture>();
-            if let Some(texture) = texture {
-                fault::name_texture(texture, id);
-            }
-        }
-        TableObject::Heap(heap) => {
-            if let Some(heap) = (heap as &dyn Any).downcast_ref::<<Rt as Platform>::Heap>() {
-                fault::name_heap(heap, id);
-            }
-        }
-        TableObject::ManagedCopy(buffer) => {
-            if let Some(buffer) = (buffer as &dyn Any).downcast_ref::<<Rt as Platform>::Buffer>() {
-                fault::name_managed_copy(buffer, id);
-            }
-        }
+        TableObject::Buffer(buffer) => on_rt(buffer, |b| fault::name_buffer(b, id)),
+        TableObject::Texture(texture) => on_rt(texture, |t| fault::name_texture(t, id)),
+        TableObject::Heap(heap) => on_rt(heap, |h| fault::name_heap(h, id)),
+        TableObject::ManagedCopy(buffer) => on_rt(buffer, |b| fault::name_managed_copy(b, id)),
+    }
+}
+
+/// A pipeline state a decoder's table stores, to tell the guest's id for it ([`name_pipeline`]).
+pub(super) enum PipelineObject<'a, P: Platform> {
+    /// A compute pipeline state.
+    Compute(&'a P::ComputePipeline),
+    /// A render pipeline state.
+    Render(&'a P::RenderPipeline),
+}
+
+/// Tells `state`, which a decoder's table stores under `id`, that id: rt's tag of the state, by
+/// which rt's record of the command buffers that set it names it in a lost device's report
+/// (`fault::name_compute_pipeline`), where the platform is the rt platform: a downcast, which each
+/// platform's build settles, and an atomic store; nothing for any other platform.
+pub(super) fn name_pipeline<P: Platform>(id: u64, state: PipelineObject<'_, P>) {
+    match state {
+        PipelineObject::Compute(state) => on_rt(state, |s| fault::name_compute_pipeline(s, id)),
+        PipelineObject::Render(state) => on_rt(state, |s| fault::name_render_pipeline(s, id)),
     }
 }
 
@@ -102,19 +118,9 @@ pub(crate) enum HostObject<'a, P: Platform> {
 /// the platform is the rt platform: a downcast, which each platform's build settles, and an atomic
 /// store; nothing for any other platform.
 pub(crate) fn name_role<P: Platform>(role: fault::Role, object: HostObject<'_, P>) {
-    type Rt = RtPlatform;
     match object {
-        HostObject::Buffer(buffer) => {
-            if let Some(buffer) = (buffer as &dyn Any).downcast_ref::<<Rt as Platform>::Buffer>() {
-                fault::name_role_buffer(buffer, role);
-            }
-        }
-        HostObject::Texture(texture) => {
-            let texture = (texture as &dyn Any).downcast_ref::<<Rt as Platform>::Texture>();
-            if let Some(texture) = texture {
-                fault::name_role_texture(texture, role);
-            }
-        }
+        HostObject::Buffer(buffer) => on_rt(buffer, |b| fault::name_role_buffer(b, role)),
+        HostObject::Texture(texture) => on_rt(texture, |t| fault::name_role_texture(t, role)),
     }
 }
 

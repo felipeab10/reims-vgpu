@@ -11,9 +11,9 @@
 //! - **`allocate_anywhere`** is private anonymous memory (`MAP_NORESERVE`), zero-filled and in no
 //!   file, so no view can be made of it: it serves reservations and the address space views are
 //!   mapped over. A range a view must be made of comes from [`allocate_aliasable`], a shared
-//!   mapping of a file of its own (core's `HostVm::allocate_aliasable`), as a dma-buf takes file
-//!   pages alone: the tests' stand-in for guest memory is one. A graphics device's region is such
-//!   a mapping too, registered in the table rather than recorded as a run ([`RegionMemory`]).
+//!   mapping of a file of its own, as a dma-buf takes file pages alone: the tests' stand-in for
+//!   guest memory is one. A graphics device's region is such a mapping too, registered in the table
+//!   rather than recorded as a run ([`RegionMemory`]).
 //! - **`remap_shared_overwrite`** fails with `KERN_INVALID_ADDRESS` where a byte of the source
 //!   has no file behind it, as Mach fails for an unmapped source, before it maps anything. A
 //!   piece the kernel refuses fails the call with nothing changed, as Mach's remap is all or
@@ -25,32 +25,31 @@
 //!   on the M3 Max, macOS 27.0.1, 16 KiB pages; `crate::os`'s
 //!   `the_vm_spans_its_calls_as_mach_does` checks it there): `protect_max` and `deallocate` take
 //!   every page the range's bytes touch, from the page of its first byte to the page past its
-//!   last; `allocate_fixed_overwrite` and `remap_shared_overwrite` take the length rounded up to
-//!   whole pages from the page of the address, the remap's source from the page of its first
-//!   byte too ([`length_pages`]), so a range that starts into a page and runs into the next takes
-//!   one page fewer than its bytes touch, and the remap answers the target's page. A call of no
-//!   bytes changes nothing, wherever it starts: the remap's is `KERN_INVALID_ARGUMENT`, the
-//!   others' success.
+//!   last; `remap_shared_overwrite` takes the length rounded up to whole pages from the page of
+//!   the address, its source from the page of its first byte too ([`length_pages`]), so a range
+//!   that starts into a page and runs into the next takes one page fewer than its bytes touch,
+//!   and answers the target's page. A call of no bytes changes nothing, wherever it starts: the
+//!   remap's is `KERN_INVALID_ARGUMENT`, the others' success.
 //!
 //! **Mappings.** A run of a view mapped from its file is a VMA, so such a view of scattered pages
 //! costs one per run. The views share a budget short of `vm.max_map_count` ([`super::budget`]): a
 //! remap or a range a view can be made of that would pass it is refused before anything is
 //! mapped, so the rest of the process keeps its mappings: it answers `KERN_NO_SPACE`, as Mach's
-//! calls answer when memory runs out, which core answers as Metal does then (`crate::answer::out_of_host_memory`,
-//! counted; in strict mode a death).
+//! calls answer when memory runs out, which core answers as Metal does then, counted
+//! (`crate::answer::out_of_host_memory`).
 //!
 //! A view of many runs is resolved in one pass of the backing table and recorded over its fresh
 //! reservation with no run to cut (`files::view_pieces`, `files::record_pieces`), so the kernel's
-//! maps are most of what it costs. **Measured** 2026-11-08 on homelab-um870-1 (Ryzen 7 8745H, Linux
-//! 7.3.1, release build): a view of 7,261 one-page runs of a registered memfd, three in four the
+//! maps are most of what it costs. **Measured** 2026-11-08 on a Ryzen 7 8745H (Linux 7.3.1,
+//! release build): a view of 7,261 one-page runs of a registered memfd, three in four the
 //! page below the one before (an IOSurface's, as an x86-64 macOS guest hands its pages out), took
 //! 1.86 µs a run beside 66,000 one-page views, and 2.06 µs beside 200,000, against 2.06 and 2.29 µs
-//! with each run resolved and recorded on its own. On homelab-ms01-1 (Core i9-13900H, Linux 7.3.1),
+//! with each run resolved and recorded on its own. On a Core i9-13900H (Linux 7.3.1),
 //! beside 66,000, it took 1.21 µs a run on a performance core and 2.11 µs on an efficiency core,
 //! against 1.50 and 2.58 µs a run at a time: that processor gives the kernel no capacity to place a
 //! thread by (`hints`), so a view is mapped on either. A C loop of the same maps took 2.0 to 2.2 µs
-//! a run on homelab-um790-xtx-1 (Ryzen 7 7840HS, Linux 7.3.1) beside 66,000 one-page mappings of
-//! the file, and 1.09 to 1.26 µs on homelab-ms01-1, each `MAP_FIXED` cutting the reservation it
+//! a run on a Ryzen 7 7840HS (Linux 7.3.1) beside 66,000 one-page mappings of
+//! the file, and 1.09 to 1.26 µs on the Core i9-13900H, each `MAP_FIXED` cutting the reservation it
 //! lands in (`vms_gather_munmap_vmas` and `__split_vma` in its profile); `MAP_FIXED_NOREPLACE` into
 //! a hole took 1.6 to 1.7 µs and 0.90 to 1.01 µs, but a hole is no reservation: another thread's
 //! `mmap` may land in it while the runs go in.
@@ -87,7 +86,9 @@
 //! lies in them from their files ([`unfold`]), for as long as the view lives. So is
 //! a view more than one dma-buf holds where the rt platform's device imports no several dma-bufs
 //! behind one buffer (rt's `dma_buf_granule`, read as the device is made: `super::import`'s
-//! `several_dma_bufs_refused`, [`past_one_dma_buf`]), whose import takes its pointer. Where those
+//! `several_dma_bufs_refused`, [`past_one_dma_buf`]), whose import takes its pointer; each such
+//! view is counted, with the most runs of one, on the rt platform's import-paths lines
+//! (`super::import`'s `views_past_one_dma_buf`). Where those
 //! mappings would come within the headroom of the views' budget (`super::budget`'s `claim`), a
 //! view is mapped through dma-bufs there too, and no view ends the process.
 //!
@@ -117,8 +118,8 @@
 //! mappings past the reserve), first folds the views no import holds back into dma-bufs and runs
 //! the call again, the first try having changed nothing ([`reclaiming`]); refused again, it
 //! answers `KERN_NO_SPACE`, as a refusal for want of memory does, counted as the host's memory
-//! running out and naming how many mappings the process has and the limit ([`no_space`]; in
-//! strict mode a death). One refused for want of memory or address space is `KERN_NO_SPACE`, as
+//! running out and naming how many mappings the process has and the limit ([`no_space`]). One
+//! refused for want of memory or address space is `KERN_NO_SPACE`, as
 //! Mach's is. A file the kernel gives none of for the library's memory ([`memfd`]) is refused as
 //! memory is, counted alike, naming the open-file limit.
 
@@ -127,7 +128,7 @@ use std::sync::Arc;
 
 use crate::core::num::{ToU64, ToUsize};
 use crate::core::platform::os::vm::{HostAddr, HostVm, KernReturn, VmProt};
-use crate::core::sync::{ReadGuard, WriterPrefRwLock};
+use crate::core::sync::{RwLock, RwLockReadGuard};
 
 use super::budget;
 use crate::os::files::{self, Backing, Through};
@@ -148,14 +149,14 @@ const FAILURE: KernReturn = KernReturn(5);
 /// maps or faults in a page waits on, and a view of the guest's scattered pages is a mapping a
 /// run of them. One `munmap` of a 1 GiB IOSurface's view, of 254,000 to 262,000 runs, took 0.66
 /// to 0.99 s, 2.5 to 3.8 us a mapping. A vCPU waited through it in an `mmap`, and QEMU's main
-/// loop waited for QEMU's lock, which that vCPU held, up to 0.89 s (homelab-gem10, Linux 7.2.9,
+/// loop waited for QEMU's lock, which that vCPU held, up to 0.89 s (a Ryzen 7 7840HS, Linux 7.2.9,
 /// 2026-10-24). A piece of 1 MiB is at most 256 mappings of 4 KiB pages, so the lock is let go
 /// about every millisecond, and the backing table's, which `forget` holds, as often.
 const DEALLOCATE_PIECE: u64 = 1 << 20;
 
 /// The views' lock (module docs, "Folding back"): read by every change to the views' mappings,
 /// written by a fold ([`fold_idle`]).
-static VIEWS: WriterPrefRwLock = WriterPrefRwLock::new(());
+static VIEWS: RwLock<()> = RwLock::new(());
 
 thread_local! {
     /// How many reads of [`VIEWS`] the thread holds: a fold is never made while it holds one,
@@ -165,7 +166,7 @@ thread_local! {
 
 /// A read of the views' lock ([`views`]).
 struct Views {
-    _read: ReadGuard<'static>,
+    _read: RwLockReadGuard<'static, ()>,
 }
 
 impl Drop for Views {
@@ -174,11 +175,17 @@ impl Drop for Views {
     }
 }
 
-/// The views' lock read, for a change to the views' mappings, until the answer drops.
+/// The views' lock read, for a change to the views' mappings, until the answer drops. The
+/// thread's first read waits behind a queued fold, so changes that follow one another cannot
+/// starve it; a nested one does not, as the fold waits for the first to end.
 fn views() -> Views {
-    IN_VIEWS.with(|n| n.set(n.get() + 1));
+    let nested = IN_VIEWS.with(|n| n.replace(n.get() + 1)) > 0;
     Views {
-        _read: VIEWS.read(),
+        _read: if nested {
+            VIEWS.read_recursive()
+        } else {
+            VIEWS.read()
+        },
     }
 }
 
@@ -222,7 +229,7 @@ fn fold_within(within: std::ops::Range<u64>) -> u64 {
     if freed > 0 {
         // A fallback a guest's load reaches: at info once per process (`kind`), later at debug.
         log::info!(
-            target: "reims_vgpu_vulkan::os", kind = "fold";
+            kind = "fold";
             "at the views' budget (vm.max_map_count): {freed} of the views' {before} mappings \
              freed by mapping the pages no import holds through dma-bufs"
         );
@@ -367,8 +374,7 @@ fn pages(addr: HostAddr, len: u64) -> Option<(u64, u64)> {
 }
 
 /// The pages a call of `len` bytes at `addr` takes where Mach takes the length rounded up to
-/// whole pages from the page of the address (`allocate_fixed_overwrite`,
-/// `remap_shared_overwrite`; module docs): the first byte of that page, and the length; `None`
+/// whole pages from the page of the address (`remap_shared_overwrite`; module docs): the first byte of that page, and the length; `None`
 /// where they pass the end of the address space.
 fn length_pages(addr: HostAddr, len: u64) -> Option<(u64, u64)> {
     let mask = page_size() - 1;
@@ -395,8 +401,7 @@ fn refused(what: &str, unmapped_is_enomem: bool) -> KernReturn {
 /// the process's mappings and their limit (`vm.max_map_count`). One it refused for want of
 /// mappings, the process at the limit ([`at_the_limit`]), is tried again once the views are
 /// folded where it is [`reclaiming`]'s first try; past that, it is the host's memory running out
-/// (`crate::answer::out_of_host_memory`), counted, its line naming the numbers, and in strict mode
-/// it ends the process there (module docs).
+/// (`crate::answer::out_of_host_memory`), counted, its line naming the numbers (module docs).
 fn no_space(what: &str) -> KernReturn {
     let (mappings, limit) = map_census();
     #[cfg(test)]
@@ -405,7 +410,7 @@ fn no_space(what: &str) -> KernReturn {
     let at_limit = at_the_limit(&mappings, &limit);
     if at_limit && AT_LIMIT.with(|a| a.replace(a.get().map(|_| true)).is_some()) {
         log::warn!(
-            target: "reims_vgpu_vulkan::os", kind:% = what;
+            kind:% = what;
             "{what}: the kernel refused the map at the process's limit of mappings, {mappings} of \
              vm.max_map_count {limit} held, {} of them the library's views of memory: folding the \
              views no import holds, to try again",
@@ -426,7 +431,7 @@ fn no_space(what: &str) -> KernReturn {
         return NO_SPACE;
     }
     log::error!(
-        target: "reims_vgpu_vulkan::os", kind:% = what;
+        kind:% = what;
         "{what}: the kernel refused the map (ENOMEM): the process has {mappings} mappings, \
          vm.max_map_count is {limit}"
     );
@@ -655,7 +660,7 @@ thread_local! {
 
 /// `error`, the kernel's refusal at `call` of a file of `length` bytes ([`memfd`]), the host's
 /// memory running out (`crate::answer::out_of_host_memory`): counted, its line naming the error
-/// and the open-file limit, and in strict mode the process ends at `call`.
+/// and the open-file limit.
 fn no_file(call: &'static str, length: u64, error: std::io::Error) -> std::io::Error {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
@@ -719,7 +724,6 @@ fn put_back(at: u64, length: u64) {
         };
         if !restored {
             log::error!(
-                target: "reims_vgpu_vulkan::os",
                 "a failed remap's put-back of {:#x} bytes at {from:#x} was refused: {}; the \
                  range is forgotten",
                 to - from,
@@ -750,11 +754,19 @@ pub(super) fn mappings_added(pieces: &[files::Piece]) -> u64 {
 /// one holds them ([`past_one_dma_buf`]); and otherwise there once the pieces from their files
 /// would come within the headroom of the views' budget ([`budget::claim`]; module docs, "Views
 /// through dma-bufs" and "Imports of views"). Records them: all or nothing, the pieces mapped
-/// before a refusal put back.
+/// before a refusal put back. A view mapped from its files only as more than one dma-buf holds is
+/// counted with its runs (`super::import`'s `view_past_one_dma_buf`).
 fn map_view(target: u64, pieces: Vec<files::Piece>) -> Result<(), KernReturn> {
     trace_view(target, &pieces);
     let adding = mappings_added(&pieces);
-    let need_files = super::import::imports_need_files() || past_one_dma_buf(&pieces);
+    let for_imports = super::import::imports_need_files();
+    // The runs of a view that only its size maps from its files.
+    let past = if for_imports {
+        None
+    } else {
+        past_one_dma_buf(&pieces)
+    };
+    let need_files = for_imports || past.is_some();
     // Held until the pieces are recorded, which counts them.
     let claim = need_files.then(|| budget::claim(adding)).flatten();
     if pieces.len() > 1 && claim.is_none() {
@@ -783,6 +795,11 @@ fn map_view(target: u64, pieces: Vec<files::Piece>) -> Result<(), KernReturn> {
         }
     }
     files::record_pieces(target, pieces);
+    if let Some(runs) = past
+        && claim.is_some()
+    {
+        super::import::view_past_one_dma_buf(runs);
+    }
     Ok(())
 }
 
@@ -846,22 +863,23 @@ fn no_dma_bufs(refusal: &super::dma_buf::Refusal) {
     };
     if !once.swap(true, Ordering::Relaxed) {
         log::warn!(
-            target: "reims_vgpu_vulkan::os",
             "views of scattered guest pages take a kernel mapping a run of pages, counted against \
              vm.max_map_count, as {refusal}"
         );
     }
 }
 
-/// Whether `pieces`, a view's, are more than one dma-buf holds ([`super::dma_buf::fits_view`]), on
-/// a device of the process that imports no several dma-bufs behind one buffer
-/// (`super::import`'s `several_dma_bufs_refused`, rt's answer as its device is made): the view's
-/// import would map them from their files ([`unfold`]) whatever they are mapped through first, so
-/// they are mapped from their files at once (module docs, "Imports of views").
-fn past_one_dma_buf(pieces: &[files::Piece]) -> bool {
-    pieces.len() > 1
-        && super::import::several_dma_bufs_refused()
-        && super::dma_buf::fits_view(pieces).is_err()
+/// The runs of file pages of `pieces`, a view's, where they are more than one dma-buf holds
+/// ([`super::dma_buf::fits_view`]), on a device of the process that imports no several dma-bufs
+/// behind one buffer (`super::import`'s `several_dma_bufs_refused`, rt's answer as its device is
+/// made): the view's import would map them from their files ([`unfold`]) whatever they are mapped
+/// through first, so they are mapped from their files at once (module docs, "Imports of views").
+/// `None` otherwise.
+fn past_one_dma_buf(pieces: &[files::Piece]) -> Option<u64> {
+    if pieces.len() < 2 || !super::import::several_dma_bufs_refused() {
+        return None;
+    }
+    super::dma_buf::fits_view(pieces).err()
 }
 
 /// Maps `bufs`, dma-bufs of the pages `pieces` show from `target` ([`super::dma_buf::of_view`]),
@@ -1011,7 +1029,6 @@ fn unfold_once(first: u64, end: u64) -> Result<(), u64> {
         .is_err()
         {
             log::error!(
-                target: "reims_vgpu_vulkan::os",
                 "an import's view of {:#x} bytes at {:#x} stays mapped through a dma-buf: the \
                  kernel refused its file's map: {}",
                 piece.length,
@@ -1107,10 +1124,6 @@ impl HostVm for LinuxVm {
         page_size()
     }
 
-    fn page_shift(&self) -> u32 {
-        page_size().trailing_zeros()
-    }
-
     /// Anonymous memory anywhere; a length of 0 answers address 0, as Mach's does.
     fn allocate_anywhere(&self, len: u64) -> Result<HostAddr, KernReturn> {
         let Some((_, length)) = pages(HostAddr::NULL, len) else {
@@ -1122,21 +1135,6 @@ impl HostVm for LinuxVm {
         let at = reclaiming(|| anonymous(None, length, "allocate_anywhere"))?;
         files::forget(at, length);
         Ok(HostAddr::from_addr(at.to_usize()))
-    }
-
-    /// Fresh anonymous memory over the pages of the range's length from the page of its address
-    /// (module docs), which then show no file.
-    fn allocate_fixed_overwrite(&self, addr: HostAddr, len: u64) -> Result<(), KernReturn> {
-        let (first, length) = length_pages(addr, len).ok_or(NO_SPACE)?;
-        if length == 0 {
-            return Ok(());
-        }
-        reclaiming(|| {
-            let _views = views();
-            anonymous(Some(first), length, "allocate_fixed_overwrite")?;
-            files::forget(first, length);
-            Ok(())
-        })
     }
 
     /// The source's pages of the length, from the page of its first byte, mapped from their files
@@ -1155,10 +1153,7 @@ impl HostVm for LinuxVm {
         let (source, _) = length_pages(src, len).ok_or(INVALID_ADDRESS)?;
         reclaiming(|| {
             let Some(pieces) = files::pieces(source, length) else {
-                log::debug!(
-                    target: "reims_vgpu_vulkan::os",
-                    "remap of {length:#x} bytes at {source:#x}: no file behind them"
-                );
+                log::debug!("remap of {length:#x} bytes at {source:#x}: no file behind them");
                 return Err(INVALID_ADDRESS);
             };
             map_view(target, pieces)?;
@@ -1194,10 +1189,7 @@ impl HostVm for LinuxVm {
                 Ok(all) => map_view(target, all).map_err(|kr| (0, kr)),
                 Err((i, before)) => {
                     let (source, len) = sources[i];
-                    log::debug!(
-                        target: "reims_vgpu_vulkan::os",
-                        "remap of {len:#x} bytes at {source:#x}: no file behind them"
-                    );
+                    log::debug!("remap of {len:#x} bytes at {source:#x}: no file behind them");
                     if !before.is_empty() {
                         map_view(target, before).map_err(|kr| (0, kr))?;
                     }
@@ -1244,7 +1236,6 @@ impl HostVm for LinuxVm {
         };
         if files::meets_registration(first, length) {
             log::error!(
-                target: "reims_vgpu_vulkan::os",
                 "deallocate of {length:#x} bytes at {first:#x}: registered memory, not unmapped"
             );
             return INVALID_ARGUMENT;
@@ -1263,15 +1254,6 @@ impl HostVm for LinuxVm {
             at += now;
         }
         KernReturn::SUCCESS
-    }
-
-    /// The budget's headroom ([`budget::HEADROOM`]), what the budget keeps short of itself for
-    /// what has no way but mappings of its own, kept again below the room ([`budget::room`]): a
-    /// view kept only to be taken again has another way, being made again, so the views no
-    /// object holds take of the room only what leaves that much of it, whatever number of
-    /// mappings that is.
-    fn idle_views_leave(&self) -> Option<u64> {
-        Some(budget::HEADROOM)
     }
 
     /// The views' budget's room ([`budget::room`]): short of its headroom where a device of the
@@ -1311,6 +1293,25 @@ pub(crate) mod tests {
     fn write(a: HostAddr, off: u64, v: u8) {
         // SAFETY: test memory this test mapped writable.
         unsafe { a.wrapping_add(off).as_ptr::<u8>().write_volatile(v) }
+    }
+
+    /// A thread's nested read of the views' lock passes a queued fold, which its first read holds
+    /// up, and which another thread's first read waits behind
+    #[test]
+    #[allow(clippy::disallowed_methods)] // test threads: no Objective-C runs here (4.5)
+    fn a_nested_read_passes_a_queued_fold() {
+        let first = views();
+        let fold = std::thread::spawn(|| drop(VIEWS.write()));
+        // The fold is queued once a first read no longer gets in.
+        while VIEWS.try_read().is_some() {
+            std::thread::yield_now();
+        }
+        drop((views(), views()));
+        assert!(!fold.is_finished());
+        drop(first);
+        fold.join().unwrap();
+        assert_eq!(IN_VIEWS.with(std::cell::Cell::get), 0);
+        drop(views());
     }
 
     /// The host's page, which the tests lay their pages out by: x86-64's 4 KiB.
@@ -1622,7 +1623,7 @@ pub(crate) mod tests {
 
     /// A map the kernel refuses at the process's limit of mappings folds the views no import
     /// holds and is made again, the first try having changed nothing; refused again, or outside
-    /// a call that can try again, it ends the process in strict mode
+    /// a call that can try again, it is the death of a strict test
     #[test]
     fn a_map_refused_at_the_limit_folds_the_views_and_tries_again() {
         use crate::core::testkit::capture::catch_death;
@@ -1670,9 +1671,9 @@ pub(crate) mod tests {
     }
 
     /// A map refused at the process's limit of mappings outside a call that can try again
-    /// answers `KERN_NO_SPACE` by default, counted, as Mach's does when memory runs out
+    /// answers `KERN_NO_SPACE`, counted, as Mach's does when memory runs out
     #[test]
-    fn a_map_refused_at_the_limit_answers_no_space_by_default() {
+    fn a_map_refused_at_the_limit_answers_no_space() {
         let before = crate::answer::out_of_host_memory_count();
         TEST_AT_LIMIT.with(|t| t.set(true));
         let answer = crate::answer::relaxed(|| no_space("a test's map"));
@@ -1682,8 +1683,8 @@ pub(crate) mod tests {
     }
 
     /// Where the kernel gives no file, a range a view can be made of answers `KERN_NO_SPACE`, as
-    /// Mach's calls do when memory runs out, counted; in strict mode the process ends at the call
-    /// that made no file
+    /// Mach's calls do when memory runs out, counted; a strict test dies at the call that made no
+    /// file
     #[test]
     fn no_file_answers_as_memory_runs_out() {
         use crate::core::testkit::capture::catch_death;
@@ -1703,13 +1704,12 @@ pub(crate) mod tests {
         assert!(vm().deallocate(at, p).is_success());
     }
 
-    /// The host page is 4 KiB on x86-64 Linux, its shift 12
+    /// The host page is 4 KiB on x86-64 Linux
     #[test]
     fn the_page_is_the_hosts() {
-        let v = vm();
-        assert_eq!(v.page_size(), 1 << v.page_shift());
+        assert!(vm().page_size().is_power_of_two());
         #[cfg(target_arch = "x86_64")]
-        assert_eq!((v.page_size(), v.page_shift()), (4096, 12));
+        assert_eq!(vm().page_size(), 4096);
     }
 
     /// An allocation anywhere is page-aligned and zero-filled, and no view can be made of it;
@@ -1764,8 +1764,8 @@ pub(crate) mod tests {
         assert!(v.deallocate(src, len).is_success());
     }
 
-    /// A view over another view replaces it; an overwrite or an unmap of part of a view leaves
-    /// the rest showing its pages; a source with a byte of no file maps nothing
+    /// A view over part of another view replaces it there, and it or an unmap of part of a view
+    /// leaves the rest showing its pages; a source with a byte of no file maps nothing
     #[test]
     fn views_are_overwritten_and_unmapped_in_part() {
         let v = vm();
@@ -1780,9 +1780,8 @@ pub(crate) mod tests {
         v.remap_shared_overwrite(view, a, 2 * page()).unwrap();
         v.remap_shared_overwrite(view, b, page()).unwrap();
         assert_eq!((read(view, 0), read(view, page())), (3, 2));
-        v.allocate_fixed_overwrite(view.wrapping_add(page() + 1), 1)
-            .unwrap();
-        assert_eq!((read(view, 0), read(view, page())), (3, 0));
+        assert!(v.deallocate(view.wrapping_add(page()), page()).is_success());
+        assert_eq!(read(view, 0), 3);
         let copy = v.allocate_anywhere(2 * page()).unwrap();
         assert_eq!(
             v.remap_shared_overwrite(copy, view, 2 * page()),
@@ -1791,7 +1790,7 @@ pub(crate) mod tests {
         assert_eq!(read(copy, 0), 0, "nothing was mapped");
         v.remap_shared_overwrite(copy, view, page()).unwrap();
         assert_eq!(read(copy, 0), 3);
-        for (at, len) in [(view, 2), (copy, 2), (a, 2), (b, 2)] {
+        for (at, len) in [(view, 1), (copy, 2), (a, 2), (b, 2)] {
             assert!(v.deallocate(at, len * page()).is_success());
         }
     }

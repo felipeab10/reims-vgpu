@@ -33,14 +33,14 @@ impl Rec {
 unsafe extern "C-unwind" fn t_pointer(ctx: *mut c_void, x: u16, y: u16, w: u16, h: u16, b: u32) {
     Rec::push(ctx, format!("pointer {x},{y} in {w}x{h} buttons {b:#x}"));
 }
-unsafe extern "C-unwind" fn t_wheel(ctx: *mut c_void, dy: i32, dx: i32) {
-    Rec::push(ctx, format!("wheel {dy},{dx}"));
-}
 unsafe extern "C-unwind" fn t_key(ctx: *mut c_void, usage: u16, down: bool) {
     Rec::push(ctx, format!("key {usage:#x} {down}"));
 }
 unsafe extern "C-unwind" fn t_close(ctx: *mut c_void) {
     Rec::push(ctx, "close".to_owned());
+}
+unsafe extern "C-unwind" fn t_resume(ctx: *mut c_void) {
+    Rec::push(ctx, "resume".to_owned());
 }
 unsafe extern "C-unwind" fn t_scroll(ctx: *mut c_void, scroll: *const RvgWindowScroll) {
     // SAFETY: the library's event, live for the call.
@@ -58,12 +58,11 @@ fn window_table(rec: &Arc<Rec>) -> RvgWindowCallbacks {
     RvgWindowCallbacks {
         struct_size: sized::size_u32::<RvgWindowCallbacks>(),
         ctx: rec.ctx(),
-        destroy: None,
         pointer: Some(t_pointer),
-        wheel: Some(t_wheel),
         key: Some(t_key),
         close: Some(t_close),
         scroll: Some(t_scroll),
+        resume: Some(t_resume),
     }
 }
 
@@ -76,13 +75,44 @@ fn the_window_config_s_mode() {
             callbacks: std::ptr::null(),
             mode_width,
             mode_height,
+            ratio_width: 0,
+            ratio_height: 0,
         }
         .to_config(WindowCallbacks::default())
-        .mode
+        .map(|c| c.mode)
     };
-    assert_eq!(to(2560, 1600), Some((2560, 1600)));
-    assert_eq!(to(0, 1600), None);
-    assert_eq!(to(2560, 0), None);
+    assert_eq!(to(2560, 1600), Ok(Some((2560, 1600))));
+    assert_eq!(to(0, 1600), Ok(None));
+    assert_eq!(to(2560, 0), Ok(None));
+}
+
+/// The config's ratio is the shape the window keeps, reduced, none where either side is 0; a
+/// ratio whose step is more than 256 pixels either way is refused
+#[test]
+fn the_window_config_s_ratio() {
+    let to = |ratio_width, ratio_height| {
+        RvgWindowConfig {
+            struct_size: sized::size_u32::<RvgWindowConfig>(),
+            callbacks: std::ptr::null(),
+            mode_width: 0,
+            mode_height: 0,
+            ratio_width,
+            ratio_height,
+        }
+        .to_config(WindowCallbacks::default())
+        .map(|c| c.shape.map(|s| (s.ratio(), s.step())))
+    };
+    assert_eq!(to(16, 9), Ok(Some(((16, 9), (32, 18)))));
+    assert_eq!(to(32, 20), Ok(Some(((8, 5), (16, 10)))));
+    assert_eq!(to(64, 27), Ok(Some(((64, 27), (128, 54)))));
+    assert_eq!(to(0, 9), Ok(None));
+    assert_eq!(to(16, 0), Ok(None));
+    assert_eq!(to(43, 18), Err(RatioRefused));
+    // The ratio lies in what was the first version's padding: the size is the first version's.
+    assert_eq!(
+        std::mem::offset_of!(RvgWindowConfig, ratio_height) + size_of::<u16>(),
+        size_of::<RvgWindowConfig>()
+    );
 }
 
 /// Each closure calls its C function with the table's ctx and the arguments the window passes;
@@ -90,8 +120,7 @@ fn the_window_config_s_mode() {
 #[test]
 fn window_callbacks_forward() {
     let rec = Rec::new();
-    let t = Table::new(rec.ctx(), None);
-    let cb = window_callbacks(&t, &window_table(&rec));
+    let cb = window_callbacks(&window_table(&rec));
     (cb.pointer.unwrap())(
         10,
         20,
@@ -99,10 +128,10 @@ fn window_callbacks_forward() {
         480,
         RVG_WINDOW_BUTTON_LEFT | RVG_WINDOW_BUTTON_EXTRA,
     );
-    (cb.wheel.unwrap())(-2, 1);
     (cb.key.as_ref().unwrap())(0x04, true);
     (cb.key.unwrap())(0x04, false);
     (cb.close.unwrap())();
+    (cb.resume.unwrap())();
     let scroll = cb.scroll.unwrap();
     let event = |dy, dx, phase, momentum, notches| ScrollEvent {
         dy,
@@ -130,10 +159,10 @@ fn window_callbacks_forward() {
         rec.lines(),
         [
             "pointer 10,20 in 640x480 buttons 0x11",
-            "wheel -2,1",
             "key 0x4 true",
             "key 0x4 false",
             "close",
+            "resume",
             "scroll 28 bytes 1536,-256 phase 2 momentum 0 notches 0,0",
             "scroll 28 bytes 0,0 phase 4 momentum 0 notches 0,0",
             "scroll 28 bytes 10240,0 phase 0 momentum 2 notches 1,-2",
@@ -141,14 +170,14 @@ fn window_callbacks_forward() {
     );
     let none = RvgWindowCallbacks {
         pointer: None,
-        wheel: None,
         key: None,
         close: None,
         scroll: None,
+        resume: None,
         ..window_table(&rec)
     };
-    let cb = window_callbacks(&t, &none);
-    assert!(cb.pointer.is_none() && cb.wheel.is_none() && cb.key.is_none());
+    let cb = window_callbacks(&none);
+    assert!(cb.pointer.is_none() && cb.key.is_none());
     assert!(cb.close.is_none() && cb.scroll.is_none());
 }
 

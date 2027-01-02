@@ -16,7 +16,7 @@
 //!   `done`) is a compare. Only the rest are GPU waits, which hold back none of the buffer's
 //!   records, nor its queue: it gets its `CB_SUBMITTED` at its take and its `CB_SCHEDULED` at its
 //!   commit, as a Mac's order of IOSurface accesses holds back none (`cmdbuf`'s `Line`); but one
-//!   that names a buffer the host has not walked yet begins after that buffer's commit, and one
+//!   that names a buffer the host has not walked yet begins after that buffer is prepared, and one
 //!   that comes after a decode whose planes are not yet said written begins after they are
 //!   (below).
 //!   Two buffers that share no surface never wait for each other, since neither names the other.
@@ -26,17 +26,22 @@
 //! - **A buffer named before the host walks it.** Each queue's ring is taken on a thread of its
 //!   own, so a buffer may be taken before a buffer it names, committed earlier on another queue,
 //!   is walked. Its begin then waits, on its queue's thread with no lock held, until that buffer
-//!   is committed ([`SurfaceOrder::unwalked`], [`commit_order::wait_telling`]), before any of its
-//!   uses counts among a device cache's users and before it takes its place among the commit
-//!   order's tickets; then it waits on the GPU as any other. Waiting on the GPU alone, it could
-//!   wait for itself: the named buffer's begin may fill a cache the buffer uses (a decode's
-//!   output, for the CPU's newer generation), the fill waits on the GPU for the ends of the
-//!   cache's users, the buffer among them where it was begun and finished first, the buffer
-//!   waits on the GPU for the named buffer's signal, which comes with its commit after its walk,
-//!   and the walk's video op waits on the CPU for the fill (`video`'s `wait_for_cache`). Counted,
-//!   with the longest; a wait past [`BEGIN_WAIT_LOGGED`] is named in the log with what it waits
-//!   for, and again as it ends. A queue the host does not hold, or a seqno its ring has not
-//!   published, is not waited for so.
+//!   is prepared ([`commit_order::Until::Prepared`]; [`SurfaceOrder::unwalked`],
+//!   [`commit_order::wait_telling`]), before any of its uses counts among a device cache's users
+//!   and before it takes its place among the commit order's tickets; then it waits on the GPU as
+//!   any other. Waiting on the GPU alone, it could wait for itself: the named buffer's begin may
+//!   fill a cache the buffer uses (a decode's output, for the CPU's newer generation), the fill
+//!   waits on the GPU for the ends of the cache's users, the buffer among them where it was begun
+//!   and finished first, and the buffer waits on the GPU for the named buffer's signal, which
+//!   comes with its commit after its walk. Prepared, the named buffer's begin has returned: every
+//!   use it counts is counted and every fill and GPU wait it adds is fixed, each for users
+//!   counted before it, so the buffer's uses, counted after, are none of them. Its walk adds no
+//!   fill but through a video op, whose waits on the CPU for a fill (`video`'s `wait_for_cache`)
+//!   and landings its waiters are held for (below) need its commit: a buffer holding a video op,
+//!   or begun behind one of its queue not yet committed, is prepared only by its commit
+//!   ([`commit_order::CommitMark::prepare`]). Counted,
+//!   with the longest; one that stands is said in the log ([`OpenWait`]). A queue the host does
+//!   not hold, or a seqno its ring has not published, is not waited for so.
 //! - **The begins' waits end.** Each of the order's waits is for a buffer posted before the one
 //!   that waits, or begun before it: the bundle names a buffer only once a surface's slot names
 //!   it, after its post, and so do `COMMIT_ORDER` and a queue's ring order; the tickets of the
@@ -53,8 +58,9 @@
 //! - **Names written wrong.** A process that writes the surfaces' slots itself can name a buffer
 //!   not yet posted (the bundle never does), and two buffers of two queues, of any processes, can
 //!   then name each other, both published before either begins. Each begin then waits for the
-//!   other's commit: the two queues' service threads hold, and so do their doorbells' answers,
-//!   until either queue ends (its destroy, or its context's close) or the device resets
+//!   other to be prepared, which comes only after its begin: the two queues' service threads
+//!   hold, and so do their doorbells' answers, until either queue ends (its destroy, or its
+//!   context's close) or the device resets
 //!   ([`commit_order::Cancel`]), which ends both waits; each buffer then goes on as one whose
 //!   named queue ended does. Nothing else of the host is held: other queues' buffers, and ring 0,
 //!   go on.
@@ -67,8 +73,13 @@
 //!   `taken` and then reads `waited`, each sequentially consistent, so at least one of the two
 //!   sees the other.
 //! - **Nothing waits for good.** A named buffer that does not run still signals: a stand-in
-//!   signals at its seqno, and a buffer with none gets a command buffer of its own on its queue
-//!   that only signals ([`SurfaceOrder::release`]). A queue's destroy and its context's close
+//!   signals at its seqno, and a buffer with none, or whose stand-in the platform refused before
+//!   its commit, gets a command buffer of its own on its queue that only signals
+//!   ([`SurfaceOrder::release`]). A signal decided for a buffer, or for its stand-in, whose
+//!   command buffer the platform then refused before its commit is decided again
+//!   ([`Marks::unsent`]): the stand-in's or the release's signal stands for it, where the order
+//!   would otherwise read the queue signalled through that seqno. A queue's destroy and its
+//!   context's close
 //!   signal the highest value waited for of it ([`SurfaceOrder::ended`]). A queue the host does
 //!   not hold, or a seqno past every one its ring has published, names no buffer and waits for
 //!   nothing, so a slot a process left as it died, or one written wrong, holds nothing.
@@ -86,7 +97,8 @@
 //!   set.
 //! - **A signal never overtakes the queue's work.** Each value is signalled by a command buffer on
 //!   the queue's own host queue, after the work committed there before it. A CPU set stands in only
-//!   for a queue that makes no command buffer, and waits on the CPU first for the timeline to
+//!   for a queue that makes no command buffer, or whose command buffer made only to signal the
+//!   platform refused before its commit, and waits on the CPU first for the timeline to
 //!   reach what the queue's committed buffers signal, so it releases no waiter before them either
 //!   ([`Release::signal`]). The settle's set at the device's reset (above) waits for none of
 //!   them: the work is the rebooted guest's no more, and the settle waits for all of it.
@@ -106,8 +118,9 @@
 //!   surface in one waits for it as for a writer the guest named ([`CompletedAhead::present_writers`]),
 //!   which the host's presents count done at the buffer's end, not at its record
 //!   ([`super::AheadSinks`]). The decode's buffer signals its queue's timeline whether it holds
-//!   the op or not. A lock's download needs no such wait: it waits for the caches' users' ends,
-//!   the decode's buffer among them ([`super::surface_cache`]).
+//!   the op or not. A copy of the output's device cache into its pages waits on the GPU for the
+//!   caches' users' ends, the decode's buffer among them ([`super::surface_cache`]), and on the
+//!   CPU as below.
 //! - **A buffer named after a decode whose planes are not yet said written.** A session whose
 //!   picture lands by the host's own work (VA-API's or NVDEC's, and on Windows its draw over
 //!   Direct3D 11 textures) writes the output's planes off the platform's queues, and the
@@ -127,18 +140,30 @@
 //!   gives once the planes are said written, or once the picture ended without landing (skipped,
 //!   failed, or not drawn and copied by the CPU). The buffer's begin, after the wait above, is
 //!   held on its queue's thread with no lock held: until each such buffer its ring published is
-//!   committed, then until each decode that buffer handed has its value
+//!   prepared, which a buffer holding a video op, or begun behind one of its queue not yet
+//!   committed, is only by its commit ([`commit_order::CommitMark::prepare`]), so its walk has
+//!   kept its decodes; then until each decode that buffer handed has its value
 //!   ([`SurfaceOrder::after_decodes`]). Its `CB_SUBMITTED`, its uses among the device caches'
 //!   users, its ticket and its commit all come after. Counted, those that waited for a decode's
-//!   landing among them, with the longest; a hold past [`BEGIN_WAIT_LOGGED`] is named in the log
-//!   with what it waits for, and again as it ends. Nothing times it out: it ends with the
-//!   session's signal, or as the queue waited for or the buffer's own ends, or the device
-//!   resets. Not held here: a buffer of the decode's own queue, which its ring orders behind the
-//!   decode's buffer; a buffer answered on a doorbell's thread, which has its ticket already
-//!   (a doorbell answers no buffer that names a buffer not yet finished, nor one that uses a
-//!   block of a decode completed ahead of its end, so such a buffer comes after no decode it is
-//!   held for); and a named buffer its ring has not published and the host has not committed,
-//!   which gets no order (below), counted.
+//!   landing among them, with the longest; one that stands is said in the log
+//!   ([`OpenWait`]). Nothing times it out: it ends with the session's signal, or as the queue
+//!   waited for or the buffer's own ends, or the device resets. Not held here: a buffer of the
+//!   decode's own queue, which its ring orders behind the decode's buffer; a buffer answered on a
+//!   doorbell's thread, which has its ticket already (a doorbell answers no buffer that names a
+//!   buffer not yet finished, nor one that uses a block of a decode completed ahead of its end, so
+//!   such a buffer comes after no decode it is held for); and a named buffer its ring has not
+//!   published and the host has not committed, which gets no order (below), counted.
+//! - **A copy into the pages after a decode completed ahead.** The guest's CPU may lock the output
+//!   as soon as it has the decode's early `CB_COMPLETE`, and the lock's download, the host's own
+//!   command buffer, comes under the same rule: committed before the planes are said written, it
+//!   would copy the picture they held before into the pages, wherever the platform keeps an
+//!   exported surface's planes in images of their own beside the memory the host's video writes
+//!   (`SurfaceMemory::in_place` false), and no later lock would copy the right one, the copy
+//!   having taken the write. So the thread that carries a download, a release or a block named
+//!   again out waits on the CPU for the decode kept for the block to have its value, before the
+//!   copy is asked ([`super::GraphicsDecoder`]'s `settle_decode`), and no download that may copy
+//!   is tried while one is kept. The copy's own GPU wait was for the same work, so what the wait
+//!   adds is the copy's submission after it. Counted, with the longest.
 //!
 //! The order's state is the decoder's `surface_order` lock, a leaf: held while a buffer's waits
 //! and signal are encoded, never across a platform call that may wait. A command buffer made only
@@ -154,6 +179,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use reims_vgpu_graphics::open_wait::OpenWait;
 use reims_vgpu_graphics::ops::RgfxSurfaceOrderWait;
 use reims_vgpu_graphics::wire::{RGFX_CONTEXT_OBJ_ID_SHIFT, RgfxSurfaceWriter};
 use reims_vgpu_vulkan::core::platform::command::{CommandBuffer, CommandQueue, CompletedInfo};
@@ -161,22 +187,15 @@ use reims_vgpu_vulkan::core::platform::device::GpuDevice;
 use reims_vgpu_vulkan::core::platform::event::{EventRef, SharedEvent};
 use reims_vgpu_vulkan::core::platform::os::clock::{Clock as _, MonoTime};
 use reims_vgpu_vulkan::core::platform::{Handle, Platform};
-use reims_vgpu_vulkan::core::raise::{OnFault, RaiseResult, refusals};
+use reims_vgpu_vulkan::core::raise::{RaiseResult, refusals};
 use reims_vgpu_vulkan::core::sync::Mutex;
 
 use super::commit_order;
-
-/// The waits and signals run under a live raise handler (the ring loop's).
-const ON: OnFault = OnFault::Return;
 
 /// How long the logs of what the order did wait after the last: the first command buffer that
 /// holds the op after it logs them. A summary at info comes at most once a minute, however many
 /// command buffers a guest sends (docs/conventions.md).
 const LOGGED_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// How long a buffer's begin waits for a buffer it names that the host has not walked before the
-/// wait is named in the log ([`SurfaceOrder::unwalked`]).
-pub(crate) const BEGIN_WAIT_LOGGED: Duration = Duration::from_secs(2);
 
 /// What a queue's submission ring has published: the highest seqno of a message on it, taken or
 /// not; `None` where the queue has ended at the device. Given by the host as the queue is made.
@@ -195,6 +214,7 @@ pub(crate) trait Landing: Send + Sync {
     /// Whether the session signalled the decode's value.
     fn over(&self) -> bool;
     /// Waits on the CPU, at most `milliseconds`, for the value; whether it came.
+    #[must_use]
     fn wait(&self, milliseconds: u64) -> bool;
     /// The value the session signals.
     fn value(&self) -> u64;
@@ -286,17 +306,24 @@ impl Marks {
     }
 
     /// Notes the queue's buffer at `seqno` taken; whether it need signal nothing, for it holds no
-    /// op: no buffer of another queue waits past what the queue signalled. Where not, the buffer
-    /// signals under the order's lock ([`SurfaceOrder::signal`]).
+    /// op: no buffer of another queue waits past what the queue signalled, and no signal at
+    /// `seqno` was left uncommitted ([`Self::unsent`]). Where not, the buffer signals under the
+    /// order's lock ([`SurfaceOrder::signal`]).
     pub(crate) fn quiet(&self, seqno: u64) -> bool {
         self.taken.fetch_max(seqno, Ordering::SeqCst);
-        self.waited.load(Ordering::SeqCst) <= self.signalled.load(Ordering::SeqCst)
+        let waited = self.waited.load(Ordering::SeqCst);
+        let signalled = self.signalled.load(Ordering::SeqCst);
+        waited <= signalled && !self.unsent(seqno, signalled)
     }
 
-    /// Whether the queue's buffers through `seqno` have finished, as far as its timeline's
-    /// signals tell (`done`).
-    pub(crate) fn finished(&self, seqno: u64) -> bool {
-        self.done.load(Ordering::Acquire) >= seqno
+    /// Whether the signal at `seqno`, which `signalled` (as read) counts, is one a command
+    /// buffer encoded and the platform then refused before its commit: the buffer at `seqno`, or
+    /// its stand-in, raised after its signal was decided, at a handler's add or at its commit.
+    /// Its stand-in, or the release for it, signals again ([`SurfaceOrder::signal_due`]), as
+    /// nothing else of the queue would: a later buffer that holds no op reads the queue signalled
+    /// through `seqno`.
+    fn unsent(&self, seqno: u64, signalled: u64) -> bool {
+        signalled == seqno && self.committed.load(Ordering::Acquire) < seqno
     }
 
     /// How far the queue's buffers have got, for the log: the highest seqno the host took, the
@@ -308,6 +335,17 @@ impl Marks {
             self.commit.through(),
             self.done.load(Ordering::Acquire),
         )
+    }
+
+    /// Advances all per-queue watermarks to `seqno` after snapshot restore (all pre-suspend work
+    /// finished during quiesce).
+    pub(crate) fn restore_watermark(&self, seqno: u64) {
+        self.taken.fetch_max(seqno, Ordering::SeqCst);
+        self.signalled.fetch_max(seqno, Ordering::SeqCst);
+        self.committed.fetch_max(seqno, Ordering::SeqCst);
+        self.done.fetch_max(seqno, Ordering::SeqCst);
+        self.commit.begin(seqno);
+        self.commit.raise(seqno);
     }
 }
 
@@ -360,11 +398,16 @@ pub(crate) struct Release<P: Platform> {
 
 impl<P: Platform> Release<P> {
     /// Signals the timeline to its value with a command buffer of `host_queue` holding that alone,
-    /// after the queue's work before it. Where there is no queue or it makes no command buffer (the
-    /// platform out of memory), sets it on the CPU, once the timeline has reached what the queue's
+    /// after the queue's work before it. Where there is no queue, it makes no command buffer (the
+    /// platform out of memory), or the platform refuses that command buffer before its commit (a
+    /// raise, or a death in its refusal scope, at its make, its signal's encode, its handler's add
+    /// or its commit; logged), sets it on the CPU, once the timeline has reached what the queue's
     /// command buffers committed before the release was decided signal, as the command buffer's
     /// signal would have come after them: waiting on the CPU, with no lock held, until it has or a
-    /// reset of the device comes (`cancel`), which ends every wait for another queue's buffers.
+    /// reset of the device comes (`cancel`), which ends every wait for another queue's buffers. A
+    /// refused command buffer is never committed, so it signals nothing: without the set, a
+    /// buffer of another queue waiting for the value would wait until the queue's next signal, its
+    /// end or the reset.
     pub(crate) fn signal(
         self,
         host_queue: Option<&P::CommandQueue>,
@@ -376,62 +419,69 @@ impl<P: Platform> Release<P> {
             value,
             after,
         } = self;
-        let cb = match host_queue {
-            Some(q) => q.command_buffer(ON)?,
-            None => None,
-        };
-        match cb {
-            Some(cb) => {
-                cb.encode_signal(Some(EventRef::Shared(&event)), value)?;
-                let done = Arc::clone(&marks);
-                // Raised as the platform sees the signal's buffer done, with no handler thread
-                // woken between.
-                cb.add_completion_seen_handler(
-                    ON,
-                    Box::new(move |_: CompletedInfo| {
-                        done.done.fetch_max(value, Ordering::AcqRel);
-                    }),
-                )?;
-                cb.commit(ON)?;
-                marks.committed.fetch_max(value, Ordering::AcqRel);
-            }
-            None => {
-                let begun = cancel.now();
-                while marks.done.load(Ordering::Acquire) < after && !cancel.cut_since(begun) {
-                    if event.wait_until_signaled_value(after, CPU_WAIT_SLICE_MS) {
-                        break;
-                    }
-                }
-                event.set_signaled_value(value)?;
-                marks.done.fetch_max(value, Ordering::AcqRel);
-                marks.committed.fetch_max(value, Ordering::AcqRel);
+        if let Some(queue) = host_queue {
+            match super::refusing(|| signal_on::<P>(queue, &event, &marks, value)) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(raise) => log::warn!(
+                    kind:% = raise;
+                    "a command buffer made to signal a queue's surface timeline for a buffer that \
+                     did not run was refused, and the timeline is set on the CPU: {raise}"
+                ),
             }
         }
+        let begun = cancel.now();
+        while marks.done.load(Ordering::Acquire) < after && !cancel.cut_since(begun) {
+            if event.wait_until_signaled_value(after, CPU_WAIT_SLICE_MS) {
+                break;
+            }
+        }
+        event.set_signaled_value(value);
+        marks.done.fetch_max(value, Ordering::AcqRel);
+        marks.committed.fetch_max(value, Ordering::AcqRel);
         Ok(())
     }
 }
 
-/// A set of a queue's timeline on the CPU at the device's reset, decided under the order's lock
-/// and made after it ([`SurfaceOrder::release_at_reset`]).
-#[must_use]
-pub(crate) struct ResetRelease<P: Platform> {
-    event: P::SharedEvent,
-    marks: Arc<Marks>,
+/// Has a command buffer of `queue` holding a signal of `event` to `value` alone signal it, after
+/// the queue's work before it, raising `marks`' `done` as it ends ([`Release::signal`]); false
+/// where the queue makes no command buffer.
+fn signal_on<P: Platform>(
+    queue: &P::CommandQueue,
+    event: &P::SharedEvent,
+    marks: &Arc<Marks>,
     value: u64,
+) -> RaiseResult<bool> {
+    let Some(cb) = queue.command_buffer() else {
+        return Ok(false);
+    };
+    cb.encode_signal(Some(EventRef::Shared(event)), value);
+    let done = Arc::clone(marks);
+    // Raised as the platform sees the signal's buffer done, with no handler thread woken between.
+    cb.add_completion_seen_handler(Box::new(move |_: CompletedInfo| {
+        done.done.fetch_max(value, Ordering::AcqRel);
+    }));
+    cb.commit()?;
+    marks.committed.fetch_max(value, Ordering::AcqRel);
+    Ok(true)
 }
 
-impl<P: Platform> ResetRelease<P> {
-    /// Sets the timeline to its value on the CPU at once, waiting for none of the queue's work.
-    pub(crate) fn set(self) -> RaiseResult<()> {
-        let ResetRelease {
-            event,
-            marks,
-            value,
-        } = self;
-        event.set_signaled_value(value)?;
-        marks.done.fetch_max(value, Ordering::AcqRel);
-        marks.committed.fetch_max(value, Ordering::AcqRel);
-        Ok(())
+/// Each of `waits` that names a buffer of another queue than `queue`: that queue and its seqno.
+fn others(
+    queue: u64,
+    waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
+) -> impl Iterator<Item = (u64, u64)> {
+    (waits.map(|w| (w.queue_obj_id, w.seqno))).filter(move |&(q, s)| q != queue && q != 0 && s != 0)
+}
+
+/// Raises queue `q`'s target among `targets`, one a queue, to `target`: whether it lay below.
+fn raise_target(targets: &mut Vec<(u64, u64)>, q: u64, target: u64) -> bool {
+    match targets.iter_mut().find(|(tq, _)| *tq == q) {
+        Some((_, v)) => std::mem::replace(v, (*v).max(target)) < target,
+        None => {
+            targets.push((q, target));
+            true
+        }
     }
 }
 
@@ -441,22 +491,20 @@ impl<P: Platform> ResetRelease<P> {
 pub(crate) struct OrderWait<P: Platform> {
     event: P::SharedEvent,
     value: u64,
-    /// The queue waited for, and its marks.
-    queue: u64,
+    /// The marks of the queue waited for.
     marks: Arc<Marks>,
 }
 
 impl<P: Platform> OrderWait<P> {
-    /// The queue waited for, its marks, and the value of its timeline waited for: what the
-    /// caches keep of a command buffer that waits, for a later fill behind its end
-    /// ([`super::surface_cache::Uses::waits_on`]).
-    pub(crate) fn held(&self) -> (u64, Arc<Marks>, u64) {
-        (self.queue, Arc::clone(&self.marks), self.value)
+    /// Whether the buffer waited for finished. Waits for nothing.
+    pub(super) fn done(&self) -> bool {
+        self.marks.done.load(Ordering::Acquire) >= self.value
+            || self.event.signaled_value() >= self.value
     }
 
     /// Waits on the CPU, at most `milliseconds`, for the buffer waited for to finish; whether it
     /// did.
-    fn wait(&self, milliseconds: u64) -> bool {
+    pub(super) fn wait(&self, milliseconds: u64) -> bool {
         if self.marks.done.load(Ordering::Acquire) >= self.value {
             return true;
         }
@@ -497,6 +545,11 @@ pub(crate) struct OrderCounts {
     pub(crate) landing_holds: u64,
     pub(crate) landing_holds_for_planes: u64,
     pub(crate) landing_hold_longest_us: u64,
+    /// Copies of a device cache into its pages held for a decode completed ahead of its end until
+    /// its picture's planes were said written ([`SurfaceOrder::copy_held`]), and the longest hold, in
+    /// microseconds.
+    pub(crate) copy_holds: u64,
+    pub(crate) copy_hold_longest_us: u64,
     /// Buffers such a begin came after that their rings had not published and the host had not
     /// committed, which held nothing ([`SurfaceOrder::after_decodes`]).
     pub(crate) unpublished: u64,
@@ -778,7 +831,7 @@ impl<P: Platform> SurfaceOrder<P> {
 
     /// The buffers of other queues that `waits`, the `SURFACE_ORDER` of a buffer of queue
     /// `queue`, names and the host has not walked yet, which the buffer's begin waits for until
-    /// they are committed (the module doc, "A buffer named before the host walks it"): each
+    /// they are prepared (the module doc, "A buffer named before the host walks it"): each
     /// queue once, at its highest seqno named, with its id and its marks. Only a queue the host
     /// holds and has not ended, whose ring has published the seqno, and whose buffers the host
     /// has neither taken nor committed through it, names one; a queue whose ring's seqnos the
@@ -789,18 +842,14 @@ impl<P: Platform> SurfaceOrder<P> {
         waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
     ) -> Vec<(u64, Arc<Marks>, u64)> {
         let mut after: Vec<(u64, Arc<Marks>, u64)> = Vec::new();
-        for w in waits {
-            let (q, s) = (w.queue_obj_id, w.seqno);
-            if q == queue || q == 0 || s == 0 {
-                continue;
-            }
+        for (q, s) in others(queue, waits) {
             let Some(named) = self.queues.get(&q).filter(|n| n.held && !n.ended) else {
                 continue;
             };
             let published = named.published.as_ref().and_then(|p| p());
             if published.is_none_or(|p| s > p)
                 || named.marks.taken.load(Ordering::SeqCst) >= s
-                || (named.marks.commit).reached(s, commit_order::Until::Committed)
+                || (named.marks.commit).reached(s, commit_order::Until::Prepared)
             {
                 continue;
             }
@@ -835,9 +884,8 @@ impl<P: Platform> SurfaceOrder<P> {
         waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
     ) -> Vec<(u64, Arc<Marks>, u64, bool)> {
         let mut after: Vec<(u64, Arc<Marks>, u64, bool)> = Vec::new();
-        for w in waits {
-            let (q, s) = (w.queue_obj_id, w.seqno);
-            if q == queue || q == 0 || s == 0 || after.iter().any(|a| a.0 == q && a.2 == s) {
+        for (q, s) in others(queue, waits) {
+            if after.iter().any(|a| a.0 == q && a.2 == s) {
                 continue;
             }
             let Some(named) = self.queues.get(&q).filter(|n| n.held && !n.ended) else {
@@ -859,6 +907,15 @@ impl<P: Platform> SurfaceOrder<P> {
         self.counts.landing_holds += 1;
         self.counts.landing_holds_for_planes += u64::from(planes);
         self.counts.landing_hold_longest_us = self.counts.landing_hold_longest_us.max(us);
+    }
+
+    /// A copy of a device cache into its pages was held `took` for a decode completed ahead of its
+    /// end (the module doc, "A copy into the pages after a decode completed ahead"): counted, the
+    /// longest kept.
+    pub(crate) fn copy_held(&mut self, took: Duration) {
+        let us = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.counts.copy_holds += 1;
+        self.counts.copy_hold_longest_us = self.counts.copy_hold_longest_us.max(us);
     }
 
     /// The marks of queue `queue`, which the host holds from now where it did not (the tests'
@@ -909,6 +966,19 @@ impl<P: Platform> SurfaceOrder<P> {
         q.buffers = Some(buffers);
     }
 
+    /// Restores a queue's commit/surface-order watermarks and timeline event value after snapshot load.
+    pub(crate) fn restore_queue_watermark(&mut self, queue: u64, seqno: u64) {
+        if seqno == 0 {
+            return;
+        }
+        if let Some(q) = self.queues.get(&queue) {
+            q.marks.restore_watermark(seqno);
+            if let Some(ev) = &q.event {
+                ev.set_signaled_value(seqno);
+            }
+        }
+    }
+
     /// Queue `queue` was made, whether the device's reset ended it read through `stale`: what the
     /// settle at a reset sets of its timeline ([`Self::release_at_reset`]).
     pub(crate) fn reset_ends(&mut self, queue: u64, stale: Stale) {
@@ -951,7 +1021,7 @@ impl<P: Platform> SurfaceOrder<P> {
         waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
     ) -> Vec<(Arc<Marks>, u64)> {
         let mut after: Vec<(Arc<Marks>, u64)> = Vec::new();
-        for (marks, s) in self.commit_named(queue, waits) {
+        for (marks, s) in self.commit_named(queue, waits, commit_order::Until::Committed) {
             match after.iter_mut().find(|(m, _)| Arc::ptr_eq(m, marks)) {
                 Some((_, v)) => *v = (*v).max(s),
                 None => after.push((Arc::clone(marks), s)),
@@ -968,32 +1038,28 @@ impl<P: Platform> SurfaceOrder<P> {
         queue: u64,
         waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
     ) -> bool {
-        (self.commit_named(queue, waits))
+        // A buffer may begin while we read its ring. Look again for those left.
+        (self.commit_named(queue, waits, commit_order::Until::Begun))
             .all(|(marks, s)| marks.commit.reached(s, commit_order::Until::Begun))
     }
 
     /// The queues and seqnos of `waits` a buffer of queue `queue` that holds `COMMIT_ORDER` is
     /// committed after: all but the buffer's own queue, a queue of another context, a queue the
     /// host does not hold or holds ended, a seqno past every one the queue's ring has published,
-    /// and one its mark has reached.
+    /// and one whose mark has reached `until`.
     fn commit_named(
         &self,
         queue: u64,
         waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
+        until: commit_order::Until,
     ) -> impl Iterator<Item = (&Arc<Marks>, u64)> {
         let context = queue >> RGFX_CONTEXT_OBJ_ID_SHIFT;
-        waits.filter_map(move |w| {
-            let (q, s) = (w.queue_obj_id, w.seqno);
-            if q == queue || q == 0 || s == 0 || q >> RGFX_CONTEXT_OBJ_ID_SHIFT != context {
+        others(queue, waits).filter_map(move |(q, s)| {
+            if q >> RGFX_CONTEXT_OBJ_ID_SHIFT != context {
                 return None;
             }
             let named = self.queues.get(&q)?;
-            if named.ended
-                || named
-                    .marks
-                    .commit
-                    .reached(s, commit_order::Until::Committed)
-            {
+            if named.ended || named.marks.commit.reached(s, until) {
                 return None;
             }
             if let Some(published) = named.published.as_ref()
@@ -1011,16 +1077,10 @@ impl<P: Platform> SurfaceOrder<P> {
     pub(crate) fn ready(
         &self,
         queue: u64,
-        mut waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
+        waits: impl Iterator<Item = RgfxSurfaceOrderWait>,
     ) -> bool {
-        waits.all(|w| {
-            if w.queue_obj_id == queue || w.queue_obj_id == 0 || w.seqno == 0 {
-                return true;
-            }
-            match self.queues.get(&w.queue_obj_id) {
-                Some(q) => q.marks.done.load(Ordering::Acquire) >= w.seqno,
-                None => true,
-            }
+        others(queue, waits).all(|(q, s)| {
+            (self.queues.get(&q)).is_none_or(|q| q.marks.done.load(Ordering::Acquire) >= s)
         })
     }
 
@@ -1047,16 +1107,15 @@ impl<P: Platform> SurfaceOrder<P> {
             self.logged_at = Some(now);
             let c = self.counts;
             log::info!(
-                target: "reims_vgpu::graphics",
                 "surface order: {} command buffers named {} buffers of other queues: {} GPU \
                  waits ({} for buffers not yet taken), {} naming no buffer; {} begins waited for \
-                 a buffer named that the host had not walked to be committed (the longest {} \
+                 a buffer named that the host had not walked to be prepared (the longest {} \
                  us); {} begins held for a decode they come after until its picture's planes \
                  were said written, {} of them for a landing (the longest {} us), {} buffers \
                  they came after not yet published, which held none; {} signals for buffers \
                  that did not run ({} at a reset of the device); {} decodes completed ahead of \
                  their ends, {} buffers and {} presents held behind them (the longest begun {} \
-                 us before one's end)",
+                 us before one's end), and {} copies into surfaces' pages (the longest {} us)",
                 c.buffers,
                 c.named,
                 c.waits,
@@ -1073,45 +1132,26 @@ impl<P: Platform> SurfaceOrder<P> {
                 kept.posts(),
                 c.held,
                 kept.presents_held(),
-                kept.longest().as_micros()
+                kept.longest().as_micros(),
+                c.copy_holds,
+                c.copy_hold_longest_us
             );
         }
         // One wait a queue, for the highest value of it.
         let mut targets: Vec<(u64, u64)> = Vec::new();
-        for w in waits.unwrap_or_default() {
-            let (q, s) = (w.queue_obj_id, w.seqno);
-            if q == queue || q == 0 || s == 0 {
-                continue;
-            }
+        for (q, s) in others(queue, waits.unwrap_or_default().iter().copied()) {
             self.counts.named += 1;
-            let Some(target) = self.target(device, q, s) else {
-                continue;
-            };
-            match targets.iter_mut().find(|(tq, _)| *tq == q) {
-                Some((_, v)) => *v = (*v).max(target),
-                None => targets.push((q, target)),
+            if let Some(target) = self.target(device, q, s) {
+                raise_target(&mut targets, q, target);
             }
         }
         // A decode completed ahead of its end, past what the named waits wait for of its queue,
         // holds the buffer.
-        for w in ahead {
-            let (q, s) = (w.queue_obj_id, w.seqno);
-            if q == queue || q == 0 || s == 0 {
-                continue;
-            }
-            let Some(target) = self.target(device, q, s) else {
-                continue;
-            };
-            match targets.iter_mut().find(|(tq, _)| *tq == q) {
-                Some((_, v)) if *v >= target => {}
-                Some((_, v)) => {
-                    self.counts.held += 1;
-                    *v = target;
-                }
-                None => {
-                    self.counts.held += 1;
-                    targets.push((q, target));
-                }
+        for (q, s) in others(queue, ahead.iter().copied()) {
+            if let Some(target) = self.target(device, q, s)
+                && raise_target(&mut targets, q, target)
+            {
+                self.counts.held += 1;
             }
         }
         let mut made = Vec::with_capacity(targets.len());
@@ -1125,7 +1165,6 @@ impl<P: Platform> SurfaceOrder<P> {
                 made.push(OrderWait {
                     event: event.clone_ref(),
                     value,
-                    queue: q,
                     marks: Arc::clone(&named.marks),
                 });
             }
@@ -1189,7 +1228,7 @@ impl<P: Platform> SurfaceOrder<P> {
         let Some((event, marks)) = self.signal_due(device, queue, seqno, names) else {
             return Ok(None);
         };
-        cb.encode_signal(Some(EventRef::Shared(&event)), seqno)?;
+        cb.encode_signal(Some(EventRef::Shared(&event)), seqno);
         Ok(Some(Signalled { marks, seqno }))
     }
 
@@ -1215,9 +1254,10 @@ impl<P: Platform> SurfaceOrder<P> {
         })
     }
 
-    /// Notes queue `queue`'s buffer at `seqno` taken; where it is to signal (it `names` the op, or
-    /// a buffer of another queue waits past what the queue has signalled, and nothing after it
-    /// signalled), the queue's timeline and marks, its signal counted in them.
+    /// Notes queue `queue`'s buffer at `seqno` taken; where it is to signal (it `names` the op, a
+    /// buffer of another queue waits past what the queue has signalled, or a signal decided at
+    /// `seqno` was never committed, [`Marks::unsent`]; and nothing after it signalled), the
+    /// queue's timeline and marks, its signal counted in them.
     fn signal_due(
         &mut self,
         device: &P::Device,
@@ -1229,7 +1269,10 @@ impl<P: Platform> SurfaceOrder<P> {
         let marks = Arc::clone(&q.marks);
         marks.taken.fetch_max(seqno, Ordering::SeqCst);
         let signalled = marks.signalled.load(Ordering::Acquire);
-        if !(names || marks.waited.load(Ordering::SeqCst) > signalled) || seqno < signalled {
+        let due = names
+            || marks.waited.load(Ordering::SeqCst) > signalled
+            || marks.unsent(seqno, signalled);
+        if !due || seqno < signalled {
             return None;
         }
         let event = q.event(device)?.clone_ref();
@@ -1278,7 +1321,7 @@ impl<P: Platform> SurfaceOrder<P> {
                 && let Err(refusal) = refusals::refusing(move || drop(q.event))
             {
                 log::warn!(
-                    target: "reims_vgpu::graphics", kind:% = refusal;
+                    kind:% = refusal;
                     "queue {id:#x}'s surface timeline was let go of, and its release was \
                      refused: {refusal}"
                 );
@@ -1291,10 +1334,10 @@ impl<P: Platform> SurfaceOrder<P> {
     /// (the module doc, "Nor across the device's reset"): each timeline of a queue the reset
     /// ended that a buffer of another queue waits for past what the queue has signalled, with
     /// the highest value waited for, to set on the CPU once the order's lock is let go of
-    /// ([`ResetRelease::set`]). Each is counted among the signals for buffers that did not run.
+    /// ([`Release::signal`], of no queue). Each is counted among the signals for buffers that did not run.
     /// A queue that the host gave no word of its reset's end, or that the reset did not end, is
     /// left as it is.
-    pub(crate) fn release_at_reset(&mut self) -> Vec<ResetRelease<P>> {
+    pub(crate) fn release_at_reset(&mut self) -> Vec<Release<P>> {
         let mut released = Vec::new();
         for q in self.queues.values() {
             if !q.reset_ended.as_ref().is_some_and(|stale| stale()) {
@@ -1308,10 +1351,12 @@ impl<P: Platform> SurfaceOrder<P> {
                 continue;
             }
             q.marks.signalled.fetch_max(waited, Ordering::AcqRel);
-            released.push(ResetRelease {
+            // After nothing: it waits for none of the queue's work.
+            released.push(Release {
                 event: event.clone_ref(),
                 marks: Arc::clone(&q.marks),
                 value: waited,
+                after: 0,
             });
         }
         let count = released.len() as u64;
@@ -1326,7 +1371,7 @@ impl<P: Platform> SurfaceOrder<P> {
         let queues = std::mem::take(&mut self.queues);
         if let Err(refusal) = refusals::refusing(move || drop(queues)) {
             log::warn!(
-                target: "reims_vgpu::graphics", kind:% = refusal;
+                kind:% = refusal;
                 "the surface timelines were let go of at the device's reset, and a release was \
                  refused: {refusal}"
             );
@@ -1358,52 +1403,36 @@ impl<P: Platform> SurfaceOrder<P> {
 /// the device is under way.
 const CPU_WAIT_SLICE_MS: u64 = 100;
 
-/// How long the host waits on the CPU for a buffer of another queue before the log names the
-/// wait (diagnostics only): it waits on after.
-const CPU_WAIT_LOGGED_MS: u64 = 2000;
-
 impl<P: Platform> super::GraphicsDecoder<P> {
     /// Before the host starts work for the command buffer being walked off it, on a queue its
     /// GPU waits do not hold (a video session's decode): waits on the CPU for the buffers of other
     /// queues it waits for ([`OrderWait`]), once a command buffer, as its GPU waits would hold the
     /// work on a Mac's GPU: until each has finished, or a reset of the device comes, which ends
     /// every wait for another queue's buffers ([`super::commit_order::Cancel`]). Each named buffer
-    /// finishes, or is signalled for, as the module doc says, so none waits for good. A wait past
-    /// [`CPU_WAIT_LOGGED_MS`] is named in the log, and again once it ends.
+    /// finishes, or is signalled for, as the module doc says, so none waits for good. One that
+    /// stands is said in the log ([`OpenWait`]).
     pub(super) fn wait_for_order_on_cpu(&self) {
         let waits = std::mem::take(&mut *self.order_waits.borrow_mut());
         let cancel = &self.shared.commit_cancel;
         let begun = cancel.now();
         for w in &waits {
-            let mut waited = 0;
+            let mut open = OpenWait::new("surface-order-cpu");
             while !w.wait(CPU_WAIT_SLICE_MS) {
                 if cancel.cut_since(begun) {
                     log::debug!(
-                        target: "reims_vgpu::graphics",
                         "surface order: a reset of the device ended the CPU wait of work started \
                          off a command buffer for a buffer of another queue at {}",
                         w.value
                     );
                     return;
                 }
-                waited += CPU_WAIT_SLICE_MS;
-                if waited == CPU_WAIT_LOGGED_MS {
-                    log::warn!(
-                        target: "reims_vgpu::graphics",
-                        "surface order: work started off a command buffer has waited \
-                         {CPU_WAIT_LOGGED_MS} ms on the CPU for a buffer of another queue at {}, \
-                         which has not finished; it waits on",
+                if open.due() {
+                    open.say(format!(
+                        "work started off a command buffer waits on the CPU for a buffer of \
+                         another queue at {}",
                         w.value
-                    );
+                    ));
                 }
-            }
-            if waited >= CPU_WAIT_LOGGED_MS {
-                log::debug!(
-                    target: "reims_vgpu::graphics",
-                    "surface order: the buffer of another queue at {} finished after about \
-                     {waited} ms of a CPU wait",
-                    w.value
-                );
             }
         }
     }
@@ -1457,11 +1486,7 @@ mod tests {
         );
         for queue in [A, B] {
             let create = RgfxQueueCreate {
-                header: RgfxMsgHeader {
-                    r#type: RGFX_CMD_QUEUE_CREATE,
-                    size: size_of::<RgfxQueueCreate>() as u32,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, size_of::<RgfxQueueCreate>(), 0),
                 obj_id: queue,
                 ..RgfxQueueCreate::default()
             };
@@ -1501,11 +1526,11 @@ mod tests {
     /// The `COMMAND_BUFFER` at `seqno` on `queue`, of `ops`.
     fn message(queue: u64, seqno: u64, ops: &[u8]) -> Vec<u8> {
         let m = RgfxCommandBuffer {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_COMMAND_BUFFER,
-                size: (RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len()) as u32,
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_COMMAND_BUFFER,
+                RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + ops.len(),
                 seqno,
-            },
+            ),
             queue_obj_id: queue,
             cb_obj_id: cb(queue, seqno),
             op_bytes: ops.len() as u64,
@@ -1605,7 +1630,7 @@ mod tests {
             if reset {
                 shared.commit_cancel.begin();
             } else {
-                event.set_signaled_value(4).unwrap();
+                event.set_signaled_value(4);
             }
             let finished = crate::graphics::tests::eventually(|| {
                 p.virtual_clock()
@@ -1840,6 +1865,134 @@ mod tests {
         assert_eq!(r.timeline(A)[0..2], [2, 2]);
     }
 
+    /// What a buffer of another queue waits for of a buffer that did not run is signalled though
+    /// the platform refuses, before its commit, a command buffer that was to signal it: a
+    /// stand-in refused at its make, or at its commit after its signal was encoded, has a command
+    /// buffer of its own on its queue signal; the stand-in of a buffer that holds no op, whose
+    /// commit was refused after its signal was encoded, signals; and where the command buffer
+    /// made only to signal is refused too, the timeline is set on the CPU. Else the waiter waits
+    /// on the GPU until a later signal of the queue, its end or the device's reset: here, every
+    /// command buffer committed has run and the timeline stays below the value waited for.
+    #[test]
+    fn a_signal_the_platform_refused_before_its_commit_is_made_again() {
+        let raise = || Step::raise("NSInternalInconsistencyException", "refused");
+        let unknown_op = RgfxOpHeader {
+            tag: 0x0fff,
+            flags: 0,
+            len: 8,
+        };
+        let faults = ops(Some(&[]), unknown_op.as_bytes());
+        /// Calls the platform answers so, in order.
+        type Answers<'s> = Vec<(&'s str, Step)>;
+        // (case, A's buffer's ops, what the platform answers its walk, then its stand-in).
+        let cases: [(&str, Vec<u8>, Answers<'_>, Answers<'_>); 5] = [
+            (
+                "a stand-in refused at its make",
+                faults.clone(),
+                vec![],
+                vec![("commandBuffer", Step::crash())],
+            ),
+            (
+                "a stand-in refused at its commit, its signal encoded",
+                faults.clone(),
+                vec![],
+                vec![("commit", raise())],
+            ),
+            (
+                "a buffer of no op refused at its commit, its signal encoded",
+                ops(None, &[]),
+                vec![("commit", raise())],
+                vec![],
+            ),
+            (
+                "no stand-in made, and the signal's command buffer refused at its make",
+                faults.clone(),
+                vec![],
+                vec![
+                    ("commandBuffer", Step::Nil),
+                    ("commandBuffer", Step::crash()),
+                ],
+            ),
+            (
+                "a stand-in refused at its make, and the signal's command buffer too",
+                faults,
+                vec![],
+                vec![
+                    ("commandBuffer", Step::crash()),
+                    ("commandBuffer", Step::crash()),
+                ],
+            ),
+        ];
+        let mut stalled = Vec::new();
+        for (case, ops_a, walk, stand_in) in cases {
+            let mut r = rig();
+            // B's buffer waits on the GPU for A's at seqno 9, which the host has not taken.
+            let (_, calls) = r.commit(B, 1, &ops(Some(&[(A, 9)]), &[]));
+            let (a, event) = {
+                let order = r.dec.shared.surface_order.lock();
+                let (event, _) = order.state(A).unwrap();
+                (Arg::obj(&event).as_obj().unwrap().0, event)
+            };
+            assert_eq!(events(&calls, WAIT), [(a, 9)], "{case}");
+
+            let message = message(A, 9, &ops_a);
+            r.dec.set_context(Some(context(A)));
+            for (sel, step) in walk {
+                r.p.script().push(sel, step);
+            }
+            let walked = refusing(|| r.dec.decode(&r.device, &message));
+            assert!(!matches!(walked, Ok(Ok(()))), "{case}: A's buffer ran");
+            for (sel, step) in stand_in {
+                r.p.script().push(sel, step);
+            }
+            let _ = refusing(|| r.dec.stand_in_for_failed(&r.device, &message));
+            // Each refusal scripted was met: the command buffers it was to refuse were asked for.
+            let unmet = r.p.script().pending();
+
+            r.p.world().complete_all(CompleteOn::Caller);
+            let (value, timeline) = (event.signaled_value(), r.timeline(A));
+            if value < 9 || timeline[1] < 9 || unmet != 0 {
+                stalled.push(format!(
+                    "{case}: value {value}, timeline {timeline:?}, refusals unmet {unmet}"
+                ));
+            }
+        }
+        assert!(
+            stalled.is_empty(),
+            "A's buffer at 9 left unsignalled, B's wait for it held: {stalled:#?}"
+        );
+    }
+
+    /// A queue's destroy whose last signal's command buffer the platform refuses before its
+    /// commit sets the queue's timeline on the CPU to the highest value a buffer of another queue
+    /// waits for of it, which would otherwise wait on the GPU until the device's reset
+    #[test]
+    fn a_queue_gone_whose_last_signal_is_refused_sets_its_timeline_on_the_cpu() {
+        let mut r = rig();
+        let _ = r.commit(B, 1, &ops(Some(&[(A, 12)]), &[]));
+        let (event, _) = r.dec.shared.surface_order.lock().state(A).unwrap();
+        let a = Arg::obj(&event).as_obj().unwrap().0;
+        let destroy = RgfxObjectDestroy {
+            header: RgfxMsgHeader::of(RGFX_CMD_OBJECT_DESTROY, size_of::<RgfxObjectDestroy>(), 0),
+            obj_id: A,
+        };
+        r.dec.set_context(Some(1));
+        r.p.script().push("commandBuffer", Step::crash());
+        let mark = r.p.call_log().mark();
+        assert_eq!(r.dec.decode(&r.device, destroy.as_bytes()).unwrap(), Ok(()));
+        let set: Vec<(u64, u64)> = (r.p.call_log().since(mark).iter())
+            .filter(|c| c.sel == SET)
+            .map(|c| (c.obj.0, c.args[0].as_u64().unwrap_or(0)))
+            .collect();
+        assert_eq!(set, [(a, 12)], "set on the CPU");
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            event.signaled_value(),
+            12,
+            "B's wait for A's buffer 12 held"
+        );
+    }
+
     /// A queue's destroy, and its context's close, signal the highest value a buffer of another
     /// queue waits for of it, from a last command buffer on it; a queue nothing waits past
     /// signals nothing more
@@ -1849,11 +2002,7 @@ mod tests {
         let _ = r.commit(B, 1, &ops(Some(&[(A, 12)]), &[]));
         let a = r.event(A);
         let destroy = RgfxObjectDestroy {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_OBJECT_DESTROY,
-                size: size_of::<RgfxObjectDestroy>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_OBJECT_DESTROY, size_of::<RgfxObjectDestroy>(), 0),
             obj_id: A,
         };
         r.dec.set_context(Some(1));
@@ -1902,7 +2051,7 @@ mod tests {
         let mark = r.p.call_log().mark();
         let released = r.dec.shared.surface_order.lock().release_at_reset();
         for timeline in released {
-            timeline.set().unwrap();
+            (timeline.signal(None, &r.dec.shared.commit_cancel)).unwrap();
         }
         let set: Vec<(u64, u64)> = (r.p.call_log().since(mark).iter())
             .filter(|c| c.sel == SET)
@@ -1917,6 +2066,75 @@ mod tests {
         let c = r.dec.shared.surface_order.lock().counts();
         assert_eq!((c.released, c.reset_released), (1, 1));
         r.p.world().complete_all(CompleteOn::Caller);
+    }
+
+    /// A doorbell can see that the buffer named has begun without reading its ring.
+    /// The take still has to wait for its commit.
+    #[test]
+    fn a_doorbell_checks_a_begun_buffer_without_reading_its_ring() {
+        let r = rig();
+        let mut order = r.dec.shared.surface_order.lock();
+        let marks = order.marks(A);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        order.queue_made(
+            A,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(5)
+            }),
+        );
+        let waits = || {
+            std::iter::once(RgfxSurfaceOrderWait {
+                queue_obj_id: A,
+                seqno: 5,
+            })
+        };
+        marks.commit.begin(5);
+        assert!(order.commit_begun(A + 1, waits()));
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+        let after = order.commit_after(A + 1, waits());
+        assert_eq!(after.len(), 1);
+        assert!(Arc::ptr_eq(&after[0].0, &marks));
+        assert_eq!(after[0].1, 5);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        marks.commit.raise(5);
+        assert!(order.commit_begun(A + 1, waits()));
+        assert!(order.commit_after(A + 1, waits()).is_empty());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    /// The buffer may begin while the doorbell reads its ring. It may answer then,
+    /// but a later buffer on the ring still holds the answer.
+    #[test]
+    fn a_doorbell_sees_a_begin_during_its_ring_read() {
+        let r = rig();
+        let mut order = r.dec.shared.surface_order.lock();
+        let marks = order.marks(A);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&reads);
+        order.queue_made(
+            A,
+            Arc::new(move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                marks.commit.begin(5);
+                Some(6)
+            }),
+        );
+        let wait = |seqno| RgfxSurfaceOrderWait {
+            queue_obj_id: A,
+            seqno,
+        };
+        assert!(order.commit_begun(A + 1, [wait(5)].into_iter()));
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert!(!order.commit_begun(A + 1, [wait(5), wait(6)].into_iter()));
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+        assert!(
+            order.commit_begun(A + 1, [wait(7)].into_iter()),
+            "unpublished"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
     }
 
     /// A buffer a doorbell's thread would answer is submitted at its take only where it waits
@@ -2117,11 +2335,11 @@ mod tests {
         let posted = posting(&mut r);
         let event = 2 << RGFX_CONTEXT_OBJ_ID_SHIFT | 7;
         let create = RgfxSharedEventCreate {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SHARED_EVENT_CREATE,
-                size: size_of::<RgfxSharedEventCreate>() as u32,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(
+                RGFX_CMD_SHARED_EVENT_CREATE,
+                size_of::<RgfxSharedEventCreate>(),
+                0,
+            ),
             obj_id: event,
             initial_value: 0,
         };
@@ -2202,7 +2420,7 @@ mod tests {
         let answered = r
             .dec
             .decoders()
-            .answer_at_doorbell(context(B), &next, move |bytes| {
+            .answer_at_doorbell_unwanted(context(B), &next, move |bytes| {
                 // A CB_SUBMITTED or a CB_SCHEDULED, which share a layout.
                 let m = <reims_vgpu_graphics::wire::RgfxCbScheduled as zerocopy::FromBytes>::read_from_bytes(
                     bytes,
@@ -2253,6 +2471,80 @@ mod tests {
         );
     }
 
+    /// The waits of a buffer whose first ops came before it, in a piece already recorded, go to the
+    /// GPU ahead of them: in a command buffer of their own, committed right before the piece's, the
+    /// two one buffer to the guest
+    #[test]
+    fn a_buffer_s_waits_go_ahead_of_its_pieces() {
+        use super::super::early::EarlyBuffers;
+        use reims_vgpu_graphics::ops::{
+            RGFX_OP_ENCODER_BEGIN_RENDER, RGFX_OP_ENCODER_END, RGFX_OP_PIECES_BEFORE,
+            RgfxOpPiecesBefore, RgfxRenderPassDesc,
+        };
+        use reims_vgpu_graphics::wire::{RGFX_EVT_CB_COMPLETE, RgfxCommandBufferPiece};
+        let op = |tag, body: &[u8]| {
+            let len = (8 + body.len()) as u32;
+            let header = RgfxOpHeader { tag, flags: 0, len };
+            [header.as_bytes(), body].concat()
+        };
+        let mut r = rig();
+        let posted = posting(&mut r);
+        let (outcome, _) = r.commit(A, 5, &ops(Some(&[]), &[]));
+        assert_eq!(outcome, Ok(()));
+
+        let pass = op(
+            RGFX_OP_ENCODER_BEGIN_RENDER,
+            RgfxRenderPassDesc::default().as_bytes(),
+        );
+        let early = EarlyBuffers::default();
+        let piece = RgfxCommandBufferPiece {
+            cb_obj_id: cb(B, 2),
+            op_bytes: pass.len() as u32,
+            ..RgfxCommandBufferPiece::default()
+        };
+        let taken = early.take(&sender(&r, B), B, &piece, pass.clone(), false);
+        taken.expect("recorded").0.record();
+
+        let before = RgfxOpPiecesBefore {
+            op_bytes: pass.len() as u64,
+        };
+        let rest = [
+            op(RGFX_OP_PIECES_BEFORE, before.as_bytes()),
+            op(RGFX_OP_ENCODER_END, &[]),
+        ]
+        .concat();
+        let whole = message(B, 2, &ops(Some(&[(A, 5)]), &rest));
+        let (whole, its) = early.commit(B, whole);
+        r.dec.set_context(Some(context(B)));
+        let mark = r.p.call_log().mark();
+        let begun = r.dec.begin_taken(&r.device, &whole, Some(B), false);
+        let mut begun = begun.unwrap().unwrap();
+        begun.pieces(its.expect("its pieces"));
+        let done = r.dec.finish_command_buffer(&r.device, &whole, begun);
+        assert_eq!(done.unwrap(), Ok(()));
+        r.dec.end_message();
+
+        let calls = r.p.call_log().since(mark);
+        let on = |sel: &str| {
+            let mut of = calls.iter().filter(|c| c.sel == sel);
+            let call = of.next().unwrap_or_else(|| panic!("no {sel}: {calls:?}"));
+            assert!(of.next().is_none(), "two of {sel}: {calls:?}");
+            (call.seq, call.obj)
+        };
+        let ((_, waits), (first, part), (last, piece)) = (on(WAIT), on("commitPart"), on("commit"));
+        assert_eq!(waits, part, "the wait is in the part");
+        assert_ne!(part, piece);
+        assert!(first < last, "the part went after the piece's");
+        r.p.world().complete_all(CompleteOn::Caller);
+        assert_eq!(
+            of(&posted, &[cb(B, 2)])
+                .iter()
+                .filter(|(ty, _)| *ty == RGFX_EVT_CB_COMPLETE)
+                .count(),
+            1
+        );
+    }
+
     /// A decoder for a message of `queue`'s, as the host makes one for each.
     fn sender(r: &Rig, queue: u64) -> GraphicsDecoder<FakePlatform> {
         (r.dec.decoders()).sender(Some(context(queue)), r.dec.sinks.clone())
@@ -2260,7 +2552,8 @@ mod tests {
 
     /// Carries out queue `queue`'s buffer at `seqno` of `ops` on a thread of its own, as a queue's
     /// service thread does: begun, then walked and committed, and let go of. Its outcome, and
-    /// whether queue `named`'s buffers were committed through `through` as its begin ended.
+    /// whether queue `named`'s buffer at `through` was prepared as its begin ended
+    /// ([`commit_order::Until::Prepared`]).
     fn carry_out(
         r: &Rig,
         queue: u64,
@@ -2275,7 +2568,7 @@ mod tests {
             .spawn(move || {
                 let device = p.device();
                 let begun = dec.begin_taken(&device, &message, Some(queue), false);
-                let after = marks.commit.committed_through(through);
+                let after = (marks.commit).reached(through, commit_order::Until::Prepared);
                 let done = match begun.unwrap() {
                     Ok(begun) => dec.finish_command_buffer(&device, &message, begun).unwrap(),
                     Err(e) => Err(e),
@@ -2287,8 +2580,8 @@ mod tests {
 
     /// Two buffers whose `SURFACE_ORDER`s name each other, as names written wrong do (the bundle
     /// names only buffers posted before the post that names them), both published on their rings
-    /// and neither walked, hold each other's begin: both queues' threads wait, and past
-    /// [`BEGIN_WAIT_LOGGED`] each begin names in the log the buffer it waits for. A guest's own
+    /// and neither walked, hold each other's begin: both queues' threads wait, and the log says of
+    /// one of them, as of one such wait a minute, the buffer it waits for. A guest's own
     /// teardown ends the hold: the close of one buffer's process ends its queue, and with it both
     /// waits, and the other process's buffer goes on as one whose named queue ended does
     #[test]
@@ -2308,22 +2601,20 @@ mod tests {
             crate::graphics::tests::eventually(|| a.commit.has_waiters() && b.commit.has_waiters()),
             "each begin waits for the other's buffer"
         );
-        r.p.virtual_clock().advance(BEGIN_WAIT_LOGGED);
         let line = |queue: u64, named: u64| {
             format!(
-                "queue {queue:#x}'s buffer 1 has waited {BEGIN_WAIT_LOGGED:?} at its begin for \
-                 queue {named:#x}'s buffer 1 (the host took that queue's buffers through 0 and \
-                 committed them through 0)"
+                "queue {queue:#x}'s buffer 1 waits at its begin for queue {named:#x}'s buffer 1 \
+                 (the host took that queue's buffers through 0 and committed them through 0)"
             )
         };
         let mut lines = Vec::new();
-        let both = crate::graphics::tests::eventually(|| {
+        let said = crate::graphics::tests::eventually(|| {
             lines.extend(logs.take().into_iter().map(|(_, _, line)| line));
             [line(A, B), line(B, A)]
                 .iter()
-                .all(|want| lines.iter().any(|l| l.contains(want.as_str())))
+                .any(|want| lines.iter().any(|l| l.contains(want.as_str())))
         });
-        assert!(both, "each begin's wait is named: {lines:?}");
+        assert!(said, "a begin's wait is named: {lines:?}");
         assert!(!x.is_finished() && !y.is_finished(), "a begin went on");
 
         r.dec.drop_context(&r.device, context(A));
@@ -2339,11 +2630,11 @@ mod tests {
 
     /// A buffer whose begin waits for a buffer it names that the host has not walked holds no
     /// ticket of the commit order meanwhile: a doorbell's thread does not answer it, as the
-    /// buffer it names has not finished, so the named buffer, carried out meanwhile, is committed
-    /// waiting for nothing of it, and only then does the waiting buffer begin, get its
-    /// `CB_SUBMITTED` and commit. Answered on the doorbell's thread, it would take its ticket
-    /// before the named buffer's begin; the named buffer's commit would wait for that ticket, and
-    /// the ticket's buffer for the named buffer's commit
+    /// buffer it names has not finished, so the named buffer, carried out meanwhile, is prepared
+    /// and committed waiting for nothing of it, and the waiting buffer begins only once it is
+    /// prepared, then gets its `CB_SUBMITTED` and commits. Answered on the doorbell's thread, it
+    /// would take its ticket before the named buffer's begin, and the named buffer's commit would
+    /// wait for that ticket
     #[test]
     fn a_buffer_waiting_for_one_it_names_is_answered_on_no_doorbell() {
         let mut r = rig();
@@ -2352,7 +2643,8 @@ mod tests {
             r.dec.surface_order_queue_made(queue, Arc::new(|| Some(1)));
         }
         let waiting = message(B, 1, &ops(Some(&[(A, 1)]), &asks()));
-        let answered = (r.dec.decoders()).answer_at_doorbell(context(B), &waiting, |_| true);
+        let answered =
+            (r.dec.decoders()).answer_at_doorbell_unwanted(context(B), &waiting, |_| true);
         assert!(!answered, "answered with the buffer it names not walked");
         let x = carry_out(&r, B, 1, &ops(Some(&[(A, 1)]), &asks()), (A, 1));
         let a = r.dec.shared.surface_order.lock().marks(A);
@@ -2373,7 +2665,7 @@ mod tests {
             "the waiting buffer never began"
         );
         let (after, done) = x.join().unwrap();
-        assert!(after, "begun before the buffer it names was committed");
+        assert!(after, "begun before the buffer it names was prepared");
         assert_eq!(done, Ok(()));
         assert!(
             of(&posted, &[cb(B, 1)]).contains(&(RGFX_EVT_CB_SUBMITTED, cb(B, 1))),

@@ -14,7 +14,7 @@ Arch = "arm64e"
 MinKernel = "23.0.0"
 MaxKernel = ""
 Comment = "Binds and routes the owned guest kexts"
-sha256 = "2f405e84ddd1414b6ac32e813a4369a6d4681d9c6e7331b933bb719761b1a31a"
+sha256 = "98d5d6f38dd92684ceea6142c110ecfa9d34fcb323e3573effb201d43b3792af"
 
 [[kext]]
 BundlePath = "ReimsGraphics.kext"
@@ -24,7 +24,7 @@ Arch = "arm64e"
 MinKernel = "23.0.0"
 MaxKernel = ""
 Comment = "The reims-graphics display and accelerator"
-sha256 = "24009cb33a1ff13bc93a899d3fe2a7f1392978372c560e836a5bd206f944ebf5"
+sha256 = "02c38e563796b256d295245128aa5f20ebc145221e3e7386ea875831c24279a2"
 
 [[kext]]
 BundlePath = "RgfxGate.kext"
@@ -34,4 +34,44 @@ Arch = "arm64e"
 MinKernel = "23.0.0"
 MaxKernel = ""
 Comment = "Installs the reims-graphics Metal bundle and admits it"
-sha256 = "fbf8c663e2daa8a1dbfbf49dffe17cbbb6d92e69f73c41c11fd576973fe0183f"
+sha256 = "2a5daea6c8a65d3c411c892df7d98a6a89e81d5cf681d2ef23f0f76a9425e5f6"
+
+[[kext]]
+BundlePath = "ReimsWlanAwdl.kext"
+ExecutablePath = "Contents/MacOS/ReimsWlan"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "25.6.0"
+MaxKernel = "25.6.99"
+Comment = "The Wi-Fi adapter on QEMU's reims-wlan device, with AWDL"
+sha256 = "c0f60aa52fc1520a165d3ae1c324a9e63ed6fa28b1880a29ffc356b3acab3cf4"
+
+[[kext]]
+BundlePath = "ReimsWlan.kext"
+ExecutablePath = "Contents/MacOS/ReimsWlan"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "25.6.0"
+MaxKernel = "25.6.99"
+Comment = "The Wi-Fi adapter on QEMU's reims-wlan device"
+sha256 = "913ce2c3c3c7e4bc112cc6498a8195a1247211ce219d57b991d17ba060946c00"
+
+[[kext]]
+BundlePath = "ReimsWlan15.kext"
+ExecutablePath = "Contents/MacOS/ReimsWlan"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "24.6.0"
+MaxKernel = "24.6.99"
+Comment = "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 15"
+sha256 = "e46f302cee33c09b3c18d742578dec84a489118a12994c6671b611123a79da50"
+
+[[kext]]
+BundlePath = "ReimsWlan14.kext"
+ExecutablePath = "Contents/MacOS/ReimsWlan"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "23.6.0"
+MaxKernel = "23.6.99"
+Comment = "The Wi-Fi adapter on QEMU's reims-wlan device, for macOS 14"
+sha256 = "87381ad7905dc5fd91b10c3bc5d3d12361e4232170bde41db9d726cf636977ac"

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::core::fourcc::FourCc;
@@ -14,7 +15,11 @@ use crate::paravirt::lists::{self, MotionEstimationAnswer};
 use crate::paravirt::message::{GuestUuid, Message, read_header};
 use crate::paravirt::names::{self, HostMessage};
 use crate::paravirt::plist::{self, Value};
-use crate::paravirt::session::{Ended, LentSurface, Link, Session, surface_release};
+use crate::paravirt::saved::Reader;
+use crate::paravirt::session::asks::Patience;
+use crate::paravirt::session::{
+    Ended, Lend, LentSurface, Link, Session, SessionKind, surface_release,
+};
 use crate::paravirt::status::{self, OsStatus};
 use crate::video_delay::{self, Point};
 
@@ -112,10 +117,28 @@ pub struct Host {
     /// lists no encoder and refuses every encoder create.
     encoder_backend: Option<(Arc<dyn EncoderBackend>, Arc<dyn Runtime>)>,
     sessions: Mutex<HashMap<GuestUuid, Session>>,
-    /// The sessions the device's reset ended whose threads have not been seen to end
-    /// ([`Host::end_sessions`], [`Host::sessions_left`]).
+    /// The sessions the guest closed and those the device's reset ended whose threads have not
+    /// been seen to end ([`Host::close_sessions`], [`Host::end_sessions`],
+    /// [`Host::sessions_left`]).
     ending: Mutex<Vec<Ended>>,
+    /// Whether the sessions keep what a save writes of them ([`Host::keep_for_save`]).
+    keeps: AtomicBool,
 }
+
+/// A session as a save writes it ([`Host::saved`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedSession {
+    /// The UUID the guest names it by.
+    pub uuid: GuestUuid,
+    /// What makes it go on ([`Host::restore`]).
+    pub bytes: Vec<u8>,
+}
+
+/// The first byte of [`SavedSession::bytes`], a session's kind: a decoder of a guest with
+/// [`Patience::Short`], or of one whose patience was not written.
+const SAVED_DECODER: u8 = 0;
+/// A decoder of a guest with [`Patience::Coded`].
+const SAVED_PATIENT_DECODER: u8 = 1;
 
 impl Default for Host {
     /// A host with no decoder or encoder, which opens no session.
@@ -144,6 +167,7 @@ impl Host {
             encoder_backend: None,
             sessions: Mutex::default(),
             ending: Mutex::default(),
+            keeps: AtomicBool::new(false),
         }
     }
 
@@ -186,19 +210,165 @@ impl Host {
         }
     }
 
-    /// Ends every session, as `-all` does, for the device's reset: the guest's kext let go of
-    /// every lend at its stop, and the rebooted guest may use the pages a lent surface named.
-    /// Each session sends nothing more, its requests waiting for the guest end at once, and its
-    /// thread carries out no message past the one in hand, letting go of what each lent; its
-    /// UUID is answered as one with no session. [`Self::sessions_left`] waits for the threads.
+    /// Ends every session for the device's reset: the guest's kext let go of every lend at its
+    /// stop, and the rebooted guest may use the pages a lent surface named. Each session sends
+    /// nothing more, no `rels` either ([`Session::end`]), its requests waiting for the guest end
+    /// at once, and its thread carries out no message past the one in hand; its UUID is answered
+    /// as one with no session. One the guest closed before sends nothing more either.
+    /// [`Self::sessions_left`] waits for the threads.
     pub fn end_sessions(&self) {
         // Under `ending`'s lock, so a wait that finds none ending finds none taken but not yet
         // ending, whichever of the reset's two ends them.
         let mut ending = self.ending.lock();
+        for closed in &*ending {
+            closed.end();
+        }
         let ended: Vec<Session> = std::mem::take(&mut *self.sessions.lock())
             .into_values()
             .collect();
-        ending.extend(ended.into_iter().map(Session::close));
+        ending.extend(ended.into_iter().map(Session::end));
+    }
+
+    /// Closes each session `take` takes out of the table, as the guest does ([`Session::close`]).
+    /// Its message in hand may still write a surface the guest lent, so a reset that comes before
+    /// that is done waits for it as for one it ended itself ([`Self::sessions_left`]).
+    fn close_sessions(&self, take: impl FnOnce(&mut HashMap<GuestUuid, Session>) -> Vec<Session>) {
+        // Under `ending`'s lock, as [`Self::end_sessions`] says.
+        let mut ending = self.ending.lock();
+        let closed = take(&mut self.sessions.lock());
+        if let Some(runtime) = self.runtime() {
+            ending.retain(|closed| !closed.wait_until(runtime, runtime.now()));
+        }
+        ending.extend(closed.into_iter().map(Session::close));
+    }
+
+    /// Has each session opened from now on keep what a save writes of it, for a VM that can be
+    /// suspended: a decoder's samples since its stream's last key picture.
+    pub fn keep_for_save(&self) {
+        self.keeps.store(true, Ordering::SeqCst);
+    }
+
+    /// The sessions the guest has open that a save can't write, each of which the guest would find
+    /// gone in the VM the save makes: an encoder, and a decoder that does not keep its stream
+    /// ([`Self::keep_for_save`]) or whose stream went past what is kept of one.
+    pub fn unsavable_sessions(&self) -> Vec<(GuestUuid, SessionKind)> {
+        let sessions = self.sessions.lock();
+        let unsavable = (sessions.iter()).filter(|(_, session)| !session.is_savable());
+        unsavable
+            .map(|(uuid, session)| (*uuid, session.kind()))
+            .collect()
+    }
+
+    /// Has each session a save can write stand still until [`Self::go_on`], as the guest does: it
+    /// ends the message it has in hand, waiting for no answer of the guest's, and keeps those after
+    /// it. [`Self::sessions_at_work`] answers when each does. The device hands the host no message
+    /// of the guest's meanwhile.
+    pub fn stand(&self) {
+        let mut sessions = self.sessions.lock();
+        for session in sessions.values_mut().filter(|session| session.is_savable()) {
+            session.stand();
+        }
+    }
+
+    /// How many of the sessions told to stand still ([`Self::stand`]) have a message in hand, which
+    /// may still write a surface the guest lent. Waits for none of them.
+    pub fn sessions_at_work(&self) -> usize {
+        let Some(runtime) = self.runtime() else {
+            return 0;
+        };
+        let mut sessions = self.sessions.lock();
+        let at_work = sessions.values_mut().filter_map(|session| {
+            // Every one is asked, and not only the first at work.
+            session.is_at_work(runtime).then_some(())
+        });
+        at_work.count()
+    }
+
+    /// The sessions told to stand still ([`Self::stand`]) go on.
+    pub fn go_on(&self) {
+        self.sessions.lock().values_mut().for_each(Session::go_on);
+    }
+
+    /// The sessions the guest has open, each of which stands still ([`Self::stand`]), as a save
+    /// writes them; `None` where one can't be ([`Self::unsavable_sessions`]).
+    pub fn saved(&self) -> Option<Vec<SavedSession>> {
+        let sessions = self.sessions.lock();
+        let Some(runtime) = self.runtime() else {
+            return Some(Vec::new());
+        };
+        let saved = sessions.iter().map(|(&uuid, session)| {
+            let mut bytes = match session.kind() {
+                SessionKind::Decoder => match session.patience() {
+                    Patience::Short => vec![SAVED_DECODER],
+                    Patience::Coded => vec![SAVED_PATIENT_DECODER],
+                },
+                SessionKind::Encoder => return None,
+            };
+            bytes.extend(session.saved(runtime)?);
+            Some(SavedSession { uuid, bytes })
+        });
+        saved.collect()
+    }
+
+    /// Makes the sessions `saved` ([`Self::saved`]) again, each under its UUID, for the guest of a
+    /// VM's save that a load goes on with: each stands still until [`Self::go_on`], and its
+    /// messages go on `link` until one of the guest's comes with another. `lend` makes a surface
+    /// the guest lent again of the bytes [`LentSurface::saved`] gave. False, with none made, where
+    /// one does not read or is of a codec the host does not decode.
+    #[must_use]
+    pub fn restore(&self, saved: &[SavedSession], link: &Arc<dyn Link>, lend: Lend<'_>) -> bool {
+        let read = |session: &SavedSession| {
+            let mut bytes = Reader::new(&session.bytes);
+            let patience = match bytes.u8()? {
+                SAVED_DECODER => Patience::Short,
+                SAVED_PATIENT_DECODER => Patience::Coded,
+                _ => return None,
+            };
+            let decoder = decoder::Saved::read(&mut bytes, lend)?;
+            let decodes = self.decoders.iter().any(|d| d.codec == decoder.codec());
+            (bytes.is_at_end() && decodes).then_some((session.uuid, patience, decoder))
+        };
+        let Some(read) = saved.iter().map(read).collect::<Option<Vec<_>>>() else {
+            return false;
+        };
+        let Some((backend, runtime)) = &self.backend else {
+            return read.is_empty();
+        };
+        let mut made = HashMap::new();
+        for (uuid, patience, saved) in read {
+            let (backend, runtime) = (Arc::clone(backend), Arc::clone(runtime));
+            let link = Some(Arc::clone(link));
+            match decoder::restore(uuid, saved, patience, backend, runtime, link) {
+                Ok(session) => made.insert(uuid, session),
+                Err(error) => {
+                    log::warn!("hardware video: a decoder session's thread did not start: {error}");
+                    made.into_values()
+                        .for_each(|session: Session| drop(session.end()));
+                    return false;
+                }
+            };
+        }
+        self.sessions.lock().extend(made);
+        true
+    }
+
+    /// How many sessions the guest closed whose threads have not ended: each may still write a
+    /// surface the guest lent, and owes the `rels` of what it was lent, which the guest's kext
+    /// holds the lend for. Waits for none of them.
+    pub fn sessions_closing(&self) -> usize {
+        let mut ending = self.ending.lock();
+        if let Some(runtime) = self.runtime() {
+            ending.retain(|closed| !closed.wait_until(runtime, runtime.now()));
+        }
+        ending.len()
+    }
+
+    /// The runtime the sessions' threads run on: none for a host with no backend, which opens no
+    /// session.
+    fn runtime(&self) -> Option<&dyn Runtime> {
+        let decodes = self.backend.as_ref().map(|(_, runtime)| runtime);
+        let encodes = self.encoder_backend.as_ref().map(|(_, runtime)| runtime);
+        decodes.or(encodes).map(|runtime| &**runtime)
     }
 
     /// What the session of `uuid` and its thread share, where it has one: the tests' view of it.
@@ -210,15 +380,14 @@ impl Host {
         self.sessions.lock().get(&uuid).map(Session::shared)
     }
 
-    /// Waits up to `within` for the threads of the sessions [`Self::end_sessions`] ended, and
-    /// answers how many have not ended: none once nothing of any of them can write the guest's
-    /// memory, their messages in hand done and their decoders and encoders dropped.
+    /// Waits up to `within` for the threads of the sessions [`Self::end_sessions`] ended, and of
+    /// those the guest closed before it, and answers how many have not ended: none once nothing
+    /// of any of them can write the guest's memory, their messages in hand done and their
+    /// decoders and encoders dropped.
     pub fn sessions_left(&self, within: Duration) -> usize {
         let ending = std::mem::take(&mut *self.ending.lock());
-        // A session's thread runs on its backend's runtime; a host with neither opened none.
-        let runtime: &dyn Runtime = match (&self.backend, &self.encoder_backend) {
-            (Some((_, runtime)), _) | (None, Some((_, runtime))) => &**runtime,
-            (None, None) => return 0,
+        let Some(runtime) = self.runtime() else {
+            return 0;
         };
         let deadline = runtime.deadline_in(within);
         let left: Vec<Ended> = (ending.into_iter())
@@ -282,6 +451,10 @@ impl Host {
             Ok(reply) => Answer::reply(reply),
             Err(error) => Answer::status(error.status()),
         };
+        // A guest that asks for the lists, or opens a session, is about to decode or encode.
+        if let Some((_, runtime)) = &self.backend {
+            crate::library_pages::read_ahead(runtime);
+        }
         match kind {
             HostMessage::DecoderList => replied(lists::decoder_list(&message, &self.decoders)),
             HostMessage::DecoderCapabilities => {
@@ -297,8 +470,13 @@ impl Host {
                 // A decoder create needs a nonzero `,cod` and reads `,ver`, as Apple's create
                 // reads them.
                 match (message.s32(names::CODEC), message.u32(names::VERSION)) {
-                    (Ok(Some(codec)), Ok(_)) if codec != 0 => {
-                        let status = self.create_decoder(header.guest_uuid, codec, link);
+                    (Ok(Some(codec)), Ok(version)) if codec != 0 => {
+                        let status = self.create_decoder(
+                            header.guest_uuid,
+                            codec,
+                            Patience::of(version),
+                            link,
+                        );
                         Answer::reply(lists::create_reply(&message, status))
                     }
                     (Err(error), _) | (_, Err(error)) => Answer::status(error.status()),
@@ -340,24 +518,18 @@ impl Host {
                 Err(error) => Answer::status(error.status()),
             },
             // `-all` ends every session, any other close the one of its UUID, where there is
-            // one. Each is closed as the device's reset closes it ([`Session::close`]): the
-            // guest has let go of it, so its requests waiting for the guest end at once, it sends
-            // nothing more, and its thread carries out no message past the one in hand.
+            // one ([`Session::close`]): the guest has let go of it, so its requests waiting for
+            // the guest end at once, it sends nothing more but the `rels` of what it was lent, and
+            // its thread carries out no message past the one in hand.
             HostMessage::Destroy => {
-                let ended: Vec<Session> = if header.message_type == FourCc::new(*b"-all") {
-                    std::mem::take(&mut *self.sessions.lock())
-                        .into_values()
-                        .collect()
-                } else {
-                    self.sessions
-                        .lock()
-                        .remove(&header.guest_uuid)
-                        .into_iter()
-                        .collect()
-                };
-                for session in ended {
-                    drop(session.close());
-                }
+                let all = header.message_type == FourCc::new(*b"-all");
+                self.close_sessions(|sessions| {
+                    if all {
+                        std::mem::take(sessions).into_values().collect()
+                    } else {
+                        sessions.remove(&header.guest_uuid).into_iter().collect()
+                    }
+                });
                 Answer::status(status::NO_ERROR)
             }
             HostMessage::Jpeg => {
@@ -368,19 +540,26 @@ impl Host {
 
     /// Opens a decoder session of the codec type `codec` for `uuid`, replacing one it had: noErr,
     /// or kVTCouldNotFindVideoDecoderErr where the host has no backend or no decoder of it.
-    fn create_decoder(&self, uuid: GuestUuid, codec: i32, link: Option<Arc<dyn Link>>) -> OsStatus {
+    fn create_decoder(
+        &self,
+        uuid: GuestUuid,
+        codec: i32,
+        patience: Patience,
+        link: Option<Arc<dyn Link>>,
+    ) -> OsStatus {
         let codec = Codec::from_fourcc(FourCc(u32::from_be_bytes(codec.to_be_bytes())))
             .filter(|codec| self.decoders.iter().any(|d| d.codec == *codec));
         let (Some(codec), Some((backend, runtime))) = (codec, &self.backend) else {
             return status::COULD_NOT_FIND_VIDEO_DECODER;
         };
-        match decoder::start(uuid, codec, Arc::clone(backend), Arc::clone(runtime), link) {
+        let keeps = self.keeps.load(Ordering::SeqCst);
+        let (backend, runtime) = (Arc::clone(backend), Arc::clone(runtime));
+        match decoder::start(uuid, codec, patience, backend, runtime, link, keeps) {
             Ok(session) => {
-                let replaced = self.sessions.lock().insert(uuid, session);
                 // The one it replaces is closed, as a close of its UUID closes it.
-                if let Some(replaced) = replaced {
-                    drop(replaced.close());
-                }
+                self.close_sessions(|sessions| {
+                    sessions.insert(uuid, session).into_iter().collect()
+                });
                 status::NO_ERROR
             }
             Err(error) => {
@@ -433,11 +612,10 @@ impl Host {
         );
         match started {
             Ok(session) => {
-                let replaced = self.sessions.lock().insert(uuid, session);
                 // The one it replaces is closed, as a close of its UUID closes it.
-                if let Some(replaced) = replaced {
-                    drop(replaced.close());
-                }
+                self.close_sessions(|sessions| {
+                    sessions.insert(uuid, session).into_iter().collect()
+                });
                 status::NO_ERROR
             }
             Err(error) => {
@@ -520,6 +698,33 @@ mod tests {
 
     fn integers(values: &[i64]) -> Value {
         Value::Array(values.iter().map(|&v| Value::Integer(v)).collect())
+    }
+
+    /// The driver's libraries are read in as the guest asks what the host decodes, so that a
+    /// first decode finds their code in memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_decoder_list_reads_the_driver_s_libraries_ahead() {
+        use crate::core::runtime::StdRuntime;
+
+        /// A backend that makes no decoder.
+        struct NoDecoder;
+        impl Backend for NoDecoder {
+            fn open(
+                &self,
+                _config: &crate::paravirt::DecoderConfig,
+            ) -> Result<Box<dyn crate::paravirt::BackendDecoder>, OsStatus> {
+                Err(status::COULD_NOT_FIND_VIDEO_DECODER)
+            }
+        }
+        let library = crate::library_pages::testkit::DriverLibrary::loaded();
+        crate::library_pages::remember_used();
+        library.take_back();
+        let host = Host::with_backend(decoders(), Arc::new(NoDecoder), StdRuntime::shared());
+        let mut decs = request(b"decs");
+        decs.u32(names::VERSION, 6);
+        one_reply(&host.deliver(&decs.finish()), b"decs");
+        assert!(library.comes_in());
     }
 
     /// `decs` lists each decoder, its profiles and its level, as the module doc of `lists` says.

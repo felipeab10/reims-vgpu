@@ -1,6 +1,6 @@
 /*
- * RgfxMetalDevice (Pipelines): see RgfxMetalDevice+Pipelines.h. Slice 2 of the device
- * shell. Our own ObjC++; the only Apple-private names are in RgfxMetalPrivate.h.
+ * RgfxMetalDevice (Pipelines): see RgfxMetalDevice+Pipelines.h. Our own ObjC++; the
+ * only Apple-private names are in RgfxMetalPrivate.h.
  */
 
 #import "RgfxMetalDevice+Pipelines.h"
@@ -10,7 +10,9 @@
 #import "RgfxBinaryArchive.h"
 #import "RgfxBlockCall.h"
 #import "RgfxComputePipelineState.h"
+#import "RgfxDescriptorRead.h"
 #import "RgfxDynamicLibrary.h"
+#import "RgfxInterop.h"
 #import "RgfxLibrary.h"
 #import "RgfxLibraryFile.h"
 #import "RgfxMetalError.h"
@@ -25,6 +27,11 @@
 #include "RgfxSerializer.hpp"
 #include "RgfxLog.hpp"
 
+#include <map>
+#include <mutex>
+#include <utility>
+
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -68,6 +75,32 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	return true;
 }
 
+// The most shadows a process keeps by file (keptShadows); past it the one first in the
+// map's order goes.
+constexpr size_t kRgfxShadowsKept = 64;
+
+// Metal's own library over the bytes of the file `file` the device `device` made before in this
+// process, kept by the file's identity: Core Image makes a context for each image it draws
+// (iconservicesagent, one for each icon), and each loads its kernel libraries again from the same
+// files (newLibraryWithURL:), whose shadows Metal would otherwise make, and hash, again each time.
+// The identity is the one the read was checked under before and after it, as
+// rgfxLibraryKeyOfFile keys the library itself, so the bytes are those the kept shadow was made
+// over. Never destroyed, as the keys of files are not: a library may be loaded on any thread
+// while the process exits.
+using RgfxShadowKey = std::pair<const void *, RgfxFileIdentity>;
+
+std::mutex &keptShadowsLock()
+{
+	static std::mutex &lock = *new std::mutex();
+	return lock;
+}
+
+std::map<RgfxShadowKey, id<MTLLibrary>> &keptShadows()
+{
+	static auto *kept = new std::map<RgfxShadowKey, id<MTLLibrary>>();
+	return *kept;
+}
+
 } // namespace
 
 // Every library-from-bytes entry point funnels through here. The bytes Metal's compiler answers for
@@ -86,9 +119,26 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 {
 	selectAirSlice(bytes, length);
 	std::vector<uint8_t> clKernels;
-	if (RgfxMetallibOfClLibrary(static_cast<const uint8_t *>(bytes), length, clKernels)) {
+	std::vector<std::string> leftOut;
+	if (RgfxMetallibOfClLibrary(static_cast<const uint8_t *>(bytes), length, clKernels, &leftOut)) {
+		static const int leftSite = 0;
+		if (!leftOut.empty() && rgfxLogFirst(&leftSite))
+			rgfxLogLine(@"RGFX: library: %lu of a compiled library's functions are of a kind the reader "
+			            @"does not know, %s the first: left out (logged once a process)",
+			            (unsigned long)leftOut.size(), leftOut[0].c_str());
 		bytes = clKernels.data();
 		length = clKernels.size();
+	} else if (length < 16 || memcmp(bytes, "MTLB", 4) != 0) {
+		// Neither: the host refuses it, and this says what it was. A compile whose container the
+		// reader does not follow shows here as an app's shaders missing.
+		static const int site = 0;
+		uint32_t head[4] = {};
+		if (bytes != nullptr)
+			memcpy(head, bytes, MIN(length, sizeof(head)));
+		if (rgfxLogFirst(&site))
+			rgfxLogLine(@"RGFX: library: %lu bytes are neither a .metallib nor a container of Metal's "
+			            @"compiler that reads: the u32s 0x%x 0x%x 0x%x 0x%x (logged once a process)",
+			            (unsigned long)length, head[0], head[1], head[2], head[3]);
 	}
 	RgfxSerializer *ser = [self serializer];
 	if (ser == nullptr) {
@@ -152,7 +202,7 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 				usleep(kLibraryRetrySleepUs);
 		}
 	} else {
-		// Streamed through the process's double-buffered staging window.
+		// Streamed through a staging window made for it.
 		lib = [RgfxLibrary libraryStreamingBytes:bytes
 		                                  length:length
 		                                     key:keyed ? key : nullptr
@@ -164,11 +214,24 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	if (lib == nil && error) {
 		if (status == kRgfxNoAnswer)
 			*error = RgfxMakeError(RgfxMetalErrorRingFull, @"library: the device ring stayed full");
+		else if (status == RGFX_STATUS_REFUSED)
+			// The host read the bytes and they are no library: its make parses them and asks the GPU
+			// nothing, so neither a lost device nor the GPU's memory answers so.
+			*error = RgfxInvalidLibraryError(length);
 		else
+			// The create was not carried out (a message or a chunk the host does not take), which
+			// says nothing of the bytes.
 			*error = RgfxMakeError(RgfxMetalErrorRefused,
-			                       [NSString stringWithFormat:@"library: the device refused the "
+			                       [NSString stringWithFormat:@"library: the device did not make the "
 			                                                  @"library (status %u)",
 			                                                  status]);
+	}
+	if (lib == nil && status != kRgfxNoAnswer) {
+		static const int refusedSite = 0;
+		if (rgfxLogFirst(&refusedSite))
+			rgfxLogLine(@"RGFX: library: the device refused a library of %lu bytes, status %u (logged "
+			            @"once a process)",
+			            (unsigned long)length, status);
 	}
 	return lib;
 }
@@ -178,7 +241,7 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 {
 	if (data == nil) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor, @"newLibraryWithData: nil data");
+			*error = RgfxNullLibraryDataError();
 		return nil;
 	}
 	// Map the (possibly non-contiguous) dispatch_data_t to one byte range, then
@@ -195,12 +258,50 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 // bytes, made by the base device class, whose extern functions Core Image's link reads.
 - (void)rgfxKeepSource:(dispatch_data_t)source ofLibrary:(id<MTLLibrary>)lib
 {
+	[self rgfxKeepSource:source ofLibrary:lib file:nullptr];
+}
+
+// As rgfxKeepSource:ofLibrary:, the bytes read from the file `file` (null for none): the shadow is
+// the one the device made before over the same file in this process, where it made one
+// (keptShadows), else made and kept, on every release: a shadow is only read (its functions, its
+// extern functions, its reflection and what it serializes), and the file's identity is the one
+// the library itself is kept by.
+- (void)rgfxKeepSource:(dispatch_data_t)source
+             ofLibrary:(id<MTLLibrary>)lib
+                  file:(const RgfxFileIdentity *)file
+{
 	if (![(id)lib isKindOfClass:[RgfxLibrary class]])
 		return;
 	__weak RgfxMetalDevice *weakSelf = self;
+	if (file == nullptr) {
+		[(RgfxLibrary *)lib rgfxSetSource:source
+		                      shadowMaker:^id<MTLLibrary>(dispatch_data_t bytes) {
+			                      return [weakSelf rgfxMetalLibraryWithData:bytes];
+		                      }];
+		return;
+	}
+	const RgfxShadowKey key{ (__bridge const void *)self, *file };
 	[(RgfxLibrary *)lib rgfxSetSource:source
 	                      shadowMaker:^id<MTLLibrary>(dispatch_data_t bytes) {
-		                      return [weakSelf rgfxMetalLibraryWithData:bytes];
+		                      {
+			                      std::lock_guard<std::mutex> hold(keptShadowsLock());
+			                      auto found = keptShadows().find(key);
+			                      if (found != keptShadows().end())
+				                      return found->second;
+		                      }
+		                      // Made with no lock held: Metal's make takes as long as it takes.
+		                      id<MTLLibrary> made = [weakSelf rgfxMetalLibraryWithData:bytes];
+		                      if (made == nil)
+			                      return made;
+		                      std::lock_guard<std::mutex> hold(keptShadowsLock());
+		                      auto &kept = keptShadows();
+		                      auto found = kept.find(key);
+		                      if (found != kept.end())
+			                      return found->second;
+		                      if (kept.size() >= kRgfxShadowsKept)
+			                      kept.erase(kept.begin());
+		                      kept.emplace(key, made);
+		                      return made;
 	                      }];
 }
 
@@ -269,12 +370,8 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
                        completionHandler:(MTLNewLibraryCompletionHandler)completionHandler
 {
 	descriptor = [descriptor copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *error = nil;
-		id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&error];
-		if (completionHandler)
-			completionHandler(lib, error);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newLibraryWithStitchedDescriptor:descriptor error:error];
 	});
 }
 
@@ -404,7 +501,9 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	const char *path = filePath.fileSystemRepresentation;
 	RgfxFileIdentity before = {}, after = {};
 	const bool identified = fileIdentity(path, before);
-	NSData *data = RgfxLibraryFileData(filePath, error);
+	// Of precise lifetime, so -bytes does not park the file's bytes in the caller's autorelease
+	// pool (tests/bundle_autorelease_check.py): the source's block holds them.
+	NS_VALID_UNTIL_END_OF_SCOPE NSData *data = RgfxLibraryFileData(filePath, error);
 	if (data == nil)
 		return nil;
 	const bool same = identified && fileIdentity(path, after) && after == before &&
@@ -416,7 +515,7 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	dispatch_data_t source = dispatch_data_create(data.bytes, data.length, nil, ^{
 		(void)data;
 	});
-	[self rgfxKeepSource:source ofLibrary:lib];
+	[self rgfxKeepSource:source ofLibrary:lib file:same ? &before : nullptr];
 	if ([(id)lib isKindOfClass:[RgfxLibrary class]])
 		[(RgfxLibrary *)lib rgfxSetMadeFromURL:url];
 	return lib;
@@ -440,18 +539,14 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 	NSURL *url = [bundle URLForResource:@"default" withExtension:@"metallib"];
 	if (url == nil) {
 		if (error)
-			*error = RgfxMakeError(RgfxMetalErrorInvalidDescriptor,
-			                       [NSString stringWithFormat:@"no default.metallib in %@",
-			                                                  bundle.bundlePath]);
+			*error = RgfxNoDefaultLibraryError();
 		return nil;
 	}
 	return [self newLibraryWithURL:url error:error];
 }
 
-- (id<MTLLibrary>)newDefaultLibrary
-{
-	return [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil];
-}
+RGFX_ANSWERS(id<MTLLibrary>, newDefaultLibrary,
+             [self newDefaultLibraryWithBundle:[NSBundle mainBundle] error:nil])
 
 // A library of source compiled at run time: the form with a compiler task, with none.
 - (id<MTLLibrary>)newLibraryWithSource:(NSString *)source
@@ -467,12 +562,8 @@ bool fileIdentity(const char *path, RgfxFileIdentity &out)
 {
 	source = [source copy];
 	options = [options copy];
-	completionHandler = [completionHandler copy];
-	RgfxRunCreation(^{
-		NSError *err = nil;
-		id<MTLLibrary> lib = [self newLibraryWithSource:source options:options error:&err];
-		if (completionHandler)
-			completionHandler(lib, err);
+	RgfxCreateLater(completionHandler, ^(NSError **error) {
+		return [self newLibraryWithSource:source options:options error:error];
 	});
 }
 
@@ -607,16 +698,10 @@ static NSError *rgfxNotDynamicError()
 // The dynamic library of `library`: nil and the x86 Macs' error for a library that is not one of
 // ours of type dynamic (nil among them, which no measurement covers), or nil and an error naming
 // the host's refusal of it (a library whose code reads a function constant, which Metal refuses
-// too; its words on an x86 Mac are not measured). Where the host makes no dynamic libraries, nil
-// and the unsupported error.
+// too; its words on an x86 Mac are not measured).
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error
 {
 	RgfxSerializer *ser = [self serializer];
-	if (ser == nullptr || !ser->carriesDynamicLibraries()) {
-		RGFX_UNSUPPORTED_ERROR_IN(error, "dynamic libraries", MTLDynamicLibraryDomain,
-		                          MTLDynamicLibraryErrorUnsupported);
-		return nil;
-	}
 	if (![(id)library isKindOfClass:[RgfxLibrary class]] ||
 	    library.type != MTLLibraryTypeDynamic) {
 		if (error)
@@ -656,12 +741,6 @@ static NSError *rgfxNotDynamicError()
 // Mac's serializeToURL: writes, is read as no .metallib: its AIR slice is not looked for.
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error
 {
-	RgfxSerializer *ser = [self serializer];
-	if (ser == nullptr || !ser->carriesDynamicLibraries()) {
-		RGFX_UNSUPPORTED_ERROR_IN(error, "dynamic libraries", MTLDynamicLibraryDomain,
-		                          MTLDynamicLibraryErrorUnsupported);
-		return nil;
-	}
 	if (url == nil) {
 		if (error)
 			*error = [NSError
@@ -670,7 +749,10 @@ static NSError *rgfxNotDynamicError()
 			           userInfo:@{NSLocalizedDescriptionKey : @"URL for dynamic library is nil"}];
 		return nil;
 	}
-	NSData *data = [NSData dataWithContentsOfURL:url options:0 error:error];
+	// Of precise lifetime, so -bytes does not park the file's bytes in the caller's autorelease
+	// pool (tests/bundle_autorelease_check.py): the source's block holds them.
+	NS_VALID_UNTIL_END_OF_SCOPE NSData *data =
+	    [NSData dataWithContentsOfURL:url options:0 error:error];
 	if (data == nil)
 		return nil;
 	const uint8_t *bytes = static_cast<const uint8_t *>(data.bytes);
@@ -719,6 +801,17 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 	return nil;
 }
 
+// Runs `call`, the call of an asynchronous create's handler with the pipeline `state` it made, once
+// the device has compiled the pipeline, where Metal calls it: the create returned when the device had
+// its answers, before the driver's last step (docs/graphics-kext/design.md, "When an asynchronous
+// create's handler is called"). At once where no pipeline was made, the handler then given the
+// error, and where the device cannot tell when it is compiled. Every asynchronous pipeline create
+// below calls its handler so.
+- (void)rgfxOnceCompiled:(nullable id)state call:(dispatch_block_t)call
+{
+	RgfxOnceCompiled([self rgfxPipelineAwaits], self, RgfxResourceId(state), call);
+}
+
 // Creates a render pipeline state and registers it with the device's reply reader, so
 // its reflection fills when the host answers this create's seqno. Every render-pipeline
 // entry point funnels through here.
@@ -762,7 +855,7 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 {
 	id<MTLRenderPipelineState> state = [self rgfxRenderPipelineForDescriptor:descriptor options:options error:error];
 	if (reflection)
-		*reflection = state != nil ? RgfxRenderPipelineReflectionOf(descriptor.vertexFunction, descriptor.vertexDescriptor,
+		*reflection = state != nil ? RgfxRenderPipelineReflectionOf(descriptor.vertexFunction, RgfxVertexInputOf(descriptor),
 		                                                            descriptor.fragmentFunction, options)
 		                           : nil;
 	return state;
@@ -778,8 +871,11 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		NSError *err = nil;
 		id<MTLRenderPipelineState> state = [self newRenderPipelineStateWithDescriptor:descriptor
 		                                                                       error:&err];
-		if (completionHandler)
-			completionHandler(state, err);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  if (completionHandler)
+				                  completionHandler(state, err);
+		                  }];
 	});
 }
 
@@ -796,13 +892,16 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		id<MTLRenderPipelineState> state = [self rgfxRenderPipelineForDescriptor:descriptor
 		                                                                 options:options
 		                                                                   error:&err];
-		if (completionHandler)
-			completionHandler(state,
-			                  state != nil ? RgfxRenderPipelineReflectionOf(descriptor.vertexFunction,
-			                                                                descriptor.vertexDescriptor,
-			                                                                descriptor.fragmentFunction, options)
-			                               : nil,
-			                  err);
+		MTLRenderPipelineReflection *reflection = nil;
+		if (state != nil)
+			reflection = RgfxRenderPipelineReflectionOf(descriptor.vertexFunction,
+			                                            descriptor.vertexDescriptor,
+			                                            descriptor.fragmentFunction, options);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  if (completionHandler)
+				                  completionHandler(state, reflection, err);
+		                  }];
 	});
 }
 
@@ -869,13 +968,16 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		id<MTLRenderPipelineState> state = [self rgfxMeshRenderPipelineForDescriptor:descriptor
 		                                                                     options:options
 		                                                                       error:&err];
-		if (completionHandler)
-			completionHandler(state,
-			                  state != nil ? RgfxMeshPipelineReflectionOf(descriptor.objectFunction,
-			                                                              descriptor.meshFunction,
-			                                                              descriptor.fragmentFunction, options)
-			                               : nil,
-			                  err);
+		MTLRenderPipelineReflection *reflection = nil;
+		if (state != nil)
+			reflection = RgfxMeshPipelineReflectionOf(descriptor.objectFunction,
+			                                          descriptor.meshFunction,
+			                                          descriptor.fragmentFunction, options);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  if (completionHandler)
+				                  completionHandler(state, reflection, err);
+		                  }];
 	});
 }
 
@@ -901,7 +1003,10 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		id<MTLRenderPipelineState> state = [self rgfxMeshRenderPipelineForDescriptor:descriptor
 		                                                                     options:MTLPipelineOptionNone
 		                                                                       error:&err];
-		RgfxCallCreationHandler(completionHandler, state, err, _cmd);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  RgfxCallCreationHandler(completionHandler, state, err, _cmd);
+		                  }];
 	});
 }
 
@@ -975,8 +1080,11 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		NSError *err = nil;
 		id<MTLComputePipelineState> state =
 		    [self newComputePipelineStateWithFunction:computeFunction error:&err];
-		if (completionHandler)
-			completionHandler(state, err);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  if (completionHandler)
+				                  completionHandler(state, err);
+		                  }];
 	});
 }
 
@@ -991,10 +1099,14 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		NSError *err = nil;
 		id<MTLComputePipelineState> state =
 		    [self newComputePipelineStateWithFunction:computeFunction error:&err];
-		if (completionHandler)
-			completionHandler(state,
-			                  state != nil ? RgfxComputePipelineReflectionOf(computeFunction, nil, options) : nil,
-			                  err);
+		MTLComputePipelineReflection *reflection = nil;
+		if (state != nil)
+			reflection = RgfxComputePipelineReflectionOf(computeFunction, nil, options);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  if (completionHandler)
+				                  completionHandler(state, reflection, err);
+		                  }];
 	});
 }
 
@@ -1009,7 +1121,7 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 	                                                                   error:error];
 	if (reflection)
 		*reflection = state != nil ? RgfxComputePipelineReflectionOf(descriptor.computeFunction,
-		                                                             descriptor.stageInputDescriptor, options)
+		                                                             RgfxStageInputOf(descriptor), options)
 		                           : nil;
 	return state;
 }
@@ -1027,12 +1139,15 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		id<MTLComputePipelineState> state = [self rgfxComputePipelineForDescriptor:descriptor
 		                                                                  options:options
 		                                                                    error:&err];
-		if (completionHandler)
-			completionHandler(state,
-			                  state != nil ? RgfxComputePipelineReflectionOf(descriptor.computeFunction,
-			                                                                 descriptor.stageInputDescriptor, options)
-			                               : nil,
-			                  err);
+		MTLComputePipelineReflection *reflection = nil;
+		if (state != nil)
+			reflection = RgfxComputePipelineReflectionOf(descriptor.computeFunction,
+			                                             RgfxStageInputOf(descriptor), options);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  if (completionHandler)
+				                  completionHandler(state, reflection, err);
+		                  }];
 	});
 }
 
@@ -1065,7 +1180,10 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		    [self rgfxComputePipelineForDescriptor:descriptor
 		                                   options:MTLPipelineOptionNone
 		                                     error:&err];
-		RgfxCallCreationHandler(handler, state, err, _cmd);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  RgfxCallCreationHandler(handler, state, err, _cmd);
+		                  }];
 	});
 }
 
@@ -1088,11 +1206,15 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 			MTLComputePipelineDescriptor *d = descriptor;
 			state = [self rgfxComputePipelineForDescriptor:d options:options error:&err];
 			if (state != nil)
-				reflection = RgfxComputePipelineReflectionOf(d.computeFunction, d.stageInputDescriptor, options);
+				reflection = RgfxComputePipelineReflectionOf(d.computeFunction, RgfxStageInputOf(d), options);
 		} else {
 			RGFX_UNSUPPORTED_ERROR(&err, "precompiled compute pipelines of another descriptor");
 		}
-		RgfxCallCreationHandlerWithReflection(completionHandler, state, reflection, err, _cmd);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  RgfxCallCreationHandlerWithReflection(completionHandler, state, reflection,
+			                                                        err, _cmd);
+		                  }];
 	});
 }
 
@@ -1117,7 +1239,11 @@ static State rgfxUnlessRefused(State state, NSError *__autoreleasing *error)
 		} else {
 			RGFX_UNSUPPORTED_ERROR(&err, "precompiled render pipelines of another descriptor");
 		}
-		RgfxCallCreationHandlerWithReflection(completionHandler, state, reflection, err, _cmd);
+		[self rgfxOnceCompiled:state
+		                  call:^{
+			                  RgfxCallCreationHandlerWithReflection(completionHandler, state, reflection,
+			                                                        err, _cmd);
+		                  }];
 	});
 }
 

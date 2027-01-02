@@ -2,12 +2,11 @@
 //! itself, off the GPU, and decoders' pools on it.
 //!
 //! Off the GPU, `PoolState::take_or_make`: a pool makes a surface only when one is asked of it
-//! and none is free, lends the one freed last first, and makes no more than `MAX_SURFACES`; a
-//! decoder's pool makes none with its context.
+//! and none is free, lends the one freed last first, holds no more than `MAX_SURFACES`, and lets
+//! those past `KEPT_FREE` that stay free go; a decoder's pool makes none with its context.
 //!
 //! On the GPU, run on a VA-API host holding its GPU: on Windows on the adapter libva-win32 opens
-//! first, elsewhere on the render node `RVG_VAAPI_NODE` names (`/dev/dri/renderD128` where it is
-//! unset).
+//! first, elsewhere on the render node `RVG_VAAPI_NODE` names (`crate::vaapi::tested_node`).
 //! - A pool's surfaces are made one at a time, each lent again once freed, with how long one
 //!   surface's make takes printed for 1080p NV12 and 4K NV12 and P010, beside a pool's count made
 //!   at once, and on Linux what the process's GPU memory grew by once they are made and once each
@@ -18,7 +17,9 @@
 //!   the context's render targets (`super::UP_FRONT`: the DPB, the picture and two spare, the
 //!   count decoders made before), and make no more of them. Each way's first picture's time,
 //!   which holds the decoder's config, context and first surfaces, and its later pictures', are
-//!   printed.
+//!   printed. Where the driver lists an encode entrypoint for none of the three
+//!   (`encoder_support`; vaon12 on the UHD Graphics 630 lists none), the test says so on stderr
+//!   and passes: it does not apply to the driver.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
@@ -26,7 +27,7 @@ use std::time::Duration;
 use crate::codec::encode::{EncoderSettings, InputFrame, Plane, Profile as Encoded};
 use crate::core::runtime::{Runtime as _, StdRuntime};
 use crate::vaapi::va::display::{Display, Error};
-use crate::vaapi::va::encoder::VideoEncoder;
+use crate::vaapi::va::encoder::{VideoEncoder, encoder_support};
 use crate::vaapi::va::frame::{Frame, PlaneRows};
 use crate::vaapi::va::teardown::display;
 use crate::vaapi::va::{H264Decoder, HevcDecoder};
@@ -91,6 +92,53 @@ fn a_pool_makes_no_more_than_max_surfaces() {
     state.free.push(7);
     let freed = state.take_or_make(|_| panic!("a surface made while one is free"));
     assert_eq!(freed.expect("the one freed"), 7);
+}
+
+/// What a caller held behind a busy GPU goes back once it lets go of it, one surface at each the
+/// pool lends, the one free the longest first, down to those it keeps.
+#[cfg(unix)]
+#[test]
+fn a_pool_lets_the_surfaces_past_those_it_keeps_free_go_one_at_a_time() {
+    let mut state = PoolState::default();
+    for id in 0..20 {
+        state.take_or_make(|_| Ok(id)).expect("a surface");
+    }
+    assert_eq!(state.take_surplus(), None, "none is free");
+    state.free.extend(0..20);
+    let mut gone = Vec::new();
+    for _ in 0..20 {
+        let lent = state.take_or_make(|_| panic!("a surface made while one is free"));
+        gone.extend(state.take_surplus());
+        state.free.push(lent.expect("a surface"));
+    }
+    let left = u32::try_from(super::KEPT_FREE).expect("a few") + 1;
+    assert_eq!(gone, (0..20 - left).collect::<Vec<_>>());
+    assert_eq!(state.all, (20 - left..20).collect::<Vec<_>>());
+}
+
+/// A stream of 16 references, all let go of at each key frame, plays on the surfaces its first
+/// pictures made: no picture after them makes one, and none is destroyed.
+#[cfg(unix)]
+#[test]
+fn a_steady_stream_of_sixteen_references_makes_and_destroys_no_surface() {
+    let mut state = PoolState::default();
+    let mut references = std::collections::VecDeque::new();
+    let mut made = 0;
+    for picture in 0..120 {
+        let new = state.take_or_make(|_| {
+            made += 1;
+            Ok(made)
+        });
+        assert_eq!(state.take_surplus(), None, "picture {picture}");
+        if picture % 30 == 0 {
+            state.free.extend(references.drain(..));
+        }
+        references.push_back(new.expect("a surface"));
+        if references.len() > 16 {
+            state.free.extend(references.pop_front());
+        }
+    }
+    assert_eq!(made, 17, "16 references and the picture being decoded");
 }
 
 #[test]
@@ -460,12 +508,24 @@ fn median(mut times: Vec<Duration>) -> Duration {
 #[ignore = "needs a VA-API GPU: run on the VA-API host"]
 fn pictures_decode_the_same_into_surfaces_made_as_they_are_needed() {
     let display = display();
-    let mut compared = 0;
-    for (profile, name) in [
+    let streams = [
         (Encoded::H264High, "H.264"),
         (Encoded::HevcMain, "HEVC Main"),
         (Encoded::HevcMain10, "HEVC Main 10"),
-    ] {
+    ];
+    let listed = encoder_support(&display);
+    if !streams
+        .iter()
+        .any(|(profile, _)| listed.iter().any(|s| s.profile == *profile))
+    {
+        eprintln!(
+            "not run: the driver lists no encode entrypoint for H.264 High, HEVC Main or HEVC \
+             Main 10"
+        );
+        return;
+    }
+    let mut compared = 0;
+    for (profile, name) in streams {
         for size in [(1920, 1080), (3840, 2160)] {
             let name = format!("{name} {}x{}", size.0, size.1);
             let Some((record, samples)) = encoded(&display, profile, size) else {

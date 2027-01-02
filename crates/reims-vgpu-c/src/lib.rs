@@ -1,8 +1,10 @@
 //! The C API (docs/api.md section 2): a thin FFI layer over `reims-vgpu`'s Rust API, from which
 //! cbindgen writes `include/reims_vgpu.h`: the graphics device (`rvg_graphics_device_*`), its
-//! window and its cursor. It converts and forwards; it decides nothing. Every callback it builds
-//! calls the host's function synchronously, on the thread the library calls it on, so the order
-//! and the threads of every call to the host are the library's.
+//! window and its cursor, and the Bluetooth controller model, the Wi-Fi station and AWDL over
+//! `reims-vgpu-wireless` (`rvg_bluetooth_device_*`, `rvg_station_*`, `rvg_awdl_*`). It converts and
+//! forwards; it decides nothing. Every callback it builds calls the host's function synchronously, on the
+//! thread the library calls it on, so the order and the threads of every call to the host are the
+//! library's.
 //!
 //! Conventions, which the header's preamble repeats:
 //! - every function is `extern "C"`, and runs its body inside [`ffi::export`]: nothing unwinds
@@ -11,7 +13,7 @@
 //!   does nothing, and any other NULL handle is `RVG_ERR_INVALID_ARGUMENT` where the function
 //!   answers an [`RvgStatus`] and ends the process where it does not;
 //! - every struct the host writes starts with `struct_size` ([`sized`]);
-//! - every callback table has one `ctx` and one `destroy` ([`table`]).
+//! - every callback table has one `ctx` ([`table`]).
 //!
 //! The exports are made over [`Plat`]: `RtPlatform`, over metal2vulkan-runtime, on the host's
 //! Vulkan driver on Linux and Windows and on Mesa's KosmicKrisp on macOS; and core's testkit
@@ -28,7 +30,10 @@ pub mod cursor;
 pub mod memory;
 pub mod window;
 
+pub mod awdl;
+pub mod bluetooth;
 pub mod graphics;
+pub mod station;
 
 #[cfg(test)]
 mod build_stamp;
@@ -42,7 +47,7 @@ pub use status::RvgStatus;
 /// The library's allocator on the targets that ship, x86-64 Linux and arm64 macOS: jemalloc, for
 /// every Rust allocation in the library, metal2vulkan's runtime's among them. A command queue's
 /// threads allocate memory that the runtime's threads free, and glibc's allocator refills its
-/// arena for each such block on the allocating thread (measured on ms01's Iris Xe with jemalloc
+/// arena for each such block on the allocating thread (measured on an Iris Xe with jemalloc
 /// preloaded into all of QEMU: a drag at 36 frames/s under glibc, 42 under jemalloc). Its
 /// symbols are prefixed (`_rjem_`), so the host's C code and the drivers keep the system's
 /// `malloc`, and no block crosses between the two: the host is handed no block.

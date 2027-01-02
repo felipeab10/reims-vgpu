@@ -18,11 +18,22 @@ pub(crate) mod ffi;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::{Arc, OnceLock};
 
-use crate::nvidia::dl::Library;
+use crate::nvidia::dl::{self, Library};
 use crate::nvidia::error::Error;
-use ffi::{CUcontext, CUdevice, CUresult, CudaExternalMemory, CudaFunctions, CudaRegistration};
+use ffi::{
+    CUcontext, CUdevice, CUresult, CudaExternalMemory, CudaFunctions, CudaLuid, CudaRegistration,
+};
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// The calls answered on this thread ([`Cuda::check`]) since a test set a list here, for a
+    /// test that checks a call is not made.
+    pub(crate) static CALLS: std::cell::RefCell<Option<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// libcuda, loaded and initialised once per process.
 pub(crate) struct Cuda {
@@ -31,8 +42,14 @@ pub(crate) struct Cuda {
     pub(crate) registration: Option<CudaRegistration>,
     /// Its import of other APIs' memory, where it has it.
     pub(crate) external: Option<CudaExternalMemory>,
+    /// Its Windows LUID query (`cuDeviceGetLuid`), where it has it.
+    luid: Option<CudaLuid>,
     driver_version: i32,
-    _library: Library,
+    #[cfg_attr(
+        not(any(test, feature = "testkit")),
+        expect(dead_code, reason = "held loaded")
+    )]
+    library: Library,
 }
 
 static CUDA: OnceLock<Result<Cuda, Error>> = OnceLock::new();
@@ -44,8 +61,17 @@ impl Cuda {
         CUDA.get_or_init(Self::load).as_ref().map_err(Clone::clone)
     }
 
+    /// The address of a function of libcuda's, where a call loaded it.
+    pub(crate) fn loaded() -> Option<usize> {
+        let cuda = CUDA.get()?.as_ref().ok()?;
+        Some(cuda.f.cuInit as *const () as usize)
+    }
+
     fn load() -> Result<Self, Error> {
-        let library = Library::open(c"libcuda.so.1")?;
+        #[cfg(target_os = "linux")]
+        let library = dl::open(c"libcuda.so.1")?;
+        #[cfg(windows)]
+        let library = dl::open(c"nvcuda.dll")?;
         let f = CudaFunctions::load(&library)?;
         let registration = CudaRegistration::load(&library)
             .inspect_err(|e| log::info!("{e}: zero copy into guest memory is off"))
@@ -53,16 +79,18 @@ impl Cuda {
         let external = CudaExternalMemory::load(&library)
             .inspect_err(|e| log::info!("{e}: no landing in a device's memory"))
             .ok();
+        let luid = CudaLuid::load(&library).ok();
         let cuda = Self {
             f,
             registration,
             external,
+            luid,
             driver_version: 0,
-            _library: library,
+            library,
         };
         // SAFETY: cuInit takes flags, which must be 0.
         let init = unsafe { (cuda.f.cuInit)(0) };
-        // As after the library's load (`Library::open`): what cuInit registered runs after the
+        // As after the library's load (`dl::open`): what cuInit registered runs after the
         // host's exit gate's handler.
         super::wait::arm_exit();
         cuda.check("cuInit", init)?;
@@ -80,9 +108,12 @@ impl Cuda {
     /// `Ok` for `CUDA_SUCCESS`, else the error with the driver's name and
     /// text for the code.
     pub(crate) fn check(&self, call: &'static str, result: CUresult) -> Result<(), Error> {
-        // The session-start probe's timeline of the calls (`crate::probes::timeline`).
-        #[cfg(test)]
-        crate::probes::timeline::stamp(call);
+        #[cfg(all(test, target_os = "linux"))]
+        CALLS.with_borrow_mut(|calls| {
+            if let Some(calls) = calls {
+                calls.push(call);
+            }
+        });
         if result == ffi::CUDA_SUCCESS {
             return Ok(());
         }
@@ -172,6 +203,14 @@ impl Cuda {
             })?;
             Ok(value)
         };
+        let luid = self.luid.as_ref().and_then(|get| {
+            let mut raw = [0 as c_char; 8];
+            let mut mask = 0u32;
+            // SAFETY: `raw` is an 8-byte out buffer, `mask` is live, and `device` is a valid CUDA device.
+            let res = unsafe { (get.cuDeviceGetLuid)(raw.as_mut_ptr(), &raw mut mask, device) };
+            (res == ffi::CUDA_SUCCESS && mask != 0)
+                .then(|| raw.map(|b| u8::from_ne_bytes(b.to_ne_bytes())))
+        });
         Ok(DeviceInfo {
             ordinal,
             name: string("cuDeviceGetName", self.f.cuDeviceGetName)?,
@@ -185,6 +224,7 @@ impl Cuda {
                 attribute(ffi::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID)?,
                 attribute(ffi::CU_DEVICE_ATTRIBUTE_PCI_DEVICE_ID)?,
             ),
+            luid,
         })
     }
 }
@@ -203,6 +243,8 @@ pub struct DeviceInfo {
     pub compute_capability: (i32, i32),
     /// The PCI domain, bus and device numbers.
     pub pci: (i32, i32, i32),
+    /// The Windows WDDM LUID (`cuDeviceGetLuid`), where the driver reports one.
+    pub luid: Option<[u8; 8]>,
 }
 
 /// Which GPU to open.
@@ -214,6 +256,8 @@ pub enum GpuSelector {
     Ordinal(i32),
     /// A PCI address, `0000:01:00.0` or `01:00.0`.
     PciBusId(String),
+    /// A Windows WDDM LUID (`VkPhysicalDeviceIDProperties::deviceLUID`).
+    Luid([u8; 8]),
     /// A DRM node of the GPU, such as `/dev/dri/renderD128`, found through
     /// its PCI address in sysfs.
     DrmNode(String),
@@ -248,6 +292,28 @@ fn drm_node_pci_address(node: &str) -> Result<String, Error> {
         .and_then(|address| address.to_str())
         .map(str::to_owned)
         .ok_or_else(|| Error::NoDevice(format!("at {node}: no PCI address")))
+}
+
+/// Whether the primary context of the GPU at `address`, a [`DeviceInfo`]'s PCI bus ID, is active,
+/// as CUDA says it (`cuDevicePrimaryCtxGetState`): whoever in the process holds it. For tests.
+#[cfg(any(test, feature = "testkit"))]
+pub fn context_is_active(address: &str) -> Result<bool, Error> {
+    let cuda = Cuda::get()?;
+    let state = ffi::CudaState::load(&cuda.library)?;
+    let address = CString::new(address).map_err(|_| Error::NoDevice(address.to_owned()))?;
+    let mut device: CUdevice = 0;
+    // SAFETY: the pointer is to a live CUdevice; the bus ID is NUL-terminated.
+    cuda.check("cuDeviceGetByPCIBusId", unsafe {
+        (cuda.f.cuDeviceGetByPCIBusId)(&raw mut device, address.as_ptr())
+    })?;
+    let mut flags: std::ffi::c_uint = 0;
+    let mut active: c_int = 0;
+    // SAFETY: the pointers are to live integers of the types the call writes, and the device is a
+    // handle the driver returned.
+    cuda.check("cuDevicePrimaryCtxGetState", unsafe {
+        (state.cuDevicePrimaryCtxGetState)(device, &raw mut flags, &raw mut active)
+    })?;
+    Ok(active != 0)
 }
 
 /// A GPU, with its primary context retained until it is dropped.
@@ -287,6 +353,7 @@ impl Gpu {
                     .into_iter()
                     .find(|d| d.pci_bus_id.to_ascii_lowercase() == address)
             }
+            GpuSelector::Luid(target) => devices.into_iter().find(|d| d.luid == Some(*target)),
             GpuSelector::DrmNode(node) => {
                 let address = normalise(&drm_node_pci_address(node)?);
                 devices
@@ -369,7 +436,7 @@ impl Drop for Gpu {
 /// whether all of it has run, without waiting (`crate::nvidia::wait`).
 pub(crate) struct Stream {
     gpu: Arc<Gpu>,
-    handle: ffi::CUstream,
+    handle: NonNull<c_void>,
 }
 
 // SAFETY: a stream is not bound to a thread: each call that takes it pushes
@@ -389,6 +456,8 @@ impl Stream {
         cuda.check("cuStreamCreate", unsafe {
             (cuda.f.cuStreamCreate)(&raw mut handle, ffi::CU_STREAM_NON_BLOCKING)
         })?;
+        let handle = NonNull::new(handle)
+            .ok_or_else(|| Error::Unsupported("cuStreamCreate gave no stream".to_owned()))?;
         Ok(Self {
             gpu: Arc::clone(gpu),
             handle,
@@ -397,7 +466,7 @@ impl Stream {
 
     /// The handle, to queue work on, with its GPU's context current.
     pub(crate) fn raw(&self) -> ffi::CUstream {
-        self.handle
+        self.handle.as_ptr()
     }
 
     /// Whether everything queued on it has run (`cuStreamQuery`): `Ok(false)`
@@ -407,7 +476,7 @@ impl Stream {
         let _current = self.gpu.push()?;
         // SAFETY: a live stream of the GPU's context, current on this
         // thread.
-        match unsafe { (cuda.f.cuStreamQuery)(self.handle) } {
+        match unsafe { (cuda.f.cuStreamQuery)(self.raw()) } {
             ffi::CUDA_ERROR_NOT_READY => Ok(false),
             result => cuda.check("cuStreamQuery", result).map(|()| true),
         }
@@ -425,7 +494,7 @@ impl Drop for Stream {
         // on it runs, and the driver frees the stream after it (the
         // driver API's reference, `cuStreamDestroy`): the call does not
         // wait for it.
-        let result = unsafe { (cuda.f.cuStreamDestroy_v2)(self.handle) };
+        let result = unsafe { (cuda.f.cuStreamDestroy_v2)(self.raw()) };
         if let Err(e) = cuda.check("cuStreamDestroy", result) {
             log::warn!(kind:% = e; "{e}");
         }
@@ -436,7 +505,7 @@ impl Drop for Stream {
 /// drops.
 pub(crate) struct Pinned {
     gpu: Arc<Gpu>,
-    at: *mut u8,
+    at: NonNull<u8>,
     len: usize,
 }
 
@@ -455,18 +524,18 @@ impl Pinned {
         cuda.check("cuMemHostAlloc", unsafe {
             (cuda.f.cuMemHostAlloc)(&raw mut at, len, 0)
         })?;
-        if at.is_null() {
+        let Some(at) = NonNull::new(at.cast::<u8>()) else {
             return Err(Error::Unsupported(
                 "cuMemHostAlloc gave no memory".to_owned(),
             ));
-        }
+        };
         // CUDA's memory comes uninitialised, and `bytes` lends it as bytes:
         // zeroed once, so that every byte is one before any is read.
         // SAFETY: `len` bytes CUDA allocated, writable and not yet lent.
-        unsafe { std::ptr::write_bytes(at.cast::<u8>(), 0, len) };
+        unsafe { std::ptr::write_bytes(at.as_ptr(), 0, len) };
         Ok(Self {
             gpu: Arc::clone(gpu),
-            at: at.cast::<u8>(),
+            at,
             len,
         })
     }
@@ -474,14 +543,14 @@ impl Pinned {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `len` bytes CUDA allocated, initialised by `new`, alive
         // until the drop, and written only through `bytes_mut`'s borrow.
-        unsafe { std::slice::from_raw_parts(self.at, self.len) }
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.len) }
     }
 
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: as above; `&mut self` makes this the only borrow. The
         // GPU's copies into it run inside that borrow (as
         // `nvdec::decoder`'s read backs make them).
-        unsafe { std::slice::from_raw_parts_mut(self.at, self.len) }
+        unsafe { std::slice::from_raw_parts_mut(self.at.as_ptr(), self.len) }
     }
 }
 
@@ -492,7 +561,7 @@ impl Drop for Pinned {
             return;
         };
         // SAFETY: allocated by cuMemHostAlloc, freed once.
-        let result = unsafe { (cuda.f.cuMemFreeHost)(self.at.cast::<c_void>()) };
+        let result = unsafe { (cuda.f.cuMemFreeHost)(self.at.as_ptr().cast::<c_void>()) };
         if let Err(e) = cuda.check("cuMemFreeHost", result) {
             log::warn!(kind:% = e; "{e}");
         }

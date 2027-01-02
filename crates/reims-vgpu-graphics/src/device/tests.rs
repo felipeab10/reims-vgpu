@@ -3,7 +3,7 @@
 //! interrupts and a screen that records what it is told.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use zerocopy::{FromBytes, FromZeros, IntoBytes};
@@ -11,10 +11,16 @@ use zerocopy::{FromBytes, FromZeros, IntoBytes};
 use super::*;
 use crate::display::CursorImage;
 
+mod connect;
 mod cursor_color;
 mod displays;
+mod idle;
 mod motion;
 mod posting;
+mod redraws;
+mod resumed;
+mod stop;
+mod suspended;
 mod vt;
 
 /// How many times [`eventually`] polls, a millisecond's sleep apart, for a state the device's own
@@ -33,13 +39,30 @@ pub(super) fn eventually(mut done: impl FnMut() -> bool) -> bool {
     done()
 }
 
+/// Whether a crossing's hold kept back a position that `went_on` or not, over a display told of
+/// after `before`: the hold is [`CROSSING_HOLD_NS`] from there, and where the host took that long
+/// over the check, either is right.
+fn held(before: u64, went_on: bool) -> bool {
+    !went_on || now_ns() - before >= CROSSING_HOLD_NS
+}
+
 /// A refresh rate at which the refresh thread never runs during a test: a period of 1000 s. The
 /// tests run each refresh themselves ([`Shared::refresh`]). A refresh thread reads its screen's
 /// mode for its next refresh's time and sleeps to it, so a rig hands its device over only once
 /// each display's thread has read this rate ([`TestScreen::paced`]): a rate a test sets after,
 /// as [`rig_of_rates`] does, never paces it, and no refresh of the thread's runs beside the
-/// test's own.
+/// test's own. The thread of a display unplugged, which waits for its plug with no timer
+/// ([`Shared::wait_unplugged`]), reads no rate until its wake: the rig hands it over once it
+/// waits.
 const NEVER_MHZ: u32 = 1;
+
+/// The time of a rig's first refresh ([`Rig::refresh`]), on the monotonic clock.
+const RIG_FIRST_REFRESH: u64 = 1234;
+
+/// The time from one of a rig's refreshes to the next ([`Rig::refresh`]): a 60 Hz panel's period,
+/// rounded up, so each refresh lies in a sixtieth of a second of its own, and the cap on the
+/// scanout's redraws (`SCANOUT_REDRAWS_A_SECOND`) holds none back.
+const RIG_REFRESH_STEP: u64 = 16_666_667;
 
 /// The prefix of the names of the device's refresh threads (`reims-vgpu.graphics-refresh` and
 /// `reims-vgpu.graphics-refresh-<i>`).
@@ -63,6 +86,10 @@ struct TestScreen {
     told: Arc<Mutex<Vec<Told>>>,
     /// Its display's refresh thread has read its mode, and so paced its next refresh by it.
     paced: Arc<AtomicBool>,
+    /// It shows the scanout (`Screen::shows_scanout`), which the test sets: true at first.
+    shows: Arc<AtomicBool>,
+    /// Its modes are its own (`Screen::settled`), which the test sets: true at first.
+    settled: Arc<AtomicBool>,
 }
 
 impl Screen for TestScreen {
@@ -81,6 +108,12 @@ impl Screen for TestScreen {
     }
     fn scanout(&self, scanout: Option<Scanout>) {
         self.told.lock().push(Told::Scanout(scanout));
+    }
+    fn shows_scanout(&self) -> bool {
+        self.shows.load(Ordering::SeqCst)
+    }
+    fn settled(&self) -> bool {
+        self.settled.load(Ordering::SeqCst)
     }
     fn present(&self) {
         self.told.lock().push(Told::Present);
@@ -113,8 +146,22 @@ enum Seen {
     },
 }
 
-/// A host that counts its interrupts and records the presents and refreshes it is told of, and
-/// what the device told it of the control completion ring.
+/// What a [`TestHost`] was asked of the scanout's pages (`Host::scanout_written`), and, where it
+/// keeps a dirty log, whether the guest wrote them since the last ask, as the test sets it.
+#[derive(Debug, Default)]
+struct ScanoutLog {
+    /// The host keeps a log. One that keeps none answers every ask that the guest wrote the
+    /// scanout, as a host with no log does.
+    kept: bool,
+    /// The guest wrote the scanout since the last ask: the next ask of a span answers so, and
+    /// clears it.
+    written: bool,
+    /// The asks, in order: the display, and the span asked, or `None` for a watch's end.
+    asks: Vec<(u32, Option<(u64, u64)>)>,
+}
+
+/// A host that counts its interrupts and records the presents and refreshes it is told of, what
+/// the device told it of the control completion ring, and what it was asked of the scanout.
 struct TestHost {
     interrupts: Arc<AtomicU32>,
     presented: Presented,
@@ -122,6 +169,7 @@ struct TestHost {
     seen: Arc<Mutex<Vec<Seen>>>,
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
     by_display: ByDisplay,
+    scanout_log: Arc<Mutex<ScanoutLog>>,
 }
 
 /// What a host was handed, by display: each present, kept present and colour part
@@ -136,9 +184,15 @@ impl Host for TestHost {
         assert_eq!(vector, 0);
         self.interrupts.fetch_add(1, Ordering::SeqCst);
     }
-    fn refreshed(&self, display: u32) {
+    fn refreshed(&self, display: u32, _period_ns: u64) {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
         self.by_display.lock().push((display, None));
+    }
+    fn scanout_written(&self, display: u32, span: Option<(u64, u64)>) -> bool {
+        let mut log = self.scanout_log.lock();
+        log.asks.push((display, span));
+        // A watch's end reads nothing of the log, so it leaves a write for the next watch's ask.
+        !log.kept || (span.is_some() && std::mem::take(&mut log.written))
     }
     fn ring_degraded(&self, kind: RingDegradation) {
         self.degraded.lock().push(kind);
@@ -202,6 +256,14 @@ struct Rig {
     degraded: Arc<Mutex<Vec<RingDegradation>>>,
     /// What the host was handed, by display.
     by_display: ByDisplay,
+    /// Display 0's screen shows the scanout (`Screen::shows_scanout`): true at first.
+    shows: Arc<AtomicBool>,
+    /// Display 0's screen's modes are its own (`Screen::settled`): true at first.
+    settled: Arc<AtomicBool>,
+    /// What the host was asked of the scanout's pages, and its log, which a test keeps.
+    scanout_log: Arc<Mutex<ScanoutLog>>,
+    /// The time of its next refresh ([`Self::refresh`]).
+    clock: AtomicU64,
     /// The guest's count of the submission ring.
     produced: u64,
     /// The guest's count of the completion ring.
@@ -223,12 +285,39 @@ impl Rig {
 
     /// [`Self::new`], for a device of `count` displays.
     fn of_displays(count: usize) -> Rig {
+        Rig::of_displays_connected(count, None)
+    }
+
+    /// [`Self::of_displays`], the device's displays with a connected state where `connected`
+    /// gives them one (`Device::with_connected_screens`), display `i` plugged in at the start
+    /// where its bit `i` is set.
+    fn of_displays_connected(count: usize, connected: Option<u32>) -> Rig {
+        Rig::of_mode(count, connected, MODE)
+    }
+
+    /// A rig of one display whose screen's mode is [`MODE`] at `refresh_mhz` from the device's
+    /// make: its refresh thread runs at that rate, not [`NEVER_MHZ`], beside the test's own
+    /// refreshes.
+    fn at_rate(refresh_mhz: u32) -> Rig {
+        Rig::of_mode(
+            1,
+            None,
+            Mode {
+                refresh_mhz,
+                ..MODE
+            },
+        )
+    }
+
+    /// [`Self::of_displays_connected`], each screen's mode `mode`.
+    fn of_mode(count: usize, connected: Option<u32>, mode: Mode) -> Rig {
         let interrupts = Arc::new(AtomicU32::new(0));
         let presented = Arc::new(Mutex::new(Vec::new()));
         let refreshes = Arc::new(AtomicU32::new(0));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let degraded = Arc::new(Mutex::new(Vec::new()));
         let by_display = Arc::new(Mutex::new(Vec::new()));
+        let scanout_log = Arc::new(Mutex::new(ScanoutLog::default()));
         let host = TestHost {
             interrupts: Arc::clone(&interrupts),
             presented: Arc::clone(&presented),
@@ -236,14 +325,16 @@ impl Rig {
             seen: Arc::clone(&seen),
             degraded: Arc::clone(&degraded),
             by_display: Arc::clone(&by_display),
+            scanout_log: Arc::clone(&scanout_log),
         };
-        let mut rig = Rig::with_displays(Box::new(host), Lanes::default(), count);
+        let mut rig = Rig::made_of(Box::new(host), Lanes::default(), count, connected, mode);
         rig.interrupts = interrupts;
         rig.presented = presented;
         rig.refreshes = refreshes;
         rig.seen = seen;
         rig.degraded = degraded;
         rig.by_display = by_display;
+        rig.scanout_log = scanout_log;
         rig
     }
 
@@ -259,20 +350,44 @@ impl Rig {
 
     /// [`Self::with_lanes`], for a device of `count` displays, each screen's mode [`MODE`],
     /// handed over once each display's refresh thread has paced its next refresh by it
-    /// ([`NEVER_MHZ`]).
+    /// ([`NEVER_MHZ`]), or waits unplugged.
     fn with_displays(host: Box<dyn Host>, lanes: Lanes, count: usize) -> Rig {
+        Rig::made(host, lanes, count, None)
+    }
+
+    /// [`Self::with_displays`], with a connected state where `connected` gives one: the region
+    /// then has the scanouts' tail.
+    fn made(host: Box<dyn Host>, lanes: Lanes, count: usize, connected: Option<u32>) -> Rig {
+        Rig::made_of(host, lanes, count, connected, MODE)
+    }
+
+    /// [`Self::made`], each screen's mode `mode`.
+    fn made_of(
+        host: Box<dyn Host>,
+        lanes: Lanes,
+        count: usize,
+        connected: Option<u32>,
+        mode: Mode,
+    ) -> Rig {
         let mut screens: Vec<ScreenRecord> = (0..count)
-            .map(|_| (Arc::new(Mutex::new(MODE)), Arc::new(Mutex::new(Vec::new()))))
+            .map(|_| (Arc::new(Mutex::new(mode)), Arc::new(Mutex::new(Vec::new()))))
             .collect();
         let paced: Vec<Arc<AtomicBool>> = (0..count).map(|_| Arc::default()).collect();
         let interrupts = Arc::new(AtomicU32::new(0));
         let presented = Arc::new(Mutex::new(Vec::new()));
-        let region = Arc::new(Region::new(REGION_SIZE as usize).unwrap());
+        let tail = if connected.is_some() {
+            RGFX_SCANOUTS_SPAN as usize
+        } else {
+            0
+        };
+        let region = Arc::new(Region::with_tail(REGION_SIZE as usize, tail).unwrap());
         let rates = Arc::new(Mutex::new(Vec::new()));
         let fixed = Arc::new(Mutex::new(None));
-        let boxed = (screens.iter().enumerate())
+        let shows = Arc::new(AtomicBool::new(true));
+        let settled = Arc::new(AtomicBool::new(true));
+        let shown = (screens.iter().enumerate())
             .map(|(i, (mode, told))| {
-                let screen: Box<dyn Screen> = Box::new(TestScreen {
+                let screen: Arc<dyn Screen> = Arc::new(TestScreen {
                     mode: Arc::clone(mode),
                     rates: if i == 0 {
                         Arc::clone(&rates)
@@ -286,15 +401,26 @@ impl Rig {
                     },
                     told: Arc::clone(told),
                     paced: Arc::clone(&paced[i]),
+                    shows: if i == 0 {
+                        Arc::clone(&shows)
+                    } else {
+                        Arc::new(AtomicBool::new(true))
+                    },
+                    settled: if i == 0 {
+                        Arc::clone(&settled)
+                    } else {
+                        Arc::new(AtomicBool::new(true))
+                    },
                 });
                 screen
             })
             .collect();
-        let device = Device::with_lanes(region, host, boxed, lanes).unwrap();
+        let device = Device::with_lanes(region, host, shown, connected, lanes).unwrap();
         for (i, paced) in paced.iter().enumerate() {
+            let waits = || device.shared.displays[i].waiting.load(Ordering::SeqCst);
             assert!(
-                eventually(|| paced.load(Ordering::SeqCst)),
-                "display {i}'s refresh thread never read its screen's mode"
+                eventually(|| paced.load(Ordering::SeqCst) || waits()),
+                "display {i}'s refresh thread neither read its screen's mode nor waits unplugged"
             );
         }
         let (mode, told) = screens.remove(0);
@@ -311,6 +437,10 @@ impl Rig {
             seen: Arc::new(Mutex::new(Vec::new())),
             degraded: Arc::new(Mutex::new(Vec::new())),
             by_display: Arc::new(Mutex::new(Vec::new())),
+            shows,
+            settled,
+            scanout_log: Arc::default(),
+            clock: AtomicU64::new(RIG_FIRST_REFRESH),
             produced: 0,
             consumed: 0,
             seqno: 0,
@@ -417,11 +547,13 @@ impl Rig {
         self.event_now()
     }
 
-    /// Whether no event comes over `polls` polls a millisecond's sleep apart: what a check that
-    /// the host posts nothing waits, a span of its own, as the device's threads may take that
-    /// long to post one.
-    fn quiet_for(&mut self, polls: u32) -> bool {
-        for _ in 0..polls {
+    /// Whether no event comes for `ms` milliseconds of the clock: what a check that the host
+    /// posts nothing waits, a span of its own, as the device's threads may take that long to
+    /// post one.
+    #[allow(clippy::disallowed_methods)] // test scaffolding: real time ends the wait
+    fn quiet_for(&mut self, ms: u64) -> bool {
+        let end = std::time::Instant::now() + Duration::from_millis(ms);
+        while std::time::Instant::now() < end {
             if self.event_now().is_some() {
                 return false;
             }
@@ -454,13 +586,72 @@ impl Rig {
             .store(1, Ordering::SeqCst);
     }
 
+    /// Waits, [`PATIENCE`] polls at most, for the host to have counted `count` interrupts, and
+    /// fails where it never does or counts more (a rig whose host is the [`TestHost`]). The device
+    /// raises after it publishes the event, on the thread that posts it
+    /// ([`Host::raise_interrupt`]), so a guest that looks at the ring may find the event before
+    /// the raise: a guest that armed the ring waits for the interrupt, and takes the event only
+    /// then. One that takes it inside the post, between its publish and its look at `consumer`,
+    /// is a guest awake that took every record, for which the post arms the ring again and raises
+    /// nothing ([`crate::ring::rearm_or_raise`]).
+    fn interrupts_reach(&self, count: u32) {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        assert!(
+            eventually(|| seen() >= count),
+            "the host counted {} interrupts, never {count}",
+            seen()
+        );
+        assert_eq!(
+            seen(),
+            count,
+            "the host counted more interrupts than {count}"
+        );
+    }
+
+    /// Whether the host's count of interrupts stays `count` over `polls` polls a millisecond's
+    /// sleep apart: what a check that the device raises nothing waits, a span of its own, as a
+    /// raise comes after the event it is for ([`Self::interrupts_reach`]).
+    fn interrupts_stay(&self, count: u32, polls: u32) -> bool {
+        let seen = || self.interrupts.load(Ordering::SeqCst);
+        for _ in 0..polls {
+            if seen() != count {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        seen() == count
+    }
+
     fn told(&self) -> Vec<Told> {
         std::mem::take(&mut *self.told.lock())
     }
 
+    /// One refresh of display 0: the first at [`RIG_FIRST_REFRESH`], each later one
+    /// [`RIG_REFRESH_STEP`] after the one before.
     fn refresh(&self) {
-        self.device.shared.refresh(0, 1234);
+        let now = self.clock.fetch_add(RIG_REFRESH_STEP, Ordering::SeqCst);
+        self.device.shared.refresh(0, now);
     }
+}
+
+/// The device of `loader`, which nothing has used yet, takes the state of `saver`'s, written and
+/// read as a suspended VM's snapshot, and the guest goes on there: the control rings are BAR 2's
+/// bytes, which the host moves.
+fn load(saver: &Rig, loader: &mut Rig) {
+    saver.device.quiesce().unwrap();
+    let mut bytes = Vec::new();
+    saver.device.export_snapshot().encode(&mut bytes);
+    let mut left = bytes.as_slice();
+    let snap = DeviceSnapshot::decode(&mut left).unwrap();
+    assert!(left.is_empty());
+    let rings = (saver.region())
+        .read(0, RGFX_ALLOCATIONS_OFFSET as usize)
+        .unwrap();
+    assert!(loader.region().write(0, &rings));
+    assert_eq!(loader.device.import_snapshot(&snap), Ok(()));
+    loader.device.unquiesce();
+    (loader.produced, loader.consumed, loader.seqno) =
+        (saver.produced, saver.consumed, saver.seqno);
 }
 
 fn set_size_of(bytes: &mut [u8]) {
@@ -836,59 +1027,6 @@ fn features_ext_reads_the_host_s_bits_with_no_take() {
     assert_eq!(read(), RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES);
 }
 
-/// A guest built before `FEATURES_EXT`, which never reads it, meets a host that offers shared
-/// textures there as it meets one that offers nothing there: every register it reads, and every
-/// feature it takes, read the same on both, before its start, after it and after a reset
-#[test]
-fn an_old_guest_reads_the_same_device_where_features_ext_offers_more() {
-    struct Ext;
-    impl Host for Ext {
-        fn raise_interrupt(&self, _vector: u32) {}
-        fn features_ext(&self) -> u32 {
-            RGFX_FEATURE_EXT_SHARED_TEXTURE_NAMES
-        }
-    }
-    struct Plain;
-    impl Host for Plain {
-        fn raise_interrupt(&self, _vector: u32) {}
-    }
-    // An old guest's start: its reads of the registers it knows, its take of every offered bit,
-    // then the reads again after the device starts and after a reset.
-    let walk = |rig: &Rig| -> Vec<u32> {
-        let read = |at: u32| rig.device.mmio_read(at.into());
-        let known = [
-            RGFX_REG_MAGIC,
-            RGFX_REG_VERSION,
-            RGFX_REG_FEATURES_LO,
-            RGFX_REG_FEATURES_HI,
-            RGFX_REG_STATUS,
-            RGFX_REG_REGION_SIZE_LO,
-            RGFX_REG_REGION_SIZE_HI,
-            RGFX_REG_DRIVER_FEATURES_LO,
-            RGFX_REG_DRIVER_FEATURES_HI,
-        ];
-        let mut seen: Vec<u32> = known.iter().map(|&at| read(at)).collect();
-        rig.device.mmio_write(
-            RGFX_REG_DRIVER_FEATURES_LO.into(),
-            read(RGFX_REG_FEATURES_LO),
-        );
-        rig.device.mmio_write(
-            RGFX_REG_DRIVER_FEATURES_HI.into(),
-            read(RGFX_REG_FEATURES_HI),
-        );
-        rig.start();
-        seen.extend(known.iter().map(|&at| read(at)));
-        rig.device
-            .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
-        seen.extend(known.iter().map(|&at| read(at)));
-        seen
-    };
-    let ext = Rig::with_host(Box::new(Ext));
-    let plain = Rig::with_host(Box::new(Plain));
-    assert_eq!(walk(&ext), walk(&plain));
-    assert_eq!(plain.device.mmio_read(RGFX_REG_FEATURES_EXT.into()), 0);
-}
-
 /// `GET_DISPLAYS` answers display 0, connected, with the screen's mode first, which it prefers,
 /// then its smaller modes (`display::offered_modes`), each at the screen's rate; the interrupt is
 /// raised only where the guest armed the ring, and clears `armed`
@@ -915,11 +1053,11 @@ fn get_displays_answers_the_screen_s_mode() {
             1, 0, 1, 0, 4, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 0
         ]
     );
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 0, "not armed");
+    assert!(rig.interrupts_stay(0, 200), "not armed: nothing raised");
     rig.arm();
     rig.send(get_displays());
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     let armed = rig
         .region()
         .atomic_u32(RGFX_CONTROL_COMPLETE_OFFSET + 0xc0)
@@ -928,7 +1066,8 @@ fn get_displays_answers_the_screen_s_mode() {
 }
 
 /// A guest that took `DISPLAY_SCALE` is told the screen's scale between the display's record and
-/// its modes; one that did not gets the answer without it (`get_displays_answers_the_screen_s_mode`)
+/// its modes, and on a screen above 1x is offered the larger mode after the others; one that did
+/// not gets the answer without either (`get_displays_answers_the_screen_s_mode`)
 #[test]
 fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     struct Scales;
@@ -949,9 +1088,9 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
     assert_eq!(
         (header.r#type, header.size, header.seqno),
-        (RGFX_EVT_DISPLAYS, 96, seqno)
+        (RGFX_EVT_DISPLAYS, 104, seqno)
     );
-    let words: Vec<u32> = bytes[16..92]
+    let words: Vec<u32> = bytes[16..104]
         .chunks(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
@@ -959,7 +1098,8 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
     assert_eq!(
         words,
         [
-            1, 0, 1, 0, 4, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n
+            1, 0, 1, 0, 5, 240, 0, 1280, 800, n, 1120, 700, n, 992, 620, n, 960, 600, n, 1696,
+            1060, n
         ]
     );
 }
@@ -994,16 +1134,16 @@ fn a_record_taken_before_the_clear_leaves_the_ring_armed() {
     };
     rig.send(get_displays());
     rig.event().unwrap();
-    assert_eq!(
-        rig.interrupts.load(Ordering::SeqCst),
-        0,
-        "taken: nothing raised"
-    );
+    // The post publishes the record, then clears `armed` and arms it again, all under the ring's
+    // lock: once the lock is free, the post is over.
+    drop(rig.device.shared.completion.lock());
     assert_eq!(armed(&rig), 1, "the guest's arm stands");
+    assert!(rig.interrupts_stay(0, 200), "taken: nothing raised");
     take.store(false, Ordering::SeqCst);
     rig.send(get_displays());
+    // The guest that armed and did not take waits for the interrupt (`Rig::interrupts_reach`).
+    rig.interrupts_reach(1);
     rig.event().unwrap();
-    assert_eq!(rig.interrupts.load(Ordering::SeqCst), 1);
     assert_eq!(armed(&rig), 0);
 }
 
@@ -1012,7 +1152,7 @@ fn a_record_taken_before_the_clear_leaves_the_ring_armed() {
 fn commands_wait_for_the_driver_s_start() {
     let mut rig = Rig::new();
     rig.send(get_displays());
-    assert!(rig.quiet_for(2000));
+    assert!(rig.quiet_for(200));
     rig.start();
     assert!(rig.event().is_some());
 }
@@ -1131,7 +1271,12 @@ fn the_cursor_reaches_the_screen() {
         visible: 1,
     };
     rig.send(moved.as_bytes().to_vec());
-    for bad in [cursor(257, 1, 0, 0), cursor(2, 1, 2, 0), cursor(2, 1, 0, 1)] {
+    for bad in [
+        cursor(257, 1, 0, 0),
+        cursor(1, 257, 0, 0),
+        cursor(2, 1, 2, 0),
+        cursor(2, 1, 0, 1),
+    ] {
         let s = rig.send(bad);
         assert_eq!(rig.complete(), (s, RGFX_STATUS_INVALID_ARGUMENT));
     }
@@ -1150,6 +1295,48 @@ fn the_cursor_reaches_the_screen() {
             Told::Cursor(None),
         ]
     );
+}
+
+/// An image taller than it is wide, 128 x 256, and the largest image there is, from the slot a kext
+/// keeps for it at the region's end, reach the screen whole
+#[test]
+fn the_largest_pointers_reach_the_screen() {
+    let mut rig = Rig::new();
+    rig.start();
+    let offset = REGION_SIZE - RGFX_CURSOR_SPAN;
+    for (width, height) in [(128, 256), (RGFX_CURSOR_MAX_SIZE, RGFX_CURSOR_MAX_SIZE)] {
+        let len = (width * height * 4) as usize;
+        // Opaque, so that the image's straight colours are its premultiplied ones.
+        let bgra: Vec<u8> = (0..len)
+            .map(|i| if i % 4 == 3 { 255 } else { (i / 4 % 251) as u8 })
+            .collect();
+        rig.region().write(offset, &bgra);
+        let command = RgfxSetCursor {
+            header: RgfxMsgHeader {
+                r#type: RGFX_CMD_SET_CURSOR,
+                ..Default::default()
+            },
+            display: 0,
+            width,
+            height,
+            hot_x: 40,
+            hot_y: height - 1,
+            reserved_24: 0,
+            offset,
+        };
+        let s = rig.send(command.as_bytes().to_vec());
+        assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+        // Grey pixels: BGRA and RGBA are the same bytes.
+        assert_eq!(
+            rig.told(),
+            [Told::Cursor(Some(CursorImage {
+                width,
+                height,
+                hot_spot: (40, height - 1),
+                rgba: bgra,
+            }))]
+        );
+    }
 }
 
 /// A type the device has no command for, and a message shorter than its command, are answered
@@ -1174,28 +1361,131 @@ fn unknown_and_short_commands_are_answered() {
 
 /// The refreshes' times keep to their grid, a period apart from the first, as a panel's vblanks
 /// do: a thread that wakes late for a tick still stamps the tick's time, and one held over
-/// periods skips to the grid's last tick before now, then goes on a period at a time
+/// periods skips to the grid's last tick not after now, then goes on a period at a time; the grid
+/// counts every tick it moves on by, skipped or not, as a panel's vblank counter counts them
 #[test]
 fn refresh_times_keep_to_their_grid_under_a_late_wake() {
     const PERIOD: u64 = 8_333_333;
     let start = 1_000_000_000;
     let mut grid = super::RefreshGrid::new(start);
     // On time: the thread asks before the tick, and sleeps to it.
-    assert_eq!(grid.next(PERIOD, start + 10), start + PERIOD);
+    assert_eq!(grid.advance(PERIOD, start + 10), (start + PERIOD, 1));
     // Asked 400 us after that tick (it woke late, and the refresh took its time): the next is
     // still a period after the tick, not after the wake.
     assert_eq!(
-        grid.next(PERIOD, start + PERIOD + 400_000),
-        start + 2 * PERIOD
+        grid.advance(PERIOD, start + PERIOD + 400_000),
+        (start + 2 * PERIOD, 1)
     );
-    // Held 2.5 periods past the tick it slept to: no burst, the grid's last tick before now.
+    // Held 2.5 periods past the tick it slept to: no burst, the grid's last tick before now,
+    // and the ticks at 3 and 4 periods both count.
     let now = start + 2 * PERIOD + 5 * PERIOD / 2;
-    assert_eq!(grid.next(PERIOD, now), start + 4 * PERIOD);
-    assert_eq!(grid.next(PERIOD, now + 1), start + 5 * PERIOD);
-    // A new mode's period runs from the last tick.
+    assert_eq!(grid.advance(PERIOD, now), (start + 4 * PERIOD, 2));
+    assert_eq!(grid.advance(PERIOD, now + 1), (start + 5 * PERIOD, 1));
+    // A new mode's period runs from the last tick, and its ticks count in that period.
     assert_eq!(
-        grid.next(2 * PERIOD, start + 5 * PERIOD),
-        start + 7 * PERIOD
+        grid.advance(2 * PERIOD, start + 5 * PERIOD),
+        (start + 7 * PERIOD, 1)
+    );
+    // Asked exactly on a tick past the next: that tick is the grid's, and both count.
+    assert_eq!(
+        grid.advance(2 * PERIOD, start + 11 * PERIOD),
+        (start + 11 * PERIOD, 2)
+    );
+}
+
+/// A refresh after skipped ticks moves `VBLANK`'s count on by every tick, so the guest's period
+/// (time over count between two `VBLANK`s) stays the display's, not a multiple of it
+#[test]
+fn a_vblank_after_skipped_ticks_counts_each() {
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    rig.told();
+    rig.device.shared.refresh_ticks(0, 1000, 1, 16_666_667);
+    let first = RgfxVblank::read_from_bytes(&rig.event().unwrap())
+        .unwrap()
+        .count;
+    rig.device.shared.refresh_ticks(0, 4000, 3, 16_666_667);
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!((v.count.wrapping_sub(first), v.host_time_ns), (3, 4000));
+}
+
+/// The host is told the grid's period at each refresh, the one the refresh thread stepped by,
+/// not the time since the refresh before: a refresh three and a half periods late, and one just
+/// after it, each tell the period
+#[test]
+fn a_refresh_tells_the_host_its_grid_s_period() {
+    const PERIOD: u64 = 16_666_667;
+    /// A host that records each refresh's display and period.
+    struct Periods(Arc<Mutex<Vec<(u32, u64)>>>);
+    impl Host for Periods {
+        fn raise_interrupt(&self, _vector: u32) {}
+        fn refreshed(&self, display: u32, period_ns: u64) {
+            self.0.lock().push((display, period_ns));
+        }
+    }
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let rig = Rig::with_host(Box::new(Periods(Arc::clone(&told))));
+    let shared = Arc::clone(&rig.device.shared);
+    let start = 1_000_000_000;
+    let mut grid = super::RefreshGrid::new(start);
+    for now in [
+        start + 10,
+        start + PERIOD + 7 * PERIOD / 2,
+        start + 5 * PERIOD - 10,
+    ] {
+        assert!(shared.refresh_on_grid(0, &mut grid, PERIOD, now, |_| true));
+    }
+    assert_eq!(*told.lock(), [(0, PERIOD); 3]);
+}
+
+/// The refresh thread's step (`Shared::refresh_on_grid`) hands its grid's ticks to the refresh:
+/// asked three and a half periods after the grid's last tick, it refreshes once, stamped with the
+/// grid's last tick not after the ask, and that one `VBLANK`'s count moves on by the three ticks
+/// the grid passed; asked before the next tick, it waits to it, and the count moves on by one
+#[test]
+fn a_refresh_three_periods_late_is_one_vblank_counting_three_ticks() {
+    const PERIOD: u64 = 16_666_667;
+    let mut rig = Rig::new();
+    rig.start();
+    rig.send(scanout(16, 4, 128, RGFX_ALLOCATIONS_OFFSET));
+    rig.complete();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    rig.told();
+    let shared = Arc::clone(&rig.device.shared);
+    let start = 1_000_000_000;
+    let mut grid = super::RefreshGrid::new(start);
+    let mut waits = Vec::new();
+    let mut wait = |tick: u64| {
+        waits.push(tick);
+        true
+    };
+    let mut refresh = |now| shared.refresh_on_grid(0, &mut grid, PERIOD, now, &mut wait);
+    assert!(refresh(start + 10));
+    let first = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(first.host_time_ns, start + PERIOD);
+    // Three and a half periods after that tick: the ticks at 2, 3 and 4 periods have passed.
+    let late = start + PERIOD + 7 * PERIOD / 2;
+    assert!(refresh(late));
+    let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (v.count.wrapping_sub(first.count), v.host_time_ns),
+        (3, start + 4 * PERIOD)
+    );
+    assert!(rig.quiet_for(5), "one VBLANK for the three ticks");
+    assert!(refresh(late + 10));
+    let w = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
+    assert_eq!(
+        (w.count.wrapping_sub(v.count), w.host_time_ns),
+        (1, start + 5 * PERIOD)
+    );
+    assert_eq!(
+        waits,
+        [start + PERIOD, start + 4 * PERIOD, start + 5 * PERIOD]
     );
 }
 
@@ -1223,12 +1513,98 @@ fn a_refresh_presents_the_scanout_and_sends_vblank() {
         (v.header.r#type, v.header.size, v.header.seqno, v.count),
         (RGFX_EVT_VBLANK, 40, 0, 3)
     );
-    assert_eq!(v.host_time_ns, 1234);
+    assert_eq!(v.host_time_ns, RIG_FIRST_REFRESH + 2 * RIG_REFRESH_STEP);
     rig.send(vblank(0));
     rig.complete();
     rig.refresh();
-    assert!(rig.quiet_for(2000));
+    assert!(rig.quiet_for(200));
     assert_eq!(rig.refreshes.load(Ordering::SeqCst), 4);
+}
+
+/// Where the host keeps a dirty log of the scanout's pages, a refresh shows the scanout again only
+/// where the log says the guest wrote it since the last ask, which names the scanout's span: a
+/// refresh over unwritten pages shows nothing, while `VBLANK` carries every refresh's count as
+/// before, and a write shows once. Once the screen shows no scanout the watch ends, told to the
+/// host once, and nothing more is asked until the screen shows the scanout again, which starts a
+/// new watch; a blanked scanout ends it too
+#[test]
+fn a_refresh_presents_the_scanout_only_when_the_host_saw_it_written() {
+    const REFRESHES: u64 = 10;
+    let mut rig = Rig::new();
+    rig.scanout_log.lock().kept = true;
+    rig.start();
+    let alloc = RGFX_ALLOCATIONS_OFFSET;
+    rig.send(scanout(16, 4, 128, alloc));
+    rig.complete();
+    rig.told();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    let mut counts = Vec::new();
+    let mut refresh = |rig: &mut Rig| {
+        rig.refresh();
+        let bytes = rig.event().expect("a VBLANK");
+        let v = RgfxVblank::read_from_bytes(&bytes).unwrap();
+        assert_eq!(v.header.r#type, RGFX_EVT_VBLANK);
+        counts.push(v.count);
+    };
+    for _ in 0..REFRESHES {
+        refresh(&mut rig);
+    }
+    assert_eq!(
+        rig.told(),
+        [],
+        "a refresh over unwritten pages showed the scanout"
+    );
+    let span = Some((alloc, 128 * 3 + 16 * 4));
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        vec![(0, span); REFRESHES as usize]
+    );
+
+    // A write, as the log saw it: the next refresh shows the scanout, once.
+    rig.scanout_log.lock().written = true;
+    refresh(&mut rig);
+    assert_eq!(rig.told(), [Told::Present]);
+    refresh(&mut rig);
+    assert_eq!(rig.told(), []);
+
+    // The screen shows something else: the watch ends, told once, and nothing is asked after.
+    rig.shows.store(false, Ordering::SeqCst);
+    rig.scanout_log.lock().asks.clear();
+    rig.scanout_log.lock().written = true;
+    refresh(&mut rig);
+    refresh(&mut rig);
+    assert_eq!(rig.told(), []);
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        [(0, None)]
+    );
+
+    // It shows the scanout again: a new watch asks, and shows what the log saw.
+    rig.shows.store(true, Ordering::SeqCst);
+    refresh(&mut rig);
+    assert_eq!(rig.told(), [Told::Present]);
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        [(0, span)]
+    );
+    assert_eq!(
+        counts,
+        (1..=REFRESHES + 5).collect::<Vec<_>>(),
+        "a refresh posted no VBLANK"
+    );
+
+    // A blanked scanout ends the watch, told once.
+    rig.send(scanout(0, 0, 0, 0));
+    rig.complete();
+    rig.told();
+    rig.refresh();
+    rig.refresh();
+    assert_eq!(
+        std::mem::take(&mut rig.scanout_log.lock().asks),
+        [(0, None)]
+    );
+    assert_eq!(rig.told(), []);
 }
 
 /// Once the guest has been told the display's mode, a change of the screen's mode is told
@@ -1239,7 +1615,7 @@ fn a_new_mode_is_told_with_display_changed() {
     rig.start();
     *rig.mode.lock() = Mode { width: 800, ..MODE };
     rig.refresh();
-    assert!(rig.quiet_for(2000), "the guest was told no mode yet");
+    assert!(rig.quiet_for(200), "the guest was told no mode yet");
     rig.send(get_displays());
     rig.event().unwrap();
     *rig.mode.lock() = MODE;
@@ -1251,7 +1627,7 @@ fn a_new_mode_is_told_with_display_changed() {
         (RGFX_EVT_DISPLAY_CHANGED, 24, 0)
     );
     rig.refresh();
-    assert!(rig.quiet_for(2000), "told once");
+    assert!(rig.quiet_for(200), "told once");
     rig.send(get_displays());
     let bytes = rig.event().unwrap();
     assert_eq!(u32::from_le_bytes(bytes[36..40].try_into().unwrap()), 1280);
@@ -1274,7 +1650,7 @@ fn a_new_scale_is_told_with_display_changed() {
     let c = RgfxDisplayChanged::read_from_bytes(&bytes).unwrap();
     assert_eq!((c.header.r#type, c.display), (RGFX_EVT_DISPLAY_CHANGED, 0));
     rig.refresh();
-    assert!(rig.quiet_for(2000), "told once");
+    assert!(rig.quiet_for(200), "told once");
 }
 
 /// The modes of display 0 in a `DISPLAYS` answer with no scale, each `[width, height,
@@ -1305,7 +1681,7 @@ fn a_screen_s_new_rates_are_told_with_display_changed() {
     let c = RgfxDisplayChanged::read_from_bytes(&bytes).unwrap();
     assert_eq!((c.header.r#type, c.display), (RGFX_EVT_DISPLAY_CHANGED, 0));
     rig.refresh();
-    assert!(rig.quiet_for(2000), "told once");
+    assert!(rig.quiet_for(200), "told once");
     rig.send(get_displays());
     let modes = modes_of_display_0(&rig.event().unwrap());
     let again: Vec<[u32; 3]> = (alone.iter()).map(|m| [m[0], m[1], 60_000]).collect();
@@ -1382,11 +1758,11 @@ fn a_display_s_refreshes_run_at_the_rate_the_guest_set() {
     assert_eq!(refresh_period(&rig), AT_120);
 }
 
-/// A kext built before `DISPLAY_RATE`, which never takes it, meets this host as it met one before
-/// it: each size at the screen's rate alone, whatever other rates the screen lists, and its
-/// display's refreshes at the screen's rate
+/// The option ROM and Ambrosia's module, which never take `DISPLAY_RATE`, are offered each size at
+/// the screen's rate alone, whatever other rates the screen lists, and their display refreshes at
+/// the screen's rate
 #[test]
-fn an_older_kext_on_this_host_is_offered_the_screen_s_rate_alone() {
+fn a_firmware_driver_is_offered_the_screen_s_rate_alone() {
     let mut rig = rig_of_rates(false);
     *rig.rates.lock() = vec![60_000];
     assert_eq!(rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()), 0);
@@ -1454,41 +1830,15 @@ fn a_set_rate_above_the_screen_s_is_lowered_to_it() {
     assert_eq!(fixed_rate_mode(unknown, 50_000).0.refresh_mhz, 50_000);
 }
 
-/// A kext built before `DISPLAY_RATE` sends no rate, so its display's refreshes run at the
-/// screen's: a set rate leaves its modes at the screen's rate alone, as before
+/// The option ROM and Ambrosia's module send no rate, so their display's refreshes run at the
+/// screen's: a set rate leaves its modes at the screen's rate alone
 #[test]
-fn an_older_kext_is_offered_the_screen_s_rate_whatever_rate_is_set() {
+fn a_firmware_driver_is_offered_the_screen_s_rate_whatever_rate_is_set() {
     let mut rig = rig_of_rates(false);
     *rig.fixed.lock() = Some(60_000);
     rig.send(get_displays());
     let modes = modes_of_display_0(&rig.event().unwrap());
     assert!(!modes.is_empty());
-    assert!(modes.iter().all(|m| m[2] == 120_000), "{modes:?}");
-}
-
-/// A kext that takes `DISPLAY_RATE` meets a host older than it, which offers no such bit, as
-/// before: its take takes nothing, and its display offers each size at the screen's rate alone
-#[test]
-fn a_kext_that_takes_display_rate_on_an_older_host_takes_nothing() {
-    let mut rig = Rig::new();
-    *rig.mode.lock() = Mode {
-        refresh_mhz: 120_000,
-        ..MODE
-    };
-    *rig.rates.lock() = vec![60_000];
-    rig.device.mmio_write(
-        RGFX_REG_DRIVER_FEATURES_EXT.into(),
-        RGFX_FEATURE_EXT_DISPLAY_RATE,
-    );
-    rig.start();
-    assert_eq!(rig.device.mmio_read(RGFX_REG_FEATURES_EXT.into()), 0);
-    assert_eq!(
-        rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()),
-        0,
-        "nothing taken"
-    );
-    rig.send(get_displays());
-    let modes = modes_of_display_0(&rig.event().unwrap());
     assert!(modes.iter().all(|m| m[2] == 120_000), "{modes:?}");
 }
 
@@ -1580,7 +1930,7 @@ fn a_reset_puts_the_device_back_as_new() {
         RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0.r#type,
         RGFX_EVT_DISPLAYS
     );
-    assert!(rig.quiet_for(2000), "no VBLANK after the reset");
+    assert!(rig.quiet_for(200), "no VBLANK after the reset");
 }
 
 /// `SET_DISPLAY_POWER` turns the panel off and on: the screen is told each change, once, and
@@ -1756,9 +2106,9 @@ fn a_broken_ring_is_left_until_a_reset() {
     rig.publish(&bytes);
     rig.device
         .mmio_write(RGFX_REG_DOORBELL.into(), RGFX_CONTROL_RING_ID);
-    assert!(rig.quiet_for(2000));
+    assert!(rig.quiet_for(200));
     rig.send(get_displays());
-    assert!(rig.quiet_for(2000), "still broken");
+    assert!(rig.quiet_for(200), "still broken");
     rig.device
         .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
     (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
@@ -1791,7 +2141,9 @@ fn a_full_completion_ring_holds_the_commands_back() {
 
 /// The control completion ring's full spell is told to the host once, at its first post that
 /// found no room, a `VBLANK` it has no room for is dropped and told, and the post that waited is
-/// told once it goes on; a ring with room tells nothing, and each later spell is told again
+/// told once it goes on; a ring with room tells nothing, and each later spell is told again. The
+/// spell keeps when it began and how many `VBLANK`s it dropped for the log's line of its end, and
+/// is over once a post found room
 #[test]
 fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks() {
     use RingDegradation::{ControlPostWaited, ControlRingFull, VblankDropped};
@@ -1802,6 +2154,11 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     rig.refresh();
     assert!(rig.event().is_some(), "a VBLANK");
     assert_eq!(*rig.degraded.lock(), []);
+    let full_since = |rig: &Rig| {
+        let shared = &rig.device.shared;
+        shared.control_full_since.load(Ordering::Relaxed)
+    };
+    assert_eq!(full_since(&rig), 0);
 
     // 24-byte answers: the 32 KiB ring holds 1365 of them.
     let count = 1400u64;
@@ -1815,8 +2172,13 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     // The control thread waits for room for its answer: the spell is told, no waited post yet.
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(*rig.degraded.lock(), [ControlRingFull]);
+    let since = full_since(&rig);
+    assert!(since != 0 && since <= now_ns(), "the spell's beginning");
     rig.refresh();
     rig.refresh();
+    let dropped = &rig.device.shared.control_full_dropped;
+    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    assert_eq!(full_since(&rig), since, "one spell");
     assert_eq!(
         *rig.degraded.lock(),
         [ControlRingFull, VblankDropped, VblankDropped]
@@ -1842,6 +2204,57 @@ fn a_full_control_ring_tells_its_spell_its_waited_posts_and_its_dropped_vblanks(
     let v = RgfxVblank::read_from_bytes(&rig.event().unwrap()).unwrap();
     assert_eq!((v.header.r#type, v.count), (RGFX_EVT_VBLANK, 4));
     assert_eq!(rig.degraded.lock().len(), told.len());
+    assert_eq!(full_since(&rig), 0, "the spell is over");
+}
+
+/// The log's line of a full spell says how the control completion ring stands: the guest's `armed`,
+/// both counts, and how long ago the guest last took from it and its interrupt was last raised
+#[test]
+fn a_full_control_ring_says_how_it_stands() {
+    let mut rig = Rig::new();
+    rig.start();
+    let stands = |rig: &Rig| {
+        let shared = &rig.device.shared;
+        let completion = shared.completion.lock();
+        (shared.control_seen).stands(&shared.region, completion.produced())
+    };
+    assert_eq!(
+        stands(&rig).to_string(),
+        "armed 0, producer 0, consumer 0, no take yet, no interrupt yet"
+    );
+
+    // An answer that raises, taken; then nothing is taken nor armed, and the ring fills.
+    rig.arm();
+    let s = rig.send(vblank(1));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    for _ in 0..1400u64 {
+        rig.send(vblank(1));
+    }
+    assert!(
+        eventually(|| !rig.degraded.lock().is_empty()),
+        "the ring never filled"
+    );
+    let full = stands(&rig);
+    assert_eq!((full.armed, full.consumer), (0, rig.consumed));
+    // Less room left than an answer's 24 bytes.
+    let used = full.producer - full.consumer;
+    assert!(used + 24 > RGFX_CONTROL_RING_DATA_SIZE as u64, "{used}");
+    // The next post saw the take, after the first one raised.
+    let (taken, raised) = (full.taken_ago.unwrap(), full.raised_ago.unwrap());
+    assert!(raised >= taken, "raised {raised}, taken {taken}");
+
+    let said = ControlRingStands {
+        armed: 0,
+        producer: 65_536,
+        consumer: 32_792,
+        taken_ago: Some(5_012_300_000),
+        raised_ago: Some(5_012_900_000),
+    };
+    assert_eq!(
+        said.to_string(),
+        "armed 0, producer 65536, consumer 32792, last take 5012.3 ms ago, last interrupt \
+         5012.9 ms ago"
+    );
 }
 
 /// A post waiting for room on ring 0's full completion ring, driven as the guest's kext drives
@@ -1886,6 +2299,8 @@ fn a_post_waiting_for_room_looks_again_at_its_poll_and_stops_at_a_reset() {
     assert!(eventually(|| full(&rig)), "the ring never filled again");
     rig.device
         .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    let full_since = &rig.device.shared.control_full_since;
+    assert_eq!(full_since.load(Ordering::Relaxed), 0, "the reset ends it");
     (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
     rig.start();
     let seqno = rig.send(vblank(0));
@@ -1895,10 +2310,10 @@ fn a_post_waiting_for_room_looks_again_at_its_poll_and_stops_at_a_reset() {
 /// Each queue a [`QueueTestHost`] was told is made, with what its ring had published then.
 type Made = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
 
-/// A host that records the vectors it raises and the types of the stage-3 messages it is handed,
+/// A host that records the vectors it raises and the types of the Metal messages it is handed,
 /// and posts what a decoder would: a command buffer's completion through the queue's poster, and a
 /// render pipeline's reflection through ring 0's. A buffer create waits while `gate` is shut: a
-/// stand-in for the stage-3 decoder, so the device's rings can be exercised on their own.
+/// stand-in for the Metal decoder, so the device's rings can be exercised on their own.
 struct QueueTestHost {
     vectors: Arc<Mutex<Vec<u32>>>,
     handed: Arc<Mutex<Vec<u32>>>,
@@ -1948,6 +2363,9 @@ impl Host for QueueTestHost {
     fn features(&self) -> u64 {
         RGFX_FEATURE_SCHEDULED_ASK
     }
+    fn features_ext(&self) -> u32 {
+        RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES
+    }
     fn raise_interrupt(&self, vector: u32) {
         self.vectors.lock().push(vector);
     }
@@ -1955,6 +2373,15 @@ impl Host for QueueTestHost {
         let (ask, _) = RgfxScheduledAsk::read_from_prefix(message).unwrap();
         self.handed.lock().push(ask.header.r#type);
         self.buffers.lock().push(message.to_vec());
+    }
+    fn command_buffer_piece(
+        &self,
+        _completion: &crate::device::CompletionPoster,
+        piece: &RgfxCommandBufferPiece,
+        ops: Vec<u8>,
+    ) {
+        self.handed.lock().push(piece.header.r#type);
+        self.buffers.lock().push(ops);
     }
     fn context_closed(&self, context: u32, answer: crate::device::CompleteAnswer) {
         self.closed.lock().push(context);
@@ -1985,7 +2412,7 @@ impl Host for QueueTestHost {
         }
         answer.answer(RGFX_STATUS_OK);
     }
-    fn stage3_message(&self, completion: &crate::device::CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, completion: &crate::device::CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.handed.lock().push(header.r#type);
         match header.r#type {
@@ -1996,22 +2423,22 @@ impl Host for QueueTestHost {
             }
             RGFX_CMD_RENDER_PIPELINE_CREATE => {
                 let mut reflection = RgfxPipelineReflection::new_zeroed();
-                reflection.header = RgfxMsgHeader {
-                    r#type: RGFX_EVT_PIPELINE_REFLECTION,
-                    size: size_of::<RgfxPipelineReflection>() as u32,
-                    seqno: header.seqno,
-                };
+                reflection.header = RgfxMsgHeader::of(
+                    RGFX_EVT_PIPELINE_REFLECTION,
+                    size_of::<RgfxPipelineReflection>(),
+                    header.seqno,
+                );
                 completion.post(reflection.as_bytes());
             }
             RGFX_CMD_COMMAND_BUFFER => {
                 self.buffers.lock().push(message.to_vec());
                 let (cb, _) = crate::ops::RgfxCommandBuffer::read_from_prefix(message).unwrap();
                 let done = RgfxCbComplete {
-                    header: RgfxMsgHeader {
-                        r#type: RGFX_EVT_CB_COMPLETE,
-                        size: size_of::<RgfxCbComplete>() as u32,
-                        seqno: header.seqno,
-                    },
+                    header: RgfxMsgHeader::of(
+                        RGFX_EVT_CB_COMPLETE,
+                        size_of::<RgfxCbComplete>(),
+                        header.seqno,
+                    ),
                     cb_obj_id: cb.cb_obj_id,
                     gpu_start_ns: 0,
                     gpu_end_ns: 0,
@@ -2033,11 +2460,7 @@ const QUEUE_RING_DATA: u32 = 0x1_0000;
 /// A `QUEUE_CREATE` of queue `obj_id` over the tests' rings, raising MSI-X vector 3.
 fn queue_create(obj_id: u64) -> Vec<u8> {
     RgfxQueueCreate {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_QUEUE_CREATE,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_QUEUE_CREATE, 0, 0),
         obj_id,
         submit_offset: QUEUE_SUBMIT,
         complete_offset: QUEUE_COMPLETE,
@@ -2065,11 +2488,7 @@ fn send_queue_create(rig: &mut Rig, obj_id: u64) -> u64 {
 /// test host does not read.
 fn object_message(r#type: u32, obj_id: u64) -> Vec<u8> {
     RgfxObjectDestroy {
-        header: RgfxMsgHeader {
-            r#type,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(r#type, 0, 0),
         obj_id,
     }
     .as_bytes()
@@ -2079,11 +2498,7 @@ fn object_message(r#type: u32, obj_id: u64) -> Vec<u8> {
 /// A `CONTEXT_CLOSE` of `context`.
 fn context_close(context: u32) -> Vec<u8> {
     RgfxContextClose {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_CONTEXT_CLOSE,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_CONTEXT_CLOSE, 0, 0),
         context,
         reserved_14: 0,
     }
@@ -2096,11 +2511,11 @@ fn context_close(context: u32) -> Vec<u8> {
 fn publish_command_buffer(rig: &Rig, queue: u64, cb_obj_id: u64, seqno: u64, doorbell: bool) {
     use crate::ops::{RGFX_COMMAND_BUFFER_OPS_OFFSET, RgfxCommandBuffer};
     let cb = RgfxCommandBuffer {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER,
-            size: RGFX_COMMAND_BUFFER_OPS_OFFSET,
+        header: RgfxMsgHeader::of(
+            RGFX_CMD_COMMAND_BUFFER,
+            RGFX_COMMAND_BUFFER_OPS_OFFSET as usize,
             seqno,
-        },
+        ),
         queue_obj_id: queue,
         cb_obj_id,
         op_bytes: 0,
@@ -2142,11 +2557,11 @@ fn first_queue_completion(rig: &Rig) -> Option<RgfxCbComplete> {
 /// A `COMMAND_BUFFER_IN_REGION` naming `byte_length` bytes at `region_offset`.
 fn command_buffer_in_region(region_offset: u64, byte_length: u64) -> Vec<u8> {
     RgfxCommandBufferInRegion {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER_IN_REGION,
-            size: size_of::<RgfxCommandBufferInRegion>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(
+            RGFX_CMD_COMMAND_BUFFER_IN_REGION,
+            size_of::<RgfxCommandBufferInRegion>(),
+            0,
+        ),
         region_offset,
         byte_length,
     }
@@ -2213,63 +2628,45 @@ fn a_command_buffer_published_before_its_queue_create_completes() {
     );
 }
 
-/// A `SCHEDULED_ASK` on a queue's ring is handed to the host, after the command buffer it names,
-/// only where the guest took `SCHEDULED_ASK`; where it did not, the ring may not carry it, and
-/// it is refused, the ring going on to the next buffer
+/// A `SCHEDULED_ASK` on a queue's ring is handed to the host, after the command buffer it names
 #[test]
-fn a_scheduled_ask_reaches_the_host_only_where_the_guest_took_it() {
+fn a_scheduled_ask_reaches_the_host() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
-    let ask = |cb_obj_id: u64, cb_seqno: u64| {
-        RgfxScheduledAsk {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SCHEDULED_ASK,
-                size: size_of::<RgfxScheduledAsk>() as u32,
-                seqno: 0,
-            },
-            cb_obj_id,
-            cb_seqno,
-        }
-        .as_bytes()
-        .to_vec()
+    let ask = RgfxScheduledAsk {
+        header: RgfxMsgHeader::of(RGFX_CMD_SCHEDULED_ASK, size_of::<RgfxScheduledAsk>(), 0),
+        cb_obj_id: 100,
+        cb_seqno: 1,
     };
-    for took in [false, true] {
-        let seen = QueueTestSeen::new();
-        let mut rig = Rig::with_host(seen.host());
-        if took {
-            rig.device.mmio_write(
-                RGFX_REG_DRIVER_FEATURES_HI.into(),
-                (RGFX_FEATURE_SCHEDULED_ASK >> 32) as u32,
-            );
-        }
-        rig.start();
-        let seqno = send_queue_create(&mut rig, QUEUE);
-        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
-        wait_queue_idle(&rig);
-        let mut at = publish_queue_message(&rig, 0, 1, command_buffer(QUEUE, 100, 1));
-        at = publish_queue_message(&rig, at, 2, ask(100, 1));
-        publish_queue_message(&rig, at, 3, command_buffer(QUEUE, 101, 3));
-        let events = queue_events(&rig, 2);
-        assert_eq!(
-            events.iter().map(|e| (e.1, e.2)).collect::<Vec<_>>(),
-            [(1, 100), (3, 101)],
-            "took {took}"
-        );
-        wait_queue_idle(&rig);
-        let mut handed = vec![RGFX_CMD_QUEUE_CREATE, RGFX_CMD_COMMAND_BUFFER];
-        if took {
-            handed.push(RGFX_CMD_SCHEDULED_ASK);
-        }
-        handed.push(RGFX_CMD_COMMAND_BUFFER);
-        assert_eq!(*seen.handed.lock(), handed, "took {took}");
-        if took {
-            let asked = seen.buffers.lock()[1].clone();
-            let (asked, _) = RgfxScheduledAsk::read_from_prefix(&asked).unwrap();
-            assert_eq!(
-                (asked.header.seqno, asked.cb_obj_id, asked.cb_seqno),
-                (2, 100, 1)
-            );
-        }
-    }
+    let seen = QueueTestSeen::new();
+    let mut rig = Rig::with_host(seen.host());
+    rig.start();
+    let seqno = send_queue_create(&mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    wait_queue_idle(&rig);
+    let mut at = publish_queue_message(&rig, 0, 1, command_buffer(QUEUE, 100, 1));
+    at = publish_queue_message(&rig, at, 2, ask.as_bytes().to_vec());
+    publish_queue_message(&rig, at, 3, command_buffer(QUEUE, 101, 3));
+    let events = queue_events(&rig, 2);
+    assert_eq!(
+        events.iter().map(|e| (e.1, e.2)).collect::<Vec<_>>(),
+        [(1, 100), (3, 101)]
+    );
+    wait_queue_idle(&rig);
+    assert_eq!(
+        *seen.handed.lock(),
+        [
+            RGFX_CMD_QUEUE_CREATE,
+            RGFX_CMD_COMMAND_BUFFER,
+            RGFX_CMD_SCHEDULED_ASK,
+            RGFX_CMD_COMMAND_BUFFER
+        ]
+    );
+    let asked = seen.buffers.lock()[1].clone();
+    let (asked, _) = RgfxScheduledAsk::read_from_prefix(&asked).unwrap();
+    assert_eq!(
+        (asked.header.seqno, asked.cb_obj_id, asked.cb_seqno),
+        (2, 100, 1)
+    );
 }
 
 /// The host is told of a queue the device makes before its create is answered, so a buffer of
@@ -2367,7 +2764,7 @@ fn a_queue_s_rings_lie_in_its_process_s_blocks() {
 /// A `QUEUE_CREATE` on ring 0 with valid ring parameters makes a command queue's own submission and
 /// completion rings and a service thread before it is answered, and the host is handed the
 /// queue's `QUEUE_CREATE` first; a `COMMAND_BUFFER` published on the queue's submission ring
-/// reaches [`Host::stage3_message`], whose completion lands on the queue's own completion ring and
+/// reaches [`Host::metal_message`], whose completion lands on the queue's own completion ring and
 /// raises that queue's MSI-X vector; a `QUEUE_CREATE` with no ring parameters is refused; a
 /// pipeline create's reflection comes back on ring 0's completion ring; and an `OBJECT_DESTROY` of
 /// the queue and a `CONTEXT_CLOSE` end its service, the close answered once the host has dropped
@@ -2402,6 +2799,11 @@ fn a_command_queue_gets_its_own_ring_loop() {
         .store(1, Ordering::SeqCst);
     publish_command_buffer(&rig, QUEUE, 100, 55, true);
 
+    // The guest that armed waits for the interrupt, then takes the record
+    // (`Rig::interrupts_reach`).
+    seen.wait("no vector was raised", |seen| {
+        !seen.vectors.lock().is_empty()
+    });
     // The completion lands on the queue's completion ring, with the submission seqno.
     let done = first_queue_completion(&rig).expect("a CB_COMPLETE on the queue ring");
     assert_eq!(done.header.r#type, RGFX_EVT_CB_COMPLETE);
@@ -2457,7 +2859,7 @@ impl Host for CloseOrderHost {
             .push((RGFX_CMD_CONTEXT_CLOSE, u64::from(context)));
         answer.answer(RGFX_STATUS_OK);
     }
-    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, _completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         let id = RgfxObjectDestroy::read_from_prefix(message).map_or(0, |(m, _)| m.obj_id);
         self.log.lock().push((header.r#type, id));
@@ -2485,12 +2887,64 @@ fn a_closed_context_s_queue_hands_no_destroy_after_the_close() {
     );
     let mut rig = Rig::with_host(Box::new(host));
     rig.start();
-    const QUEUE: u64 = (7 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
-    let seqno = send_queue_create(&mut rig, QUEUE);
+    let seqno = send_queue_create(&mut rig, CLOSED_QUEUE);
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
-    wait_queue_idle(&rig);
+    hands_no_destroy_after_the_close(&mut rig, &log, &gate, &in_buffer);
+}
+
+/// A queue a load made again ends as one the guest created here does: destroyed while its thread
+/// is held in a command buffer, and its process closed, it hands no destroy after the close
+#[test]
+fn a_closed_context_s_loaded_queue_hands_no_destroy_after_the_close() {
+    let mut saver = Rig::new();
+    saver.start();
+    let seqno = send_queue_create(&mut saver, CLOSED_QUEUE);
+    assert_eq!(saver.complete(), (seqno, RGFX_STATUS_OK));
+    wait_queue_idle(&saver);
+    saver.device.quiesce().unwrap();
+    let snap = saver.device.export_snapshot();
+
+    let host = CloseOrderHost::default();
+    let (log, gate, in_buffer) = (
+        Arc::clone(&host.log),
+        Arc::clone(&host.gate),
+        Arc::clone(&host.in_buffer),
+    );
+    let mut rig = Rig::with_host(Box::new(host));
+    load_guest(&saver, &mut rig);
+    assert_eq!(rig.device.import_snapshot(&snap), Ok(()));
+    rig.device.unquiesce();
+    assert_eq!(rig.device.queues_serving(), 1, "the loaded queue's thread");
+    hands_no_destroy_after_the_close(&mut rig, &log, &gate, &in_buffer);
+}
+
+/// `to`'s guest is `from`'s, as the host's load of the VM leaves it before the device's: the
+/// control rings' bytes, and where the guest stands in them.
+fn load_guest(from: &Rig, to: &mut Rig) {
+    for ring in [RGFX_CONTROL_SUBMIT_OFFSET, RGFX_CONTROL_COMPLETE_OFFSET] {
+        let span = (RGFX_RING_HEADER_SIZE + RGFX_CONTROL_RING_DATA_SIZE) as usize;
+        let bytes = from.region().read(ring, span).unwrap();
+        assert!(to.region().write(ring, &bytes));
+    }
+    (to.produced, to.consumed, to.seqno) = (from.produced, from.consumed, from.seqno);
+}
+
+/// The queue the tests of a closed context's queue make, in context 7.
+const CLOSED_QUEUE: u64 = (7 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+
+/// The guest of `rig`, whose host is a [`CloseOrderHost`] of `log`, `gate` and `in_buffer`,
+/// destroys [`CLOSED_QUEUE`] and closes its context while the queue's thread is in a command
+/// buffer: no destroy follows the close, and the thread ends.
+fn hands_no_destroy_after_the_close(
+    rig: &mut Rig,
+    log: &Mutex<Vec<(u32, u64)>>,
+    gate: &AtomicBool,
+    in_buffer: &AtomicBool,
+) {
+    const QUEUE: u64 = CLOSED_QUEUE;
+    wait_queue_idle(rig);
     // Its thread in a command buffer the host holds.
-    publish_command_buffer(&rig, QUEUE, 100, 55, true);
+    publish_command_buffer(rig, QUEUE, 100, 55, true);
     assert!(
         eventually(|| in_buffer.load(Ordering::SeqCst)),
         "the buffer never reached the host"
@@ -2521,6 +2975,69 @@ fn a_closed_context_s_queue_hands_no_destroy_after_the_close() {
     );
 }
 
+/// A `COMMAND_BUFFER_PIECE` hands the host the ops in the block it names, in its place among the
+/// queue's command buffers, and one that abandons its buffer none, reading no block. One that
+/// names no whole ops, or no block its process holds, is refused, and so is every piece of a guest
+/// that did not take `COMMAND_BUFFER_PIECES`; the ring goes on each time, and nothing is posted.
+#[test]
+fn a_command_buffer_s_pieces_are_taken_from_their_blocks() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    const BLOCK: u64 = QUEUE_COMPLETE + 0x10_0000;
+    const OTHER: u64 = BLOCK + 0x10_0000;
+    let piece = |region_offset, op_bytes, flags| {
+        let size = size_of::<RgfxCommandBufferPiece>();
+        RgfxCommandBufferPiece {
+            header: RgfxMsgHeader::of(RGFX_CMD_COMMAND_BUFFER_PIECE, size, 0),
+            cb_obj_id: 100,
+            region_offset,
+            before: 0,
+            op_bytes,
+            flags,
+        }
+        .as_bytes()
+        .to_vec()
+    };
+    for took in [true, false] {
+        let seen = QueueTestSeen::new();
+        let mut rig = Rig::with_host(seen.host());
+        if took {
+            (rig.device).mmio_write(
+                RGFX_REG_DRIVER_FEATURES_EXT.into(),
+                RGFX_FEATURE_EXT_COMMAND_BUFFER_PIECES,
+            );
+        }
+        rig.start();
+        let seqno = send_queue_create(&mut rig, QUEUE);
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+        rig.send(block_message(RGFX_CMD_BLOCK_GRANT, 5, BLOCK, 0x1_0000));
+        rig.send(block_message(RGFX_CMD_BLOCK_GRANT, 6, OTHER, 0x1_0000));
+        let ops: Vec<u8> = (0..32).collect();
+        rig.region().write(BLOCK + 64, &ops);
+        rig.region().write(OTHER, &ops);
+        let mut at = publish_queue_message(&rig, 0, 1, piece(BLOCK + 64, 32, 0));
+        for (n, refused) in [(BLOCK + 60, 32), (BLOCK, 0), (BLOCK, 12), (OTHER, 32)]
+            .into_iter()
+            .enumerate()
+        {
+            at = publish_queue_message(&rig, at, 2 + n as u64, piece(refused.0, refused.1, 0));
+        }
+        at = publish_queue_message(&rig, at, 6, command_buffer(QUEUE, 100, 6));
+        publish_queue_message(&rig, at, 7, piece(0, 0, RGFX_PIECE_ABANDONED));
+        let events = queue_events(&rig, 1);
+        assert_eq!((events[0].1, events[0].2), (6, 100));
+        wait_queue_idle(&rig);
+        let handed = seen.handed.lock().clone();
+        let (piece, buffer) = (RGFX_CMD_COMMAND_BUFFER_PIECE, RGFX_CMD_COMMAND_BUFFER);
+        if took {
+            assert_eq!(handed, [RGFX_CMD_QUEUE_CREATE, piece, buffer, piece]);
+            assert_eq!(seen.buffers.lock()[0], ops);
+            assert_eq!(seen.buffers.lock()[2], Vec::<u8>::new());
+        } else {
+            assert_eq!(handed, [RGFX_CMD_QUEUE_CREATE, buffer]);
+        }
+    }
+}
+
 /// A `COMMAND_BUFFER_IN_REGION` hands the host the whole `COMMAND_BUFFER` message in the block it
 /// names, with the reference's seqno, and the completion names that seqno; a reference to no
 /// block its process holds (none granted, another process's, its own once released), or to bytes
@@ -2543,11 +3060,11 @@ fn a_command_buffer_in_region_is_taken_from_its_block() {
     rig.send(block_message(RGFX_CMD_BLOCK_GRANT, 5, BLOCK, 0x1_0000));
     rig.send(block_message(RGFX_CMD_BLOCK_GRANT, 6, OTHER, 0x1_0000));
     let mut message = RgfxCommandBuffer {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER,
-            size: RGFX_COMMAND_BUFFER_OPS_OFFSET + 64,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(
+            RGFX_CMD_COMMAND_BUFFER,
+            RGFX_COMMAND_BUFFER_OPS_OFFSET as usize + 64,
+            0,
+        ),
         queue_obj_id: QUEUE,
         cb_obj_id: 200,
         op_bytes: 64,
@@ -2717,7 +3234,7 @@ impl Host for HoldsHost {
     fn block_unshared(&self, unshare: &RgfxBlockGrant) {
         (self.seen.lock()).push((RGFX_CMD_BLOCK_UNSHARE, unshare.context, unshare.offset));
     }
-    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, _completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         if header.r#type == RGFX_CMD_BUFFER_CREATE {
             self.holding.store(true, Ordering::SeqCst);
@@ -2858,11 +3375,7 @@ fn a_close_tells_its_hold_s_end_before_another_holder_s_share_is_carried_out() {
 /// `type` for `context`'s block of `size` bytes at `offset`.
 fn block_message(r#type: u32, context: u32, offset: u64, size: u64) -> Vec<u8> {
     RgfxBlockGrant {
-        header: RgfxMsgHeader {
-            r#type,
-            size: size_of::<RgfxBlockGrant>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(r#type, size_of::<RgfxBlockGrant>(), 0),
         context,
         reserved_14: 0,
         offset,
@@ -2985,20 +3498,18 @@ fn a_process_s_messages_go_on_while_another_s_create_is_carried_out() {
 
 /// The ring-0 messages a [`QueueTestHost`] holds while its gate is shut: a buffer create, and the
 /// object messages past `BUFFER_OVER_PAGES`, a type the host does not know among them.
-const HELD: [u32; 6] = [
+const HELD: [u32; 5] = [
     RGFX_CMD_BUFFER_CREATE,
     RGFX_CMD_ICB_CREATE,
     RGFX_CMD_ICB_WRITE,
-    RGFX_CMD_BUFFER_MANAGED_AT_OFFSET,
     RGFX_CMD_ICB_SLOTS,
     RGFX_CMD_BUFFER_OVER_PAGES + 1,
 ];
 
 /// A command buffer waits for no object message of another process's past `BUFFER_OVER_PAGES`
-/// either: an indirect command buffer's create, write or slots, a Managed buffer placed in a heap,
-/// or a type the host does not know, each its object's context's, as the kext takes it from a
-/// process only with an object id of the process's. The buffer is decoded while the control thread
-/// is still in one published before it.
+/// either: an indirect command buffer's create, write or slots, or a type the host does not know,
+/// each its object's context's, as the kext takes it from a process only with an object id of the
+/// process's. The buffer is decoded while the control thread is still in one published before it.
 #[test]
 fn a_command_buffer_waits_for_no_other_process_s_later_object_messages() {
     const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
@@ -3047,11 +3558,7 @@ fn a_command_buffer_is_handed_over_while_a_download_published_ahead_of_it_is_car
     seen.gate.store(false, Ordering::SeqCst);
     rig.send(
         RgfxSurfaceDownload {
-            header: RgfxMsgHeader {
-                r#type: RGFX_CMD_SURFACE_DOWNLOAD,
-                size: 0,
-                seqno: 0,
-            },
+            header: RgfxMsgHeader::of(RGFX_CMD_SURFACE_DOWNLOAD, 0, 0),
             block_offset: RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x20_0000,
         }
         .as_bytes()
@@ -3195,7 +3702,7 @@ fn a_reset_wakes_a_command_buffer_waiting_for_the_creates_before_it() {
 /// What a [`ResetTellingHost`] records: each message's type, or [`RESET_TOLD`], with its thread.
 type TypesTold = Arc<Mutex<Vec<(u32, Option<String>)>>>;
 
-/// A host that records, with each one's thread, the stage-3 messages it is handed and the
+/// A host that records, with each one's thread, the Metal messages it is handed and the
 /// device's resets it is told of ([`RESET_TOLD`] in place of a type).
 struct ResetTellingHost(TypesTold);
 
@@ -3204,7 +3711,7 @@ const RESET_TOLD: u32 = u32::MAX;
 
 impl Host for ResetTellingHost {
     fn raise_interrupt(&self, _vector: u32) {}
-    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, _completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.0.lock().push((header.r#type, thread_name()));
     }
@@ -3327,11 +3834,11 @@ fn control_completion_posts_from_several_threads_land_whole() {
                 .spawn(move || {
                     for i in 0..EACH {
                         let mut reflection = RgfxPipelineReflection::new_zeroed();
-                        reflection.header = RgfxMsgHeader {
-                            r#type: RGFX_EVT_PIPELINE_REFLECTION,
-                            size: size_of::<RgfxPipelineReflection>() as u32,
-                            seqno: t * EACH + i + 1,
-                        };
+                        reflection.header = RgfxMsgHeader::of(
+                            RGFX_EVT_PIPELINE_REFLECTION,
+                            size_of::<RgfxPipelineReflection>(),
+                            t * EACH + i + 1,
+                        );
                         reflection.obj_id = t;
                         poster.post(reflection.as_bytes());
                     }
@@ -3405,9 +3912,8 @@ fn the_pages_16k_features_are_offered_only_once_taken() {
     const PLAIN: u64 = RGFX_FEATURE_SCHEDULED_ASK | RGFX_FEATURE_PAGES_16K;
     const OVER_RAM: u64 = (RGFX_FEATURE_SURFACE_PAGES
         | RGFX_FEATURE_PAGES_BUFFERS
-        | RGFX_FEATURE_HEAP_OVER_PAGES
-        | RGFX_FEATURE_SURFACE_CACHE_REFUSED
-        | RGFX_FEATURE_SURFACE_DEFERRED_ASK) as u64
+        | RGFX_FEATURE_SURFACE_CACHE
+        | RGFX_FEATURE_SURFACE_DEFERRED) as u64
         | RGFX_FEATURE_SURFACE_DEFERRED_CARRY;
     struct Mac;
     impl Host for Mac {
@@ -3553,11 +4059,10 @@ fn the_host_time_reads_the_vblank_clock_once_taken() {
 }
 
 /// The device's feature bits are its host's; a `SURFACE_PAGES` hands the host the runs it lists
-/// in its block, read out of the region, the flags the message gives the block, and, where it
-/// asks whether the block needs a device cache, the surface's layout, and is answered with the
-/// host's answer; one whose runs lie past the block, a block outside the processes' blocks, or an
-/// ask with no layout, hands nothing and is refused. A `SURFACE_DOWNLOAD` hands the host its block
-/// and is answered with the host's answer
+/// in its block, read out of the region, the flags the message gives the block, and, where they
+/// mark it cached, the surface's layout, and is answered with the host's answer; one whose runs lie
+/// past the block, or a block outside the processes' blocks, hands nothing and is refused. A
+/// `SURFACE_DOWNLOAD` hands the host its block and is answered with the host's answer
 #[test]
 fn surface_pages_hand_the_host_their_runs() {
     type Seen = Arc<
@@ -3584,11 +4089,9 @@ fn surface_pages_hand_the_host_their_runs() {
             layout: Option<RgfxSurfacePagesLayout>,
             answer: CompleteAnswer,
         ) {
-            let cache = flags & RGFX_SURFACE_PAGES_ASK_CACHE != 0
-                && layout.is_some_and(|l| l.planes[0].bytes_per_row == 0x1100);
             self.0.lock().push((*pages, runs, flags, layout));
-            answer.answer(if cache {
-                RGFX_STATUS_CACHE
+            answer.answer(if layout.is_some() {
+                RGFX_STATUS_REFUSED
             } else {
                 RGFX_STATUS_OK
             });
@@ -3660,7 +4163,8 @@ fn surface_pages_hand_the_host_their_runs() {
     );
     let seqno = rig.send(private);
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
-    // An ask whether the block needs a cache: its layout handed with it, and the host's answer.
+    // A cached block's message that carries its surface's layout: the layout handed with it, and
+    // the host's answer. One not cached: its layout not handed.
     let mut layout = RgfxSurfacePagesLayout {
         plane_count: 1,
         ..Default::default()
@@ -3671,33 +4175,18 @@ fn surface_pages_hand_the_host_their_runs() {
         row_bytes: 0x10f0,
         rows: 2,
     };
-    let ask = |layout: Option<&RgfxSurfacePagesLayout>| {
-        let mut message = pages(BLOCK, BLOCK + 0x1000, 2).as_bytes().to_vec();
-        message.extend_from_slice(
-            RgfxSurfacePagesCache {
-                flags: RGFX_SURFACE_PAGES_ASK_CACHE,
-                reserved_04: 0,
-            }
-            .as_bytes(),
-        );
-        if let Some(layout) = layout {
-            message.extend_from_slice(layout.as_bytes());
-        }
-        message
-    };
-    let seqno = rig.send(ask(Some(&layout)));
-    assert_eq!(
-        rig.complete(),
-        (seqno, RGFX_STATUS_CACHE),
-        "the host's answer"
-    );
-    // Asked with no layout: refused, nothing handed.
-    let seqno = rig.send(ask(None));
-    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_INVALID_ARGUMENT));
-    // A cached block's message that carries its surface's layout: the layout handed with it.
     let mut laid_out = cached.clone();
     laid_out.extend_from_slice(layout.as_bytes());
     let seqno = rig.send(laid_out);
+    assert_eq!(
+        rig.complete(),
+        (seqno, RGFX_STATUS_REFUSED),
+        "the host's answer"
+    );
+    let mut uncached = pages(BLOCK, BLOCK + 0x1000, 2).as_bytes().to_vec();
+    uncached.extend_from_slice(RgfxSurfacePagesCache::default().as_bytes());
+    uncached.extend_from_slice(layout.as_bytes());
+    let seqno = rig.send(uncached);
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     let seqno = rig.send(
         RgfxSurfaceDownload {
@@ -3728,8 +4217,7 @@ fn surface_pages_hand_the_host_their_runs() {
     assert_eq!(
         seen.len(),
         6,
-        "only the SURFACE_PAGES whose runs lie in its block and asks with a layout, and the \
-         download"
+        "only the SURFACE_PAGES whose runs lie in its block, and the download"
     );
     assert_eq!(seen[0].0.block_offset, BLOCK);
     assert_eq!(seen[0].0.context, 3);
@@ -3749,12 +4237,13 @@ fn surface_pages_hand_the_host_their_runs() {
     );
     assert_eq!(
         (seen[3].1.as_slice(), seen[3].2, seen[3].3),
-        (&runs[..], RGFX_SURFACE_PAGES_ASK_CACHE, Some(layout))
+        (&runs[..], RGFX_SURFACE_PAGES_CACHED, Some(layout)),
+        "a cached block's layout"
     );
     assert_eq!(
         (seen[4].1.as_slice(), seen[4].2, seen[4].3),
-        (&runs[..], RGFX_SURFACE_PAGES_CACHED, Some(layout)),
-        "a cached block's layout"
+        (&runs[..], 0, None),
+        "the layout of a block not cached"
     );
     assert_eq!((seen[5].0.block_offset, seen[5].1.len()), (BLOCK, 0));
 }
@@ -3978,6 +4467,13 @@ struct Taking {
     /// Each command buffer answered on a doorbell's thread, by seqno: whether its `CB_SUBMITTED`
     /// was posted there.
     answered: Mutex<HashMap<u64, bool>>,
+    /// The command buffers that gave their places there ahead of one answered, in order.
+    ahead: Mutex<Vec<u64>>,
+    /// Give command buffers their places as their queue's thread takes them
+    /// ([`Host::place_command_buffer`]).
+    places: AtomicBool,
+    /// The command buffers offered a place there, in order.
+    placed: Mutex<Vec<u64>>,
     /// While set, a `BUFFER_CREATE` or a `COMMAND_BUFFER` handed to the host waits.
     shut: AtomicBool,
     /// While set, a `BUFFER_CREATE` handed to the host waits.
@@ -3986,18 +4482,18 @@ struct Taking {
     on_answer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Each raise: its vector, and the name of the thread it ran on.
     raised: Mutex<Vec<(u32, Option<String>)>>,
-    /// The types of the messages handed to [`Host::stage3_message`], in order.
+    /// The types of the messages handed to [`Host::metal_message`], in order.
     handed: Mutex<Vec<u32>>,
     /// Each command buffer carried out, and the name of the thread it was carried out on.
     carried: Mutex<Vec<(u64, Option<String>)>>,
     /// Offer `DOORBELL_ASKS`.
     asks: AtomicBool,
+    /// Offer `QUIET_SCHEDULED`.
+    quiet: AtomicBool,
     /// Refuse every doorbell's route ([`Host::route_doorbell`]).
     refuses_routes: AtomicBool,
     /// Offer `DOORBELL_PAGES`, the host mapping BAR 4.
     pages: AtomicBool,
-    /// Route doorbells on the doorbell pages ([`Host::routes_doorbell_pages`]).
-    routes_pages: AtomicBool,
     /// Where each route taken is, in the order of `routes`.
     routed_at: Mutex<Vec<DoorbellAt>>,
     /// Each doorbell route taken: its number, its ring's id, and a copy of its bell, which the
@@ -4012,6 +4508,18 @@ struct Taking {
     host_lock_owner: Mutex<Option<std::thread::ThreadId>>,
     /// The route calls waiting for `host_lock`.
     waiting_for_host_lock: AtomicU32,
+    /// While set, a route's drop ([`Host::unroute_doorbell`]) waits before it takes the host's
+    /// lock, the route still taken: KVM's `ioeventfd` still writes its bell.
+    hold_unroutes: AtomicBool,
+    /// The drops waiting on `hold_unroutes`.
+    unroutes_held: AtomicU32,
+    /// Each queue's route as told to the host ([`Host::queue_routed`]), in order: whether the
+    /// host took it, and the plain doorbells the device's write took for the queue before its
+    /// thread had the answer.
+    routed_told: Mutex<Vec<(bool, u64)>>,
+    /// The routes the host holds, each its ring, place and number: a route of a ring at a place
+    /// replaces the one there, as QEMU's does, and the drop of a route replaced does nothing.
+    live: Mutex<Vec<(u32, DoorbellAt, u64)>>,
 }
 
 impl Taking {
@@ -4052,11 +4560,7 @@ const RING0_PREFIX: &str = "reims-vgpu.graphics-ring0-";
 /// Command buffer `cb_obj_id`'s `CB_SUBMITTED` at `seqno`.
 fn cb_submitted(seqno: u64, cb_obj_id: u64) -> RgfxCbSubmitted {
     RgfxCbSubmitted {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_CB_SUBMITTED,
-            size: size_of::<RgfxCbSubmitted>() as u32,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_CB_SUBMITTED, size_of::<RgfxCbSubmitted>(), seqno),
         cb_obj_id,
     }
 }
@@ -4064,11 +4568,7 @@ fn cb_submitted(seqno: u64, cb_obj_id: u64) -> RgfxCbSubmitted {
 /// Command buffer `cb_obj_id`'s `CB_COMPLETE` at `seqno`.
 fn cb_complete(seqno: u64, cb_obj_id: u64) -> RgfxCbComplete {
     RgfxCbComplete {
-        header: RgfxMsgHeader {
-            r#type: RGFX_EVT_CB_COMPLETE,
-            size: size_of::<RgfxCbComplete>() as u32,
-            seqno,
-        },
+        header: RgfxMsgHeader::of(RGFX_EVT_CB_COMPLETE, size_of::<RgfxCbComplete>(), seqno),
         cb_obj_id,
         gpu_start_ns: 0,
         gpu_end_ns: 0,
@@ -4092,7 +4592,12 @@ impl Host for TakingHost {
         } else {
             0
         };
-        asks | pages
+        let quiet = if self.0.quiet.load(Ordering::SeqCst) {
+            u64::from(RGFX_FEATURE_QUIET_SCHEDULED)
+        } else {
+            0
+        };
+        asks | pages | quiet
     }
     fn route_doorbell(&self, route: u64, at: DoorbellAt, ring_id: u32, bell: RawDoorbell) -> bool {
         let _host = self.0.host_locked();
@@ -4101,21 +4606,31 @@ impl Host for TakingHost {
         }
         let copy = wake::duplicate(bell).expect("the bell is open");
         self.0.routes.lock().push((route, ring_id, copy));
+        let mut live = self.0.live.lock();
+        live.retain(|held| (held.0, held.1) != (ring_id, at));
+        live.push((ring_id, at, route));
+        drop(live);
         self.0.routed_at.lock().push(at);
         true
     }
-    fn routes_doorbell_pages(&self) -> bool {
-        self.0.routes_pages.load(Ordering::SeqCst)
-    }
     fn unroute_doorbell(&self, route: u64, _at: DoorbellAt, ring_id: u32) {
+        self.0.unroutes_held.fetch_add(1, Ordering::SeqCst);
+        while self.0.hold_unroutes.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.0.unroutes_held.fetch_sub(1, Ordering::SeqCst);
         let _host = self.0.host_locked();
         assert!(
             ring_id == QUEUE_SUBMIT as u32 || ring_id == pages::OTHER_SUBMIT as u32,
             "the route's ring"
         );
         self.0.unrouted.lock().push(route);
+        self.0.live.lock().retain(|held| held.2 != route);
     }
-    fn stage3_message(&self, completion: &CompletionPoster, message: &[u8]) {
+    fn queue_routed(&self, routed: bool, bells_before: u64) {
+        self.0.routed_told.lock().push((routed, bells_before));
+    }
+    fn metal_message(&self, completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.0.handed.lock().push(header.r#type);
         if matches!(
@@ -4139,11 +4654,16 @@ impl Host for TakingHost {
             completion.post(cb_complete(header.seqno, cb.cb_obj_id).as_bytes());
         }
     }
-    fn answer_command_buffer(&self, completion: &CompletionPoster, message: &[u8]) -> bool {
+    fn answer_command_buffer(&self, completion: &CompletionPoster, messages: &[&[u8]]) -> usize {
         if !self.0.takes.load(Ordering::SeqCst) {
-            return false;
+            return 0;
         }
-        let (cb, _) = RgfxCommandBuffer::read_from_prefix(message).unwrap();
+        let (asker, ahead) = messages.split_last().unwrap();
+        for message in ahead {
+            let (cb, _) = RgfxCommandBuffer::read_from_prefix(message).unwrap();
+            self.0.ahead.lock().push(cb.cb_obj_id);
+        }
+        let (cb, _) = RgfxCommandBuffer::read_from_prefix(asker).unwrap();
         let seqno = cb.header.seqno;
         let posted = completion.try_post(cb_submitted(seqno, cb.cb_obj_id).as_bytes());
         let first = self.0.answered.lock().insert(seqno, posted).is_none();
@@ -4151,19 +4671,42 @@ impl Host for TakingHost {
         if let Some(hook) = self.0.on_answer.lock().take() {
             hook();
         }
-        true
+        messages.len()
+    }
+    fn place_command_buffer(&self, _completion: &CompletionPoster, message: &[u8]) -> bool {
+        let (cb, _) = RgfxCommandBuffer::read_from_prefix(message).unwrap();
+        self.0.placed.lock().push(cb.cb_obj_id);
+        self.0.places.load(Ordering::SeqCst)
     }
 }
 
-/// An empty `COMMAND_BUFFER` `cb_obj_id` of queue `queue`, with seqno `seqno`.
+/// A `COMMAND_BUFFER` `cb_obj_id` of queue `queue`, with seqno `seqno`, that asks for its
+/// `CB_SUBMITTED` and does nothing else.
 fn command_buffer(queue: u64, cb_obj_id: u64, seqno: u64) -> Vec<u8> {
+    use crate::ops::{RGFX_OP_BODY_OFFSET, RGFX_OP_SUBMITTED, RgfxOpHeader};
+    let ask = RgfxOpHeader {
+        tag: RGFX_OP_SUBMITTED,
+        flags: 0,
+        len: RGFX_OP_BODY_OFFSET,
+    };
+    let mut message = plain_buffer(queue, cb_obj_id, seqno);
+    let (mut cb, _) = RgfxCommandBuffer::read_from_prefix(&message).unwrap();
+    cb.op_bytes = size_of_val(&ask) as u64;
+    message[..size_of::<RgfxCommandBuffer>()].copy_from_slice(cb.as_bytes());
+    message.extend_from_slice(ask.as_bytes());
+    set_size_of(&mut message);
+    message
+}
+
+/// An empty `COMMAND_BUFFER` `cb_obj_id` of queue `queue`, with seqno `seqno`: it asks for nothing.
+fn plain_buffer(queue: u64, cb_obj_id: u64, seqno: u64) -> Vec<u8> {
     use crate::ops::RGFX_COMMAND_BUFFER_OPS_OFFSET;
     RgfxCommandBuffer {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_COMMAND_BUFFER,
-            size: RGFX_COMMAND_BUFFER_OPS_OFFSET,
+        header: RgfxMsgHeader::of(
+            RGFX_CMD_COMMAND_BUFFER,
+            RGFX_COMMAND_BUFFER_OPS_OFFSET as usize,
             seqno,
-        },
+        ),
         queue_obj_id: queue,
         cb_obj_id,
         op_bytes: 0,
@@ -4329,6 +4872,141 @@ fn an_answered_command_buffer_waits_for_no_later_ring_0_message() {
         "carried out while the create is held"
     );
     taking.hold_creates.store(false, Ordering::SeqCst);
+}
+
+/// A command buffer the host gives its place as its queue's thread takes it leaves the queue's
+/// claim free before it is handed over: a doorbell write for the queue's next buffer, which asks,
+/// answers that one while the first is still being begun. One the host gives none holds the claim
+/// until then, and the next waits for its take. Each is offered its place once, in ring order,
+/// ahead of its hand-over.
+#[test]
+fn a_buffer_given_its_place_at_its_take_holds_up_no_answer() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    for places in [true, false] {
+        let taking = Arc::new(Taking::default());
+        taking.takes.store(true, Ordering::SeqCst);
+        taking.places.store(places, Ordering::SeqCst);
+        let rig = taking_rig(&taking, QUEUE);
+        wait_parked(&rig);
+        taking.shut.store(true, Ordering::SeqCst);
+        let at = publish_unrung(&rig, 0, &[plain_buffer(QUEUE, 100, 1)]);
+        rig.device
+            .mmio_write(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+        let handed = |taking: &Taking| taking.handed.lock().contains(&RGFX_CMD_COMMAND_BUFFER);
+        assert!(eventually(|| handed(&taking)), "handed over, and held");
+        publish_unrung(&rig, at, &[command_buffer(QUEUE, 101, 2)]);
+        rig.device
+            .mmio_write_taking(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+        let answered = taking.answered.lock().clone();
+        taking.shut.store(false, Ordering::SeqCst);
+        assert_eq!(
+            answered,
+            HashMap::from_iter(places.then_some((2, true))),
+            "answered while the first is held, given its place: {places}"
+        );
+        let carried = || -> Vec<u64> { taking.carried.lock().iter().map(|c| c.0).collect() };
+        assert!(eventually(|| carried() == [100, 101]), "{:?}", carried());
+        assert_eq!(*taking.placed.lock(), [100, 101]);
+    }
+}
+
+/// A doorbell write through `mmio_write_taking` for a command buffer that asks answers it on the
+/// writing thread behind buffers of its queue that do not ask, still on the ring: the host is
+/// offered them with it, in ring order, and the queue's thread then hands each over, in order,
+/// waiting for no ring-0 message published after the answer; the next buffer that asks, behind
+/// them, is offered once they are taken. Behind as many as [`DOORBELL_BUFFERS`] it is left to the
+/// queue's thread, and so is one behind another kind of message.
+#[test]
+fn a_doorbell_write_answers_a_command_buffer_behind_ones_that_do_not_ask() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.takes.store(true, Ordering::SeqCst);
+    let mut rig = taking_rig(&taking, QUEUE);
+    taking.hold_creates.store(true, Ordering::SeqCst);
+    wait_parked(&rig);
+    // A create of its process's, published on ring 0 inside the answer.
+    let mut create = object_message(RGFX_CMD_BUFFER_CREATE, QUEUE + 1);
+    let seqno = rig.seqno + 1;
+    create[8..16].copy_from_slice(&seqno.to_le_bytes());
+    set_size_of(&mut create);
+    let data = u64::from(RGFX_CONTROL_RING_DATA_SIZE);
+    let at = RGFX_CONTROL_SUBMIT_OFFSET + 256 + rig.produced % data;
+    let produced = rig.produced + create.len() as u64;
+    let region = Arc::clone(&rig.device.shared.region);
+    *taking.on_answer.lock() = Some(Box::new(move || {
+        region.write(at, &create);
+        (region.atomic_u64(RGFX_CONTROL_SUBMIT_OFFSET)).store(produced, Ordering::SeqCst);
+    }));
+    let at = publish_unrung(
+        &rig,
+        0,
+        &[
+            plain_buffer(QUEUE, 100, 1),
+            plain_buffer(QUEUE, 101, 2),
+            command_buffer(QUEUE, 102, 3),
+        ],
+    );
+    let ring = |rig: &Rig| {
+        rig.device
+            .mmio_write_taking(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+    };
+    ring(&rig);
+    assert_eq!(
+        queue_events(&rig, 0).first(),
+        Some(&(RGFX_EVT_CB_SUBMITTED, 3, 102)),
+        "the CB_SUBMITTED is posted before the doorbell write returns"
+    );
+    assert_eq!(*taking.answered.lock(), HashMap::from([(3, true)]));
+    assert_eq!(*taking.ahead.lock(), [100, 101]);
+    // Carried out while the create, handed to the host now, is held there.
+    (rig.produced, rig.seqno) = (produced, seqno);
+    rig.device
+        .mmio_write(RGFX_REG_DOORBELL.into(), RGFX_CONTROL_RING_ID);
+    let carried = |taking: &Taking| -> Vec<u64> {
+        let carried = taking.carried.lock();
+        carried.iter().map(|c| c.0).collect()
+    };
+    assert!(
+        eventually(|| carried(&taking) == [100, 101, 102]),
+        "in ring order: {:?}",
+        carried(&taking)
+    );
+    taking.hold_creates.store(false, Ordering::SeqCst);
+    assert!(eventually(|| taking
+        .handed
+        .lock()
+        .contains(&RGFX_CMD_BUFFER_CREATE)));
+
+    // As many plain ones ahead as an offer holds buffers.
+    wait_control_parked(&rig);
+    wait_parked(&rig);
+    let mut full: Vec<Vec<u8>> = (0..DOORBELL_BUFFERS as u64)
+        .map(|n| plain_buffer(QUEUE, 110 + n, 4 + n))
+        .collect();
+    full.push(command_buffer(QUEUE, 120, 9));
+    let at = publish_unrung(&rig, at, &full);
+    ring(&rig);
+    assert!(eventually(|| carried(&taking).last() == Some(&120)));
+    assert_eq!(
+        taking.answered.lock().len(),
+        1,
+        "left to the queue's thread"
+    );
+
+    // Behind a message that is no command buffer, which the queue's thread hands on first.
+    wait_parked(&rig);
+    let mut ask = vec![0; size_of::<RgfxScheduledAsk>()];
+    ask[..4].copy_from_slice(&RGFX_CMD_SCHEDULED_ASK.to_le_bytes());
+    ask[8..16].copy_from_slice(&10u64.to_le_bytes());
+    set_size_of(&mut ask);
+    publish_unrung(&rig, at, &[ask, command_buffer(QUEUE, 121, 11)]);
+    ring(&rig);
+    assert!(eventually(|| carried(&taking).last() == Some(&121)));
+    assert_eq!(
+        taking.answered.lock().len(),
+        1,
+        "left to the queue's thread"
+    );
 }
 
 /// A doorbell write through `mmio_write_taking` leaves the buffer to the queue's thread where the
@@ -4593,6 +5271,18 @@ fn a_guest_without_doorbell_asks_is_answered_at_any_doorbell_and_not_routed() {
     assert_eq!(*taking.answered.lock(), HashMap::from([(1, true)]));
 }
 
+/// Waits, [`PATIENCE`] polls at most, for queue `obj_id`'s service thread to have asked for its
+/// doorbell's route and had the host's answer, taken or not: the route is its thread's, after
+/// the create's answer.
+#[cfg(target_os = "linux")]
+fn wait_route_asked(rig: &Rig, obj_id: u64) {
+    assert!(
+        eventually(|| (rig.device.shared.queues.lock().by_obj.get(&obj_id))
+            .is_some_and(|queue| queue.route_asked.load(Ordering::Acquire))),
+        "queue {obj_id:#x}'s route was never asked for"
+    );
+}
+
 /// Writes `count` to the bell `fd` as KVM's `ioeventfd` does for that many doorbell writes: an
 /// eventfd's count, which one read takes whole.
 #[cfg(target_os = "linux")]
@@ -4702,6 +5392,7 @@ fn a_queue_past_the_routes_or_refused_keeps_its_doorbell_on_the_write() {
     routes.store(MAX_DOORBELL_ROUTES, Ordering::SeqCst);
     let seqno = send_queue_create(&mut rig, QUEUE);
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    wait_route_asked(&rig, QUEUE);
     assert!(taking.routes.lock().is_empty(), "a route past the bound");
     assert_eq!(routes.load(Ordering::SeqCst), MAX_DOORBELL_ROUTES);
 
@@ -4709,6 +5400,7 @@ fn a_queue_past_the_routes_or_refused_keeps_its_doorbell_on_the_write() {
     routes.store(MAX_DOORBELL_ROUTES - 1, Ordering::SeqCst);
     let seqno = send_queue_create(&mut rig, QUEUE);
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    wait_route_asked(&rig, QUEUE);
     assert_eq!(taking.routes.lock().len(), 1);
     assert_eq!(routes.load(Ordering::SeqCst), MAX_DOORBELL_ROUTES);
     rig.send(object_message(RGFX_CMD_OBJECT_DESTROY, QUEUE));
@@ -4731,13 +5423,14 @@ fn a_reset_drops_the_queues_routes() {
 }
 
 /// The host's lock around its calls into the device (QEMU's BQL), which its route functions
-/// take: while a ring-0 thread waits for it inside `route_doorbell`, the thread that holds it
-/// reads and writes the registers, rings ring 0's and the queue's doorbells and resets the
-/// device, and each call returns. The device calls the route functions with no lock of its own
-/// held, and none of its functions a host calls under its lock waits for a thread inside one
-/// (the module doc, "Routed doorbells"). The route the create took meanwhile goes once the
-/// lock is let go, the reset having ended its queue. A deadlock ends the test process after 20 s
-/// rather than hanging it.
+/// take: while a queue's thread waits for it inside `route_doorbell`, holding the queue's
+/// `routing`, the thread that holds it reads and writes the registers, rings ring 0's and the
+/// queue's doorbells and resets the device, and each call returns: the reset takes no `routing`.
+/// The device calls the route functions with no lock of its own held but `routing`, and none of
+/// its functions a host calls under its lock waits for a thread inside one (the module doc,
+/// "Routed doorbells"). The route the queue took meanwhile goes once the lock is let go, the
+/// reset having ended its queue. A deadlock ends the test process after 20 s rather than hanging
+/// it.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_nothing() {
@@ -4767,7 +5460,7 @@ fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_not
     send_queue_create(&mut rig, QUEUE);
     assert!(
         eventually(|| taking.waiting_for_host_lock.load(Ordering::SeqCst) == 1),
-        "the create's route waits for the host's lock"
+        "the queue's route waits for the host's lock"
     );
     // What a host calls holding its lock, each while the route waits for it.
     assert_eq!(
@@ -4802,6 +5495,410 @@ fn the_host_s_lock_held_around_its_calls_while_a_route_waits_for_it_holds_up_not
     assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 0);
 }
 
+/// A guest that took `DOORBELL_ASKS` with its queue `QUEUE`'s create sent while the test holds
+/// the host's lock (QEMU's BQL), so the queue's route waits for it inside `route_doorbell` on the
+/// queue's own thread; the test thread is the lock's owner, as the BQL's holder is. A watchdog
+/// ends the test process where the calls under the lock have not returned within 20 s: a
+/// deadlock. The lock, the create's seqno, and the watchdog's word to stop.
+#[cfg(target_os = "linux")]
+fn routing_under_the_host_s_lock<'a>(
+    taking: &'a Arc<Taking>,
+    rig: &mut Rig,
+    queue: u64,
+) -> (
+    parking_lot::MutexGuard<'a, ()>,
+    u64,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = std::thread::Builder::new()
+        .name("watchdog".to_owned())
+        .spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(20)).is_err() {
+                eprintln!("the calls under the host's lock never returned: a deadlock");
+                std::process::exit(1);
+            }
+        })
+        .expect("the watchdog starts");
+    let held = taking.host_lock.lock();
+    *taking.host_lock_owner.lock() = Some(std::thread::current().id());
+    let seqno = send_queue_create(rig, queue);
+    assert!(
+        eventually(|| taking.waiting_for_host_lock.load(Ordering::SeqCst) == 1),
+        "the queue's route waits for the host's lock"
+    );
+    (held, seqno, done, watchdog)
+}
+
+/// A queue's doorbell is routed on its own thread, which waits for the host's lock (QEMU's BQL)
+/// inside `route_doorbell`, not on the lane that made it: the create is answered while the route
+/// waits, and so is another context's control message. The route is taken once the host lets its
+/// lock go.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_s_create_is_answered_while_its_route_waits_for_the_host_s_lock() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+
+    assert_eq!(
+        rig.complete(),
+        (seqno, RGFX_STATUS_OK),
+        "the create's answer"
+    );
+    let close = rig.send(context_close(6));
+    assert_eq!(rig.complete(), (close, RGFX_STATUS_OK), "another context's");
+    assert_eq!(
+        taking.waiting_for_host_lock.load(Ordering::SeqCst),
+        1,
+        "the route still waits"
+    );
+    assert!(taking.routes.lock().is_empty());
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(
+        eventually(|| taking.routes.lock().len() == 1),
+        "the route is taken"
+    );
+    assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 1);
+}
+
+/// The plain doorbells the device's write takes for a queue before its thread has the host's
+/// answer to its route are counted, and the host is told them with the answer
+/// ([`Host::queue_routed`]): a walk reads from them how long each queue ran unrouted. A write that
+/// asks, which no route takes, is not counted.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_s_doorbells_before_its_route_are_told_to_the_host_with_the_route() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    assert_eq!(
+        rig.complete(),
+        (seqno, RGFX_STATUS_OK),
+        "the create's answer"
+    );
+    for _ in 0..3 {
+        rig.device
+            .mmio_write(RGFX_REG_DOORBELL.into(), QUEUE_SUBMIT as u32);
+    }
+    rig.device.mmio_write(
+        RGFX_REG_DOORBELL.into(),
+        QUEUE_SUBMIT as u32 | RGFX_DOORBELL_ASKS,
+    );
+    assert!(
+        taking.routed_told.lock().is_empty(),
+        "nothing is told while the route waits"
+    );
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(
+        eventually(|| !taking.routed_told.lock().is_empty()),
+        "the route is told"
+    );
+    assert_eq!(*taking.routed_told.lock(), [(true, 3)]);
+}
+
+/// A queue destroyed while its thread's route waits for the host's lock: the destroy's lane waits
+/// for that route, and the route goes before the lane's job ends, so before the context's next
+/// message, which may make a queue over the same ring: that queue gets every write of its own.
+/// The lane waits for the host's lock through the queue's route alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_queue_destroyed_while_its_route_waits_loses_the_route_within_the_destroy() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+
+    rig.send(object_message(RGFX_CMD_OBJECT_DESTROY, QUEUE));
+    assert!(
+        eventually(|| !(rig.device.shared.queues.lock().by_obj).contains_key(&QUEUE)),
+        "the destroy began"
+    );
+    assert!(rig.quiet_for(100));
+    assert!(
+        !rig.device.shared.lanes.idle(),
+        "the destroy waits for the route under way"
+    );
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    rig.lanes_done();
+    let routes: Vec<u64> = taking.routes.lock().iter().map(|r| r.0).collect();
+    assert_eq!(routes.len(), 1, "the route landed");
+    assert_eq!(
+        *taking.unrouted.lock(),
+        routes,
+        "and went within the destroy's job"
+    );
+    assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 0);
+}
+
+/// A reset while a queue's thread waits for the host's lock inside `route_doorbell` ends the
+/// queue on the thread that holds the lock, which drops no route the queue has yet to take. The
+/// route lands once the lock goes, with the guest's queue made again over the same ring: until
+/// the queue's thread drops it, a doorbell of the ring (KVM's write) reaches the ended queue's
+/// bell, and none is lost: the drop wakes the ring's new queue, which takes the buffer.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_route_that_lands_after_a_reset_loses_no_doorbell_of_the_ring_s_new_queue() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.takes.store(true, Ordering::SeqCst);
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+
+    // The reset, on the thread that holds the host's lock, as QEMU's runs under the BQL; then
+    // the guest starts the device again and makes its queue over the same ring, zeroed.
+    rig.device.reset();
+    for ring in [QUEUE_SUBMIT, QUEUE_COMPLETE] {
+        rig.region()
+            .write(ring, &[0; RGFX_RING_HEADER_SIZE as usize]);
+    }
+    (rig.produced, rig.consumed, rig.seqno) = (0, 0, 0);
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let seqno = send_queue_create(&mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+
+    // The lock let go: the ended queue's route lands, and its drop is held, the route still
+    // taken; the new queue's lands too, and its thread sleeps.
+    taking.hold_unroutes.store(true, Ordering::SeqCst);
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+    assert!(
+        eventually(|| taking.unroutes_held.load(Ordering::SeqCst) == 1),
+        "the ended queue's route landed, and its drop waits"
+    );
+    assert!(eventually(|| taking.routes.lock().len() == 2));
+    wait_queue_idle(&rig);
+    rig.region()
+        .atomic_u32(QUEUE_COMPLETE + 0xc0)
+        .store(1, Ordering::SeqCst);
+
+    // A buffer of the new queue, its doorbell taken by the ended queue's route (route 1).
+    publish_unrung(&rig, 0, &[command_buffer(QUEUE, 100, 1)]);
+    let old = (taking.routes.lock().iter())
+        .find(|r| r.0 == 1)
+        .map(|r| wake::duplicate(wake::raw(&r.2)).expect("the bell is open"))
+        .expect("the ended queue's route");
+    ring_bell(&old, 1);
+    taking.hold_unroutes.store(false, Ordering::SeqCst);
+    assert!(
+        eventually(|| taking.unrouted.lock().contains(&1)),
+        "the ended queue's route went"
+    );
+    assert_eq!(
+        queue_events(&rig, 2),
+        vec![
+            (RGFX_EVT_CB_SUBMITTED, 1, 100),
+            (RGFX_EVT_CB_COMPLETE, 1, 100),
+        ],
+        "the new queue took the buffer its doorbell rang for"
+    );
+    // The ended queue's route may have replaced the new queue's at the host before its drop: the
+    // new queue's route is asked for again (route 3), and the host holds it.
+    let again = (QUEUE_SUBMIT as u32, DoorbellAt::Register, 3);
+    assert!(
+        eventually(|| *taking.live.lock() == [again]),
+        "the ring's new queue holds a route at the host"
+    );
+    assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 1);
+}
+
+/// A quiesce the host calls under its lock (QEMU's migration notifier, under the BQL) while a
+/// queue's thread waits for that lock inside `route_doorbell` waits for no lane: the create was
+/// answered, and the quiesce stops the device. Once the host lets its lock go the route is
+/// taken, and the queue's thread sleeps with the device quiesced.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiesce_while_a_queue_s_route_waits_for_the_host_s_lock_stops_the_device() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let (held, seqno, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert!(rig.device.is_quiesced());
+    assert_eq!(taking.waiting_for_host_lock.load(Ordering::SeqCst), 1);
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(eventually(|| taking.routes.lock().len() == 1));
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
+    assert!(!rig.device.is_quiesced());
+}
+
+/// A reset that comes while a queue's thread waits for the host's lock inside `route_doorbell`
+/// waits for no lane, and neither does a quiesce the host calls under that lock after it: the
+/// device stops. Once the host lets its lock go the ended queue's route lands and goes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_quiesce_after_a_reset_while_a_queue_s_route_waits_stops_the_device() {
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let taking = Arc::new(Taking::default());
+    taking.asks.store(true, Ordering::SeqCst);
+    let mut rig = Rig::with_host(Box::new(TakingHost(Arc::clone(&taking))));
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_HI.into(),
+        (RGFX_FEATURE_DOORBELL_ASKS >> 32) as u32,
+    );
+    rig.start();
+    let (held, _, done, watchdog) = routing_under_the_host_s_lock(&taking, &mut rig, QUEUE);
+    rig.device.reset();
+
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    assert!(rig.device.is_quiesced());
+    *taking.host_lock_owner.lock() = None;
+    drop(held);
+    done.send(()).expect("the watchdog waits");
+    watchdog.join().expect("the watchdog ends");
+
+    assert!(
+        eventually(|| taking.unrouted.lock().len() == 1),
+        "the route the ended queue took is dropped"
+    );
+    assert_eq!(*taking.unrouted.lock(), vec![taking.routes.lock()[0].0]);
+    assert_eq!(rig.device.shared.routes.load(Ordering::SeqCst), 0);
+    rig.device.unquiesce();
+}
+
+/// Gives answers of seqnos from 1 on, as the host's threads give them, until the control
+/// completion ring has no room for one, and two more: how many it gave.
+fn answers_past_the_ring_s_room(rig: &Rig) -> u64 {
+    let shared = &rig.device.shared;
+    let epoch = shared.epoch.load(Ordering::SeqCst);
+    let mut given = 0;
+    let mut give = || {
+        given += 1;
+        shared.post_unwaiting(&crate::control::complete(given, RGFX_STATUS_OK), epoch);
+    };
+    while !shared.control_handing.load(Ordering::SeqCst) {
+        give();
+    }
+    give();
+    give();
+    given
+}
+
+/// The device's quiesce, on a thread of its own: its answer, or `None` where it had not ended in
+/// 10 s, when the guest empties the control completion ring so that it ends.
+fn quiesce_in_time(rig: &Rig) -> Option<Result<(), QuiesceRefused>> {
+    std::thread::scope(|scope| {
+        let quiesce = scope.spawn(|| rig.device.quiesce());
+        let ended = (0..10_000).any(|_| {
+            std::thread::sleep(Duration::from_millis(1));
+            quiesce.is_finished()
+        });
+        while !quiesce.is_finished() {
+            let count = |at: u64| rig.region().atomic_u64(RGFX_CONTROL_COMPLETE_OFFSET + at);
+            count(0x40).store(count(0).load(Ordering::SeqCst), Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let answer = quiesce.join().unwrap();
+        ended.then_some(answer)
+    })
+}
+
+/// A quiesce while an answer waits for room on the full control completion ring, on the control
+/// thread, is refused at its bound: the answer would else reach the ring after the host wrote its
+/// page. The device goes on, and the guest gets every answer in its order, each once; then a
+/// quiesce stops the device, with the ring as the snapshot counts it
+#[test]
+fn a_quiesce_with_an_answer_waiting_for_room_is_refused_and_none_is_lost() {
+    const WITHIN: Duration = Duration::from_millis(200);
+    let mut rig = Rig::new();
+    rig.start();
+    *rig.device.shared.quiesce_within.lock() = WITHIN;
+    let given = answers_past_the_ring_s_room(&rig);
+    let refused = Err(QuiesceRefused { within: WITHIN });
+    assert_eq!(quiesce_in_time(&rig), Some(refused));
+    assert!(!rig.device.is_quiesced());
+    for seqno in 1..=given {
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    }
+    assert!(rig.quiet_for(100), "an answer posted twice");
+    rig.device.set_quiesce_within(QUIESCE_WITHIN);
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    let snap = rig.device.export_snapshot();
+    assert_eq!(snap.control_completion_count, rig.consumed);
+    rig.device.unquiesce();
+}
+
+/// A second quiesce of a stopped device, a save's, with answers given since that found no room,
+/// is refused at its bound and leaves the device stopped: its own thread, which posts them, waits
+/// for no guest. Once the device goes on the guest gets every answer in its order, each once
+#[test]
+fn a_quiesce_of_a_stopped_device_waits_for_no_room_past_its_bound() {
+    const WITHIN: Duration = Duration::from_millis(200);
+    let mut rig = Rig::new();
+    rig.start();
+    assert_eq!(rig.device.quiesce(), Ok(()));
+    *rig.device.shared.quiesce_within.lock() = WITHIN;
+    let given = answers_past_the_ring_s_room(&rig);
+    let refused = Err(QuiesceRefused { within: WITHIN });
+    assert_eq!(quiesce_in_time(&rig), Some(refused));
+    assert!(rig.device.is_quiesced());
+    rig.device.unquiesce();
+    for seqno in 1..=given {
+        assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    }
+    assert!(rig.quiet_for(100), "an answer posted twice");
+}
+
 /// `mmio_write_taking` writes every register but `DOORBELL` as `mmio_write` does.
 #[test]
 fn a_taking_write_starts_and_resets_as_a_plain_one() {
@@ -4830,15 +5927,13 @@ mod lanes_fuzz;
 mod pages;
 /// The wire round trip with a fake peer (`peer.rs`).
 mod peer;
-/// What a synchronous create's round trip costs, measured by hand (`round_trip.rs`).
-mod round_trip;
 /// Ring 0's threads: kept through a steady load's pauses, gone after a burst (`threads.rs`).
 mod threads;
 
 // ---------------------------------------------------------------------------------------------
 // Ring 0's lanes (`device::lanes`): what crosses contexts waits for the lanes it reads.
 
-/// What an [`OrderHost`] records, in the order it carries each out: a stage-3 message's type, a
+/// What an [`OrderHost`] records, in the order it carries each out: a Metal message's type, a
 /// present (`PRESENT_SURFACE`), a block's release (`BLOCK_RELEASE`), pages (`SURFACE_PAGES`) and
 /// download (`SURFACE_DOWNLOAD`), and a context's close (`CONTEXT_CLOSE`), each with the count of
 /// the control completion ring's records published as it began; and its gates, open.
@@ -4872,6 +5967,13 @@ impl OrderSeen {
 
     /// A rig over an [`OrderHost`] of these, started.
     fn rig(&self) -> Rig {
+        let rig = self.rig_of_displays(1);
+        rig.start();
+        rig
+    }
+
+    /// [`Self::rig`], of a device of `count` displays, not started yet.
+    fn rig_of_displays(&self, count: usize) -> Rig {
         let host = OrderHost {
             order: Arc::clone(&self.order),
             gate: Arc::clone(&self.gate),
@@ -4883,9 +5985,8 @@ impl OrderSeen {
             at_doorbell: Arc::clone(&self.at_doorbell),
             hold_here: Arc::clone(&self.hold_here),
         };
-        let rig = Rig::with_host(Box::new(host));
+        let rig = Rig::with_displays(Box::new(host), Lanes::default(), count);
         let _ = self.region.set(Arc::clone(&rig.device.shared.region));
-        rig.start();
         rig
     }
 
@@ -5050,7 +6151,7 @@ impl Host for OrderHost {
     fn surface_textures(&self, _iosurface_id: u32) -> Vec<u64> {
         self.named.lock().clone()
     }
-    fn stage3_message(&self, completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.record(header.r#type);
         match header.r#type {
@@ -5062,11 +6163,11 @@ impl Host for OrderHost {
             }
             RGFX_CMD_RENDER_PIPELINE_CREATE => {
                 let mut reflection = RgfxPipelineReflection::new_zeroed();
-                reflection.header = RgfxMsgHeader {
-                    r#type: RGFX_EVT_PIPELINE_REFLECTION,
-                    size: size_of::<RgfxPipelineReflection>() as u32,
-                    seqno: header.seqno,
-                };
+                reflection.header = RgfxMsgHeader::of(
+                    RGFX_EVT_PIPELINE_REFLECTION,
+                    size_of::<RgfxPipelineReflection>(),
+                    header.seqno,
+                );
                 completion.post(reflection.as_bytes());
             }
             _ => {}
@@ -5095,20 +6196,10 @@ fn present(iosurface_id: u32) -> Vec<u8> {
     m.as_bytes().to_vec()
 }
 
-/// A `RESOURCE_ID_CHUNK` of chunk `chunk` for `context`.
+/// A `RESOURCE_ID_SMALL_CHUNK` of chunk `chunk` for `context`.
 fn id_chunk(context: u32, chunk: u32) -> Vec<u8> {
-    id_grant(RGFX_CMD_RESOURCE_ID_CHUNK, context, chunk)
-}
-
-/// A grant of type `type`, `RESOURCE_ID_CHUNK` or `RESOURCE_ID_SMALL_CHUNK`, of chunk `chunk` for
-/// `context`.
-fn id_grant(r#type: u32, context: u32, chunk: u32) -> Vec<u8> {
     RgfxResourceIdChunk {
-        header: RgfxMsgHeader {
-            r#type,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, 0, 0),
         context,
         chunk,
     }
@@ -5119,11 +6210,7 @@ fn id_grant(r#type: u32, context: u32, chunk: u32) -> Vec<u8> {
 /// A `SURFACE_PAGES` of `block` for `context`, listing no runs, with `flags`.
 fn surface_pages_message(context: u32, block: u64, flags: u32) -> Vec<u8> {
     let mut bytes = RgfxSurfacePages {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SURFACE_PAGES,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_SURFACE_PAGES, 0, 0),
         context,
         run_count: 0,
         block_offset: block,
@@ -5146,36 +6233,19 @@ fn surface_pages_message(context: u32, block: u64, flags: u32) -> Vec<u8> {
 /// A `SURFACE_DOWNLOAD` of `block`.
 fn download_message(block: u64) -> Vec<u8> {
     RgfxSurfaceDownload {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_SURFACE_DOWNLOAD,
-            size: 0,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_SURFACE_DOWNLOAD, 0, 0),
         block_offset: block,
     }
     .as_bytes()
     .to_vec()
 }
 
-/// A make of `type` over `block` (`BUFFER_OVER_PAGES`, `HEAP_OVER_PAGES` or
-/// `BUFFER_OVER_SURFACE_PAGES`) of object `obj_id`.
+/// A make of `type` over `block` (`BUFFER_OVER_PAGES` or `BUFFER_OVER_SURFACE_PAGES`) of object
+/// `obj_id`.
 fn over_block(r#type: u32, obj_id: u64, block: u64) -> Vec<u8> {
-    let header = RgfxMsgHeader {
-        r#type,
-        size: 0,
-        seqno: 0,
-    };
+    let header = RgfxMsgHeader::of(r#type, 0, 0);
     match r#type {
         RGFX_CMD_BUFFER_OVER_PAGES => RgfxBufferOverPages {
-            header,
-            obj_id,
-            block_offset: block,
-            block_size: 0x1000,
-            ..Default::default()
-        }
-        .as_bytes()
-        .to_vec(),
-        RGFX_CMD_HEAP_OVER_PAGES => RgfxHeapOverPages {
             header,
             obj_id,
             block_offset: block,
@@ -5331,6 +6401,151 @@ fn a_shared_block_s_release_waits_for_its_other_holders() {
     );
 }
 
+/// A load keeps who held each shared block: its release after the load waits for its other
+/// holders' messages published before it, as before the save.
+#[test]
+fn a_shared_block_s_release_waits_for_its_other_holders_after_a_load() {
+    const A: u32 = 6;
+    const B: u32 = 5;
+    const SURFACE: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x20_0000;
+    let mut saver = OrderSeen::new().rig();
+    saver.send(block_message(RGFX_CMD_BLOCK_SHARE, A, SURFACE, 0x1000));
+    saver.send(block_message(RGFX_CMD_BLOCK_SHARE, B, SURFACE, 0x1000));
+    saver.device.quiesce().unwrap();
+    let snap = saver.device.export_snapshot();
+
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig();
+    rig.device.quiesce().unwrap();
+    load_guest(&saver, &mut rig);
+    assert_eq!(rig.device.import_snapshot(&snap), Ok(()));
+    rig.device.unquiesce();
+    seen.hold(&mut rig, A);
+    rig.send(object_message(
+        RGFX_CMD_OBJECT_DESTROY,
+        (u64::from(A) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1,
+    ));
+    let release = rig.send(block_message(RGFX_CMD_BLOCK_RELEASE, B, SURFACE, 0x1000));
+    settle();
+    assert_eq!(
+        seen.types(),
+        [RGFX_CMD_BUFFER_CREATE],
+        "the release overtook its other holder's messages"
+    );
+    seen.release();
+    assert_eq!(rig.complete(), (release, RGFX_STATUS_OK));
+}
+
+/// A lane that stands behind another is said in the log while it does, with the lane it waits for
+/// and the command that one carries out, and once more at its end; and so is a queue whose command
+/// buffer stands behind its context's lane.
+#[test]
+fn a_lane_and_a_queue_that_stand_are_said_in_the_log() {
+    const A: u32 = 6;
+    const B: u32 = 5;
+    const SURFACE: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x20_0000;
+    // Asserted on only once the lanes go on, as a rig with one held never ends.
+    let said = |site: &str, n: usize| {
+        eventually(|| crate::open_wait::lines(site).len() >= n);
+        crate::open_wait::lines(site)
+    };
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig();
+    rig.send(block_message(RGFX_CMD_BLOCK_SHARE, A, SURFACE, 0x1000));
+    rig.send(block_message(RGFX_CMD_BLOCK_SHARE, B, SURFACE, 0x1000));
+    seen.hold(&mut rig, A);
+    rig.send(block_message(RGFX_CMD_BLOCK_UNSHARE, A, SURFACE, 0x1000));
+    let release = rig.send(block_message(RGFX_CMD_BLOCK_RELEASE, B, SURFACE, 0x1000));
+    let what = format!(
+        "block {SURFACE:#x}'s lane, at a command of type {RGFX_CMD_BLOCK_RELEASE:#x}, waits for \
+         context {A}'s lane, which carries out a command of type {RGFX_CMD_BUFFER_CREATE:#x}"
+    );
+    let open = said("ring-0 lane", 1);
+    seen.release();
+    assert_eq!(rig.complete(), (release, RGFX_STATUS_OK));
+    assert!(open.len() == 1 && open[0].contains(&what), "{open:?}");
+    let ended = said("ring-0 lane", 2);
+    assert_eq!(ended.len(), 2, "{ended:?}");
+    assert!(ended[1].starts_with("a wait ended after "), "{ended:?}");
+    assert!(ended[1].ends_with(&what), "{ended:?}");
+
+    const QUEUE: u64 = (5 << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1;
+    let seen = QueueTestSeen::new();
+    let mut rig = Rig::with_host(seen.host());
+    rig.start();
+    let seqno = send_queue_create(&mut rig, QUEUE);
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    wait_queue_idle(&rig);
+    seen.gate.store(false, Ordering::SeqCst);
+    rig.send(object_message(RGFX_CMD_BUFFER_CREATE, QUEUE + 1));
+    seen.wait("the buffer create never reached the host", |seen| {
+        seen.handed.lock().last() == Some(&RGFX_CMD_BUFFER_CREATE)
+    });
+    publish_command_buffer(&rig, QUEUE, 100, 1, true);
+    let open = said("queue's gate", 1);
+    seen.gate.store(true, Ordering::SeqCst);
+    let done = first_queue_completion(&rig).expect("the command buffer never ran");
+    assert_eq!(done.cb_obj_id, 100);
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert!(
+        open[0].contains(&format!(
+            "context 5's queue {QUEUE:#x} waits, on ring 0, for context 5's lane, which carries \
+             out a command of type {RGFX_CMD_BUFFER_CREATE:#x}"
+        )),
+        "{open:?}"
+    );
+}
+
+/// The release of a shared block whose other holder's lane is behind a slow message holds up none
+/// of its own context's later messages, nor its command buffers: an app stuck in a pipeline's
+/// compile let the block go, WindowServer releases it last, and WindowServer's next create is
+/// answered. The release still comes after everything both posted before it, and its context's
+/// close after the release.
+#[test]
+fn a_context_goes_on_while_its_shared_block_s_release_waits_for_another_holder() {
+    const A: u32 = 6;
+    const B: u32 = 5;
+    const SURFACE: u64 = RGFX_CONTEXT_ALLOCATIONS_OFFSET + 0x20_0000;
+    let obj = |context: u32, n: u64| (u64::from(context) << RGFX_CONTEXT_OBJ_ID_SHIFT) | n;
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig();
+    rig.send(block_message(RGFX_CMD_BLOCK_SHARE, A, SURFACE, 0x1000));
+    rig.send(block_message(RGFX_CMD_BLOCK_SHARE, B, SURFACE, 0x1000));
+    seen.hold(&mut rig, A);
+    rig.send(object_message(RGFX_CMD_OBJECT_DESTROY, obj(A, 1)));
+    rig.send(block_message(RGFX_CMD_BLOCK_UNSHARE, A, SURFACE, 0x1000));
+    let release = rig.send(block_message(RGFX_CMD_BLOCK_RELEASE, B, SURFACE, 0x1000));
+    let create = rig.send(object_message(RGFX_CMD_RENDER_PIPELINE_CREATE, obj(B, 2)));
+    let answer = rig.event().expect("the release held up its context");
+    let (header, _) = RgfxMsgHeader::read_from_prefix(&answer).unwrap();
+    assert_eq!(
+        (header.r#type, header.seqno),
+        (RGFX_EVT_PIPELINE_REFLECTION, create)
+    );
+    assert!(
+        eventually(|| rig.device.shared.lanes.through(B, create)),
+        "the release held up its context's command buffers"
+    );
+    let close = rig.send(context_close(B));
+    settle();
+    assert_eq!(
+        seen.types(),
+        [RGFX_CMD_BUFFER_CREATE, RGFX_CMD_RENDER_PIPELINE_CREATE],
+        "the release overtook its other holder's messages, or the close the release"
+    );
+    seen.release();
+    assert_eq!(rig.complete(), (release, RGFX_STATUS_OK));
+    assert_eq!(rig.complete(), (close, RGFX_STATUS_OK));
+    assert_eq!(
+        seen.types()[2..],
+        [
+            RGFX_CMD_OBJECT_DESTROY,
+            RGFX_CMD_BLOCK_RELEASE,
+            RGFX_CMD_CONTEXT_CLOSE
+        ]
+    );
+}
+
 /// The release of a block only its context held waits for no other context.
 #[test]
 fn an_unshared_block_s_release_waits_for_no_other_context() {
@@ -5350,11 +6565,11 @@ fn an_unshared_block_s_release_waits_for_no_other_context() {
     seen.release();
 }
 
-/// A grant of the scanout's span waits for every other context's messages published before it: a
-/// grant takes the span from whoever held it, so the last one published holds it, as WindowServer's
-/// contexts are granted it in turn.
+/// A grant of the scanout's span waits for the messages published before it of the context it takes
+/// the span from, so the last one published holds it, as WindowServer's contexts are granted it in
+/// turn.
 #[test]
-fn a_scanout_grant_waits_for_every_context_s_messages_before_it() {
+fn a_scanout_grant_waits_for_the_context_it_takes_the_span_from() {
     const A: u32 = 6;
     const B: u32 = 5;
     const SCANOUT: u64 = RGFX_ALLOCATIONS_OFFSET;
@@ -5374,76 +6589,82 @@ fn a_scanout_grant_waits_for_every_context_s_messages_before_it() {
     assert!(!rig.region().held_by(A, SCANOUT, 0x1000));
 }
 
-/// A resource id chunk granted to a context after another held it waits for that context's close
-/// published before it, a small chunk of it as the whole chunk does, and a new context's first
-/// message waits for every close published before it: the kext frees a closed context's chunks
-/// and its slot of GPU addresses once it stops waiting for the close's answer, so the close may
-/// still hold textures at the chunk's ids and buffers in the slot.
+/// A grant of the scanout's span is carried out while a context that held none of it is behind a
+/// slow message: a new WindowServer draws while an app is stuck in a pipeline's compile.
 #[test]
-fn a_chunk_or_a_new_context_waits_for_the_close_before_it() {
+fn a_scanout_grant_waits_for_no_context_that_held_none_of_it() {
+    const APP: u32 = 7;
     const A: u32 = 6;
     const B: u32 = 5;
-    const C: u32 = 7;
-    // B's chunk, of a context with messages before A's (not a new one), then B's small chunk 13,
-    // of chunk 3's ids 193 to 256, then C's first message.
-    for (late, r#type) in [
-        (id_chunk(B, 3), RGFX_CMD_RESOURCE_ID_CHUNK),
-        (
-            id_grant(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, B, 13),
-            RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
-        ),
-        (
-            object_message(
-                RGFX_CMD_EVENT_CREATE,
-                u64::from(C) << RGFX_CONTEXT_OBJ_ID_SHIFT,
-            ),
-            RGFX_CMD_EVENT_CREATE,
-        ),
-    ] {
-        let seen = OrderSeen::new();
-        let mut rig = seen.rig();
-        rig.send(object_message(
-            RGFX_CMD_EVENT_CREATE,
-            u64::from(B) << RGFX_CONTEXT_OBJ_ID_SHIFT,
-        ));
-        rig.send(id_chunk(A, 3));
-        // Each on its own context's lane, in either order.
-        seen.wait_for(RGFX_CMD_EVENT_CREATE, 1);
-        seen.wait_for(RGFX_CMD_RESOURCE_ID_CHUNK, 1);
-        seen.hold(&mut rig, A);
-        let held = seen.types();
-        rig.send(context_close(A));
-        rig.send(late);
-        settle();
-        assert_eq!(seen.types(), held, "type {type:#x} overtook the close");
-        seen.release();
-        seen.wait_for(r#type, held.iter().filter(|&&t| t == r#type).count() + 1);
-        assert_eq!(seen.types()[held.len()..], [RGFX_CMD_CONTEXT_CLOSE, r#type]);
-    }
+    const SCANOUT: u64 = RGFX_ALLOCATIONS_OFFSET;
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig();
+    seen.hold(&mut rig, APP);
+    rig.send(block_message(RGFX_CMD_BLOCK_GRANT, A, SCANOUT, 0x1000));
+    rig.send(block_message(RGFX_CMD_BLOCK_GRANT, B, SCANOUT, 0x1000));
+    assert!(
+        eventually(|| rig.region().held_by(B, SCANOUT, 0x1000)),
+        "the grant waited for a context that held none of the span"
+    );
+    seen.release();
+    rig.lanes_done();
 }
 
-/// A context's first message waits for every close published before it, whichever context has
-/// the higher number: the kext numbers contexts at their opens, and a process may post its first
-/// message after a process opened later has posted its own.
+/// A resource id chunk granted to a context after another held it waits for that context's close
+/// published before it: until the close is carried out, the host may still hold textures at the
+/// chunk's ids.
 #[test]
-fn a_context_s_first_message_waits_for_the_close_before_it_whatever_its_number() {
+fn a_chunk_waits_for_the_close_of_the_context_that_held_it() {
     const A: u32 = 6;
-    const OPENED_LATER: u32 = 8;
-    const OPENED_EARLIER: u32 = 7;
+    const B: u32 = 5;
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig();
+    rig.send(id_chunk(A, 3));
+    seen.wait_for(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, 1);
+    seen.hold(&mut rig, A);
+    let held = seen.types();
+    rig.send(context_close(A));
+    rig.send(id_chunk(B, 3));
+    settle();
+    assert_eq!(seen.types(), held, "the grant overtook the close");
+    seen.release();
+    seen.wait_for(RGFX_CMD_RESOURCE_ID_SMALL_CHUNK, 2);
+    assert_eq!(
+        seen.types()[held.len()..],
+        [RGFX_CMD_CONTEXT_CLOSE, RGFX_CMD_RESOURCE_ID_SMALL_CHUNK]
+    );
+}
+
+/// A new context's first messages are carried out and answered while another context's close waits
+/// behind that context's slow message, whichever of them has the higher number: the kext gives
+/// nothing of a closed context to another before the close is answered, so a process that ends in
+/// a long compile holds up none started after it.
+#[test]
+fn a_new_context_s_first_message_waits_for_no_close() {
+    const A: u32 = 6;
     let obj = |context: u32| u64::from(context) << RGFX_CONTEXT_OBJ_ID_SHIFT;
     let seen = OrderSeen::new();
     let mut rig = seen.rig();
     seen.hold(&mut rig, A);
     let held = seen.types();
-    rig.send(context_close(A));
-    rig.send(object_message(RGFX_CMD_EVENT_CREATE, obj(OPENED_LATER)));
-    rig.send(object_message(RGFX_CMD_FENCE_CREATE, obj(OPENED_EARLIER)));
-    settle();
-    assert_eq!(seen.types(), held, "a first message overtook the close");
+    let close = rig.send(context_close(A));
+    for new in [8, 5] {
+        rig.send(id_chunk(new, new));
+        let create = rig.send(object_message(RGFX_CMD_RENDER_PIPELINE_CREATE, obj(new)));
+        let answer = rig.event().expect("a new context waited for the close");
+        let (header, _) = RgfxMsgHeader::read_from_prefix(&answer).unwrap();
+        assert_eq!(
+            (header.r#type, header.seqno),
+            (RGFX_EVT_PIPELINE_REFLECTION, create)
+        );
+    }
+    let new = [
+        RGFX_CMD_RESOURCE_ID_SMALL_CHUNK,
+        RGFX_CMD_RENDER_PIPELINE_CREATE,
+    ];
+    assert_eq!(seen.types()[held.len()..], [new, new].concat());
     seen.release();
-    seen.wait_for(RGFX_CMD_EVENT_CREATE, 1);
-    seen.wait_for(RGFX_CMD_FENCE_CREATE, 1);
-    assert_eq!(seen.types()[held.len()], RGFX_CMD_CONTEXT_CLOSE);
+    assert_eq!(rig.complete(), (close, RGFX_STATUS_OK));
 }
 
 /// A context's synchronous create is answered while another context's create is carried out, and
@@ -5768,9 +6989,9 @@ fn a_doorbell_s_thread_leaves_a_download_the_control_thread_must_take() {
 }
 
 /// Each message that reads what a block's lane makes of the block waits for the lane through its
-/// position, whichever context posts it: a buffer or a heap over a pages block, a buffer over a
-/// surface's pages, a download and a release. A message of another context's, or one over another
-/// block, goes meanwhile.
+/// position, whichever context posts it: a buffer over a pages block, a buffer over a surface's
+/// pages, a download and a release. A message of another context's, or one over another block, goes
+/// meanwhile.
 #[test]
 fn what_reads_a_block_s_pages_waits_for_the_block_s_lane() {
     const MAKER: u32 = 6;
@@ -5784,7 +7005,6 @@ fn what_reads_a_block_s_pages_waits_for_the_block_s_lane() {
     // Each on a context's lane of its own, so none waits behind another.
     let kinds = [
         RGFX_CMD_BUFFER_OVER_PAGES,
-        RGFX_CMD_HEAP_OVER_PAGES,
         RGFX_CMD_BUFFER_OVER_SURFACE_PAGES,
     ];
     for (n, &kind) in kinds.iter().enumerate() {
@@ -5830,7 +7050,6 @@ fn what_reads_a_block_s_pages_waits_for_the_block_s_lane() {
     after.sort_unstable();
     let mut want = vec![
         RGFX_CMD_BUFFER_OVER_PAGES,
-        RGFX_CMD_HEAP_OVER_PAGES,
         RGFX_CMD_BUFFER_OVER_SURFACE_PAGES,
         RGFX_CMD_BLOCK_RELEASE,
         RGFX_CMD_SURFACE_DOWNLOAD,
@@ -6129,7 +7348,7 @@ impl Host for PoolHost {
         (self.seen.lock()).push((RGFX_CMD_POOL_GIVE, give.context, give.pool_offset));
         answer.answer(RGFX_STATUS_OK);
     }
-    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, _completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.seen.lock().push((header.r#type, 0, 0));
     }
@@ -6142,11 +7361,7 @@ const POOL_GPU_ADDRESS: u64 = 1 << 45;
 /// A `POOL_TAKE` of `length` bytes for `context`.
 fn pool_take(context: u32, length: u64) -> Vec<u8> {
     RgfxPoolTake {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_POOL_TAKE,
-            size: size_of::<RgfxPoolTake>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_POOL_TAKE, size_of::<RgfxPoolTake>(), 0),
         context,
         reserved_14: 0,
         length,
@@ -6158,11 +7373,7 @@ fn pool_take(context: u32, length: u64) -> Vec<u8> {
 /// A `POOL_GIVE` of `context`'s block of `length` bytes at `pool_offset`.
 fn pool_give(context: u32, pool_offset: u64, length: u64) -> Vec<u8> {
     RgfxPoolGive {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_POOL_GIVE,
-            size: size_of::<RgfxPoolGive>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_POOL_GIVE, size_of::<RgfxPoolGive>(), 0),
         context,
         reserved_14: 0,
         pool_offset,
@@ -6479,13 +7690,15 @@ impl Host for PrivateHost {
     fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
         (self.seen.lock()).push((RGFX_CMD_PRIVATE_TAKE, take.context, take.length));
         let length = take.length.next_multiple_of(RGFX_PRIVATE_BLOCK_ALIGN);
-        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length);
+        // It mixes for a take that says it is for buffers alone, so a test sees both answers.
+        let mixes = take.holds == RGFX_PRIVATE_HOLDS_BUFFERS;
+        answer.answer(RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + length, length, mixes);
     }
     fn private_give(&self, give: &RgfxPrivateGive, answer: CompleteAnswer) {
         (self.seen.lock()).push((RGFX_CMD_PRIVATE_GIVE, give.context, give.gpu_address));
         answer.answer(RGFX_STATUS_OK);
     }
-    fn stage3_message(&self, _completion: &CompletionPoster, message: &[u8]) {
+    fn metal_message(&self, _completion: &CompletionPoster, message: &[u8]) {
         let (header, _) = RgfxMsgHeader::read_from_prefix(message).unwrap();
         self.seen.lock().push((header.r#type, 0, 0));
     }
@@ -6494,13 +7707,9 @@ impl Host for PrivateHost {
 /// A `PRIVATE_TAKE` of `length` bytes for `context`.
 fn private_take(context: u32, length: u64) -> Vec<u8> {
     RgfxPrivateTake {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_PRIVATE_TAKE,
-            size: size_of::<RgfxPrivateTake>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_PRIVATE_TAKE, size_of::<RgfxPrivateTake>(), 0),
         context,
-        reserved_14: 0,
+        holds: 0,
         length,
     }
     .as_bytes()
@@ -6510,11 +7719,7 @@ fn private_take(context: u32, length: u64) -> Vec<u8> {
 /// A `PRIVATE_GIVE` of `context`'s block of `length` bytes at `gpu_address`.
 fn private_give(context: u32, gpu_address: u64, length: u64) -> Vec<u8> {
     RgfxPrivateGive {
-        header: RgfxMsgHeader {
-            r#type: RGFX_CMD_PRIVATE_GIVE,
-            size: size_of::<RgfxPrivateGive>() as u32,
-            seqno: 0,
-        },
+        header: RgfxMsgHeader::of(RGFX_CMD_PRIVATE_GIVE, size_of::<RgfxPrivateGive>(), 0),
         context,
         reserved_14: 0,
         gpu_address,
@@ -6557,6 +7762,19 @@ fn a_private_take_and_give_go_to_the_host_where_the_driver_took_private_blocks()
         private_block(&mut rig, private_take(5, 0x2_8000)),
         (RGFX_STATUS_OK, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000)
     );
+    // Whether the host mixes heaps and buffers is said in the answer.
+    for (holds, mixes) in [
+        (RGFX_PRIVATE_HOLDS_ANYTHING, 0),
+        (RGFX_PRIVATE_HOLDS_BUFFERS, RGFX_PRIVATE_MIXES),
+    ] {
+        let mut take = RgfxPrivateTake::read_from_bytes(&private_take(5, 0x1_0000)).unwrap();
+        take.holds = holds;
+        rig.send(take.as_bytes().to_vec());
+        let event = rig.event().expect("a PRIVATE_BLOCK");
+        let block = RgfxPrivateBlock::read_from_bytes(&event).unwrap();
+        assert_eq!((block.status, block.mixes), (RGFX_STATUS_OK, mixes));
+        (host.seen.lock()).pop();
+    }
     let seqno = rig.send(private_give(5, PRIVATE_GPU_ADDRESS + 0x3_0000, 0x3_0000));
     assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
     let mut short = private_take(6, 0x1_0000);
@@ -6589,7 +7807,7 @@ fn a_refused_private_take_reads_no_block() {
             RGFX_FEATURE_PRIVATE_BLOCKS
         }
         fn private_take(&self, take: &RgfxPrivateTake, answer: PrivateAnswer) {
-            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length);
+            answer.answer(RGFX_STATUS_REFUSED, 1 << 44, take.length, true);
         }
     }
     struct NoBlocks;
@@ -6614,26 +7832,6 @@ fn a_refused_private_take_reads_no_block() {
         let status = rig.complete();
         assert_eq!(status.0, seqno);
     }
-}
-
-/// Where the driver did not take `PRIVATE_BLOCKS`, a `PRIVATE_TAKE` and a `PRIVATE_GIVE` go to the
-/// host's decoder, as messages it does not know, and the host's Private blocks see neither.
-#[test]
-fn private_messages_go_to_the_decoder_where_the_driver_did_not_take_private_blocks() {
-    let host = PrivateHost::default();
-    let mut rig = Rig::with_host(Box::new(host.clone()));
-    rig.start();
-    rig.send(private_take(5, 0x1_0000));
-    rig.send(private_give(5, PRIVATE_GPU_ADDRESS, 0x1_0000));
-    assert!(
-        eventually(|| host.seen.lock().len() == 2),
-        "{:?}",
-        host.seen.lock()
-    );
-    assert_eq!(
-        *host.seen.lock(),
-        [(RGFX_CMD_PRIVATE_TAKE, 0, 0), (RGFX_CMD_PRIVATE_GIVE, 0, 0)]
-    );
 }
 
 /// A host that records what the device tells it of the guest's drivers: how many drivers left at

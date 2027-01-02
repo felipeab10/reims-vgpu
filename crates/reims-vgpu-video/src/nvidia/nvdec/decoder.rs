@@ -12,7 +12,13 @@
 //! decoder's handle alive, so a frame can be copied after its decoder was
 //! replaced. Calls on one handle are made one at a time, under its lock,
 //! with the GPU's context pushed: the decoder is made without NVDEC's
-//! context lock (`vidLock`).
+//! context lock (`vidLock`). Its one output surface ([`OUTPUT_SURFACES`]) is
+//! held by a picture's copy from its map to its unmap ([`Inner::mapping`]),
+//! with the handle's lock taken for each call alone, so the decoder's next
+//! picture goes to NVDEC while the copy runs; the picture being copied keeps
+//! its decode surface, which no later decode takes before its unmap
+//! (`docs/video/nvidia.md`, "The binding": NVIDIA's NVDEC programming guide
+//! 13.0, sections 4.2.2, 4.2.4 and 4.4).
 //!
 //! **A decoder is kept once its last user goes**, for the next decoder of
 //! its shape to take instead of making one ([`Decoder::new`]). Making one
@@ -25,9 +31,9 @@
 //! decoder's `cuvidCreateDecoder` took 14 ms for 1080p H.264 and 20-26 ms
 //! for 4K H.264 and HEVC, 41-50 ms beside two running decoders or a busy
 //! loop on each of 16 CPUs, and a session's first decode on a kept decoder
-//! 0.05-0.26 ms, 2.0 ms at most beside them (**measured**, 2026-11-14, the
-//! session-start probe, `crate::probes`). The capabilities are asked once
-//! per GPU, codec, chroma format and bit depth, and kept
+//! 0.05-0.26 ms, 2.0 ms at most beside them (**measured**, 2026-11-14).
+//! The capabilities are asked once per GPU, codec, chroma format and bit
+//! depth, and kept
 //! (`super::decode_capabilities`). A kept decoder keeps its
 //! handle, its surfaces, its stream and its GPU's context, and nothing of
 //! its pictures:
@@ -49,7 +55,7 @@
 //! H.264 stream decoded on a kept 1920x1088 decoder left at that size,
 //! reconfigured only to map each picture, read back other pictures than on a
 //! decoder made for it, the first of them different from run to run
-//! (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83368).
+//! (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, job 83368).
 //! Its pictures are then decoded into its larger surfaces at the asked size,
 //! and into the surfaces added. So a session of a new size after a larger one
 //! of its format makes no decoder, nor a VP9 one where the kept one has
@@ -57,16 +63,16 @@
 //! `cuvidCreateDecoder`: 43.3 ms of the 43.4 ms a guest's 400x258 HEVC
 //! thumbnail took in its first session's first decode call, against 0.09-0.10
 //! ms in the sessions after it that took its decoder kept (**measured** on an
-//! RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83275). A kept 1920x1088
+//! RTX 3090, driver 620.70.06, 2026-12-03, job 83275). A kept 1920x1088
 //! H.264 or HEVC decoder taken for 400x264, its reconfiguration included, took
 //! 0.08-0.09 ms, against 18-25 ms for one made in the same process
-//! (**measured**, the same GPU and driver, m3-max-83382). Raised from 2
+//! (**measured**, the same GPU and driver, job 83382). Raised from 2
 //! surfaces to as many as a stream asks, a kept 1024x1024 decoder decoded
 //! H.264, HEVC Main and Main 10 and AV1 streams, each picture held until no
 //! surface was free, to the pictures of a decoder made for them, and was
 //! taken for 400x272 with 8 surfaces in 3.9-4.1 ms, its reconfiguration
 //! included, against 11.6-12.7 ms for one made (**measured**, the same GPU and
-//! driver, m3-max-83708); a VP9 one did not decode its stream's second sample
+//! driver, job 83708); a VP9 one did not decode its stream's second sample
 //! (`adds_surfaces`). In a guest's boot, a thumbnail's first session, 25.8 s
 //! after the GPU's last work, took a kept 1024x1024 HEVC decoder of 5 surfaces
 //! and raised it to 8 in 11.7 ms, against 42.8-43.4 ms of `cuvidCreateDecoder`
@@ -74,18 +80,19 @@
 //! against under 1 ms after a make; a later session of that boot, 26.7 s after
 //! the last work, on a kept decoder with nothing reconfigured, took 30.4 ms to
 //! land its first picture (**measured**, the same GPU and driver,
-//! m3-max-83913, m3-max-83275, m3-max-83451): after such an idle, a session
+//! jobs 83913, 83275, 83451): after such an idle, a session
 //! that made no decoder paid about 30 ms at its first picture's landing, and
 //! one that made its decoder under 1 ms there. In a process working the GPU
 //! with no such idle, a 400x258 HEVC stream's first picture, from its
 //! decoder's start through its decode and read-back, took 7.1-7.4 ms on a kept
 //! 1024x1024 decoder raised from 5 surfaces, 6.9-7.2 ms on one with surfaces
 //! enough and 14.1-15.0 ms on one made (**measured**, the same GPU and driver,
-//! a probe, m3-max-83971).
+//! a probe, job 83971).
 //! A decoder whose work missed its deadline is destroyed, never kept. The
 //! kept decoders hold at most [`KEPT_BYTES`] of decode surfaces between
-//! them, the one kept longest destroyed first past it, and the rest stay for
-//! the process: a decoder costs nothing while kept but its memory.
+//! them, the one kept longest destroyed first past it, and the rest stay until
+//! their GPU's idle context is let go (`crate::nvidia::on_demand`): a kept
+//! decoder costs its memory, and holds its GPU's context open.
 //!
 //! **Its waits are bounded** (`crate::nvidia::wait`). A picture's decode is asked
 //! after with `cuvidGetDecodeStatus` until it is no longer in progress,
@@ -97,7 +104,9 @@
 //! and so does every later call on the decoder; the picture's surface, the
 //! mapped frame, the decoder's handle and the memory its copies write
 //! (the staging memory, or the guest's buffer, its registration and its
-//! hold) are kept until the GPU is done ([`UnfinishedPicture`]).
+//! hold) are kept until the GPU is done ([`UnfinishedPicture`]). Once it is,
+//! the session makes another decoder at the stream's next picture that may
+//! start afresh ([`Decoder::late_work_done`]).
 //!
 //! The copies into pageable staging memory, where `cuMemHostAlloc` gives
 //! no page-locked memory, return only once the GPU is done: a
@@ -127,6 +136,7 @@ use super::{ChromaFormat, Nvdec, NvdecCodec, SurfaceFormat, decode_capabilities}
 use crate::nvidia::cuda::ffi::{CU_MEMORYTYPE_DEVICE, CU_MEMORYTYPE_HOST, CUDA_MEMCPY2D, CUstream};
 use crate::nvidia::cuda::{Gpu, Pinned, Stream};
 use crate::nvidia::error::Error;
+use crate::nvidia::on_demand::GpuSource;
 use crate::nvidia::wait::{self, Calls, Unfinished};
 use crate::video_delay::{self, Delay, Point};
 
@@ -140,6 +150,11 @@ pub(crate) const MAX_SURFACES: u32 = 32;
 /// Surfaces beyond the references and the picture being decoded, so that
 /// a frame the session still holds does not stall the next decode.
 pub(crate) const SPARE_SURFACES: usize = 2;
+
+/// The decoder's output surfaces (`ulNumOutputSurfaces`): how many of its
+/// pictures may be mapped at once. A picture is mapped only while it is
+/// copied, one at a time ([`Inner::mapping`]).
+const OUTPUT_SURFACES: c_ulong = 1;
 
 /// `pictures` surfaces as a [`DecoderSpec`] counts them, up to
 /// [`MAX_SURFACES`].
@@ -210,14 +225,25 @@ pub(crate) struct DecoderSpec {
 
 struct Inner {
     gpu: Arc<Gpu>,
+    /// What the GPU was had from: a lease lasts while a picture of the decoder
+    /// does, and so past the decoder's return to the kept ones.
+    _source: GpuSource,
     nvdec: &'static Nvdec,
     handle: CUvideodecoder,
     spec: DecoderSpec,
     output: SurfaceFormat,
-    /// Held across each call on the handle, with the size the decoder's
-    /// post-processing writes a mapped frame at: `ulTargetWidth` and
-    /// `ulTargetHeight`, last set by creation or reconfiguration.
-    calls: Mutex<(u32, u32)>,
+    /// Held across each call on the handle, one call at a time, and across
+    /// copies into pageable memory made on the call thread while they are in
+    /// flight (module docs).
+    calls: Mutex<()>,
+    /// The decoder's output surface ([`OUTPUT_SURFACES`]): held by a picture's
+    /// copy from its reconfiguration and map to its unmap
+    /// ([`Picture::with_mapped`]), so that no more of its pictures are mapped
+    /// at once than it has output surfaces, and it is reconfigured only while
+    /// none is; with the size the decoder's post-processing writes a mapped
+    /// frame at: `ulTargetWidth` and `ulTargetHeight`, last set by creation or
+    /// reconfiguration. Taken before `calls`, never while it is held.
+    mapping: Mutex<(u32, u32)>,
     /// The surface indices no picture holds.
     free: Mutex<Vec<c_int>>,
     /// Host memory a mapped picture is copied into, its planes' rows packed
@@ -231,6 +257,8 @@ struct Inner {
     /// Set once a picture's work was not done by its deadline: every later
     /// call fails at once.
     stalled: AtomicBool,
+    /// Set once the GPU was found done with that work.
+    late_work_done: AtomicBool,
     /// The thread the copies into pageable memory are made on (module
     /// docs), started with the first; `None` inside where none starts, and
     /// those calls are made on the caller's thread.
@@ -298,8 +326,8 @@ impl Inner {
     }
 
     /// Sets the decoder's coded and target sizes to `size`, a picture's,
-    /// so that the next map writes it unscaled. The caller holds `calls`,
-    /// with the GPU's context pushed.
+    /// so that the next map writes it unscaled. The caller holds `mapping`
+    /// and `calls`, with the GPU's context pushed.
     fn reconfigure(&self, size: (u32, u32)) -> Result<(), Error> {
         let inner = self;
         let mut info = reconfiguration(size, inner.spec.surfaces);
@@ -335,7 +363,7 @@ impl Drop for Inner {
             nvdec: self.nvdec,
             spec: self.spec,
             output: self.output,
-            target: *self.calls.lock(),
+            target: *self.mapping.lock(),
             handle: self.handle(),
             stream,
         };
@@ -446,8 +474,22 @@ pub(crate) static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// Destroys every kept decoder, for a test that starts from none.
 #[cfg(test)]
 pub(crate) fn destroy_kept() {
-    let kept: Vec<Made> = KEPT.lock().drain(..).collect();
-    for made in kept {
+    destroy_kept_where(|_| true);
+}
+
+/// Destroys every decoder kept on `gpu`, each of which holds its context.
+pub(crate) fn destroy_kept_on(gpu: &Gpu) {
+    destroy_kept_where(|made| made.gpu.context() == gpu.context());
+}
+
+fn destroy_kept_where(goes: impl Fn(&Made) -> bool) {
+    let gone: Vec<Made> = {
+        let mut kept = KEPT.lock();
+        let (gone, stay) = kept.drain(..).partition(goes);
+        *kept = stay;
+        gone
+    };
+    for made in gone {
         made.destroy();
     }
 }
@@ -504,7 +546,7 @@ fn takes_larger(spec: &DecoderSpec) -> bool {
 /// success, did not decode the stream's second sample, a superframe whose two
 /// frames take surfaces 1 and 2: `cuvidDecodePicture` answered
 /// `CUDA_ERROR_INVALID_VALUE`, where a decoder made for the stream decodes it
-/// (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, m3-max-83719;
+/// (**measured** on an RTX 3090, driver 620.70.06, 2026-12-03, job 83719;
 /// docs/video/bugs.md, D32).
 fn adds_surfaces(spec: &DecoderSpec) -> bool {
     takes_larger(spec) && spec.codec != NvdecCodec::Vp9
@@ -593,7 +635,9 @@ impl Decoder {
     /// macroblock count, into the output format of both. A kept one is taken
     /// only then, so a size NVDEC refuses is refused as before, though a larger
     /// kept decoder would hold it.
-    pub(crate) fn new(gpu: Arc<Gpu>, spec: &DecoderSpec) -> Result<Self, Error> {
+    pub(crate) fn new(gpu: impl Into<GpuSource>, spec: &DecoderSpec) -> Result<Self, Error> {
+        let source = gpu.into();
+        let gpu = source.gpu()?;
         let nvdec = Nvdec::get()?;
         let caps = decode_capabilities(&gpu, spec.codec, spec.chroma, spec.bit_depth)?;
         if !caps.supported {
@@ -651,7 +695,7 @@ impl Decoder {
                 Ok(()) => {
                     #[cfg(test)]
                     TAKEN.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Self::of(made, size));
+                    return Ok(Self::of(made, size, source));
                 }
                 Err(e) => {
                     // Destroyed, never kept again; one is made.
@@ -679,8 +723,7 @@ impl Decoder {
         info.DeinterlaceMode = ffi::cudaVideoDeinterlaceMode_Weave;
         info.ulTargetWidth = width;
         info.ulTargetHeight = height;
-        // A picture is mapped only while it is copied, one at a time.
-        info.ulNumOutputSurfaces = 1;
+        info.ulNumOutputSurfaces = OUTPUT_SURFACES;
         let stream = Stream::new(&gpu)?;
         let mut handle: CUvideodecoder = std::ptr::null_mut();
         {
@@ -703,12 +746,14 @@ impl Decoder {
                 stream,
             },
             size,
+            source,
         ))
     }
 
     /// The decoder over `made`, made or kept, for pictures of `size`, no
-    /// larger than its surfaces: every surface free.
-    fn of(made: Made, size: (u32, u32)) -> Self {
+    /// larger than its surfaces: every surface free. `source` is what its GPU
+    /// was had from.
+    fn of(made: Made, size: (u32, u32), source: GpuSource) -> Self {
         let Made {
             gpu,
             nvdec,
@@ -722,15 +767,18 @@ impl Decoder {
         Self {
             inner: Arc::new(Inner {
                 gpu,
+                _source: source,
                 nvdec,
                 handle,
                 spec,
                 output,
-                calls: Mutex::new(target),
+                calls: Mutex::new(()),
+                mapping: Mutex::new(target),
                 free: Mutex::new((0..surface_count).rev().collect()),
                 staging: Mutex::new(Staging::None),
                 stream: ManuallyDrop::new(stream),
                 stalled: AtomicBool::new(false),
+                late_work_done: AtomicBool::new(false),
                 caller: OnceLock::new(),
                 #[cfg(test)]
                 in_flight: AtomicBool::new(false),
@@ -743,6 +791,12 @@ impl Decoder {
     /// surfaces', which are a kept decoder's where it took one.
     pub(crate) fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    /// Whether a picture's work ran past its deadline and the GPU was since found done with it: the
+    /// decoder takes no picture again, but its session may make another.
+    pub(crate) fn late_work_done(&self) -> bool {
+        self.inner.late_work_done.load(Ordering::Acquire)
     }
 
     /// A free surface for a new picture of the asked size.
@@ -1210,8 +1264,9 @@ impl Picture {
             Err(Missed::Stalled(mut unfinished)) => {
                 // The copies may still write the staging memory: it goes
                 // with the work, and the decoder makes no other, as it
-                // fails every later call.
+                // fails every later call. Nothing it writes is lent.
                 unfinished.keep_also(Box::new(std::mem::replace(&mut *staging, Staging::None)));
+                unfinished.lent = false;
                 return Err(unfinished.keep());
             }
         };
@@ -1274,6 +1329,9 @@ impl Picture {
                 for kept in written {
                     unfinished.keep_also(kept);
                 }
+                // A decode not done by its deadline had no copy made: the
+                // destinations are written by nothing it kept.
+                unfinished.lent = !matches!(unfinished.waiting, Waiting::Decode);
                 Err(unfinished.keep())
             }
         }
@@ -1282,10 +1340,14 @@ impl Picture {
     /// Waits for the picture's decode, maps it, gives `plan` where `crop` of
     /// it lies on the GPU, makes the copies `plan` gives (the luma's, then
     /// the chroma's) and waits for them, and unmaps it, on every path. The
-    /// decoder's handle is held, with the GPU's context pushed, for each ask
-    /// after the decode alone, so that the decoder's next picture reaches
-    /// NVDEC while this one decodes, and then from the map to the unmap.
-    /// Each wait asks after its work until `deadline`
+    /// decoder's handle is held, with the GPU's context pushed, for each call
+    /// alone: each ask after the decode, the reconfiguration and map, and the
+    /// unmap, and for copies into pageable memory while they are made; so the
+    /// decoder's next picture reaches NVDEC while this one decodes, and while
+    /// its copies run. Its output surface ([`Inner::mapping`]) is held from
+    /// the reconfiguration and map to the unmap, and the picture, which this
+    /// borrows, keeps its decode surface, which no later decode takes, until
+    /// then. Each wait asks after its work until `deadline`
     /// (module docs): copies into pageable memory are made on the
     /// call thread, and their answer waited for, the rest queued on the
     /// decoder's stream, and the stream asked after. A decode NVDEC answered
@@ -1312,10 +1374,15 @@ impl Picture {
     ) -> Result<Result<T, Error>, Missed> {
         let inner = &self.inner;
         let deadline = deadline.at();
+        // A test's slow decode ([`Point::DecodeWait`]): none in any other build.
+        let decoding = video_delay::at(Point::DecodeWait);
         // The decode is asked after first, so that the map finds it done, with the handle held
         // for each ask alone: the decoder's next picture goes to NVDEC meanwhile, and decodes
         // while this one is copied.
         let status = wait::poll(deadline, || {
+            if decoding.holds() {
+                return None;
+            }
             let asked = (|| {
                 let _calls = inner.calls.lock();
                 inner.check_not_stalled()?;
@@ -1328,22 +1395,27 @@ impl Picture {
             }
         });
         let Some(status) = status else {
-            return Err(self.stalled(Waiting::Decode, None, Delay::none()));
+            return Err(self.stalled(Waiting::Decode, None, decoding));
         };
         if let Some(failed) = after_status(status?, on_failed)? {
             self.copied_failed.store(failed, Ordering::Release);
         }
-        let mut target = inner.calls.lock();
-        inner.check_not_stalled()?;
+        // The output surface, held to the unmap: no other picture is mapped meanwhile, nor the
+        // decoder reconfigured.
+        let mut target = inner.mapping.lock();
         let _current = inner.gpu.push()?;
         let size = self.size();
-        if *target != size {
-            inner.reconfigure(size)?;
-            *target = size;
-        }
-        #[cfg(test)]
-        tests::before_map(inner.stream().raw());
-        let frame = MappedFrame::map(inner, self.index)?;
+        let frame = {
+            let _calls = inner.calls.lock();
+            inner.check_not_stalled()?;
+            if *target != size {
+                inner.reconfigure(size)?;
+                *target = size;
+            }
+            #[cfg(test)]
+            tests::before_map(inner.stream().raw());
+            MappedFrame::map(inner, self.index)?
+        };
         let mapped = Mapped::of(
             frame.address,
             frame.pitch,
@@ -1355,6 +1427,9 @@ impl Picture {
         let (copies, planned) = plan(&mapped);
         let copied = match copies.pageable.then(|| inner.caller()).flatten() {
             Some(caller) => {
+                // Held while the call thread's copies are in flight: nothing of the decoder's is
+                // touched meanwhile (module docs).
+                let _calls = inner.calls.lock();
                 let order = PageableCopies {
                     inner: Arc::clone(inner),
                     copies,
@@ -1378,7 +1453,10 @@ impl Picture {
             None => unsafe { copies.make(inner.gpu.cuda(), inner.stream().raw()) },
         };
         // Whatever was queued, before a copy failed too, is waited for
-        // before the frame is unmapped.
+        // before the frame is unmapped, with the handle let go of: the
+        // decoder's next picture goes to NVDEC meanwhile.
+        #[cfg(test)]
+        tests::copies_queued();
         let done = wait::poll(deadline, || match inner.stream().is_done() {
             _ if delay.holds() => None,
             Ok(false) => None,
@@ -1402,6 +1480,7 @@ impl Picture {
         self.inner.stall();
         Missed::Stalled(Box::new(UnfinishedPicture {
             kept: Vec::new(),
+            lent: true,
             mapped,
             waiting,
             delay,
@@ -1488,10 +1567,14 @@ enum Waiting {
 pub(crate) struct UnfinishedPicture {
     /// What the copies write.
     kept: Vec<Box<dyn Any + Send>>,
+    /// Whether the work may write what its caller lent
+    /// ([`Unfinished::writes_lent`]): `true` until the caller says otherwise.
+    lent: bool,
     /// Where the frame is mapped, for copies still queued.
     mapped: Option<c_ulonglong>,
     waiting: Waiting,
-    /// Before which the work is not done: a test's slow device ([`Point::WriteWait`]).
+    /// Before which the work is not done: a test's slow device ([`Point::WriteWait`], and
+    /// [`Point::DecodeWait`] for its decode).
     delay: Delay,
     index: c_int,
     /// The picture's surface, which no new picture takes meanwhile.
@@ -1544,11 +1627,37 @@ impl Unfinished for UnfinishedPicture {
         let Ok(_current) = inner.gpu.push() else {
             return false;
         };
-        match self.waiting {
+        let done = match self.waiting {
             Waiting::Decode => decode_status(inner, self.index)
                 .is_some_and(|status| status != ffi::cuvidDecodeStatus_InProgress),
             Waiting::Stream | Waiting::Copies(_) => inner.stream().is_done().unwrap_or(false),
+        };
+        if done {
+            inner.late_work_done.store(true, Ordering::Release);
         }
+        done
+    }
+
+    /// `false` where nothing the work can still write is the caller's:
+    ///
+    /// - **Its decode** not done by its deadline ([`Waiting::Decode`]), of a write into the
+    ///   caller's destinations ([`Picture::write_into`]): [`Picture::with_mapped`] gave up at
+    ///   `cuvidGetDecodeStatus`'s wait, before the frame's map and before the plan that makes the
+    ///   copies, so no copy into the destinations (the caller's registered pages, or a device
+    ///   cache's import) was queued. NVDEC writes the picture's decode surface alone, the
+    ///   decoder's own memory, which the work keeps (`_surface`, and the decoder's handle in
+    ///   `inner`): no other picture takes it, and the decoder is never kept for another session
+    ///   ([`Inner`]'s drop destroys a stalled one). The destinations' registrations and imports
+    ///   are kept with it all the same, leaked as it is.
+    /// - **A read back's** work, at any wait ([`Picture::read_back`]): its map's post-processing
+    ///   writes NVDEC's own mapped frame, and its copies the decoder's staging memory, which the
+    ///   work keeps (`kept`); the CPU's copy into the caller's planes, after them, was not made.
+    ///
+    /// `true` for a write into the caller's destinations past its decode ([`Waiting::Stream`]):
+    /// its copies, queued on the decoder's stream, may still write the registered pages or the
+    /// cache's import, and no documented call stops them (`docs/video/bugs.md`, D38).
+    fn writes_lent(&self) -> bool {
+        self.lent
     }
 }
 
@@ -1577,9 +1686,10 @@ impl Drop for UnfinishedPicture {
 /// and pitch on the GPU, unmapped once: by [`MappedFrame::unmap`], or as it
 /// drops on any other path, a panic's unwinding included, so that the
 /// decoder's one output surface is free for its next map; or never, where
-/// it is [`MappedFrame::forget`]ed for copies still queued. It is made and
-/// dropped inside the decoder's call lock, with the GPU's context pushed
-/// ([`Picture::with_mapped`]).
+/// it is [`MappedFrame::forget`]ed for copies still queued. It lives inside
+/// the hold of the decoder's output surface, with the GPU's context pushed;
+/// it is made under the decoder's call lock, and unmapped under it, which
+/// the unmap takes ([`Picture::with_mapped`]).
 struct MappedFrame<'a> {
     inner: &'a Inner,
     address: c_ulonglong,
@@ -1590,8 +1700,8 @@ struct MappedFrame<'a> {
 
 impl<'a> MappedFrame<'a> {
     /// Maps surface `index` of `inner`'s decoder, its post-processing
-    /// queued on the decoder's stream. The caller holds `calls`, with the
-    /// GPU's context pushed, and has waited for the decode.
+    /// queued on the decoder's stream. The caller holds `mapping` and
+    /// `calls`, with the GPU's context pushed, and has waited for the decode.
     fn map(inner: &'a Inner, index: c_int) -> Result<Self, Error> {
         let mut proc = ffi::CUVIDPROCPARAMS::zeroed();
         proc.progressive_frame = 1;
@@ -1611,6 +1721,8 @@ impl<'a> MappedFrame<'a> {
             )
         };
         inner.gpu.cuda().check("cuvidMapVideoFrame64", result)?;
+        #[cfg(test)]
+        tests::mapped(1);
         Ok(Self {
             inner,
             address,
@@ -1635,11 +1747,15 @@ impl<'a> MappedFrame<'a> {
         if !std::mem::take(&mut self.mapped) {
             return Ok(());
         }
+        let _calls = self.inner.calls.lock();
         // SAFETY: the frame `map` mapped on this handle, unmapped once (the
-        // flag), still under `calls` with the context pushed.
+        // flag), under `calls`, inside the output surface's hold, with the
+        // context pushed.
         let result = unsafe {
             (self.inner.nvdec.f.cuvidUnmapVideoFrame64)(self.inner.handle(), self.address)
         };
+        #[cfg(test)]
+        tests::mapped(-1);
         self.inner
             .gpu
             .cuda()
@@ -1886,7 +2002,7 @@ fn rows_that_fit(rows: u32, width: usize, len: usize, stride: usize) -> usize {
 /// `plane`'s `len` bytes from `at` are writable until the stream has run
 /// the copy, which nothing else reaches meanwhile: host memory, or the
 /// GPU's own at an address of the context current here.
-unsafe fn copy_plane(
+pub(crate) unsafe fn copy_plane(
     cuda: &crate::nvidia::cuda::Cuda,
     stream: CUstream,
     (device, pitch, x_bytes, y): (c_ulonglong, usize, usize, usize),
@@ -1966,6 +2082,28 @@ pub(crate) mod tests {
 
     /// Set, the next taken kept decoder's reconfiguration fails, once.
     pub(crate) static FAIL_RESIZE: AtomicBool = AtomicBool::new(false);
+
+    /// What the next picture's copy runs once its copies are queued, before it waits for them,
+    /// on whichever thread copies, once: a test's work.
+    pub(crate) static COPIES_QUEUED: Mutex<Option<Box<dyn FnOnce() + Send>>> = Mutex::new(None);
+
+    /// How many frames are mapped now, process-wide (`MappedFrame`), and the most at once.
+    pub(crate) static MAPPED: Mutex<(usize, usize)> = Mutex::new((0, 0));
+
+    /// Runs the test's work set for the next queued copies, where it set any.
+    pub(super) fn copies_queued() {
+        let work = COPIES_QUEUED.lock().take();
+        if let Some(work) = work {
+            work();
+        }
+    }
+
+    /// Counts a frame mapped (`by` 1) or unmapped (`by` -1).
+    pub(super) fn mapped(by: isize) {
+        let mut mapped = MAPPED.lock();
+        mapped.0 = mapped.0.saturating_add_signed(by);
+        mapped.1 = mapped.1.max(mapped.0);
+    }
 
     /// Queues the test's work on `stream`, where it set any.
     pub(super) fn before_map(stream: CUstream) {
@@ -2216,6 +2354,51 @@ pub(crate) mod tests {
             )
             .is_ok()
         );
+    }
+
+    /// A taken kept decoder's reconfiguration (`Made::fit`) asks the picture's own size as both
+    /// its coded and its target size, its display area the whole picture from the origin, and
+    /// the surfaces given, with no target rectangle and nothing else set, so that NVDEC maps each
+    /// picture unscaled at the size the session asked.
+    #[test]
+    fn a_reconfiguration_asks_the_pictures_size_unscaled_and_the_surfaces_given() {
+        for (size, surfaces) in [((400, 258), 8), ((1920, 1088), 5), ((3840, 2160), 20)] {
+            let info = reconfiguration(size, surfaces);
+            let what = format!("{size:?} with {surfaces} surfaces");
+            assert_eq!(
+                (info.ulWidth, info.ulHeight),
+                size,
+                "the coded size, {what}"
+            );
+            assert_eq!(
+                (info.ulTargetWidth, info.ulTargetHeight),
+                size,
+                "the target size, {what}"
+            );
+            assert_eq!(info.ulNumDecodeSurfaces, surfaces, "the surfaces, {what}");
+            let area = info.display_area;
+            let whole = (
+                0,
+                0,
+                i16::try_from(size.0).unwrap(),
+                i16::try_from(size.1).unwrap(),
+            );
+            assert_eq!(
+                (area.left, area.top, area.right, area.bottom),
+                whole,
+                "the display area, {what}"
+            );
+            let rect = info.target_rect;
+            assert_eq!(
+                (rect.left, rect.top, rect.right, rect.bottom),
+                (0, 0, 0, 0),
+                "no target rectangle, {what}"
+            );
+            assert!(
+                (info.reserved1.iter().chain(&info.reserved2)).all(|&word| word == 0),
+                "the reserved words, {what}"
+            );
+        }
     }
 
     /// A 4K HEVC decoder's spec at `bit_depth` with `surfaces`.

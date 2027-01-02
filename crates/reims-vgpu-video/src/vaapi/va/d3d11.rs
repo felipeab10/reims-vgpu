@@ -13,9 +13,21 @@
 //! Direct3D 12 device of ours (D3D11On12), the pools' own device (one a process and adapter,
 //! `super::d3d12`), which wraps each pool texture's resource (`CreateWrappedResource`) rather
 //! than open an NT handle of it, an open that would stay charged for good (`super::d3d12`), and
-//! reads its planes through views of `R8_UINT` and `R8G8_UINT` (`R16_UINT` and `R16G16_UINT`):
-//! one triangle a plane over the crop's extent, each pixel its texel from the crop's origin, so
-//! the targets hold what the CPU's copy writes, at their first texel, and nothing past it.
+//! reads its luma through a view of `R8_UINT` (`R16_UINT`) and its chroma through one of
+//! `R8G8_UNORM` (`R16G16_UNORM`), the plane's normalised view, which its pixel shader turns back
+//! into the samples' codes exactly (`CHROMA_SHADER`): one triangle a plane over the crop's extent,
+//! each pixel its texel from the crop's origin, so the targets hold what the CPU's copy writes, at
+//! their first texel, and nothing past it. The DXGI_FORMAT page lists both the normalised and the
+//! integer two-channel formats as an NV12 or P010 resource's chroma views. The chroma is read
+//! through the normalised one: a driver whose read of a decoded pool texture's chroma through the
+//! integer view (`R8G8_UINT`, `R16G16_UINT`) answered each 16 bytes of the plane as the same 16
+//! bytes reordered, its Cb bytes first and then its Cr bytes (eight and eight at 8 bits; at 10,
+//! four Cb samples and then four Cr), wrote striped chroma, while its luma through the integer
+//! view (`R8_UINT`, `R16_UINT`) read right, at both depths and at every picture size logged, from
+//! 480x270 up (read from two of a Windows host's diagnostic logs, an Intel Arc 140T on driver
+//! 101.9150; not reproduced in the lab). Through the normalised view the same card's chroma read
+//! right: its user saw no stripes on a build from abc5591f05, which reads the chroma so (reported
+//! 2026-12-08).
 //!
 //! A picture's targets are made without the [`PlaneDraw`]'s lock, as both devices' methods are
 //! free-threaded (neither is made single-threaded); the draws' device opens each by its NT handle
@@ -133,7 +145,7 @@
 //! its flush and the wait took 1.48 ms at the mean for a 1080p picture, 3.74 ms for a 4K NV12
 //! one and 3.87 ms for a 4K P010 one, and the first picture of a device with no pipelines made
 //! 24.8 ms. With targets shared with no keyed mutex (2026-11-23, the same GPU and driver, job
-//! m3-max-70852), 360 pictures of 1080p NV12 and 4K P010 read back by the native device matched
+//! 70852), 360 pictures of 1080p NV12 and 4K P010 read back by the native device matched
 //! `vaGetImage`'s exactly, and a draw, its flush and the wait took 1.511 ms at the mean for a
 //! 1080p picture and 3.970 ms for a 4K P010 one.
 //!
@@ -143,14 +155,17 @@
 //! `d3d11.h`, `d3d11_1.h`, `d3d11on12.h`, `dxgi.h` and `d3dcommon.h`, read 2026-11-19).
 
 use std::ffi::{CStr, c_void};
+use std::mem::ManuallyDrop;
+use std::ops::{Deref, DerefMut};
 use std::ptr::{NonNull, null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::core::device_wait::{DEVICE_WAIT, poll_until};
-use crate::core::runtime::{MonoTime, Runtime};
+use crate::core::runtime::{MonoTime, Runtime, park_for_good};
 use crate::core::sync::{Condvar, Mutex};
+use crate::driver_order::{Owner, PROCESS};
 
 use super::d3d12::{
     Com, CommandQueueDesc, CreateEventW, DEVICE_CREATE_COMMAND_QUEUE, DEVICE_CREATE_FENCE,
@@ -158,6 +173,7 @@ use super::d3d12::{
     Guid, Handle, Hresult, IID_ID3D12_COMMAND_QUEUE, IID_ID3D12_FENCE, LetGo, QUEUE_SIGNAL,
     SharedTexture, WAIT_OBJECT_0, WaitForSingleObject, adapter_of, check, guid, system_function,
 };
+use super::removed::{Kind, Listed};
 
 const IID_ID3D11_ON12_DEVICE: Guid = guid(
     0x8561_1e73,
@@ -239,8 +255,8 @@ const BLOB_GET_BUFFER_POINTER: usize = 3;
 const BLOB_GET_BUFFER_SIZE: usize = 4;
 
 const DXGI_FORMAT_R32_UINT: u32 = 42;
-const DXGI_FORMAT_R16G16_UINT: u32 = 36;
-const DXGI_FORMAT_R8G8_UINT: u32 = 50;
+const DXGI_FORMAT_R16G16_UNORM: u32 = 35;
+const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
 const DXGI_FORMAT_R16_UNORM: u32 = 56;
 const DXGI_FORMAT_R16_UINT: u32 = 57;
 const DXGI_FORMAT_R8_UNORM: u32 = 61;
@@ -283,11 +299,18 @@ float main(float4 p : SV_Position) : SV_Target {
 }";
 
 /// The chroma's pixel shader: the Cb and Cr texel at the pixel from half the crop's origin
-/// (`o.zw`), packed into one value, Cb in the low `SHIFT` bits.
-const CHROMA_SHADER: &str = "Texture2D<uint2> t : register(t0);
+/// (`o.zw`), read through the plane's normalised view as values of `MAX`, turned back into their
+/// codes and packed into one value, Cb in the low `SHIFT` bits.
+///
+/// The codes come back exactly: the view reads a code c as c / `MAX` in an f32, whose unit in the
+/// last place is at most 2^-24 below 1 (1 itself is exact), so a quotient even four such units
+/// off, times `MAX` (under 2^16) and rounded once more, is within 4.5 x 2^-8, under 0.02, of c at
+/// 16 bits, and closer at 8: far less than half a code. Adding 0.5 before the conversion to
+/// `uint`, which truncates, gives c, the bits the integer view would read.
+const CHROMA_SHADER: &str = "Texture2D<float2> t : register(t0);
 cbuffer origin : register(b0) { uint4 o; };
 uint main(float4 p : SV_Position) : SV_Target {
-    uint2 c = t.Load(int3(int2(p.xy) + int2(o.zw), 0));
+    uint2 c = uint2(t.Load(int3(int2(p.xy) + int2(o.zw), 0)) * MAX + 0.5);
     return c.x | (c.y << SHIFT);
 }";
 
@@ -406,11 +429,11 @@ struct Formats {
 const FORMATS: [Formats; 2] = [
     Formats {
         targets: [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_UINT],
-        views: [DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8_UINT],
+        views: [DXGI_FORMAT_R8_UINT, DXGI_FORMAT_R8G8_UNORM],
     },
     Formats {
         targets: [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R32_UINT],
-        views: [DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16G16_UINT],
+        views: [DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16G16_UNORM],
     },
 ];
 
@@ -424,12 +447,13 @@ fn formats(ten_bit: bool) -> Formats {
 /// picture's draw is recorded at a time; and, outside it, the devices again, which make a
 /// picture's targets, and the fence, which a draw waits for.
 pub struct PlaneDraw {
-    /// Shared with each pair of targets made, whose release flushes its contexts (module doc).
-    state: Arc<Mutex<State>>,
-    /// The flushes the pairs let go of share (module doc), shared with each pair made.
-    flushes: Arc<Flushes>,
+    // Before the state, whose last holder has the devices released (`Objects`).
     makers: Makers,
     fence: Com,
+    /// Shared with each pair of targets made, whose release flushes its contexts (module doc).
+    state: Arc<Mutex<Objects>>,
+    /// The flushes the pairs let go of share (module doc), shared with each pair made.
+    flushes: Arc<Flushes>,
     /// What each wait is bounded by (module doc, "When a wait fails").
     bound: Bound,
 }
@@ -511,8 +535,60 @@ enum Submitted {
     Query(String),
 }
 
-/// A [`PlaneDraw`]'s objects.
+/// The thread a [`PlaneDraw`]'s objects are released on ([`Objects`]).
+const END_THREAD: &str = "reims-vgpu.graphics-video-draws-end";
+
+/// A [`PlaneDraw`]'s objects, released on a thread of their own once the draws and every pair of
+/// targets are let go of, in the process's turn at the driver (`crate::driver_order`) and as a
+/// step of the host's exit gate. Whoever drops the draws last holds more than them: a graphics
+/// device's end drops them among its GPU's objects, and what waits for those would wait for
+/// Direct3D 11's too. **Measured** on a loaded Windows host (UHD Graphics 630, 2026-12-27): the
+/// end of the native device took seconds in its driver, and the release of the graphics device,
+/// which gives up after 5 s, waited for it.
+struct Objects {
+    state: ManuallyDrop<State>,
+    runtime: Arc<dyn Runtime>,
+}
+
+impl Deref for Objects {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl DerefMut for Objects {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Objects {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here, and not read after.
+        let state = unsafe { ManuallyDrop::take(&mut self.state) };
+        let runtime = Arc::clone(&self.runtime);
+        // Where no thread starts, they are released here, as the body drops.
+        let _ = self.runtime.spawn(
+            END_THREAD,
+            Box::new(move || {
+                let Some(_step) = runtime.exit_step() else {
+                    park_for_good()
+                };
+                let _turn = PROCESS.turn(&*runtime, Owner::thread(), "the plane draws' end");
+                drop(state);
+            }),
+        );
+    }
+}
+
+/// What a [`PlaneDraw`] draws with.
 struct State {
+    /// The places of its Direct3D 11 devices, the one over Direct3D 12 and the native one,
+    /// among the devices a Vulkan device's loss asks why they were removed (`super::removed`):
+    /// first, so that they leave before the devices' references go.
+    _listed: [Listed; 2],
     /// The Direct3D 12 device the draws run on, which opens the pool textures.
     d3d12: Device,
     /// Its direct queue, which the Direct3D 11 device records onto, and which signals nothing
@@ -606,7 +682,7 @@ pub struct PlaneTargets {
 /// The flushes of a [`PlaneDraw`]'s two immediate contexts, under its lock, as a pair of targets
 /// goes, once the pair's objects are released (module doc).
 struct Destroyed {
-    state: Arc<Mutex<State>>,
+    state: Arc<Mutex<Objects>>,
     flushes: Arc<Flushes>,
 }
 
@@ -621,7 +697,7 @@ impl Drop for Destroyed {
 /// Destroys what the caller released of `state`'s objects (module doc): asks for a flush and
 /// returns once one begun after its ask is done. One that runs already began before it, so it
 /// waits for the next, which it makes where no other caller waiting began it first.
-fn flush_released(state: &Mutex<State>, flushes: &Flushes) {
+fn flush_released(state: &Mutex<Objects>, flushes: &Flushes) {
     let mut owed = flushes.owed.lock();
     owed.asked += 1;
     let mine = owed.asked;
@@ -652,7 +728,7 @@ fn flush_released(state: &Mutex<State>, flushes: &Flushes) {
 /// What the draws do as a pool texture they opened goes (`SharedTexture::on_let_go`, module
 /// doc): let go of its open, under the lock, and flush it as a pair of targets let go is
 /// ([`flush_released`]); nothing once the draws' objects are gone.
-fn let_go_open(state: Weak<Mutex<State>>, flushes: Weak<Flushes>) -> LetGo {
+fn let_go_open(state: Weak<Mutex<Objects>>, flushes: Weak<Flushes>) -> LetGo {
     Box::new(move |life: &Weak<()>| {
         let (Some(state), Some(flushes)) = (state.upgrade(), flushes.upgrade()) else {
             return;
@@ -780,6 +856,10 @@ impl PlaneDraw {
         let queue = direct_queue(&d3d12.device)?;
         let (device, context, on12) = on12_device(&d3d12.device, &queue)?;
         let (native, native_context) = native_device(luid)?;
+        let listed = [
+            Listed::new(Kind::D3d11On12, luid, &device),
+            Listed::new(Kind::D3d11, luid, &native),
+        ];
         for (name, device) in [
             ("the D3D11On12 device", &device),
             ("the native one", &native),
@@ -803,7 +883,7 @@ impl PlaneDraw {
         let pair = |max: &str, shift: &str| -> Result<[Com; 2], String> {
             Ok([
                 pixel(LUMA_SHADER.replace("MAX", max))?,
-                pixel(CHROMA_SHADER.replace("SHIFT", shift))?,
+                pixel(CHROMA_SHADER.replace("MAX", max).replace("SHIFT", shift))?,
             ])
         };
         let pixel = [pair("255.0", "8")?, pair("65535.0", "16")?];
@@ -818,6 +898,7 @@ impl PlaneDraw {
             device: device.query(&IID_ID3D11_DEVICE1, "ID3D11Device1")?,
         };
         let mut state = State {
+            _listed: listed,
             d3d12,
             queue,
             device,
@@ -841,11 +922,15 @@ impl PlaneDraw {
         };
         let bound = Bound { runtime, hold };
         state.make_pipelines(&bound)?;
+        let objects = Objects {
+            state: ManuallyDrop::new(state),
+            runtime: Arc::clone(&bound.runtime),
+        };
         Ok(PlaneDraw {
-            state: Arc::new(Mutex::new(state)),
-            flushes: Arc::default(),
             makers,
             fence: waits,
+            state: Arc::new(Mutex::new(objects)),
+            flushes: Arc::default(),
             bound,
         })
     }
@@ -1046,21 +1131,18 @@ impl PlaneDraw {
     /// was not removed, for a test's failure to name.
     #[cfg(test)]
     fn removed_reasons(&self) -> String {
-        const DEVICE_GET_DEVICE_REMOVED_REASON: usize = 39;
         let state = self.state.lock();
-        let d3d11 = |device: &Com| {
-            // SAFETY: the method is ID3D11Device's `GetDeviceRemovedReason`.
-            unsafe {
-                let reason: unsafe extern "system" fn(*mut c_void) -> Hresult =
-                    device.method(DEVICE_GET_DEVICE_REMOVED_REASON);
-                reason(device.raw()).cast_unsigned()
-            }
+        let d3d11 = |kind, device: &Com| {
+            // SAFETY: the device is the draws', alive while their state is held, an
+            // `ID3D11Device` of `kind`.
+            let reason = unsafe { super::removed::removed_reason(kind, device.raw()) };
+            reason.cast_unsigned()
         };
         format!(
             "removed reasons: Direct3D 12 {:#010x}, D3D11On12 {:#010x}, native {:#010x}",
             state.d3d12.removed_reason().cast_unsigned(),
-            d3d11(&state.device),
-            d3d11(&state.native)
+            d3d11(Kind::D3d11On12, &state.device),
+            d3d11(Kind::D3d11, &state.native)
         )
     }
 

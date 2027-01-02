@@ -1,7 +1,6 @@
 //! HTTPS to Apple's hosts for files: the client every such request goes through ([`Client`]),
 //! and a file on Apple's CDN read at offsets by ranged requests ([`HttpRange`]): the parts of an
-//! IPSW the tool needs without downloading it, such as AVPBooter from 14.6.1's system image
-//! (avpbooter.rs). Apple's catalog of IPSWs (catalog.rs) and whole IPSWs (download.rs) come
+//! IPSW the tool needs without downloading it, its BuildManifest (signed.rs). Apple's catalog of IPSWs (catalog.rs) and whole IPSWs (download.rs) come
 //! through the same client.
 //!
 //! A request goes only to one of Apple's hosts ([`check_url`]), over HTTPS, with the fixed
@@ -47,7 +46,9 @@ pub fn check_url(url: &str) -> Result<()> {
     let rest = url
         .strip_prefix("https://")
         .with_context(|| format!("{url} is not HTTPS"))?;
-    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or_default();
+    // All before the path is the host: with a port, or a name and password before an `@`, which
+    // would put another host after them, it is none of Apple's.
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
         HOSTS.contains(&host),
         "{url} is not on Apple's hosts for IPSWs ({})",
@@ -56,7 +57,9 @@ pub fn check_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// The client requests for files go through: on Apple's hosts, or in tests a local server.
+/// The client requests for files go through: on Apple's hosts, or in tests a local server. A
+/// clone shares the client's connections.
+#[derive(Clone)]
 pub struct Client {
     agent: ureq::Agent,
     allow: fn(&str) -> Result<()>,
@@ -66,7 +69,7 @@ impl Client {
     /// For Apple's hosts over HTTPS ([`check_url`]). A request ends when its connection, its
     /// answer's head or any read of its body stalls for a minute, however long the body is.
     pub fn apple() -> Client {
-        Client::with(check_url, true)
+        Client::with(check_url, true, Duration::from_secs(60))
     }
 
     /// For a server on this host, over HTTP: the tests'.
@@ -76,31 +79,64 @@ impl Client {
             ensure!(url.starts_with("http://127.0.0.1:"), "{url} is not local");
             Ok(())
         }
-        Client::with(allow, false)
+        Client::with(allow, false, Duration::from_secs(60))
     }
 
-    fn with(allow: fn(&str) -> Result<()>, https_only: bool) -> Client {
-        let minute = Some(Duration::from_secs(60));
+    /// [`Client::local`], whose requests end where they stall for `after`: the tests' of a
+    /// stalled answer.
+    #[cfg(test)]
+    pub fn local_timing_out(after: Duration) -> Client {
+        fn allow(url: &str) -> Result<()> {
+            ensure!(url.starts_with("http://127.0.0.1:"), "{url} is not local");
+            Ok(())
+        }
+        Client::with(allow, false, after)
+    }
+
+    /// For a server on this host, over HTTPS: the tests' of a TLS failure.
+    #[cfg(test)]
+    pub fn local_tls() -> Client {
+        fn allow(url: &str) -> Result<()> {
+            ensure!(url.starts_with("https://127.0.0.1:"), "{url} is not local");
+            Ok(())
+        }
+        Client::with(allow, true, Duration::from_secs(60))
+    }
+
+    fn with(allow: fn(&str) -> Result<()>, https_only: bool, stall: Duration) -> Client {
+        let stall = Some(stall);
         let agent = ureq::Agent::config_builder()
             .user_agent(crate::USER_AGENT)
             .https_only(https_only)
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_connect(minute)
-            .timeout_recv_response(minute)
-            .timeout_per_read(minute)
+            .timeout_connect(stall)
+            .timeout_recv_response(stall)
+            .timeout_per_read(stall)
             .build()
             .into();
         Client { agent, allow }
     }
 
     /// GETs `url`, with a `Range` header where `range` is given (`bytes=0-99`), following up to
-    /// [`REDIRECTS`] redirects, each only to a URL this client allows. Answers with any status
+    /// `REDIRECTS` redirects, each only to a URL this client allows. Answers with any status
     /// but a redirect; the URL that answered, and the answer.
     pub fn get(
         &self,
         url: &str,
         range: Option<&str>,
+    ) -> Result<(String, ureq::http::Response<ureq::Body>)> {
+        self.get_if(url, range, None)
+    }
+
+    /// [`Client::get`], with an `If-Range` header where `if_range` is given: the validator (an
+    /// ETag or a date) the server gave for the file whose range is asked for, so that a server
+    /// whose file is another now answers the whole file (200) rather than the range.
+    pub fn get_if(
+        &self,
+        url: &str,
+        range: Option<&str>,
+        if_range: Option<&str>,
     ) -> Result<(String, ureq::http::Response<ureq::Body>)> {
         let mut url = url.to_owned();
         for _ in 0..=REDIRECTS {
@@ -108,6 +144,9 @@ impl Client {
             let mut req = self.agent.get(&url);
             if let Some(r) = range {
                 req = req.header("Range", r);
+            }
+            if let Some(v) = if_range {
+                req = req.header("If-Range", v);
             }
             let resp = req.call().with_context(|| format!("GET {url}"))?;
             if !resp.status().is_redirection() {
@@ -153,7 +192,8 @@ impl HttpRange {
         Self::open_with(url, Client::apple())
     }
 
-    fn open_with(url: &str, client: Client) -> Result<Self> {
+    /// [`HttpRange::open`], through `client`.
+    pub(crate) fn open_with(url: &str, client: Client) -> Result<Self> {
         (client.allow)(url)?;
         let mut s = Self {
             client,
@@ -289,6 +329,8 @@ mod tests {
         assert!(check_url("https://updates.cdn-apple.com.example.net/b.ipsw").is_err());
         assert!(check_url("https://example.com/updates.cdn-apple.com/b.ipsw").is_err());
         assert!(check_url("https://example.com#updates.cdn-apple.com").is_err());
+        assert!(check_url("https://updates.cdn-apple.com:x@example.com/b.ipsw").is_err());
+        assert!(check_url("https://updates.cdn-apple.com@example.com/b.ipsw").is_err());
     }
 
     #[test]

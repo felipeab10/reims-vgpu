@@ -84,10 +84,13 @@ pub fn kvm_nested_vmx() -> bool {
 
 /// Where this CPU's standard XSAVE layout puts the AVX-512 state components 5, 6 and 7 (the
 /// opmask, ZMM_Hi256 and Hi16_ZMM), as CPUID leaf 0xD's sub-leaves report them, where the host's OS
-/// keeps them (XCR0 bits 5-7, which KVM offers its guests only where they are set); None where it
-/// does not, and on a host other than x86-64 Linux. Intel's CPUs put them at 1088, 1152 and 1664,
-/// AMD's Zen 4 at 832, 896 and 1408.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// keeps them (XCR0 bits 5-7, which KVM and WHPX offer their guests where they are set); None where
+/// it does not, and on a host other than x86-64 Linux or Windows. Intel's CPUs put them at 1088,
+/// 1152 and 1664, AMD's Zen 4 at 832, 896 and 1408.
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
 pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
     use std::arch::x86_64::{__cpuid_count, _xgetbv};
     // CPUID.1:ECX.OSXSAVE: the OS turned XSAVE on, so XGETBV reads XCR0.
@@ -100,8 +103,11 @@ pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
 }
 
 /// Where this CPU's standard XSAVE layout puts the AVX-512 state components; None on a host other
-/// than x86-64 Linux.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+/// than x86-64 Linux or Windows.
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+)))]
 pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
     None
 }
@@ -109,7 +115,7 @@ pub fn avx512_xstate_offsets() -> Option<[u32; 3]> {
 /// The first macOS whose x86-64 guests need AVX2 of the host's CPU, which a KVM or WHPX guest's
 /// CPU has only where the host's has: QEMU drops a feature the host lacks from any CPU model.
 /// **Measured** 2026-12-03 under KVM on a Core i9-13900H, with AVX2 hidden from the guest
-/// (potluck jobs m3-max-86342 and m3-max-86386): macOS 13.7.8, 14.8.9, 15.8.2 and 26.7.2 on
+/// (potluck jobs 86342 and 86386): macOS 13.7.8, 14.8.9, 15.8.2 and 26.7.2 on
 /// reims-ctl's Skylake-Client-noTSX-IBRS line with `-avx2`, and 26.7.2 also on that line with
 /// what an Ivy Bridge lacks hidden too (FMA, BMI1, BMI2, MOVBE, LZCNT, RDSEED, ADX, SMAP,
 /// INVPCID, XSAVEC and PCID) and on IvyBridge-IBRS. In every boot the kernel starts and mounts
@@ -248,8 +254,58 @@ pub fn host_model_without_avx2() -> Option<HostModel> {
     model_without_avx2(&|f| f != "avx2" && cpuid_has(f))
 }
 
+/// The cryptographic features [`crate::vm::default_cpu_model`] leaves out, of those `has`
+/// reports, in a fixed order. None adds XSAVE state: SHA-NI works on the XMM registers, and the
+/// VEX forms of VAES and VPCLMULQDQ on YMM, which AVX's state holds. VAES and VPCLMULQDQ are the
+/// wide forms of AES-NI's and PCLMULQDQ's instructions, so each is taken only with its base
+/// instruction and AVX: the model asks those of every host, and `check` takes from the guest
+/// whichever the host lacks, so a guest never sees VAES or VPCLMULQDQ without them.
+pub fn crypto_features(has: &dyn Fn(&str) -> bool) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if has("sha-ni") {
+        out.push("sha-ni");
+    }
+    if has("vaes") && has("aes") && has("avx") {
+        out.push("vaes");
+    }
+    if has("vpclmulqdq") && has("pclmulqdq") && has("avx") {
+        out.push("vpclmulqdq");
+    }
+    out
+}
+
+/// [`crypto_features`] of this host's CPU, by CPUID; empty on hosts other than x86-64 or
+/// without those extensions.
+pub fn host_crypto_features() -> Vec<&'static str> {
+    crypto_features(&cpuid_has)
+}
+
+/// Whether this host gives VMs its CPU's AES instructions (AES-NI), by the CPU flags its OS
+/// reports: on Linux the `aes` flag of /proc/cpuinfo, from which KVM gives a guest its CPUID
+/// ([`aes_in_cpuinfo`]); on Windows CPUID's own (leaf 1, ECX bit 25). None where the flags can't
+/// be read. Never told from the CPU's model or vendor. None too on a host that is not x86-64, as
+/// Macs and arm64 Linux hosts are: there it doesn't apply, so nothing is said of it.
+pub fn host_aes() -> Option<bool> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    if cfg!(target_os = "linux") {
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+        return aes_in_cpuinfo(cpuinfo.as_deref());
+    }
+    cfg!(windows).then(|| cpuid_has("aes"))
+}
+
+/// Whether Linux's /proc/cpuinfo, `cpuinfo`, gives the CPU the `aes` flag: whether its first
+/// `flags` line lists it. None where there is no cpuinfo, or no `flags` line in it.
+fn aes_in_cpuinfo(cpuinfo: Option<&str>) -> Option<bool> {
+    let line = cpuinfo?.lines().find(|l| l.starts_with("flags"))?;
+    let (_, flags) = line.split_once(':')?;
+    Some(flags.split_whitespace().any(|f| f == "aes"))
+}
+
 /// Whether CPUID gives this host's CPU `feature`, by QEMU's name: one of those
-/// [`model_without_avx2`] asks of a host; false for another.
+/// [`model_without_avx2`] or [`host_crypto_features`] asks of a host; false for another.
 #[cfg(target_arch = "x86_64")]
 fn cpuid_has(feature: &str) -> bool {
     use std::arch::x86_64::{__cpuid, __cpuid_count};
@@ -278,6 +334,9 @@ fn cpuid_has(feature: &str) -> bool {
         "rdseed" => (7, 0, 1, 18),
         "adx" => (7, 0, 1, 19),
         "smap" => (7, 0, 1, 20),
+        "sha-ni" => (7, 0, 1, 29),
+        "vaes" => (7, 0, 2, 9),
+        "vpclmulqdq" => (7, 0, 2, 10),
         "spec-ctrl" => (7, 0, 3, 26),
         "arat" => (6, 0, 0, 2),
         "xsaveopt" => (0xd, 1, 0, 0),
@@ -327,6 +386,58 @@ fn no_avx2(needs: &str) -> Option<String> {
          built for CPUs with AVX2 alone, so the first process cannot start, and the VM restarts \
          over and over"
     ))
+}
+
+/// Whether this host's CPU can run arm64 macOS under KVM, which runs a guest on the CPU itself:
+/// whether it has pointer authentication (FEAT_PAuth, Armv8.3), which macOS's arm64e code signs and
+/// checks its pointers with, and the atomic instructions of Armv8.1 (FEAT_LSE). Both are read from
+/// what Linux's /proc/cpuinfo gives the CPU, never told from its model, so a kernel built without
+/// pointer authentication, whose KVM gives a guest none either, is one that can't. None on a host
+/// that runs arm64 VMs under anything but KVM: HVF's CPUs all have them, and TCG, which emulates
+/// the CPU, asks nothing of the host's. None too where the features can't be read.
+fn cpu_runs_arm64(host: Host) -> Option<bool> {
+    if Profile::VmappleArm64.accel(host) != "kvm" {
+        return None;
+    }
+    // The tests see a CPU's features only where they give them.
+    #[cfg(test)]
+    let cpuinfo = tests::CPUINFO.with(|c| c.borrow().clone());
+    #[cfg(not(test))]
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+    arm64_in_cpuinfo(&cpuinfo?)
+}
+
+/// Whether an arm64 Linux's /proc/cpuinfo, `cpuinfo`, gives the CPU what [`cpu_runs_arm64`] asks:
+/// `paca` and `pacg`, pointer authentication's two halves, which KVM gives a guest only together,
+/// and `atomics`, all on its first `Features` line (Linux writes each CPU the same). None where it
+/// has no such line.
+fn arm64_in_cpuinfo(cpuinfo: &str) -> Option<bool> {
+    let line = cpuinfo.lines().find(|l| l.starts_with("Features"))?;
+    let (_, features) = line.split_once(':')?;
+    let has = |f: &str| features.split_whitespace().any(|x| x == f);
+    Some(["paca", "pacg", "atomics"].into_iter().all(has))
+}
+
+/// doctor's cpu line on an arm64 Linux host: whether its CPU runs arm64 macOS
+/// ([`cpu_runs_arm64`]), and what is said of it. None where there is nothing to say.
+pub fn arm64_cpu_line(host: Host) -> Option<(bool, String)> {
+    cpu_runs_arm64(host).map(|runs| {
+        let fine = || "pointer authentication and LSE atomics".into();
+        (runs, arm64_cpu_problem(host).unwrap_or_else(fine))
+    })
+}
+
+/// Why no arm64 VM runs on this host, where that is its CPU's doing ([`cpu_runs_arm64`]), and
+/// where one would.
+pub fn arm64_cpu_problem(host: Host) -> Option<String> {
+    (cpu_runs_arm64(host) == Some(false)).then(|| {
+        "arm64 macOS needs a CPU with pointer authentication (Armv8.3) and LSE atomics, and Linux \
+         doesn't list both for this one. KVM runs macOS on the CPU itself, so an arm64 VM can't \
+         start on this computer. It can on an Apple silicon Mac, on an arm64 Linux computer whose \
+         /proc/cpuinfo lists paca, pacg and atomics, and, much slower, on an x86-64 one, where \
+         QEMU emulates the CPU"
+            .into()
+    })
 }
 
 /// The host CPU's brand string, as CPUID's leaves 0x80000002 to 0x80000004 give it, without the
@@ -393,20 +504,25 @@ pub fn has_screen(_env: &BTreeMap<String, String>) -> bool {
     crate::os::desktop_shown()
 }
 
-impl fmt::Display for Host {
+impl fmt::Display for Os {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let os = match self.os {
+        f.write_str(match self {
             Os::Mac => "macOS",
             Os::Linux => "Linux",
             Os::Windows => "Windows",
             Os::Other => std::env::consts::OS,
-        };
+        })
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let arch = match self.arch {
             Arch::Aarch64 => "arm64",
             Arch::X86_64 => "x86-64",
             Arch::Other => std::env::consts::ARCH,
         };
-        write!(f, "{os} on {arch}")
+        write!(f, "{} on {arch}", self.os)
     }
 }
 
@@ -472,6 +588,25 @@ impl Profile {
         }
     }
 
+    /// Why no VM of it starts on `host`, where that is the Windows Hypervisor Platform's doing
+    /// ([`whpx_problem`]), which `whpx` asks (`crate::os::whpx_present`).
+    pub fn whpx_problem(self, host: Host, whpx: impl Fn() -> Option<bool>) -> Option<&'static str> {
+        (self.accel(host) == "whpx")
+            .then(whpx)
+            .and_then(whpx_problem)
+    }
+
+    /// Why no VM of it starts on `host`, where that is KVM's doing: /dev/kvm doesn't open
+    /// ([`open_kvm`]), and what mends that ([`kvm_fix`]).
+    pub fn kvm_problem(self, host: Host) -> Option<String> {
+        if host.os != Os::Linux || self.accel(host) != "kvm" {
+            return None;
+        }
+        let e = open_kvm().err()?;
+        let fix = kvm_fix(host, &e);
+        Some(format!("/dev/kvm cannot be opened ({e}): {fix}"))
+    }
+
     /// QEMU's `-accel` for it on `host`: [`Profile::accel`] with its options. An arm64 guest runs
     /// with the GIC in the kernel on HVF, and on TCG a thread for each vCPU; these are the options
     /// Ambrosia's boot check runs it with (firmware/ambrosia/check-boot.sh).
@@ -481,6 +616,16 @@ impl Profile {
             (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",
             (_, accel) => accel,
         }
+    }
+
+    /// An arm64 VM's CPU on `host` as QEMU's `-cpu` names it, None where it is the machine's own:
+    /// under HVF and KVM the host's CPU, which signs pointers itself. An x86-64 host has no
+    /// pointer authentication, and working out each signature takes a tenth of the vCPUs' time,
+    /// so there the VM's CPU signs with nothing: the guest runs as it does on an arm64 host, and
+    /// a forged pointer is not caught. On an arm64 host pointers are signed whatever runs the VM.
+    pub fn emulated_cpu(self, host: Host) -> Option<&'static str> {
+        (self == Profile::VmappleArm64 && self.accel(host) == "tcg" && host.arch == Arch::X86_64)
+            .then_some("max,pauth-null=on")
     }
 
     /// Whether the guest's RAM must be a shared memfd: the library on Linux builds its views of
@@ -497,17 +642,69 @@ impl Profile {
     }
 
     /// Whether QEMU takes all of the guest's RAM from the host as it starts, so a host short of
-    /// memory ends a start: the x86-64 machine's memfd is allocated whole on Linux (`prealloc`,
-    /// [`crate::qemu`]'s module doc), and either machine's section committed whole on Windows.
-    /// The arm64 machine's memfd is allocated as the guest touches it.
+    /// memory ends a start: either machine's memfd is allocated whole on Linux (`prealloc`,
+    /// [`crate::qemu`]'s module doc), and its section committed whole on Windows. On a Mac the RAM
+    /// is allocated as the guest touches it.
     pub fn ram_whole_at_start(self, host: Host) -> bool {
-        self.section_ram(host) || (self == Profile::Q35X86_64 && self.memfd_ram(host))
+        self.section_ram(host) || self.memfd_ram(host)
     }
 
     /// Whether a Vulkan GPU can be chosen: the library runs on the host's Vulkan GPUs on Linux
     /// and Windows, and on a Mac on Mesa's KosmicKrisp, over the Mac's one GPU.
     pub fn gpu_choice(self, host: Host) -> bool {
         matches!(host.os, Os::Linux | Os::Windows)
+    }
+}
+
+/// Opens /dev/kvm as QEMU does, to read and write.
+#[cfg(not(test))]
+pub fn open_kvm() -> std::io::Result<()> {
+    let mut how = std::fs::OpenOptions::new();
+    how.read(true).write(true).open("/dev/kvm").map(drop)
+}
+
+/// The tests' [`open_kvm`], which fails only where they say so ([`tests::with_no_kvm`]).
+#[cfg(test)]
+pub fn open_kvm() -> std::io::Result<()> {
+    match tests::KVM.with(|k| k.get()) {
+        Some(why) => Err(why.into()),
+        None => Ok(()),
+    }
+}
+
+/// What mends an open of /dev/kvm on `host` that failed with `e`.
+pub fn kvm_fix(host: Host, e: &std::io::Error) -> &'static str {
+    match e.kind() {
+        std::io::ErrorKind::PermissionDenied => {
+            "add yourself to the kvm group (sudo usermod -aG kvm $USER) and log in again"
+        }
+        // No /dev/kvm, or no KVM behind it.
+        _ if host.arch == Arch::X86_64 => {
+            "turn on virtualization (Intel VT-x, or AMD-V, also named SVM) in this host's firmware \
+             (BIOS/UEFI) settings; where it is on, load KVM (sudo modprobe kvm_intel, or kvm_amd \
+             on an AMD CPU)"
+        }
+        _ => "use a kernel with KVM, on a host whose firmware leaves virtualization to it",
+    }
+}
+
+/// What is wrong with the Windows Hypervisor Platform by its answer `present`
+/// (`crate::os::whpx_present`), and what turns it on; None where a hypervisor runs. `reims-ctl
+/// doctor` says it, and so does a VM's start, whose QEMU would say "WHPX: No accelerator found"
+/// alone.
+pub fn whpx_problem(present: Option<bool>) -> Option<&'static str> {
+    match present {
+        Some(true) => None,
+        Some(false) => Some(
+            "the Windows Hypervisor Platform is on, but no hypervisor runs: restart Windows if \
+             you have just turned it on; otherwise turn virtualization (VT-x or AMD-V) on in the \
+             PC's firmware settings",
+        ),
+        None => Some(
+            "the Windows Hypervisor Platform, which x86-64 VMs run on, is off: turn it on in \
+             Windows Features (optionalfeatures), then restart Windows. If you have just turned \
+             it on, it works after the restart",
+        ),
     }
 }
 
@@ -533,12 +730,103 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
+    thread_local! {
+        /// What /proc/cpuinfo says to [`cpu_runs_arm64`] on this test's thread:
+        /// [`with_arm64_features`].
+        pub(crate) static CPUINFO: std::cell::RefCell<Option<String>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    thread_local! {
+        /// How an open of /dev/kvm fails on this test's thread, where set: [`with_no_kvm`].
+        pub(crate) static KVM: std::cell::Cell<Option<std::io::ErrorKind>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// Runs `f` on a host whose /dev/kvm doesn't open, for `why`, on this thread.
+    pub(crate) fn with_no_kvm<T>(why: std::io::ErrorKind, f: impl FnOnce() -> T) -> T {
+        let old = KVM.with(|k| k.replace(Some(why)));
+        let out = f();
+        KVM.with(|k| k.set(old));
+        out
+    }
+
+    /// Runs `f` on a CPU to which Linux gives `features`, for [`cpu_runs_arm64`] on this thread.
+    pub(crate) fn with_arm64_features<T>(features: &str, f: impl FnOnce() -> T) -> T {
+        let cpuinfo = format!("processor\t: 0\nBogoMIPS\t: 108.00\nFeatures\t: {features}\n");
+        let old = CPUINFO.with(|c| c.replace(Some(cpuinfo)));
+        let out = f();
+        CPUINFO.with(|c| *c.borrow_mut() = old);
+        out
+    }
+
+    /// The features Linux lists for a CPU of Armv8.2 (a Cortex-A76's), which has no pointer
+    /// authentication, and for one that has it (a Cortex-X4's, in part).
+    pub(crate) const ARMV8_2: &str = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp \
+                                      asimdhp cpuid asimdrdm lrcpc dcpop asimddp";
+    pub(crate) const ARMV9: &str = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp \
+                                    asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop paca pacg";
+
+    /// An arm64 Linux host's CPU runs arm64 macOS where /proc/cpuinfo lists both halves of pointer
+    /// authentication and the atomics; without any one of them it doesn't, and the reason says
+    /// what is missing and where an arm64 VM runs. Nothing is said of a cpuinfo with no features
+    /// in it, nor on a host whose arm64 VMs run under HVF or TCG, whatever its CPU has.
+    #[test]
+    fn an_arm64_linux_cpu_without_pointer_authentication_runs_no_arm64_macos() {
+        let on = |os, arch, features: &str| {
+            with_arm64_features(features, || arm64_cpu_problem(Host { os, arch }))
+        };
+        assert_eq!(on(Os::Linux, Arch::Aarch64, ARMV9), None);
+        let why = on(Os::Linux, Arch::Aarch64, ARMV8_2).expect("refused");
+        for word in [
+            "pointer authentication",
+            "KVM",
+            "Apple silicon Mac",
+            "x86-64",
+        ] {
+            assert!(why.contains(word), "{why}");
+        }
+        for lacks in ["paca", "pacg", "atomics"] {
+            let others: Vec<&str> = (ARMV9.split_whitespace()).filter(|f| *f != lacks).collect();
+            let why = on(Os::Linux, Arch::Aarch64, &others.join(" "));
+            assert!(why.is_some(), "{lacks}");
+        }
+        for (os, arch) in [
+            (Os::Mac, Arch::Aarch64),
+            (Os::Linux, Arch::X86_64),
+            (Os::Windows, Arch::X86_64),
+        ] {
+            assert_eq!(on(os, arch, ARMV8_2), None);
+        }
+        assert_eq!(arm64_in_cpuinfo("processor\t: 0\n"), None);
+        let linux = Host {
+            os: Os::Linux,
+            arch: Arch::Aarch64,
+        };
+        assert_eq!(arm64_cpu_line(linux), None, "no cpuinfo");
+    }
+
     /// Runs `f` with [`has_avx2`] answering `avx2` on this thread: a fake of the CPU's features.
     pub(crate) fn with_avx2<T>(avx2: Option<bool>, f: impl FnOnce() -> T) -> T {
         let old = AVX2.with(|a| a.replace(Some(avx2)));
         let out = f();
         AVX2.with(|a| *a.borrow_mut() = old);
         out
+    }
+
+    /// A Linux host gives VMs AES where its /proc/cpuinfo's flags list `aes`, and none where they
+    /// don't, `vaes` alone among them; where there is no cpuinfo, or no flags line in it, that
+    /// can't be told.
+    #[test]
+    fn the_host_s_aes_is_read_from_its_cpu_flags() {
+        let aes = |flags: &str| {
+            let cpuinfo = format!("processor\t: 0\nflags\t\t: {flags}\nbugs\t\t: none\n");
+            aes_in_cpuinfo(Some(&cpuinfo))
+        };
+        assert_eq!(aes("fpu sse2 aes avx"), Some(true));
+        assert_eq!(aes("fpu sse2 avx vaes"), Some(false));
+        assert_eq!(aes_in_cpuinfo(Some("processor\t: 0\n")), None);
+        assert_eq!(aes_in_cpuinfo(None), None);
     }
 
     /// An x86-64 VM of macOS 13 or later is refused on a CPU without AVX2, naming AVX2, the CPU
@@ -662,6 +950,80 @@ pub(crate) mod tests {
         assert_eq!(model_without_avx2(&|f| haswell.contains(&f)), None);
     }
 
+    #[test]
+    fn crypto_features_follow_host_cpuid_and_prerequisites() {
+        let pick = |has: &[&str]| crypto_features(&|f| has.contains(&f));
+        assert!(pick(&[]).is_empty());
+        assert!(pick(&["avx", "aes", "pclmulqdq"]).is_empty());
+        assert_eq!(pick(&["sha-ni"]), ["sha-ni"]);
+        assert_eq!(
+            pick(&["avx", "aes", "pclmulqdq", "sha-ni", "vaes", "vpclmulqdq"]),
+            ["sha-ni", "vaes", "vpclmulqdq"]
+        );
+        assert!(pick(&["vaes", "aes"]).is_empty());
+        assert!(pick(&["vaes", "avx"]).is_empty());
+        assert!(pick(&["vpclmulqdq", "pclmulqdq"]).is_empty());
+        assert!(pick(&["vpclmulqdq", "avx"]).is_empty());
+
+        // The live answer is the host CPU's: on x86-64 the features std's own CPUID detection
+        // finds (which names SHA-NI `sha`), with the same prerequisites, so a bit missed or added
+        // fails here; on another host, none.
+        let live = host_crypto_features();
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::is_x86_feature_detected;
+            let mut cpuid = Vec::new();
+            if is_x86_feature_detected!("sha") {
+                cpuid.push("sha-ni");
+            }
+            if is_x86_feature_detected!("vaes")
+                && is_x86_feature_detected!("aes")
+                && is_x86_feature_detected!("avx")
+            {
+                cpuid.push("vaes");
+            }
+            if is_x86_feature_detected!("vpclmulqdq")
+                && is_x86_feature_detected!("pclmulqdq")
+                && is_x86_feature_detected!("avx")
+            {
+                cpuid.push("vpclmulqdq");
+            }
+            assert_eq!(live, cpuid);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(live.is_empty());
+    }
+
+    /// This host's AVX-512 state offsets: none where its XCR0 lacks bits 5 to 7 or the host is
+    /// not x86-64 Linux or Windows, and where it has them, the opmask's, ZMM_Hi256's and
+    /// Hi16_ZMM's, each past the one before, as both Intel's layout and Zen 4's put them.
+    #[test]
+    fn avx512_state_offsets_ascend_where_xcr0_has_them_and_are_none_elsewhere() {
+        let live = avx512_xstate_offsets();
+        #[cfg(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        ))]
+        {
+            use std::arch::x86_64::{__cpuid_count, _xgetbv};
+            let osxsave = __cpuid_count(1, 0).ecx & (1 << 27) != 0;
+            // SAFETY: XGETBV is valid when OSXSAVE is set.
+            let xcr0_has_them = osxsave && (unsafe { _xgetbv(0) } & 0xe0 == 0xe0);
+            match live {
+                Some(o) => {
+                    assert!(xcr0_has_them, "{o:?}");
+                    assert!(0 < o[0] && o[0] < o[1] && o[1] < o[2], "{o:?}");
+                }
+                None => assert!(!xcr0_has_them),
+            }
+        }
+        #[cfg(not(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        )))]
+        assert_eq!(live, None);
+    }
+
     /// Runs `f` with [`cpu_brand`] answering `brand` on this thread.
     pub(crate) fn with_cpu_brand<T>(brand: Option<&str>, f: impl FnOnce() -> T) -> T {
         let old = BRAND.with(|b| b.replace(Some(brand.map(String::from))));
@@ -706,8 +1068,10 @@ pub(crate) mod tests {
         let arm = Profile::VmappleArm64;
         assert_eq!(arm.accel(linux), "tcg");
         assert_eq!(arm.accel_arg(linux), "tcg,thread=multi");
+        assert_eq!(arm.emulated_cpu(linux), Some("max,pauth-null=on"));
+        assert_eq!(Profile::Q35X86_64.emulated_cpu(linux), None);
         assert!(arm.memfd_ram(linux) && arm.gpu_choice(linux));
-        assert!(!arm.ram_whole_at_start(linux));
+        assert!(arm.ram_whole_at_start(linux));
         assert!(arm.describe(linux).ends_with("emulated by TCG)"));
         for os in [Os::Mac, Os::Linux] {
             let host = Host {
@@ -733,10 +1097,12 @@ pub(crate) mod tests {
         assert_eq!(arm.accel(mac), "hvf");
         assert_eq!(arm.accel_arg(mac), "hvf,kernel-irqchip=on");
         assert!(!arm.memfd_ram(mac) && !arm.gpu_choice(mac));
+        assert!(!arm.ram_whole_at_start(mac));
         assert!(arm.describe(mac).ends_with("HVF)"));
         assert_eq!(arm.accel(arm_linux), "kvm");
         assert_eq!(arm.accel_arg(arm_linux), "kvm");
         assert!(arm.memfd_ram(arm_linux) && arm.gpu_choice(arm_linux));
+        assert!(arm.ram_whole_at_start(arm_linux));
         assert!(arm.describe(arm_linux).ends_with("KVM)"));
         assert_eq!(
             arm.qemu_binary(),
@@ -746,6 +1112,14 @@ pub(crate) mod tests {
                 "qemu-system-aarch64"
             }
         );
+        // Pointer authentication is the host's on every arm64 host, one without KVM or HVF too.
+        for os in [Os::Mac, Os::Linux, Os::Windows, Os::Other] {
+            let host = Host {
+                os,
+                arch: Arch::Aarch64,
+            };
+            assert_eq!(arm.emulated_cpu(host), None, "{os:?}");
+        }
         for (os, arch) in [
             (Os::Mac, Arch::X86_64),
             (Os::Windows, Arch::Aarch64),
@@ -774,6 +1148,7 @@ pub(crate) mod tests {
         assert!(q35.describe(windows).ends_with("WHPX)"));
         assert_eq!(arm.accel(windows), "tcg");
         assert_eq!(arm.accel_arg(windows), "tcg,thread=multi");
+        assert_eq!(arm.emulated_cpu(windows), Some("max,pauth-null=on"));
         assert!(arm.section_ram(windows) && !arm.memfd_ram(windows));
         assert!(arm.ram_whole_at_start(windows));
         assert!(arm.gpu_choice(windows));

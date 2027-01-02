@@ -31,48 +31,75 @@
 //! - a create over one (a texture over a refused buffer, a view of a refused texture) is refused
 //!   too, and stands refused in turn.
 //!
-//! The command buffer completes as it would have: what Metal fails it for, it fails for, and
-//! nothing else. An id that names nothing the host ever held is a guest protocol error as before,
-//! and faults its command buffer.
+//! The rest of the command buffer runs, its signals of events among them, and the platform
+//! completes it as it would have; its completion then tells the guest it named a refused object
+//! (`GraphicsDecoder::note_refused_named`), where the platform completed it with no error of its
+//! own: with Metal's out-of-memory error (`MTLCommandBufferErrorOutOfMemory`, under
+//! `RGFX_CB_INTERNAL`) where any object it named was refused for memory ([`Cause::Memory`]), else
+//! with Metal's invalid-resource error (`RGFX_CB_INVALID_RESOURCE`). A platform error stands
+//! over it. Every op that names one is a naming, a binding no draw reads among them. An id that
+//! names nothing the host ever held is a guest protocol error as before, and faults its command
+//! buffer.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use reims_vgpu_graphics::wire::{
-    RGFX_CMD_BUFFER_AT_OFFSET, RGFX_CMD_BUFFER_CREATE, RGFX_CMD_BUFFER_MANAGED_AT_OFFSET,
-    RGFX_CMD_BUFFER_OVER_HOST_MEMORY, RGFX_CMD_BUFFER_OVER_PAGES,
-    RGFX_CMD_BUFFER_OVER_SURFACE_PAGES, RGFX_CMD_COMPUTE_PIPELINE_CREATE,
-    RGFX_CMD_DEPTH_STENCIL_CREATE, RGFX_CMD_EVENT_CREATE, RGFX_CMD_FENCE_CREATE,
-    RGFX_CMD_HEAP_CREATE, RGFX_CMD_HEAP_OVER_HOST_MEMORY, RGFX_CMD_HEAP_OVER_PAGES,
-    RGFX_CMD_HEAP_OVER_POOL, RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER, RGFX_CMD_MANAGED_BUFFER_CREATE,
-    RGFX_CMD_MANAGED_TEXTURE_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
-    RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_SAMPLER_CREATE, RGFX_CMD_SHARED_EVENT_CREATE,
-    RGFX_CMD_SHARED_TEXTURE_CREATE, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_BUFFER,
-    RGFX_CMD_TEXTURE_FROM_IOSURFACE, RGFX_CMD_TEXTURE_VIEW, RGFX_CMD_VIDEO_SESSION_CREATE,
-    RgfxObjectCreate,
+    RGFX_CMD_QUEUE_CREATE, RGFX_CMD_SHARED_EVENT_CREATE, RgfxObjectCreate,
 };
+use reims_vgpu_vulkan::core::platform::render::RenderStage;
 use reims_vgpu_vulkan::core::raise::{Origin, Raise, RaiseResult};
 
 use super::read;
+use super::record::is_create;
+use crate::graphics::create_waits::is_pipeline_create;
 
 /// The site of [`reference()`]'s raise.
 const SITE: &str = "rgfx.decode.refused";
+
+/// The site of [`reference()`]'s raise for an object refused for memory ([`Cause::Memory`]).
+const SITE_MEMORY: &str = "rgfx.decode.refused.memory";
 
 /// The degradation code of a use of an object whose posted create the host refused: what named
 /// it is dropped, counted per use ([`Refused::used`]).
 pub(crate) const REFUSED_OBJECT_NAMED: &str = "refused-object-named";
 
-/// What an id whose posted create the host refused stands for: the create's message type.
+/// What a posted create the host refused was refused for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cause {
+    /// Memory: the platform's device or host memory ran out, or it refused an import of the
+    /// host's memory ([`super::DecodeError::OutOfMemory`]).
+    Memory,
+    /// Anything else: a refusal of Metal's or of the platform's own, a gap or a limit, a create
+    /// over a refused object among them.
+    Other,
+}
+
+impl Cause {
+    /// What a command buffer that named an object refused for this, and objects refused for
+    /// `was` before it, is told: memory's where any was refused for memory.
+    pub(crate) fn worse(self, was: Option<Cause>) -> Cause {
+        match (self, was) {
+            (Cause::Memory, _) | (_, Some(Cause::Memory)) => Cause::Memory,
+            _ => Cause::Other,
+        }
+    }
+}
+
+/// What an id whose posted create the host refused stands for: the create's message type, and
+/// what it was refused for.
 #[derive(Debug)]
 pub(crate) struct Refused {
     /// The create's message type (`RGFX_CMD_*`).
     pub(crate) kind: u32,
+    /// What the create was refused for.
+    pub(crate) cause: Cause,
 }
 
 impl Refused {
-    /// The object a create of message type `kind` would have made.
-    pub(crate) fn of(kind: u32) -> Self {
-        Refused { kind }
+    /// The object a create of message type `kind`, refused for `cause`, would have made.
+    pub(crate) fn of(kind: u32, cause: Cause) -> Self {
+        Refused { kind, cause }
     }
 
     /// Whether the create was a shared event's.
@@ -83,13 +110,13 @@ impl Refused {
     /// Notes a use of `obj_id`, which stands for it: counted ([`REFUSED_OBJECT_NAMED`]), and
     /// logged once a boot, the rest at debug (docs/conventions.md).
     pub(crate) fn used(&self, obj_id: u64) {
-        reims_vgpu_vulkan::answer::count_kind(REFUSED_OBJECT_NAMED);
-        log::warn!(
-            target: "reims_vgpu::graphics",
+        reims_vgpu_vulkan::counted_warn!(
+            REFUSED_OBJECT_NAMED,
             "object {obj_id:#x}, whose create (type {:#x}) the host refused, is named: what names \
-             it is dropped, and its command buffers go on ({REFUSED_OBJECT_NAMED}; the rest are \
-             counted)",
-            self.kind
+             it is dropped, and its command buffers run the rest and fail with the error of its \
+             cause, {:?}",
+            self.kind,
+            self.cause
         );
     }
 
@@ -98,18 +125,22 @@ impl Refused {
     #[inline(never)]
     pub(crate) fn reference(&self, obj_id: u64) -> Raise {
         self.used(obj_id);
-        reference(obj_id)
+        reference(obj_id, self.cause)
     }
 }
 
-/// The raise of a resolver that met `obj_id`, which stands for a refused object: the op that
-/// named it is dropped where the command buffer's walk takes it ([`is_refused`]), and elsewhere
-/// it is refused as any other raise is. Out of line, as is [`Refused::reference`], so no
-/// resolver's own code holds its detail's formatting.
+/// The raise of a resolver that met `obj_id`, which stands for an object refused for `cause`: the
+/// op that named it is dropped where the command buffer's walk takes it ([`is_refused`]), and
+/// elsewhere it is refused as any other raise is; its site says the cause. Out of line,
+/// as is [`Refused::reference`], so no resolver's own code holds its detail's formatting.
 #[cold]
 #[inline(never)]
-pub(crate) fn reference(obj_id: u64) -> Raise {
-    Raise::foreign(SITE).with_detail(format_args!(
+pub(crate) fn reference(obj_id: u64, cause: Cause) -> Raise {
+    let site = match cause {
+        Cause::Memory => SITE_MEMORY,
+        Cause::Other => SITE,
+    };
+    Raise::foreign(site).with_detail(format_args!(
         "an op named object {obj_id:#x}, whose create the host refused"
     ))
 }
@@ -147,7 +178,16 @@ pub(crate) fn lacking_pages(obj_id: u64) -> Raise {
 /// or of a cache's buffer refused its memory ([`out_of_memory()`]) or lacking its pages
 /// ([`lacking_pages()`]).
 pub(crate) fn is_refused(raise: &Raise) -> bool {
-    raise.origin() == Origin::Boundary(SITE)
+    matches!(raise.origin(), Origin::Boundary(site) if site == SITE || site == SITE_MEMORY)
+}
+
+/// What the object `raise`, one [`is_refused`] takes, named was refused for: memory where its
+/// [`reference()`] said so, anything else otherwise.
+pub(crate) fn cause_of(raise: &Raise) -> Cause {
+    match raise.origin() {
+        Origin::Boundary(site) if site == SITE_MEMORY => Cause::Memory,
+        _ => Cause::Other,
+    }
 }
 
 /// `got`, a nil-allowed resolve, with an object whose create the host refused resolved to nil:
@@ -186,41 +226,12 @@ pub(crate) fn some_or_nil<T>(got: RaiseResult<T>) -> RaiseResult<Option<T>> {
 pub(crate) fn posted_create(message: &[u8]) -> Option<(u32, u64)> {
     let m = read::<RgfxObjectCreate>(message)?;
     let kind = m.header.r#type;
-    let posted = matches!(
-        kind,
-        RGFX_CMD_EVENT_CREATE
-            | RGFX_CMD_FENCE_CREATE
-            | RGFX_CMD_SHARED_EVENT_CREATE
-            | RGFX_CMD_SAMPLER_CREATE
-            | RGFX_CMD_DEPTH_STENCIL_CREATE
-            | RGFX_CMD_BUFFER_CREATE
-            | RGFX_CMD_BUFFER_OVER_HOST_MEMORY
-            | RGFX_CMD_BUFFER_OVER_SURFACE_PAGES
-            | RGFX_CMD_BUFFER_MANAGED_AT_OFFSET
-            | RGFX_CMD_MANAGED_BUFFER_CREATE
-            | RGFX_CMD_BUFFER_OVER_PAGES
-            | RGFX_CMD_BUFFER_AT_OFFSET
-            | RGFX_CMD_HEAP_CREATE
-            | RGFX_CMD_HEAP_OVER_HOST_MEMORY
-            | RGFX_CMD_HEAP_OVER_PAGES
-            | RGFX_CMD_HEAP_OVER_POOL
-            | RGFX_CMD_TEXTURE_CREATE
-            | RGFX_CMD_SHARED_TEXTURE_CREATE
-            | RGFX_CMD_MANAGED_TEXTURE_CREATE
-            | RGFX_CMD_TEXTURE_VIEW
-            | RGFX_CMD_TEXTURE_FROM_BUFFER
-            | RGFX_CMD_LINEAR_TEXTURE_FROM_BUFFER
-            | RGFX_CMD_TEXTURE_FROM_IOSURFACE
-            | RGFX_CMD_VIDEO_SESSION_CREATE
-            | RGFX_CMD_RENDER_PIPELINE_CREATE
-            | RGFX_CMD_MESH_RENDER_PIPELINE_CREATE
-            | RGFX_CMD_COMPUTE_PIPELINE_CREATE
-    );
-    (posted && m.obj_id != 0).then_some((kind, m.obj_id))
+    let made = is_create(kind) && kind != RGFX_CMD_QUEUE_CREATE;
+    ((made || is_pipeline_create(kind)) && m.obj_id != 0).then_some((kind, m.obj_id))
 }
 
 /// The stage of an encoder a binding is made for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) enum Stage {
     Vertex,
     Fragment,
@@ -232,6 +243,18 @@ pub(crate) enum Stage {
     Kernel,
     /// The encoder's own state: its pipeline, its depth/stencil state, its tessellation factors.
     Encoder,
+}
+
+impl From<RenderStage> for Stage {
+    fn from(stage: RenderStage) -> Self {
+        match stage {
+            RenderStage::Vertex => Self::Vertex,
+            RenderStage::Fragment => Self::Fragment,
+            RenderStage::Tile => Self::Tile,
+            RenderStage::Object => Self::Object,
+            RenderStage::Mesh => Self::Mesh,
+        }
+    }
 }
 
 /// What a binding binds.
@@ -291,11 +314,8 @@ pub(crate) struct Marks {
     /// Whether `slots` holds any.
     held: Cell<bool>,
     /// Whether the encoder's draws and dispatches are dropped ([`Self::drops_draws`]), kept where
-    /// `slots` and `skipped` change.
+    /// `slots` changes.
     drops: Cell<bool>,
-    /// The encoder's later ops are all dropped: a predication's start named a refused buffer, so
-    /// its ends and what lies between them have nothing to pair with.
-    skipped: Cell<bool>,
 }
 
 /// A binding, in the op's own function: `$got`, the resolve of an object to bind at `$slot` of
@@ -373,23 +393,11 @@ impl Marks {
         let mut slots = self.slots.borrow_mut();
         slots.remove(&slot);
         self.held.set(!slots.is_empty());
-        let drops = self.skipped.get() || slots.iter().any(Slot::drops_draws);
-        self.drops.set(drops);
+        self.drops.set(slots.iter().any(Slot::drops_draws));
     }
 
-    /// The encoder's later ops are all dropped.
-    pub(crate) fn skip_rest(&self) {
-        self.skipped.set(true);
-        self.drops.set(true);
-    }
-
-    /// Whether the encoder's later ops are all dropped ([`Self::skip_rest`]).
-    pub(crate) fn skips(&self) -> bool {
-        self.skipped.get()
-    }
-
-    /// Whether an op that draws or dispatches is dropped: the encoder's later ops are, or a slot of
-    /// its own state holds a refused object ([`Slot::drops_draws`]).
+    /// Whether an op that draws or dispatches is dropped: a slot of the encoder's own state holds a
+    /// refused object ([`Slot::drops_draws`]).
     #[inline]
     pub(crate) fn drops_draws(&self) -> bool {
         self.drops.get()
@@ -399,6 +407,12 @@ impl Marks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reims_vgpu_graphics::wire::{
+        RGFX_CMD_BUFFER_CREATE, RGFX_CMD_COMMAND_BUFFER, RGFX_CMD_LIBRARY_CREATE,
+        RGFX_CMD_MANAGED_BUFFER_CREATE, RGFX_CMD_MESH_RENDER_PIPELINE_CREATE,
+        RGFX_CMD_RENDER_PIPELINE_CREATE, RGFX_CMD_TEXTURE_CREATE, RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+        RgfxMsgHeader,
+    };
 
     /// A binding of `got` at `slot` of `marks`, as an op makes one ([`bind!`]).
     fn binding<T>(
@@ -407,37 +421,6 @@ mod tests {
         got: RaiseResult<Option<T>>,
     ) -> RaiseResult<Option<T>> {
         Ok(bind!(marks, slot, got))
-    }
-
-    /// Each use of a refused object is counted ([`REFUSED_OBJECT_NAMED`]), and logged at WARN
-    /// once a boot, the rest at debug: three uses of two objects make one line.
-    #[test]
-    fn each_use_of_a_refused_object_is_counted_and_logged_once() {
-        use reims_vgpu_vulkan::core::logging;
-        use reims_vgpu_vulkan::core::sync::Mutex;
-        use std::sync::Arc;
-
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let seen = Arc::clone(&lines);
-        assert!(logging::set_hook(
-            log::LevelFilter::Warn,
-            Box::new(move |_, _, message| seen.lock().push(message.to_owned())),
-        ));
-        let before = crate::platform::counted(REFUSED_OBJECT_NAMED);
-        let (buffer, texture) = (
-            Refused::of(RGFX_CMD_BUFFER_CREATE),
-            Refused::of(RGFX_CMD_TEXTURE_CREATE),
-        );
-        buffer.used(5);
-        buffer.used(5);
-        assert!(is_refused(&texture.reference(6)));
-        logging::clear_hook();
-        assert_eq!(crate::platform::counted(REFUSED_OBJECT_NAMED) - before, 3);
-        let lines = lines.lock().clone();
-        let said = (lines.iter())
-            .filter(|line| line.contains("the host refused, is named"))
-            .count();
-        assert_eq!(said, 1, "{lines:?}");
     }
 
     /// A binding of a refused object binds nil and marks its slot; a binding of another object, or
@@ -449,7 +432,10 @@ mod tests {
         let slot = Slot::state(Bound::Pipeline);
         let other = Slot::new(Stage::Fragment, Bound::Texture, 1);
         assert!(!marks.drops_draws());
-        assert_eq!(binding::<u32>(&marks, slot, Err(reference(7))), Ok(None));
+        assert_eq!(
+            binding::<u32>(&marks, slot, Err(reference(7, Cause::Other))),
+            Ok(None)
+        );
         assert!(marks.holds(slot) && marks.drops_draws());
         assert_eq!(binding(&marks, other, Ok(Some(&1u32))), Ok(Some(&1)));
         assert!(marks.holds(slot), "a binding elsewhere ends no mark");
@@ -469,7 +455,10 @@ mod tests {
             Slot::new(Stage::Kernel, Bound::Sampler, 1),
         ];
         for slot in resources {
-            assert_eq!(binding::<u32>(&marks, slot, Err(reference(7))), Ok(None));
+            assert_eq!(
+                binding::<u32>(&marks, slot, Err(reference(7, Cause::Other))),
+                Ok(None)
+            );
             assert!(marks.holds(slot));
         }
         assert!(!marks.drops_draws());
@@ -479,7 +468,10 @@ mod tests {
             Bound::TessellationFactors,
         ] {
             let state = Slot::state(bound);
-            assert_eq!(binding::<u32>(&marks, state, Err(reference(8))), Ok(None));
+            assert_eq!(
+                binding::<u32>(&marks, state, Err(reference(8, Cause::Other))),
+                Ok(None)
+            );
             assert!(marks.drops_draws());
             assert_eq!(binding(&marks, state, Ok(Some(&1u32))), Ok(Some(&1)));
             assert!(!marks.drops_draws());
@@ -501,7 +493,10 @@ mod tests {
     /// A use list's entry of a refused object is nil, and any other answer stands.
     #[test]
     fn a_use_list_entry_of_a_refused_object_is_nil() {
-        assert_eq!(some_or_nil::<u32>(Err(reference(9))), Ok(None));
+        assert_eq!(
+            some_or_nil::<u32>(Err(reference(9, Cause::Other))),
+            Ok(None)
+        );
         assert_eq!(some_or_nil(Ok(3u32)), Ok(Some(3)));
         let other = Raise::foreign("rgfx.decode.object");
         assert_eq!(or_nil::<u32>(Err(other.clone())), Err(other));
@@ -511,17 +506,10 @@ mod tests {
     /// command buffer, do not.
     #[test]
     fn only_posted_creates_stand_refused() {
-        use reims_vgpu_graphics::wire::{
-            RGFX_CMD_COMMAND_BUFFER, RGFX_CMD_LIBRARY_CREATE, RGFX_CMD_QUEUE_CREATE, RgfxMsgHeader,
-        };
         use zerocopy::IntoBytes;
         let create = |r#type, obj_id| {
             RgfxObjectCreate {
-                header: RgfxMsgHeader {
-                    r#type,
-                    size: 0,
-                    seqno: 0,
-                },
+                header: RgfxMsgHeader::of(r#type, 0, 0),
                 obj_id,
             }
             .as_bytes()

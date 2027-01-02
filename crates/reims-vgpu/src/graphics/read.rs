@@ -1,5 +1,6 @@
-//! [`DisplayRead`]: what a graphics device's display shows, read back for the host
-//! ([`super::GraphicsDevice::read_display`]; QEMU's console, and its screendump, read it).
+//! [`DisplayRead`]: what a graphics device's display shows, read back for the host as a
+//! [`DisplayFrame`] ([`super::GraphicsDevice::display_frame_at`]), which QEMU's console shows and
+//! its screendump saves.
 //!
 //! **What a read draws.** The window's own draw ([`ScanoutDraw::encode_shown`]): the guest's
 //! scanout, or the IOSurface its display pipe presents, through the display's colour, into a
@@ -7,7 +8,7 @@
 //! the config's headless mode without a window, `GraphicsConfig::headless_mode` or the display's
 //! own of `GraphicsConfig::headless_modes`, 1920 × 1080 where it gives none, sized to the
 //! display's scanout room on a device of several displays: `reims-vgpu-graphics`'
-//! `display::offered_in_room`), placed and clipped as in a
+//! `display::offered_in`), placed and clipped as in a
 //! drawable of that size: a frame of the guest's smaller mode is drawn scaled over the whole
 //! texture (`sink`'s module doc, "Sizes"), as the window shows it. Where the
 //! guest has no scanout and presents no surface the display shows black, and so does the read,
@@ -18,45 +19,64 @@
 //! command of the draw with no death (`Encoded`; on the Vulkan platform, counted where it stopped,
 //! and the command buffer still completes), the texture would hold what it held, the last read's
 //! pixels, so the read fails as a refused draw does, with nothing committed or written.
-//! The texture is BGRA8, a render target, over a Shared buffer of the read's own, its rows
-//! the device's linear alignment for BGRA8 apart (`minimumLinearTextureAlignmentForPixelFormat:`),
-//! as a texture `newTextureWithDescriptor:offset:bytesPerRow:` makes over a buffer is: once the
-//! draw has finished on the GPU its pixels are the buffer's bytes, which the read copies out on
-//! the CPU, rows of `width * 4` bytes, B, G, R and A in memory. A read so waits for the GPU once,
-//! for its own draw, and asks the platform for nothing after: a read-back of a texture of its own
-//! (`getBytes:`) waited a second time, on the Vulkan platform behind every submission of the
-//! process's queue (metal2vulkan-runtime's `Texture::get_bytes` of an image, an upload of its
-//! own), where the bytes of a texture over a Shared buffer are the buffer's, which no submission
-//! moves.
+//! The texture is BGRA8, shared, a render target, and is read
+//! once the draw has finished on the GPU: rows of `width * 4` bytes, B, G, R and A in memory.
+//!
+//! **A frame.** [`DisplayRead::frame`] copies the texture, in the draw's own command buffer, into
+//! a Shared buffer, and gives the host the buffer's own memory, which the host shows as it is: one
+//! submission and one wait, and the CPU copies nothing. That memory is of a type the host caches
+//! (metal2vulkan-runtime's `SHARED_MEMORY`), on a GPU with memory of its own too, so the host reads
+//! it at the speed of its own. The texture stays between the two because a draw into the buffer
+//! itself costs more on NVIDIA, whose driver renders to no linear image.
+//!
+//! - *A frame is of one moment, and stays so.* The GPU writes only a buffer no frame holds: a
+//!   frame the host holds is never written again, so the host may show it, and copy it, while the
+//!   next is drawn. A host that shows one frame until it has the next so holds one buffer while
+//!   the reads keep one more ([`DisplayRead`]'s `spare`), which each frame let go of becomes.
+//! - *Its life is its own.* A frame holds its buffer, so its memory stays mapped past a resize, a
+//!   device's reset, the reads' end and the loss of the GPU device, until the host lets go of it.
+//!   The runtime's device lives as long, so the host lets go of its frames before it releases the
+//!   process's last device.
+//! - *Where the buffer cannot be had* (the platform refuses its memory), the read fails, as where
+//!   the texture is refused, and the host shows the frame it has.
+//! - *Black.* A frame of a display that shows nothing is in the host's memory, with no use of the
+//!   GPU.
+//!
+//! **Which frame.** Each frame has a count, from 1, and a host names the one it has: where the
+//! display still shows that one, the answer is none, with no use of the GPU. What moves the count
+//! on is what changes the display's pixels ([`Seen`]): a present shown, a colour set, a scanout
+//! set, the panel going off or on, a reset, a load, another mode, and a recovery of the GPU device.
+//! While the display shows the guest's scanout, which the guest writes with no command, every
+//! frame is a new one, as it is while the platform refuses the display's view of a presented
+//! surface, which each draw asks for again.
 //!
 //! **What it touches.** Nothing the guest or the window sees. Its draws go on a queue of their
-//! own, which the platform may share with other command queues ([`ScanoutDraw::for_reads`]),
-//! made at the first read over the scanout and the presents the window draws, and answer no
-//! present; the mode the guest is told is the screen's, which a read only
-//! asks. A read holds the presented surface's block while its draw reads it, as a window's draw
+//! own, made at the first read over the scanout and the presents the window draws, and answer no
+//! present; the mode the guest is told is the screen's, which a read only asks. A read, a frame's among them, holds the presented surface's block while its draw reads it, as a window's draw
 //! does, so a release of the block is answered once that GPU copy has finished. Reads run one
-//! at a time, and keep their texture and its buffer for the next read of the same size.
+//! at a time, and keep their texture for the next read of the same size.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
-use reims_vgpu_graphics::Screen;
-use reims_vgpu_graphics::display::offered_in_room;
+use reims_vgpu_graphics::display::offered_in;
 use reims_vgpu_graphics::region::Region;
+use reims_vgpu_graphics::{ScanoutRoom, Screen};
+use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
 use reims_vgpu_vulkan::core::platform::command::CommandBuffer as _;
-use reims_vgpu_vulkan::core::platform::descriptor::TextureDescriptor as _;
 use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
 use reims_vgpu_vulkan::core::platform::resource::Buffer as _;
-use reims_vgpu_vulkan::core::platform::types::CommandBufferStatus;
+use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlSize};
+use reims_vgpu_vulkan::core::platform::values::TextureDesc;
 use reims_vgpu_vulkan::core::platform::{Encoded, Platform};
-use reims_vgpu_vulkan::core::raise::OnFault;
 use reims_vgpu_vulkan::core::sync::Mutex;
 use reims_vgpu_vulkan::rt_platform::fault::Role;
 use reims_vgpu_window::PixelRect;
 
 use super::fault_walk::{HostObject, name_role};
-use super::sink::ScanoutDraw;
+use super::sink::{Open, ScanoutDraw, end_blit};
+use super::video_host::ended;
 use super::{Presented, Shown};
-use crate::entry::no_catch;
+use crate::entry::{self, no_catch};
 use crate::error::Error;
 use crate::platform::ApiPlatform;
 
@@ -67,28 +87,146 @@ const MAX_READ_SIZE: u32 = 16384;
 const BGRA8_UNORM: u64 = 80;
 /// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`, a frame target's.
 const READ_USAGE: u64 = 0x1 | 0x4;
-/// `MTLResourceStorageModeShared`: the target's buffer, and so its texture, whose pixels the CPU
-/// reads.
+/// `MTLResourceStorageModeShared`, a frame target's.
 const READ_RESOURCE_OPTIONS: u64 = 0;
-/// The alignment of the target's rows where the device's query for BGRA8 raised: 256 bytes, a
-/// multiple of every smaller power of two.
-const ROW_ALIGNMENT_FALLBACK: u64 = 256;
 /// A pixel the display shows where it shows nothing: opaque black, B, G, R, A.
 const BLACK: [u8; 4] = [0, 0, 0, 0xff];
 
-/// A read's target: a texture over a Shared buffer, its rows `pitch` bytes apart, with its size and
-/// the device's recoveries when it was made (`GpuDevice::recoveries`): a target made before a
-/// recovery is made again, as the draws' kept objects are (`sink`'s module doc, "A recovered
-/// device").
-struct ReadTarget<P: Platform> {
-    /// Its width, height and the device's recoveries when it was made.
-    made_for: (u32, u32, u64),
-    /// The texture the draw renders into, dropped before its buffer.
-    texture: P::Texture,
-    /// The buffer under the texture, whose bytes the read copies out.
-    buffer: P::Buffer,
-    /// The bytes from one row's start to the next's in the buffer.
-    pitch: usize,
+/// A read's texture, with its size and the device's recoveries when it was made
+/// (`GpuDevice::recoveries`): a texture made before a recovery is made again, as the draws' kept
+/// objects are (`sink`'s module doc, "A recovered device").
+type ReadTexture<P> = ((u32, u32, u64), <P as Platform>::Texture);
+
+/// What a frame showed, of all that changes a display's pixels but the guest's writes of its
+/// scanout: two frames of the same are the same pixels (the module doc, "Which frame"). It is
+/// taken before the frame's draw looks at the display, and each count moves on after its change is
+/// made, so a change that comes during the draw makes the next frame a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    /// The surface and the colour ([`Presented::changes`]).
+    presented: u64,
+    /// The scanout and the panel ([`Shown::changes`]).
+    shown: u64,
+    /// The mode's size.
+    size: (u32, u32),
+    /// The device's recoveries (`GpuDevice::recoveries`); 0 before the first draw.
+    recoveries: u64,
+    /// The device waits for its load, and the display shows black
+    /// ([`super::GraphicsConfig::loads_snapshot`]).
+    awaits: bool,
+}
+
+/// The buffer a frame let go of, kept for the next, with its length and the device's recoveries
+/// when it was made.
+type Spare<P> = Mutex<Option<((u64, u64), <P as Platform>::Buffer)>>;
+
+/// What the reads keep from one to the next.
+struct Kept<P: ApiPlatform> {
+    /// The last read's texture and its size.
+    texture: Option<ReadTexture<P>>,
+    /// What the last frame showed; `None` before the first, and where the guest may write what it
+    /// showed with no command (the scanout).
+    seen: Option<Seen>,
+    /// The last frame's count: 0 before the first.
+    count: u64,
+}
+
+/// The memory of a frame's pixels.
+enum FrameMemory<P: ApiPlatform> {
+    /// A Shared buffer of the reads', what it was made for ([`Spare`]), and where it goes back to:
+    /// always set until the drop.
+    Shared {
+        /// The buffer.
+        buffer: Option<P::Buffer>,
+        /// Its length and the device's recoveries when it was made.
+        made_for: (u64, u64),
+        /// The reads' spare, gone with them.
+        spare: Weak<Spare<P>>,
+    },
+    /// The host's memory: a black frame.
+    Host(Vec<u8>),
+}
+
+/// What a display showed at one moment, BGRA8, in memory that stays as it is until the frame is
+/// dropped (the module doc, "A frame").
+pub struct DisplayFrame<P: ApiPlatform> {
+    /// Its pixels.
+    memory: FrameMemory<P>,
+    /// Its width and height: the display's mode when it was read.
+    size: (u32, u32),
+    /// Its count, which the display's next frame's is past.
+    count: u64,
+}
+
+impl<P: ApiPlatform> std::fmt::Debug for DisplayFrame<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (f.debug_struct("DisplayFrame"))
+            .field("size", &self.size)
+            .field("count", &self.count)
+            .field("black", &matches!(self.memory, FrameMemory::Host(_)))
+            .finish()
+    }
+}
+
+impl<P: ApiPlatform> DisplayFrame<P> {
+    /// Its width and height, in pixels: rows of `width * 4` bytes, `height` of them.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// Its count, from 1, which names it to [`super::GraphicsDevice::display_frame_at`].
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// Its pixels, B, G, R and A in memory, row after row.
+    pub fn pixels(&self) -> &[u8] {
+        match &self.memory {
+            FrameMemory::Shared {
+                buffer: Some(buffer),
+                made_for: (length, _),
+                ..
+            } => {
+                let contents: *const u8 = buffer.contents().as_ptr();
+                let length = usize::try_from(*length).unwrap_or(0);
+                // SAFETY: the buffer is `length` bytes of Shared memory, whose contents are not
+                // null (`DisplayRead::buffer_of`) and mapped while it lives, which `self` holds;
+                // the copy into them has finished (`DisplayRead::frame`), and nothing writes them
+                // again before `self` lets go of the buffer.
+                unsafe { std::slice::from_raw_parts(contents, length) }
+            }
+            FrameMemory::Shared { buffer: None, .. } => &[],
+            FrameMemory::Host(pixels) => pixels,
+        }
+    }
+
+    /// Whether the CPU wrote its pixels, black (the module doc, "A frame").
+    #[cfg(test)]
+    pub(crate) fn in_host_memory(&self) -> bool {
+        matches!(self.memory, FrameMemory::Host(_))
+    }
+}
+
+impl<P: ApiPlatform> Drop for DisplayFrame<P> {
+    /// Its buffer goes back to the reads that made it, in place of the one they kept, or goes
+    /// where they have gone. Waits for no work of the GPU's.
+    fn drop(&mut self) {
+        if let FrameMemory::Shared {
+            buffer,
+            made_for,
+            spare,
+        } = &mut self.memory
+        {
+            entry::run(|| {
+                let given = buffer.take().map(|buffer| (*made_for, buffer));
+                let gone = match spare.upgrade() {
+                    Some(spare) => std::mem::replace(&mut *spare.lock(), given),
+                    None => given,
+                };
+                drop(gone);
+            });
+        }
+    }
 }
 
 /// Reads of what a graphics device's display shows (the module doc).
@@ -103,16 +241,19 @@ pub(crate) struct DisplayRead<P: ApiPlatform> {
     presented: Arc<Presented<P>>,
     /// The screen, whose mode a read has.
     screen: Arc<dyn Screen>,
-    /// How many displays the device has, whose rooms the mode is sized to.
-    displays: u32,
+    /// The display's scanout room, which the mode is sized to.
+    room: ScanoutRoom,
     /// The reads' draw, made at the first; `None` inside where the platform refused it.
     draw: OnceLock<Option<ScanoutDraw<P>>>,
-    /// The last read's target: held through a read, so reads run one at a time.
-    target: Mutex<Option<ReadTarget<P>>>,
+    /// What they keep from one to the next: held through a read, so reads run one at a time.
+    kept: Mutex<Kept<P>>,
+    /// The buffer kept for the next frame: held for no work of the GPU's, as a frame's drop takes
+    /// it on whatever thread the host lets go of the frame.
+    spare: Arc<Spare<P>>,
 }
 
 impl<P: ApiPlatform> DisplayRead<P> {
-    /// Reads of the display `screen` shows on a device of `displays` displays, over `region`, the
+    /// Reads of the display `screen` shows, whose scanout room is `room`, over `region`, the
     /// scanout `shown` keeps and the surfaces `presented` shows; nothing is made until the first
     /// read.
     pub(crate) fn new(
@@ -121,7 +262,7 @@ impl<P: ApiPlatform> DisplayRead<P> {
         shown: &Arc<Shown>,
         presented: &Arc<Presented<P>>,
         screen: Arc<dyn Screen>,
-        displays: u32,
+        room: ScanoutRoom,
     ) -> DisplayRead<P> {
         DisplayRead {
             platform: Arc::clone(platform),
@@ -129,9 +270,14 @@ impl<P: ApiPlatform> DisplayRead<P> {
             shown: Arc::clone(shown),
             presented: Arc::clone(presented),
             screen,
-            displays,
+            room,
             draw: OnceLock::new(),
-            target: Mutex::new(None),
+            kept: Mutex::new(Kept {
+                texture: None,
+                seen: None,
+                count: 0,
+            }),
+            spare: Arc::default(),
         }
     }
 
@@ -145,40 +291,118 @@ impl<P: ApiPlatform> DisplayRead<P> {
             &self.shown,
             &self.presented,
             screen,
-            self.displays,
+            self.room,
         )
     }
 
-    /// What the display shows now, into the first `width * height * 4` bytes of `dst`, rows of
-    /// `width * 4` bytes, BGRA8 (the module doc), with the display's mode, `(width, height)`,
-    /// which is returned whatever the result. [`Error::InvalidArgument`], with nothing written,
-    /// where `dst` holds fewer bytes; [`Error::Metal`], with nothing written, where the platform
-    /// refuses the target or the draw, a pass or a command of it among them (the module doc);
-    /// [`Error::Gpu`] where the draw ended with an error. Waits for the draw on the GPU, once.
-    pub(crate) fn read(&self, dst: &mut [u8]) -> ((u32, u32), Result<(), Error>) {
-        let mode = offered_in_room(self.screen.mode(), self.displays);
+    /// What the display shows now, as a frame (the module doc, "A frame"), and black while the
+    /// device `awaits` its load; `None`, with no use of the GPU, where that is the frame of count
+    /// `has`, the one the host has (0 for none). [`Error::Metal`] where the platform refuses the
+    /// texture, the buffer or the draw, a pass or a command of it among them (the module doc), and
+    /// [`Error::Gpu`] where the draw ended with an error, the host's frame and the count then as
+    /// they were. Waits for the draw on the GPU.
+    pub(crate) fn frame(&self, has: u64, awaits: bool) -> Result<Option<DisplayFrame<P>>, Error> {
+        let mode = offered_in(self.screen.mode(), self.room);
         let size = (mode.width, mode.height);
-        (size, self.read_at(size, dst))
+        let mut kept = self.kept.lock();
+        let drawn_before = self.draw.get().and_then(Option::as_ref);
+        let seen = Seen {
+            presented: self.presented.changes(),
+            shown: self.shown.changes(),
+            size,
+            recoveries: drawn_before.map_or(0, |draw| draw.device.recoveries()),
+            awaits,
+        };
+        if has != 0 && has == kept.count && kept.seen == Some(seen) {
+            return Ok(None);
+        }
+        let (memory, drawn) = if awaits {
+            (FrameMemory::Host(black_of(size)?), false)
+        } else {
+            self.frame_memory(&mut kept, size)?
+        };
+        let new = kept.seen != Some(seen);
+        if new || kept.count == 0 {
+            kept.count = kept.count.saturating_add(1);
+        }
+        kept.seen = (awaits || self.stays(drawn)).then_some(seen);
+        Ok(Some(DisplayFrame {
+            memory,
+            size,
+            count: kept.count,
+        }))
     }
 
-    /// [`Self::read`] at the mode's size `(width, height)`.
-    fn read_at(&self, (width, height): (u32, u32), dst: &mut [u8]) -> Result<(), Error> {
-        let row = usize::try_from(width)
-            .ok()
-            .and_then(|w| w.checked_mul(4))
-            .ok_or(Error::InvalidArgument)?;
-        let length = usize::try_from(height)
-            .ok()
-            .and_then(|h| h.checked_mul(row))
-            .ok_or(Error::InvalidArgument)?;
-        let dst = dst.get_mut(..length).ok_or(Error::InvalidArgument)?;
+    /// Whether the display goes on showing a frame just made, `drawn` or black for want of
+    /// anything to draw, until an event changes it. Not the guest's scanout, which the guest
+    /// writes with no command, nor the black in place of a surface whose view the platform
+    /// refused, which the next draw asks for again (`sink`'s module doc, "The display's view").
+    fn stays(&self, drawn: bool) -> bool {
+        self.shown.asleep()
+            || if self.presented.shows_surface() {
+                drawn
+            } else {
+                self.shown.scanout.lock().is_none()
+            }
+    }
+
+    /// The pixels of what the display shows at `size`, drawn and copied into a buffer by one
+    /// command buffer; black, in the host's memory, where the display shows nothing, and false.
+    fn frame_memory(
+        &self,
+        kept: &mut Kept<P>,
+        size: (u32, u32),
+    ) -> Result<(FrameMemory<P>, bool), Error> {
+        let length = bytes_of(size)?;
+        let draw = self.draw_for(size)?;
+        let made_for = (
+            length.try_into().map_err(|_| Error::Metal)?,
+            draw.device.recoveries(),
+        );
+        let buffer = self.buffer_of(draw, made_for).ok_or(Error::Metal)?;
+        let texture = self.kept_texture(kept, draw, size)?;
+        let copied = self.drawn(draw, texture, size, &buffer);
+        if copied == Ok(true) {
+            let memory = FrameMemory::Shared {
+                buffer: Some(buffer),
+                made_for,
+                spare: Arc::downgrade(&self.spare),
+            };
+            return Ok((memory, true));
+        }
+        // Nothing writes it: no draw was committed, or its command buffer has finished.
+        let gone = self.spare.lock().replace((made_for, buffer));
+        drop(gone);
+        copied?;
+        Ok((FrameMemory::Host(black_of(size)?), false))
+    }
+
+    /// The kept buffer of `made_for`'s length and recoveries, or a new one; `None` where the
+    /// platform refuses it or maps no bytes of it. Its bytes are whatever they were: the frame's
+    /// copy writes them all.
+    fn buffer_of(&self, draw: &ScanoutDraw<P>, made_for: (u64, u64)) -> Option<P::Buffer> {
+        let spare = self.spare.lock().take();
+        if let Some((kept_for, buffer)) = spare
+            && kept_for == made_for
+        {
+            return Some(buffer);
+        }
+        let made = draw
+            .device
+            .new_scratch_buffer_of_length(made_for.0, READ_RESOURCE_OPTIONS);
+        let contents = |buffer: &P::Buffer| -> *const u8 { buffer.contents().as_ptr() };
+        made.filter(|buffer| !contents(buffer).is_null())
+    }
+
+    /// The reads' draw, made at the first, for a read of `size`; [`Error::Metal`] where the
+    /// platform refused it, or makes no texture of that size.
+    fn draw_for(&self, (width, height): (u32, u32)) -> Result<&ScanoutDraw<P>, Error> {
         if !(1..=MAX_READ_SIZE).contains(&width) || !(1..=MAX_READ_SIZE).contains(&height) {
             return Err(Error::Metal);
         }
-        let draw = self
-            .draw
+        self.draw
             .get_or_init(|| {
-                ScanoutDraw::for_reads(
+                ScanoutDraw::new(
                     Arc::clone(&self.platform),
                     &self.region,
                     &self.shown,
@@ -186,17 +410,37 @@ impl<P: ApiPlatform> DisplayRead<P> {
                 )
             })
             .as_ref()
-            .ok_or(Error::Metal)?;
-        let mut kept = self.target.lock();
+            .ok_or(Error::Metal)
+    }
+
+    /// The reads' texture of `size`, the last read's where it is one.
+    fn kept_texture<'k>(
+        &self,
+        kept: &'k mut Kept<P>,
+        draw: &ScanoutDraw<P>,
+        (width, height): (u32, u32),
+    ) -> Result<&'k P::Texture, Error> {
         let made_for = (width, height, draw.device.recoveries());
-        if !kept.as_ref().is_some_and(|t| t.made_for == made_for) {
-            *kept = None;
-            *kept = Some(Self::target_of(&self.platform, draw, made_for)?);
+        if !(kept.texture.as_ref()).is_some_and(|(at, _)| *at == made_for) {
+            kept.texture = None;
+            kept.texture = Some((made_for, self.texture_of(draw, width, height)?));
         }
-        let Some(target) = kept.as_ref() else {
-            return Err(Error::Metal);
-        };
-        let texture = &target.texture;
+        match &kept.texture {
+            Some((_, texture)) => Ok(texture),
+            None => Err(Error::Metal),
+        }
+    }
+
+    /// Draws what the display shows into `texture`, of `size`, copies it into `into` in the same
+    /// command buffer, and waits for both on the GPU; false, with nothing drawn, where the display
+    /// shows nothing (no scanout, no surface, or one the display's view of was refused).
+    fn drawn(
+        &self,
+        draw: &ScanoutDraw<P>,
+        texture: &P::Texture,
+        (width, height): (u32, u32),
+        into: &P::Buffer,
+    ) -> Result<bool, Error> {
         let whole = PixelRect {
             x: 0,
             y: 0,
@@ -216,84 +460,91 @@ impl<P: ApiPlatform> DisplayRead<P> {
                 let Some((command_buffer, hold)) = shown else {
                     return Some(None);
                 };
-                no_catch(command_buffer.commit(OnFault::Die));
-                no_catch(command_buffer.wait_until_completed(OnFault::Die));
+                if !copy_out::<P>(&command_buffer, texture, whole, into) {
+                    return None;
+                }
+                no_catch(command_buffer.commit());
+                let ran = ended::<P>(&command_buffer, "the read-back's draw");
                 // The draw has read the surface's block.
                 drop(hold);
-                Some(Some(command_buffer.status()))
+                Some(Some(ran))
             })
             .ok_or(Error::Metal)?;
-        let Some(status) = drawn else {
-            // No scanout, no surface, or a surface the display's view of was refused: black.
-            for pixel in dst.as_chunks_mut::<4>().0 {
-                pixel.copy_from_slice(&BLACK);
+        match drawn {
+            None => Ok(false),
+            Some(Ok(())) => Ok(true),
+            Some(Err(why)) => {
+                log::debug!("{why}");
+                Err(Error::Gpu)
             }
-            return Ok(());
-        };
-        if status == CommandBufferStatus::ERROR {
-            return Err(Error::Gpu);
         }
-        // The draw has finished: the texture's pixels are its buffer's bytes.
-        let contents: *const u8 = target.buffer.contents().as_ptr();
-        if contents.is_null() {
-            return Err(Error::Metal);
-        }
-        for (y, out) in dst.chunks_exact_mut(row).enumerate() {
-            // SAFETY: the buffer holds `height` rows `pitch` bytes apart, each at least `row`
-            // bytes (`target_of`), mapped while it lives, which the target's lock keeps; the
-            // draw that wrote them has finished, and nothing else writes them.
-            let src = unsafe { std::slice::from_raw_parts(contents.add(y * target.pitch), row) };
-            out.copy_from_slice(src);
-        }
-        Ok(())
     }
 
-    /// A target of `made_for`'s width × height for the reads, on the draw's device: a Shared
-    /// buffer, its rows at the device's linear alignment for BGRA8, and a texture over it;
-    /// [`Error::Metal`] where the platform refuses either.
-    fn target_of(
-        platform: &P,
+    /// A texture of `width` × `height` for the reads, on the draw's device; [`Error::Metal`]
+    /// where the platform refuses it.
+    fn texture_of(
+        &self,
         draw: &ScanoutDraw<P>,
-        made_for: (u32, u32, u64),
-    ) -> Result<ReadTarget<P>, Error> {
-        let (width, height, _) = made_for;
-        let align = (draw
-            .device
-            .caps()
-            .min_linear_alignment_bgra8
-            .as_ref()
-            .ok()
-            .copied())
-        .unwrap_or(ROW_ALIGNMENT_FALLBACK)
-        .max(1);
-        let pitch = (u64::from(width) * 4).div_ceil(align) * align;
-        let length = pitch * u64::from(height);
-        let pitch_bytes = usize::try_from(pitch).map_err(|_| Error::Metal)?;
-        let buffer = no_catch(draw.device.new_buffer_of_length(
-            OnFault::Die,
-            length,
-            READ_RESOURCE_OPTIONS,
-        ))
-        .ok_or(Error::Metal)?;
-        // Metal's `+0` descriptor goes at the entry's pool.
-        let descriptor = no_catch(platform.texture_2d_descriptor(
-            OnFault::Die,
-            BGRA8_UNORM,
-            u64::from(width),
-            u64::from(height),
-            false,
-        ));
-        descriptor.set_usage(READ_USAGE);
-        descriptor.set_resource_options(READ_RESOURCE_OPTIONS);
-        let texture = no_catch(buffer.new_texture(OnFault::Die, &descriptor, 0, pitch));
+        width: u32,
+        height: u32,
+    ) -> Result<P::Texture, Error> {
+        let descriptor = self.platform.texture_descriptor(&TextureDesc {
+            pixel_format: BGRA8_UNORM,
+            width: u64::from(width),
+            height: u64::from(height),
+            usage: READ_USAGE,
+            resource_options: Some(READ_RESOURCE_OPTIONS),
+            ..TextureDesc::default()
+        });
+        let texture = draw.device.new_texture(&descriptor);
         let texture = texture.ok_or(Error::Metal)?;
         // A lost device's lines name it so (`fault_walk::name_role`).
         name_role::<P>(Role::ReadTarget, HostObject::Texture(&texture));
-        Ok(ReadTarget {
-            made_for,
-            texture,
-            buffer,
-            pitch: pitch_bytes,
-        })
+        Ok(texture)
     }
+}
+
+/// The bytes of a read of `width` × `height` pixels; [`Error::InvalidArgument`] past what the host
+/// addresses.
+fn bytes_of((width, height): (u32, u32)) -> Result<usize, Error> {
+    let length = (u64::from(width) * u64::from(height)).checked_mul(4);
+    let length = length.and_then(|length| usize::try_from(length).ok());
+    length.ok_or(Error::InvalidArgument)
+}
+
+/// The bytes of a black frame of `size`; [`Error::Metal`] for a size no frame has.
+fn black_of(size: (u32, u32)) -> Result<Vec<u8>, Error> {
+    if size.0 > MAX_READ_SIZE || size.1 > MAX_READ_SIZE {
+        return Err(Error::Metal);
+    }
+    Ok(BLACK.repeat(bytes_of(size)? / BLACK.len()))
+}
+
+/// Copies `whole`, all of `texture`, into `into`, its rows packed, in `command_buffer`, after its
+/// passes: whether the platform recorded it.
+fn copy_out<P: ApiPlatform>(
+    command_buffer: &P::CommandBuffer,
+    texture: &P::Texture,
+    whole: PixelRect,
+    into: &P::Buffer,
+) -> bool {
+    let Some(blit) = command_buffer.blit_encoder() else {
+        return false;
+    };
+    let blit = Open::new(blit, end_blit::<P>);
+    let row = whole.width * 4;
+    let copied = blit.get().encode(BlitCmd::CopyTextureToBuffer {
+        source_texture: Some(texture),
+        source_slice: 0,
+        source_level: 0,
+        source_origin: MtlOrigin::new(0, 0, 0),
+        source_size: MtlSize::new(whole.width, whole.height, 1),
+        destination_buffer: Some(into),
+        destination_offset: 0,
+        destination_bytes_per_row: row,
+        destination_bytes_per_image: row * whole.height,
+        options: None,
+    });
+    blit.end();
+    copied.recorded()
 }

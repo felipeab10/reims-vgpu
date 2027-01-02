@@ -7,24 +7,13 @@
 #include "RgfxBlockTable.hpp"
 #include "RgfxBlockZero.hpp"
 #include "RgfxSurfaceBlocks.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "block_zero_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 constexpr uint64_t kPage = kRgfxBlockPage;
 constexpr uint64_t kStart = 0x100000;
 constexpr uint64_t kEnd = kStart + (48ull << 20);
@@ -118,7 +107,7 @@ void freeAnswered(Kext &k, const void *owner, uint64_t offset)
 {
 	check(rgfxBlockFree(k.t, owner, offset) == kRgfxBlockOk, "a free");
 	RgfxBlock release = {};
-	check(rgfxBlockNextRelease(k.t, &release) && release.offset == offset, "its release");
+	check(rgfxBlockNextRelease(k.t, &release, nullptr) && release.offset == offset, "its release");
 	rgfxBlockReleased(k.t, offset, release.serial, true);
 	check(rgfxBlockIndex(k.t, offset) < 0, "answered OK, the block is gone");
 }
@@ -130,8 +119,44 @@ const void *const entryA = &kEntryA;
 const void *const entryB = &kEntryB;
 } // namespace
 
+// The kept mapping of the blocks' range answers every span wholly inside it with the span's
+// offset into it: from its first byte, to its last, the whole range, and an empty span at its
+// end.
+void kept_mapping_answers_a_span_inside_it()
+{
+	const uint64_t length = kEnd - kStart;
+	uint64_t at = UINT64_MAX;
+	check(rgfxKeptSpan(kStart, length, kStart, kPage, &at) && at == 0, "a span at its start");
+	check(rgfxKeptSpan(kStart, length, kStart + 3 * kPage + 24, 40, &at) && at == 3 * kPage + 24,
+	      "a ring header inside a page");
+	check(rgfxKeptSpan(kStart, length, kEnd - kPage, kPage, &at) && at == length - kPage,
+	      "a span ending at its last byte");
+	check(rgfxKeptSpan(kStart, length, kStart, length, &at) && at == 0, "the whole range");
+	check(rgfxKeptSpan(kStart, length, kEnd, 0, &at) && at == length, "an empty span at its end");
+}
+
+// It refuses a span any byte of which lies outside it: past its end by a byte, starting past its
+// end, starting before its start, a length that wraps, and every span of an empty mapping.
+void kept_mapping_refuses_a_span_past_it()
+{
+	const uint64_t length = kEnd - kStart;
+	uint64_t at = 7;
+	check(!rgfxKeptSpan(kStart, length, kEnd - kPage, kPage + 1, &at), "a byte past its end");
+	check(!rgfxKeptSpan(kStart, length, kEnd + kPage, kPage, &at), "a span past its end");
+	check(!rgfxKeptSpan(kStart, length, kEnd + 1, 0, &at), "an empty span past its end");
+	check(!rgfxKeptSpan(kStart, length, kStart - kPage, kPage, &at), "a span before its start");
+	check(!rgfxKeptSpan(kStart, length, kStart - 1, 2, &at), "a span across its start");
+	check(!rgfxKeptSpan(kStart, length, kStart + kPage, UINT64_MAX, &at), "a length that wraps");
+	check(!rgfxKeptSpan(kStart, length, UINT64_MAX, 2, &at), "an offset at the top");
+	check(!rgfxKeptSpan(kStart, 0, kStart, 1, &at), "an empty mapping");
+	check(at == 7, "nothing answered for a refused span");
+}
+
 int main()
 {
+	kept_mapping_answers_a_span_inside_it();
+	kept_mapping_refuses_a_span_past_it();
+
 	// The spans are what the window maps (allocBlock's comment, mapSpan): from the block's start
 	// to its end, in order, write-back up to the asked write-combined byte and write-combined
 	// past it where the kext has the descriptor, else all write-back.

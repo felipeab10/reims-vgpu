@@ -8,7 +8,7 @@
 //! decoded into again while the stream still predicts from the picture (the wire's
 //! `DECODE_H264`). So for each codec and format the driver decodes (H.264 into NV12, HEVC Main
 //! into NV12, HEVC Main 10 into P010), the check decodes one of its streams
-//! (`target_check::streams`: an IDR picture of PCM, then pictures that copy the one before) into
+//! (`crate::known_streams`: an IDR picture of PCM, then pictures that copy the one before) into
 //! targets over memory of its own, laid out as the caller's must be (below), and checks every
 //! byte of that memory after each picture:
 //! 1. The IDR picture into target A: each plane's samples, and every byte around them left as it
@@ -21,6 +21,13 @@
 //! 4. For H.264, the last picture after a gap in `frame_num`, which the decoder stands in for with
 //!    a copy of the picture before, from its target (`Surface::copy_to`, by the driver's video
 //!    processing), into target A, which the decoder let go of: exact.
+//!
+//! Steps 1 to 4 leave out the stream's picture that no later one predicts from
+//! (`known_streams::Stream::non_reference`). Then, in a decoder of its own:
+//! 5. The pictures before that one into the decoder's own surfaces, and that one into a new
+//!    target over memory of its own, C, as a decoder is handed targets some of whose pictures'
+//!    outputs lie in no device cache: exact. Where it is not, no decode of the codec and format
+//!    is handed a target, and the caller lands each picture from the decoder's own surface.
 //!
 //! The memory is laid out with each plane's rows a multiple of 256 bytes apart (the least pitch
 //! of 256 bytes at or past the rows' samples), the luma plane 256 bytes into the dma-buf, and the
@@ -36,10 +43,8 @@
 //! the render node's PCI IDs, libva's version and the kernel's release, so only the first display
 //! a driver opens after one of those changes runs the check; where the file is missing,
 //! unreadable or of another key, the check runs and the file is written anew, through a file
-//! beside it renamed over it. Until a check passes, nothing is imported.
-
-/// Also the decoder cache's hardware tests' streams (`super::display::idle`).
-pub(super) mod streams;
+//! beside it renamed over it. Until a check passes, nothing is imported. A file of an older check
+//! ([`HEADER`]'s) is not read: one without step 5 answered for a picture no target is given now.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -50,6 +55,8 @@ use super::frame::Frame;
 use super::host_memory::HostMemory;
 use super::target::{Target, TargetFormat, TargetPlane, TargetShape};
 use super::{Entrypoint, H264Decoder, HevcDecoder, Profile};
+use crate::codec::PictureRole;
+use crate::known_streams as streams;
 
 /// What a caller's target memory is aligned to (module docs): the bytes from one row of a plane to
 /// the next, and each plane's first byte from the dma-buf's, are multiples of it.
@@ -66,8 +73,8 @@ const SCRIBBLE: u8 = 0x5a;
 const H264_SIZE: (u32, u32) = (240, 144);
 const HEVC_SIZE: (u32, u32) = (240, 136);
 
-/// The file's first line: its format.
-const HEADER: &str = "reims-vgpu va targets 1";
+/// The file's first line: its format and the check's steps, 2 with step 5 (module docs).
+const HEADER: &str = "reims-vgpu va targets 2";
 
 /// A codec the check decodes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,11 +126,22 @@ impl TargetChecks {
         checks
     }
 
-    /// The answers of a check run now on `display`.
+    /// The answers of a check run now on `display`, each logged with its time.
     pub(crate) fn check(display: &Display) -> TargetChecks {
-        let answers = KINDS
-            .iter()
-            .map(|&(codec, format, _)| (codec, format, check_kind(display, codec, format)))
+        let answers = (KINDS.iter())
+            .map(|&(codec, format, name)| {
+                let started = display.runtime().now();
+                let answer = check_kind(display, codec, format);
+                log::info!(
+                    "hardware video: VA-API targets, {name}, checked in {:.1} ms: {}",
+                    display.runtime().elapsed_since(started).as_secs_f64() * 1e3,
+                    match &answer {
+                        Ok(()) => "passed, a picture no later one predicts from among them".into(),
+                        Err(why) => format!("not taken: {why}"),
+                    }
+                );
+                (codec, format, answer)
+            })
             .collect();
         TargetChecks { answers }
     }
@@ -228,9 +246,9 @@ fn write(file: &Path, key: &str, checks: &TargetChecks) -> std::io::Result<()> {
 }
 
 /// Memory of the check's own for a target of `shape`, laid out as the module docs say, every byte
-/// [`UNWRITTEN`].
+/// [`UNWRITTEN`]; the conformance suite's too (`examples/common/framemd5.rs`).
 #[cfg(unix)]
-struct Laid {
+pub struct Laid {
     memory: HostMemory,
     planes: [TargetPlane; 2],
     shape: TargetShape,
@@ -238,7 +256,8 @@ struct Laid {
 
 #[cfg(unix)]
 impl Laid {
-    fn new(shape: TargetShape) -> Result<Laid, String> {
+    /// New memory for a target of `shape`: `Err` with why there is none.
+    pub fn new(shape: TargetShape) -> Result<Laid, String> {
         let (width, height) = shape.coded;
         let row = u64::from(width) * shape.format.bytes_per_sample();
         let pitch = row.next_multiple_of(ALIGNMENT);
@@ -262,8 +281,24 @@ impl Laid {
         })
     }
 
-    /// A new import of the memory as a target on `display`.
-    fn import(&self, display: &Display) -> Result<Target, String> {
+    /// The shape it was made for.
+    #[cfg(feature = "testkit")]
+    pub fn shape(&self) -> TargetShape {
+        self.shape
+    }
+
+    /// The bytes of `width` samples from sample `x` of row `y` of `plane` (0 luma, 1 the
+    /// interleaved chroma, a pair of samples counted as two).
+    #[cfg(feature = "testkit")]
+    pub fn samples(&self, plane: usize, x: usize, y: usize, width: usize) -> &[u8] {
+        let sample = usize::try_from(self.shape.format.bytes_per_sample()).unwrap_or(usize::MAX);
+        let (first, _, _, pitch) = self.rows()[plane];
+        let start = first + y * pitch + x * sample;
+        &self.memory.bytes()[start..start + width * sample]
+    }
+
+    /// A new import of the memory as a target on `display`: `Err` with why it was refused.
+    pub fn import(&self, display: &Display) -> Result<Target, String> {
         let size = u64::try_from(self.memory.len()).unwrap_or(u64::MAX);
         Target::import(
             display,
@@ -346,7 +381,7 @@ impl Laid {
     }
 
     /// Every sample of the planes' rows overwritten with [`SCRIBBLE`].
-    fn scribble(&mut self) {
+    pub fn scribble(&mut self) {
         let rows = self.rows();
         let bytes = self.memory.bytes_mut();
         for (first, count, row, pitch) in rows {
@@ -360,7 +395,13 @@ impl Laid {
 
 /// Row `y` of `plane` (0 luma, 1 the interleaved chroma) of the check's pictures, as `format` lays
 /// it in memory.
-fn write_samples(line: &mut [u8], plane: usize, y: usize, bit_depth: u32, format: TargetFormat) {
+pub(super) fn write_samples(
+    line: &mut [u8],
+    plane: usize,
+    y: usize,
+    bit_depth: u32,
+    format: TargetFormat,
+) {
     let y = u32::try_from(y).unwrap_or(u32::MAX);
     let bytes = usize::try_from(format.bytes_per_sample()).unwrap_or(1);
     for (i, out) in line.chunks_exact_mut(bytes).enumerate() {
@@ -387,12 +428,29 @@ enum Decoder {
 }
 
 impl Decoder {
-    /// Decodes `unit` into `target`, and answers its one frame, decoded, which must be in it.
-    fn decode(&mut self, unit: &[u8], id: u64, target: Target) -> Result<Frame, String> {
+    /// A decoder of `codec`'s Annex B streams on `display`.
+    fn new(display: &Display, codec: TargetCodec) -> Decoder {
+        match codec {
+            TargetCodec::H264 => Decoder::H264(H264Decoder::new_annex_b(display)),
+            TargetCodec::Hevc => Decoder::Hevc(HevcDecoder::new_annex_b(display)),
+        }
+    }
+
+    /// Decodes `unit` into `target`, and answers its one frame, decoded, which must be in it:
+    /// the target given a picture of any role where `only` is `None`, else only one of `only`.
+    fn decode(
+        &mut self,
+        unit: &[u8],
+        id: u64,
+        target: Target,
+        only: Option<PictureRole>,
+    ) -> Result<Frame, String> {
         let shape = target.shape();
-        // Every picture, a reference too: the check is of how the driver reads references.
-        let target_for: super::target::TargetFor =
-            Box::new(move |asked, _role| (asked == shape).then_some(target));
+        // Every picture, a reference too, where `only` is `None`: steps 1 to 4 are of how the
+        // driver reads references.
+        let target_for: super::target::TargetFor = Box::new(move |asked, role| {
+            (asked == shape && only.is_none_or(|only| only == role)).then_some(target)
+        });
         let decoded = match self {
             Decoder::H264(decoder) => decoder.decode_into(unit, id, Some(target_for)),
             Decoder::Hevc(decoder) => decoder.decode_into(unit, id, Some(target_for)),
@@ -407,6 +465,15 @@ impl Decoder {
         }
         frame.sync().map_err(|e| format!("picture {id}: {e}"))?;
         Ok(frame)
+    }
+
+    /// Decodes `unit` into a surface of the decoder's own.
+    fn decode_own(&mut self, unit: &[u8], id: u64) -> Result<(), String> {
+        let decoded = match self {
+            Decoder::H264(decoder) => decoder.decode(unit, id),
+            Decoder::Hevc(decoder) => decoder.decode(unit, id),
+        };
+        decoded.map(drop).map_err(|e| format!("picture {id}: {e}"))
     }
 
     /// How many surfaces of its own the decoder's session made, once it has started a picture.
@@ -448,23 +515,18 @@ fn check_kind(display: &Display, codec: TargetCodec, format: TargetFormat) -> Re
     if !decodes {
         return Err("the driver does not decode it".to_owned());
     }
-    let (stream, mut decoder) = match codec {
-        TargetCodec::H264 => (
-            streams::h264(H264_SIZE.0, H264_SIZE.1),
-            Decoder::H264(H264Decoder::new_annex_b(display)),
-        ),
-        TargetCodec::Hevc => (
-            streams::hevc(
-                HEVC_SIZE.0,
-                HEVC_SIZE.1,
-                match format {
-                    TargetFormat::Nv12 => 8,
-                    TargetFormat::P010 | TargetFormat::Y210 => 10,
-                },
-            ),
-            Decoder::Hevc(HevcDecoder::new_annex_b(display)),
+    let stream = match codec {
+        TargetCodec::H264 => streams::h264(H264_SIZE.0, H264_SIZE.1),
+        TargetCodec::Hevc => streams::hevc(
+            HEVC_SIZE.0,
+            HEVC_SIZE.1,
+            match format {
+                TargetFormat::Nv12 => 8,
+                TargetFormat::P010 | TargetFormat::Y210 => 10,
+            },
         ),
     };
+    let mut decoder = Decoder::new(display, codec);
     let shape = TargetShape {
         format,
         coded: (stream.width, stream.height),
@@ -472,21 +534,26 @@ fn check_kind(display: &Display, codec: TargetCodec, format: TargetFormat) -> Re
     let depth = stream.bit_depth;
     let mut a = Laid::new(shape)?;
     let b = Laid::new(shape)?;
-    let [first, second, third, rest @ ..] = stream.units.as_slice() else {
+    // Steps 1 to 4 decode the references alone.
+    let references: Vec<&[u8]> = (stream.units.iter().enumerate())
+        .filter(|&(at, _)| at != stream.non_reference)
+        .map(|(_, unit)| unit.as_slice())
+        .collect();
+    let [first, second, third, rest @ ..] = references.as_slice() else {
         return Err("a stream of fewer than three pictures".to_owned());
     };
     // 1. The IDR picture into A.
     let target_a = a.import(display)?;
-    let frame = decoder.decode(first, 0, target_a.clone())?;
+    let frame = decoder.decode(first, 0, target_a.clone(), None)?;
     a.verify("the first picture", depth)?;
     drop(frame);
     // 2. The next into B, A overwritten.
     a.scribble();
-    let frame = decoder.decode(second, 1, b.import(display)?)?;
+    let frame = decoder.decode(second, 1, b.import(display)?, None)?;
     b.verify("a picture whose reference's target was overwritten", depth)?;
     drop(frame);
     // 3. The next into a new import of B's memory, B's picture its reference.
-    let frame = decoder.decode(third, 2, b.import(display)?)?;
+    let frame = decoder.decode(third, 2, b.import(display)?, None)?;
     b.verify("a picture over its own reference's memory", depth)?;
     drop(frame);
     // 4. H.264's picture after its gap, into A again, its stand-in copied from B's memory.
@@ -494,11 +561,44 @@ fn check_kind(display: &Display, codec: TargetCodec, format: TargetFormat) -> Re
         if target_a.is_held() {
             return Err("the decoder still holds the first picture's target".to_owned());
         }
-        let frame = decoder.decode(last, 3, target_a)?;
+        let frame = decoder.decode(last, 3, target_a, None)?;
         a.verify("a picture after a gap, into a target let go of", depth)?;
         drop(frame);
     }
     // The decoder goes before the memory under its targets.
+    drop(decoder);
+    non_reference_into_target(display, codec, &stream, shape)
+}
+
+/// Step 5 of the check (module docs) of `codec` into `shape` on `display`, of `stream`: the
+/// pictures before its non-reference one into the decoder's own surfaces, then that one into
+/// target C, checked.
+#[cfg(unix)]
+fn non_reference_into_target(
+    display: &Display,
+    codec: TargetCodec,
+    stream: &streams::Stream,
+    shape: TargetShape,
+) -> Result<(), String> {
+    let Some((last, before)) =
+        (stream.units.get(..=stream.non_reference)).and_then(<[_]>::split_last)
+    else {
+        return Err("a stream with no picture that no later one predicts from".to_owned());
+    };
+    let mut decoder = Decoder::new(display, codec);
+    for (id, unit) in (0u64..).zip(before) {
+        decoder.decode_own(unit, id)?;
+    }
+    let c = Laid::new(shape)?;
+    let id = u64::try_from(before.len()).unwrap_or(u64::MAX);
+    let only = Some(PictureRole::NonReference);
+    let frame = decoder.decode(last, id, c.import(display)?, only)?;
+    c.verify(
+        "a picture no later one predicts from, its reference in the decoder's own surface",
+        stream.bit_depth,
+    )?;
+    drop(frame);
+    // The decoder goes before the memory under its target.
     drop(decoder);
     Ok(())
 }
@@ -511,13 +611,14 @@ mod tests {
     use crate::vaapi::va::encoder::VideoEncoder;
     use crate::vaapi::va::frame::PlaneRows;
     use crate::vaapi::va::gated::GatedRuntime;
+    use crate::vaapi::va::main10_check::first_wrong;
 
     /// The encoded streams' size: rows of a multiple of 256 bytes.
     const SIZE: (u32, u32) = (1280, 720);
     const PICTURES: u64 = 12;
 
     fn display() -> Display {
-        let node = std::env::var("RVG_VAAPI_NODE").unwrap_or_else(|_| "/dev/dri/renderD128".into());
+        let node = crate::vaapi::tested_node::render_node();
         Display::open(node, std::sync::Arc::new(GatedRuntime)).expect("a VA display")
     }
 
@@ -627,7 +728,12 @@ mod tests {
         for (n, sample) in samples.iter().enumerate() {
             let laid = &mut memories[n % 3];
             let frame = decoder
-                .decode(sample, n as u64, laid.import(display).expect("an import"))
+                .decode(
+                    sample,
+                    n as u64,
+                    laid.import(display).expect("an import"),
+                    None,
+                )
                 .expect("a decode into a target");
             let mut bytes = Vec::new();
             for (first, rows, row, pitch) in laid.rows() {
@@ -737,12 +843,14 @@ mod tests {
                     Decoder::Hevc(HevcDecoder::new_annex_b(&display)),
                 ),
             };
-            let (w, h) = (stream.width as usize, stream.height as usize);
-            let bytes = format.bytes_per_sample() as usize;
-            for (n, unit) in stream.units.iter().enumerate() {
+            if format == TargetFormat::P010 && display.declines_main10(HEVC_SIZE).is_some() {
+                eprintln!("{name}: refused: the driver decodes it wrong (super::main10_check)");
+                continue;
+            }
+            for (n, unit) in (0u64..).zip(&stream.units) {
                 let frames = match &mut decoder {
-                    Decoder::H264(d) => d.decode(unit, n as u64),
-                    Decoder::Hevc(d) => d.decode(unit, n as u64),
+                    Decoder::H264(d) => d.decode(unit, n),
+                    Decoder::Hevc(d) => d.decode(unit, n),
                 };
                 let frames = match frames {
                     Ok(frames) => frames,
@@ -752,34 +860,8 @@ mod tests {
                     }
                 };
                 for frame in frames {
-                    let row = w * bytes;
-                    let mut luma = vec![0u8; row * h];
-                    let mut chroma = vec![0u8; row * h.div_ceil(2)];
-                    let rows = |bytes, rows| PlaneRows {
-                        bytes,
-                        bytes_per_row: row,
-                        rows,
-                        row_bytes: row,
-                    };
-                    (frame.read_back().expect("a read back"))
-                        .copy_into(rows(&mut luma, h), rows(&mut chroma, h.div_ceil(2)))
-                        .expect("a copy");
-                    let mut first = None;
-                    for (plane, data, count) in [(0, &luma, h), (1, &chroma, h.div_ceil(2))] {
-                        for y in 0..count {
-                            let mut expected = vec![0u8; row];
-                            write_samples(&mut expected, plane, y, stream.bit_depth, format);
-                            let got = &data[y * row..(y + 1) * row];
-                            if let Some(x) = (0..row).find(|&x| got[x] != expected[x]) {
-                                first.get_or_insert(format!(
-                                    "{name} picture {n}: plane {plane} row {y} byte {x} is {:#04x}, not {:#04x}",
-                                    got[x], expected[x]
-                                ));
-                            }
-                        }
-                    }
-                    match first {
-                        Some(why) => wrong.push(why),
+                    match first_wrong(&frame, &stream).expect("a read back") {
+                        Some(why) => wrong.push(format!("{name} picture {n}: {why}")),
                         None => eprintln!("{name} picture {n}: every sample right"),
                     }
                 }
@@ -789,6 +871,54 @@ mod tests {
             eprintln!("{why}");
         }
         assert!(wrong.is_empty(), "{} pictures wrong", wrong.len());
+    }
+
+    /// Step 5 on the GPU, for each codec and format the driver decodes: the check's picture that
+    /// no later one predicts from, after the pictures before it into the decoder's own surfaces,
+    /// lands in a target over memory of the check's own, every byte as the stream says, or the
+    /// driver's answer says why not; a failure of the check's own (no frame, or the picture kept
+    /// from its target) fails the test. Prints each answer.
+    #[test]
+    #[ignore = "needs a VA-API GPU: run on the VA-API host"]
+    fn a_picture_no_later_one_predicts_from_is_checked_in_a_target_of_its_own() {
+        let display = display();
+        let mut run = 0;
+        for (codec, format, name) in KINDS {
+            let (stream, profile) = match (codec, format) {
+                (TargetCodec::H264, _) => (
+                    streams::h264(H264_SIZE.0, H264_SIZE.1),
+                    Profile::H264_CONSTRAINED_BASELINE,
+                ),
+                (TargetCodec::Hevc, TargetFormat::P010) => (
+                    streams::hevc(HEVC_SIZE.0, HEVC_SIZE.1, 10),
+                    Profile::HEVC_MAIN10,
+                ),
+                (TargetCodec::Hevc, _) => (
+                    streams::hevc(HEVC_SIZE.0, HEVC_SIZE.1, 8),
+                    Profile::HEVC_MAIN,
+                ),
+            };
+            if !display.supports(profile, Entrypoint::VLD) {
+                eprintln!("{name}: not run: the driver does not decode it");
+                continue;
+            }
+            let shape = TargetShape {
+                format,
+                coded: (stream.width, stream.height),
+            };
+            let answer = non_reference_into_target(&display, codec, &stream, shape);
+            eprintln!("{name}: {answer:?}");
+            if let Err(why) = &answer {
+                assert!(
+                    !why.contains("not one frame")
+                        && !why.contains("not decoded into its target")
+                        && !why.contains("no picture that"),
+                    "{name}: {why}"
+                );
+            }
+            run += 1;
+        }
+        assert!(run > 0, "no codec run");
     }
 
     /// The check runs to an answer for each codec and format on the GPU: the driver may refuse

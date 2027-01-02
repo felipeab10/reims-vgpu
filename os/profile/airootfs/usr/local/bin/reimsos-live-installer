@@ -1,0 +1,37 @@
+#!/bin/bash
+# Runs in the live session (sway's exec): starts the installer, CachyOS's Calamares with Reims
+# OS's settings (/etc/calamares/settings.conf: CachyOS's online install, and Reims OS's own
+# packages from this image), and reports on the serial console, for os/check-boot.sh, each
+# line starting REIMSOS:
+#   installer-window-shown session=S after_s=N   once the compositor lists the installer's window
+#   installer-window-missing session=S           where it lists none 10 minutes after the start
+# S, the session, is sway.
+set -u
+session=sway
+
+# A line on the serial console, through root: the serial getty that console=ttyS0 starts takes
+# the port as root:tty, 0620.
+say() {
+    printf 'REIMSOS %s\n' "$*" | sudo -n tee -a /dev/ttyS0 > /dev/null 2>&1 || true
+}
+
+window_shown() {
+    swaymsg -t get_tree 2>/dev/null | grep -qi calamares
+}
+
+say "session $session up"
+
+# The installer runs as root; its log is liveuser's.
+# shellcheck disable=SC2024
+sudo -n env QT_QPA_PLATFORM=wayland WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
+    XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" calamares -D6 > /tmp/calamares.log 2>&1 &
+start=$SECONDS
+until window_shown; do
+    if ((SECONDS - start > 600)); then
+        say "installer-window-missing session=$session"
+        tail -n 40 /tmp/calamares.log | while IFS= read -r line; do say "installer-log $line"; done
+        exit 1
+    fi
+    sleep 2
+done
+say "installer-window-shown session=$session after_s=$((SECONDS - start))"

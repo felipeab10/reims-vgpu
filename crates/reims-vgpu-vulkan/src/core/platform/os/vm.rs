@@ -58,21 +58,8 @@ impl BitOr for VmProt {
 pub trait HostVm: Send + Sync {
     /// `vm_page_size` (16 KiB on the suite's host).
     fn page_size(&self) -> u64;
-    /// `vm_page_shift` (14 on the suite's host): core reads it as its own global (and the other
-    /// page-number shifts).
-    fn page_shift(&self) -> u32;
     /// `mach_vm_allocate(task, &a, len, VM_FLAGS_ANYWHERE)`: a fresh zero-filled range.
     fn allocate_anywhere(&self, len: u64) -> Result<HostAddr, KernReturn>;
-    /// The same call, [`HostVm::allocate_anywhere`], for a range a view of its pages may be made
-    /// of: an alias whose zeros past the guest's pages are imported with them, and the tests'
-    /// stand-in for guest memory. On Mach any range can be aliased; a platform whose fresh
-    /// ranges cannot be (Linux's anonymous memory) gives one that can.
-    fn allocate_aliasable(&self, len: u64) -> Result<HostAddr, KernReturn> {
-        self.allocate_anywhere(len)
-    }
-    /// `mach_vm_allocate(task, &addr, len, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE)`: replaces
-    /// `addr..addr+len` with zero fill.
-    fn allocate_fixed_overwrite(&self, addr: HostAddr, len: u64) -> Result<(), KernReturn>;
     /// `mach_vm_remap(task, &dst, len, 0, VM_FLAGS_OVERWRITE, task, src, FALSE, &cur, &max, VM_INHERIT_COPY)`:
     /// a **shared** alias of `src` at `dst` (a write through one shows through the other); fails
     /// for an unmapped source. Returns the address the kernel wrote back (core ignores it and the
@@ -109,16 +96,6 @@ pub trait HostVm: Send + Sync {
     fn protect_max(&self, addr: HostAddr, len: u64, prot: VmProt) -> Result<(), KernReturn>;
     /// `mach_vm_deallocate(task, addr, len)`. Every caller ignores the result.
     fn deallocate(&self, addr: HostAddr, len: u64) -> KernReturn;
-    /// No Mach counterpart: the room in kernel mappings ([`HostVm::view_room`]) that views of
-    /// guest pages no object holds, kept only to be taken again (the graphics device's cache of
-    /// IOSurface views), leave free, where each run of a view
-    /// ([`HostVm::remap_runs_shared_overwrite`]) takes a mapping of its own and the process has a
-    /// budget of them: as one is kept where the room is less, the oldest of them go until the
-    /// mappings they hold ([`HostVm::view_mappings`]) cover what it lacks. `None`, the default,
-    /// where views take none that is counted (Mach's).
-    fn idle_views_leave(&self) -> Option<u64> {
-        None
-    }
     /// No Mach counterpart: how many more kernel mappings views of guest pages may take, now,
     /// before the platform maps a view another way than a mapping a run (through dma-bufs, which
     /// a device that pins a view's pages cannot import) or refuses one, where each run of a view

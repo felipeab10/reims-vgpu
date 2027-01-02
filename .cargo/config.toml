@@ -11,13 +11,40 @@ enable_zone_allocator = "no"
 
 # rustc's parallel front end on every compile, with as many threads as the host has cores
 # (`-Zthreads=0`), through Cargo's profile rustflags, which add to `RUSTFLAGS` rather than give way
-# to it. `test`, `debugging` and `checked` inherit it from `dev` and `release`. The toolchain is
-# nightly for this (rust-toolchain.toml).
+# to it. `test` and `debugging` inherit it from `dev`. The toolchain is nightly for this
+# (rust-toolchain.toml).
+#
+# Fewer threads build no faster. Measured on two 16-thread Ryzen 7 7840HS (2026-12-24, without
+# kache, each value's order turned round on the second): `cargo nextest run --workspace --no-run`
+# into an empty target took 63.0 and 77.0 s at 0, 65.3 and 74.6 s at 4, and 65.2 and 75.4 s at 8,
+# and after a one-line edit of reims-vgpu-vulkan 7.1 and 8.0 s, 7.3 and 8.0 s, and 7.2 and 8.0 s.
 [unstable]
 profile-rustflags = true
+feature-unification = true
+
+# Every build resolves its dependencies' features over the whole workspace, whichever packages it
+# names, so the loop's `cargo nextest run -p reims-vgpu-vulkan` takes the crates the check's
+# `--workspace` build made, and the check the loop's. Cargo's own default takes the features of the
+# packages named alone, as parking_lot without the `arc_lock` that reims-vgpu asks for, and builds
+# each crate above such a difference, metal2vulkan's among them, a second time. The crates a
+# package does not depend on stay unbuilt, and a build of no tests takes no dev-dependency's
+# features: the library's release build is the same with this and without.
+[resolver]
+feature-unification = "workspace"
 
 [profile.dev]
 rustflags = ["-Zthreads=0"]
 
 [profile.release]
 rustflags = ["-Zthreads=0"]
+
+# aes 0.8's ARMv8 backend on every aarch64 build: the CPU's AES instructions, chosen at run time,
+# with its software backend kept for a CPU without them. aea-tools decrypts an IPSW's encrypted
+# images with aes 0.8 (crates/reims-ctl's and crates/reims-restore's workspaces; this one links
+# no aes), which builds only its software backend on aarch64 without `--cfg aes_armv8`. aes 0.9,
+# which those workspaces also link, reads no such flag and takes the instructions by itself.
+# Cargo reads this file for those workspaces too, from a build in this checkout: install-ctl.sh's
+# `cargo install` runs at its root. Target rustflags give way to RUSTFLAGS and
+# CARGO_ENCODED_RUSTFLAGS in the environment, and the profile rustflags above add to them.
+[target.'cfg(target_arch = "aarch64")']
+rustflags = ["--cfg", "aes_armv8"]

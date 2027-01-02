@@ -26,7 +26,8 @@
 // Each encoder is labelled e0, e1, ... in order, and is followed by the signal of an event of
 // its own (to 1), so which signals fired shows where.
 //
-// After the command buffer: its status, its error (domain, code, description), each encoder's
+// After the command buffer: its status, its GPUStartTime and GPUEndTime (raw doubles, in decimal
+// and in hex, and their span), its error (domain, code, description), each encoder's
 // state from the error's encoder infos (Completed, Affected, Pending, Faulted, Unknown;
 // `MTLCommandBufferErrorOptionEncoderExecutionStatus`), each marker encoder's mark (whether it
 // ran), each event's signalled value, and the bytes of the buffer's pages that changed (whether
@@ -43,6 +44,8 @@
 #import <sys/mman.h>
 #import <unistd.h>
 
+#import "oracle_say.h"
+
 static const NSUInteger kBit24 = 1ull << 24;
 static const size_t kRegion = 64 * 1024;
 static const uint8_t kPad = 0xAB;
@@ -57,28 +60,6 @@ static id<MTLBuffer> gBuffer;
 static id<MTLBuffer> gMarks;
 static id<MTLComputePipelineState> gMark;
 static id<MTLRenderPipelineState> gDraw;
-
-static void say(const char *key, NSString *value) {
-  printf("%s=%s\n", key, value.UTF8String);
-  fflush(stdout);
-}
-
-static void stage(const char *name) {
-  printf("stage=%s\n", name);
-  fflush(stdout);
-}
-
-static NSString *statusName(MTLCommandBufferStatus s) {
-  switch (s) {
-    case MTLCommandBufferStatusNotEnqueued: return @"NotEnqueued";
-    case MTLCommandBufferStatusEnqueued: return @"Enqueued";
-    case MTLCommandBufferStatusCommitted: return @"Committed";
-    case MTLCommandBufferStatusScheduled: return @"Scheduled";
-    case MTLCommandBufferStatusCompleted: return @"Completed";
-    case MTLCommandBufferStatusError: return @"Error";
-  }
-  return @"?";
-}
 
 static NSString *encoderStateName(MTLCommandEncoderErrorState s) {
   switch (s) {
@@ -95,6 +76,10 @@ static void sayBuffer(const char *prefix, id<MTLCommandBuffer> cb) {
   char key[128];
   snprintf(key, sizeof key, "%s.status", prefix);
   say(key, statusName(cb.status));
+  snprintf(key, sizeof key, "%s.gpu_times", prefix);
+  CFTimeInterval start = cb.GPUStartTime, end = cb.GPUEndTime;
+  say(key, [NSString stringWithFormat:@"start %.9f end %.9f (%a %a) span %.6f ms", start, end,
+                                      start, end, (end - start) * 1e3]);
   snprintf(key, sizeof key, "%s.error", prefix);
   NSError *e = cb.error;
   say(key, e == nil ? @"none"
@@ -218,15 +203,6 @@ static void later(const char *prefix, id<MTLCommandQueue> queue, uint32_t i) {
   char key[128];
   snprintf(key, sizeof key, "%s.marked", prefix);
   say(key, ((uint32_t *)gMarks.contents)[i] == 0x5A00u + i ? @"yes" : @"no");
-}
-
-static id<MTLDevice> pickDevice(const char *want) {
-  for (id<MTLDevice> d in MTLCopyAllDevices()) {
-    if ([d.name rangeOfString:@(want) options:NSCaseInsensitiveSearch].location != NSNotFound) {
-      return d;
-    }
-  }
-  return nil;
 }
 
 int main(int argc, const char *argv[]) {

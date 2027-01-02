@@ -8,22 +8,23 @@
 // differ by an offset, and each refresh maps to its host time + that offset: a refresh's time is
 // when it happened, not when its interrupt was taken.
 //
-// Where the device has HOST_TIME, the kext reads the host's clock between two reads of its own at
-// each VBLANK (reading): the offset lies within half that round trip of the reading's midpoint
-// less the host's time, its bound. The clock maps by the reading of the least bound, a bound that
-// widens by kAgePpm of the reading's age, so a newer reading takes over within a few refreshes and
-// a drift of the clocks is followed. The offset is then the clocks' own, whatever the VBLANKs'
-// delivery takes.
+// The kext reads the host's clock (HOST_TIME) between two reads of its own at a VBLANK (reading):
+// the offset lies within half that round trip of the reading's midpoint less the host's
+// time, its bound. The clock maps by the reading of the least bound, a bound that widens by kAgePpm
+// of the reading's age. The offset is then the clocks' own, whatever the VBLANKs' delivery takes.
+// Each read of the clock is an exit to the host, so it is read only where the held reading says too
+// little (readingDue): its widened bound has passed kReadBoundNs, some 8 refreshes at 60 Hz after
+// a reading of 3 us, so a drift of the clocks is followed; or it puts the refresh after its own
+// receipt or far before it, as where one of the clocks stood still or was set. A host whose round
+// trips are all longer than that is read at each VBLANK.
 //
-// Without it (a host built before HOST_TIME), the offset is inferred from the VBLANKs' delivery:
-// a VBLANK's receipt shows the offset plus the event's delivery, and the clock keeps the least
-// (receipt - host time) seen, the offset with the shortest delivery. That offset may rise by
-// kDriftNs a refresh, so it follows the clocks if they drift apart (at most 0.24 ms a second at
-// 120 Hz). It moves with the delivery: a quicker one pulls it down at once and slower ones let it
-// creep back, so under load the mapped times wander (measured: Safari's 1080p60 playback put the
-// display link's times 38 to 76 us rms off a straight line, against 0 idle).
+// No mapped time lies after its receipt, which a VBLANK before any reading maps to, and a mapped
+// time never goes back.
 //
-// Either way no mapped time lies after its receipt, and a mapped time never goes back.
+// A VM that was suspended and has come back may run on a host whose monotonic clock began again, at
+// a restart, and its own clock counted none of the time away: what was learnt of the offset before
+// the suspension says nothing of it now. The clock forgets it at the host's RESUMED (resumed), and
+// learns it from the next reading.
 //
 // Where the bundle stamps its command buffers with the guest's clock (GUEST_TIMES), the kext
 // hands the host the held reading's offset (offsetAt) in ring 0's header after each reading, its
@@ -36,8 +37,12 @@
 // VBLANK's where the answer comes within a period of that VBLANK's receipt, else the refresh of
 // the VBLANK's grid a whole number of periods on (a VBLANK the ring had no room for, or one still
 // to come), up to kOffPeriods periods on; past that the VBLANKs are off, and the time is the
-// answer's own. The answers' times never go back, as the presents they complete are shown in
-// order: an answer that would map before the last one takes the last one's time. Mapped to its
+// answer's own. An arm64 guest's are off while its picture stands still (RgfxVblankRest.hpp), and
+// the host's grid goes on without them, so there an answer a period or more after the last
+// VBLANK takes the grid's last refresh before it, by that VBLANK's time and not its receipt: a
+// receipt the host's timer made late would put each refresh of the rest as late. The answers'
+// times never go back, as the presents they complete are shown in order: an answer that would
+// map before the last one takes the last one's time. Mapped to its
 // own receipt instead, an answer a period after the last VBLANK's receipt came after the next
 // refresh's time, and the next answer, mapped to that refresh, went back (measured on a macOS
 // 14.6.1 arm64 guest with no host window: a frame info presentation time 6.3 ms back).
@@ -55,8 +60,6 @@ public:
 	// The gaps taken as the period.
 	static constexpr uint64_t kMinPeriodNs = 1000000;
 	static constexpr uint64_t kMaxPeriodNs = 100000000;
-	// How far the offset inferred from delivery may rise a refresh.
-	static constexpr uint64_t kDriftNs = 2000;
 	// How fast a held reading's bound widens with its age, in parts per million of it: 1 us in
 	// 20 ms, so a newer reading takes over within a few refreshes from a held one a microsecond
 	// tighter, and the offset follows the clocks' drift (measured on an x86-64 guest: 0.7 ppm
@@ -66,12 +69,32 @@ public:
 	// grid: VBLANKs that are on come a period apart.
 	static constexpr uint64_t kOffPeriods = 4;
 
+	// The widened bound past which a newer reading is taken: a hundredth of the millisecond spans
+	// that the host splits by the offset (design.md, "Guest times"). Refresh times under a host
+	// clock that NTP steers by 45 ppm (measured on one) then stay within 7 us of a straight line.
+	static constexpr uint64_t kReadBoundNs = 10000;
+	// How long after its refresh a VBLANK is still taken for a late one.
+	static constexpr uint64_t kLateNs = 5000000;
+
 	// The host's clock from HOST_TIME's three reads, HI, LO and HI again: the second HI where LO
 	// is below 2^31 (where LO wrapped between the HI reads, it did so before LO was read), else
 	// the first.
 	static uint64_t hostTime(uint32_t hi, uint32_t lo, uint32_t hiAgain)
 	{
 		return (static_cast<uint64_t>(lo < 0x80000000u ? hiAgain : hi) << 32) | lo;
+	}
+
+	// Whether the host's clock is to be read at the VBLANK stamped `hostNs` by the host (0: with no
+	// stamp), taken at `receipt`.
+	bool readingDue(uint64_t hostNs, uint64_t receipt) const
+	{
+		int64_t offset = 0;
+		uint64_t bound = 0;
+		if (!hostNs || !offsetAt(receipt, &offset, &bound) || receipt < readingAt_ ||
+		    bound > kReadBoundNs)
+			return true;
+		const uint64_t time = hostNs + static_cast<uint64_t>(offset);
+		return time > receipt + bound || receipt > time + kLateNs;
 	}
 
 	// A reading of the host's clock (HOST_TIME): `hostNs` read between the guest's `before` and
@@ -91,29 +114,32 @@ public:
 		readingAt_ = before;
 	}
 
+	// The VM has come back from a suspension: the reading held and the last VBLANK's stamp go.
+	// The last refresh's time stays, so none goes back, and so does the period.
+	void resumed()
+	{
+		haveReading_ = false;
+		fresh_ = true;
+	}
+
 	// The VBLANK of refresh `count`, stamped `hostNs` by the host, taken at `receipt` (the
-	// guest's clock): the refresh's time in the guest's clock, by the held reading's offset where
-	// one came, else by the offset with the shortest delivery.
+	// guest's clock): the refresh's time in the guest's clock, by the held reading's offset, or its
+	// receipt where no reading came yet.
 	uint64_t vblank(uint64_t count, uint64_t hostNs, uint64_t receipt)
 	{
-		int64_t sample = static_cast<int64_t>(receipt - hostNs);
-		if (!have_ || sample < offset_ + static_cast<int64_t>(kDriftNs))
-			offset_ = sample;
-		else
-			offset_ += static_cast<int64_t>(kDriftNs);
-		int64_t offset = haveReading_ ? readingOffset_ : offset_;
-		uint64_t time = hostNs + static_cast<uint64_t>(offset);
+		uint64_t time = haveReading_ ? hostNs + static_cast<uint64_t>(readingOffset_) : receipt;
 		if (time > receipt)
 			time = receipt;
 		if (have_ && time <= time_)
 			time = time_ + 1;
-		if (have_ && count > count_ && hostNs > hostNs_) {
+		if (have_ && !fresh_ && count > count_ && hostNs > hostNs_) {
 			// A gap outside a display's rates (10 to 1000 Hz) is not taken.
 			uint64_t gap = (hostNs - hostNs_) / (count - count_);
 			if (gap >= kMinPeriodNs && gap <= kMaxPeriodNs)
 				period_ = gap;
 		}
 		have_ = true;
+		fresh_ = false;
 		count_ = count;
 		hostNs_ = hostNs;
 		time_ = time;
@@ -150,13 +176,20 @@ public:
 	// The time of the refresh whose answer is taken at `now`: the last refresh's, where `now` is
 	// within its period after that refresh's VBLANK was taken; the refresh a whole number of
 	// periods after it, where `now` is that many periods after the receipt, up to kOffPeriods;
-	// else `now` (no VBLANK came lately: the device's VBLANKs are off). Never before the last
-	// answer's time: that, where it would be.
-	uint64_t shownAt(uint64_t now)
+	// else `now` (no VBLANK came lately: the device's VBLANKs are off). Where `rest`, as the
+	// display rests from its VBLANKs, an answer a period or more after the receipt takes the
+	// grid's last refresh at `now`, however many periods after. Never before the last answer's
+	// time: that, where it would be.
+	uint64_t shownAt(uint64_t now, bool rest = false)
 	{
 		uint64_t time = now;
-		if (have_ && now >= receipt_ && now - receipt_ < kOffPeriods * period_)
-			time = time_ + (now - receipt_) / period_ * period_;
+		if (have_ && now >= receipt_) {
+			const uint64_t since = now - receipt_;
+			if (rest && since >= period_)
+				time = time_ + (now - time_) / period_ * period_;
+			else if (since < kOffPeriods * period_)
+				time = time_ + since / period_ * period_;
+		}
 		if (time < shown_)
 			time = shown_;
 		shown_ = time;
@@ -165,7 +198,8 @@ public:
 
 private:
 	bool have_ = false;
-	int64_t offset_ = 0;
+	// No VBLANK came since resumed().
+	bool fresh_ = false;
 	uint64_t count_ = 0;
 	uint64_t hostNs_ = 0;
 	uint64_t time_ = 0;

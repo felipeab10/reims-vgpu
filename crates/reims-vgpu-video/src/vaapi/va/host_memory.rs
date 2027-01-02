@@ -11,6 +11,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::fs::{File, OpenOptions};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::ptr::NonNull;
 
 use super::display::Error;
 
@@ -44,7 +45,6 @@ const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 /// `UDMABUF_CREATE` (linux/udmabuf.h): `_IOW('u', 0x42, struct
 /// udmabuf_create)`, the struct being 24 bytes.
 const UDMABUF_CREATE: c_ulong = (1 << 30) | (24 << 16) | ((b'u' as c_ulong) << 8) | 0x42;
-/// `UDMABUF_FLAGS_CLOEXEC`.
 const UDMABUF_FLAGS_CLOEXEC: u32 = 0x01;
 const PAGE: usize = 4096;
 
@@ -63,7 +63,7 @@ pub(crate) struct HostMemory {
     dma_buf: OwnedFd,
     /// The memfd behind it, kept open as long as the mapping.
     memfd: File,
-    map: *mut u8,
+    map: NonNull<u8>,
     len: usize,
 }
 
@@ -112,13 +112,13 @@ impl HostMemory {
                 0,
             )
         };
-        if map == MAP_FAILED {
+        let Some(map) = NonNull::new(map.cast()).filter(|_| map != MAP_FAILED) else {
             return Err(io_error("mapping the memfd"));
-        }
+        };
         Ok(Self {
             dma_buf,
             memfd,
-            map: map.cast(),
+            map,
             len,
         })
     }
@@ -143,7 +143,7 @@ impl HostMemory {
     pub(crate) fn bytes(&self) -> &[u8] {
         // SAFETY: `len` mapped bytes, alive until drop; the GPU's write is
         // over, so nothing writes them while they are borrowed.
-        unsafe { core::slice::from_raw_parts(self.map, self.len) }
+        unsafe { core::slice::from_raw_parts(self.map.as_ptr(), self.len) }
     }
 
     /// Its bytes, to write before the GPU does. The caller has no GPU work
@@ -151,7 +151,7 @@ impl HostMemory {
     pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
         // SAFETY: `len` mapped bytes, alive until drop, borrowed mutably
         // with the value, and no GPU work writes them meanwhile.
-        unsafe { core::slice::from_raw_parts_mut(self.map, self.len) }
+        unsafe { core::slice::from_raw_parts_mut(self.map.as_ptr(), self.len) }
     }
 
     /// Another dma-buf, of the `len` bytes from `offset`, whole pages of the
@@ -197,6 +197,6 @@ fn udmabuf(memfd: &File, offset: usize, len: usize) -> Result<OwnedFd, Error> {
 impl Drop for HostMemory {
     fn drop(&mut self) {
         // SAFETY: the mapping made in `new`, unmapped once.
-        unsafe { munmap(self.map.cast(), self.len) };
+        unsafe { munmap(self.map.as_ptr().cast(), self.len) };
     }
 }

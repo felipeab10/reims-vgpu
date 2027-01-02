@@ -5,8 +5,7 @@
 //! whatever the host's rpaths. kache restores a cached link's output in another target directory
 //! with the bytes it was first linked with, so the C harness of a new worktree linked to a dylib
 //! that named the worktree it came from, and failed to load once that worktree was removed. With
-//! `@rpath/` a host finds the dylib through its own rpaths, wherever the build ran. `cargo xtask
-//! dist` names the dylib it installs `@rpath/libreims_vgpu.dylib` (`xtask/src/dist/macos.rs`).
+//! `@rpath/` a host finds the dylib through its own rpaths, wherever the build ran.
 //! Linux needs nothing: a cdylib built here has no soname, and a host linked to it records its
 //! file name.
 //!
@@ -17,7 +16,7 @@ mod build_stamp;
 
 /// The library's crates and the workspace's manifest, whose change the stamp is read again for
 /// (`src/build_stamp.rs`): a tree changed since the last read is marked dirty.
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 8] = [
     "Cargo.toml",
     "crates/reims-vgpu",
     "crates/reims-vgpu-c",
@@ -25,6 +24,7 @@ const SOURCES: [&str; 7] = [
     "crates/reims-vgpu-video",
     "crates/reims-vgpu-vulkan",
     "crates/reims-vgpu-window",
+    "crates/reims-vgpu-wireless",
 ];
 
 fn main() {

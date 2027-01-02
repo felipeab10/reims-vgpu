@@ -12,6 +12,14 @@
 //! reference before it. B pictures still waiting when an IDR picture comes,
 //! or at a flush, end their run as x264 ends one: the last becomes a P
 //! picture, so that none predicts across the IDR picture.
+//!
+//! Without B pictures the caller may say that frames are disposable
+//! ([`GopPlanner::set_disposable`]): each is then a P picture nothing
+//! predicts from, itself predicting from the last reference, which stays the
+//! last.
+//!
+//! Frames that come in the order they are coded, each at its own place in
+//! display order, are planned by [`CodingOrder`] instead, as they come.
 
 use std::collections::VecDeque;
 
@@ -153,6 +161,8 @@ pub(crate) struct Planned<F> {
 pub(crate) struct GopPlanner<F> {
     /// Consecutive B pictures; 0 for none.
     b_frames: u32,
+    /// Whether the next frames are P pictures nothing predicts from.
+    disposable: bool,
     keys: KeyFrames,
     /// Frames waiting to be B pictures, with their order.
     waiting: Vec<(F, u32)>,
@@ -166,6 +176,7 @@ impl<F> GopPlanner<F> {
     pub(crate) fn new(config: GopConfig) -> Self {
         Self {
             b_frames: config.b_frames,
+            disposable: false,
             keys: KeyFrames::new(
                 config.key_frame_interval,
                 config.key_frame_interval_duration,
@@ -179,6 +190,14 @@ impl<F> GopPlanner<F> {
     /// Changes when key frames come, from the next frame on.
     pub(crate) fn set_key_frame_interval(&mut self, frames: Option<u32>, duration: Option<i64>) {
         self.keys.set_interval(frames, duration);
+    }
+
+    /// Says whether the frames from the next on are disposable: P pictures
+    /// nothing predicts from. An IDR picture is a reference either way, and
+    /// a planner of B pictures, whose P pictures those predict from, takes no
+    /// notice.
+    pub(crate) fn set_disposable(&mut self, disposable: bool) {
+        self.disposable = disposable;
     }
 
     /// Ours, for tests: [`KeyFrames::skip_to`].
@@ -212,6 +231,16 @@ impl<F> GopPlanner<F> {
             });
             self.last_reference = Some(reference);
             return out;
+        }
+        if self.disposable && self.b_frames == 0 {
+            return vec![Planned {
+                frame,
+                frame_type: FrameType::P,
+                order,
+                reference: None,
+                forward: self.last_reference,
+                backward: None,
+            }];
         }
         let anchors = self.waiting.len() >= self.b_frames.to_usize();
         self.waiting.push((frame, order));
@@ -261,6 +290,158 @@ impl<F> GopPlanner<F> {
     /// Returns every frame still waiting, planned, in encode order.
     pub(crate) fn flush(&mut self) -> Vec<Planned<F>> {
         self.close_run()
+    }
+}
+
+/// Plans frames that come in the order they are coded, each with its own
+/// place in display order, as an encoder above ours sends them (the
+/// guest's, which decides its own B pictures): one picture out for each
+/// frame in, at once. A frame is an IDR picture at the first frame, where
+/// one is forced, at the first frame past the key-frame interval in places
+/// or in time stamp ticks, at one whose order would pass [`MAX_ORDER`], and
+/// at one whose place is not past its IDR picture's, or is the last
+/// reference's. Its order is its place less its IDR picture's. Otherwise a
+/// frame whose order is past every order since its IDR picture is a P
+/// picture, a reference predicting from the last reference; and one whose
+/// order is not, a frame its encoder sent after a later one, is a picture
+/// nothing predicts from: a B picture between the closest references before
+/// and after it where `bidirectional` and one before it is held, else a P
+/// picture predicting from the last reference. The references held are the
+/// last two.
+#[derive(Debug)]
+pub(crate) struct CodingOrder {
+    interval: Option<u32>,
+    interval_duration: Option<i64>,
+    /// Whether a picture that is not a reference may be a B picture.
+    bidirectional: bool,
+    /// The last IDR picture's place and time stamp; none before the first
+    /// frame.
+    key: Option<(u64, i64)>,
+    /// The references held, oldest first: their numbers and orders.
+    references: VecDeque<(u64, u32)>,
+    /// The highest order planned since the last IDR picture.
+    top: u32,
+    next_reference: u64,
+}
+
+/// The references [`CodingOrder`] holds: a P picture's and, for a B
+/// picture, the one before it.
+pub(crate) const CODING_ORDER_REFERENCES: usize = 2;
+
+impl CodingOrder {
+    /// A planner with key frames at most `interval` places or
+    /// `interval_duration` ticks apart, where either is set, before the
+    /// first frame.
+    pub(crate) fn new(
+        interval: Option<u32>,
+        interval_duration: Option<i64>,
+        bidirectional: bool,
+    ) -> Self {
+        Self {
+            interval,
+            interval_duration,
+            bidirectional,
+            key: None,
+            references: VecDeque::new(),
+            top: 0,
+            next_reference: 0,
+        }
+    }
+
+    /// Changes the interval, from the next frame on.
+    pub(crate) fn set_interval(&mut self, frames: Option<u32>, duration: Option<i64>) {
+        self.interval = frames;
+        self.interval_duration = duration;
+    }
+
+    /// The order of a frame at `place`, time stamp `pts`, after the last
+    /// IDR picture; none where it is an IDR picture (the type's doc): a
+    /// place the last reference has would give two pictures one order
+    /// count.
+    fn order(&self, place: u64, pts: i64, force: bool) -> Option<u32> {
+        let (key_place, key_pts) = self.key?;
+        let order = u32::try_from(place.checked_sub(key_place)?).ok()?;
+        let by_count = self
+            .interval
+            .is_some_and(|interval| order >= interval.max(1));
+        let by_time = self
+            .interval_duration
+            .is_some_and(|duration| pts.saturating_sub(key_pts) >= duration.max(1));
+        let key =
+            force || by_count || by_time || order == 0 || order == self.top || order > MAX_ORDER;
+        (!key).then_some(order)
+    }
+
+    /// Takes the next frame in the order it is coded, at `place` in display
+    /// order, with its time stamp and whether a key frame is forced there,
+    /// and plans it.
+    pub(crate) fn push<F>(&mut self, frame: F, place: u64, pts: i64, force: bool) -> Planned<F> {
+        let Some(order) = self.order(place, pts, force) else {
+            let reference = self.take_reference();
+            self.key = Some((place, pts));
+            self.references.clear();
+            self.references.push_back((reference, 0));
+            self.top = 0;
+            return Planned {
+                frame,
+                frame_type: FrameType::Idr,
+                order: 0,
+                reference: Some(reference),
+                forward: None,
+                backward: None,
+            };
+        };
+        let last = self.references.back().map(|&(number, _)| number);
+        if order > self.top {
+            let reference = self.take_reference();
+            self.references.push_back((reference, order));
+            while self.references.len() > CODING_ORDER_REFERENCES {
+                self.references.pop_front();
+            }
+            self.top = order;
+            return Planned {
+                frame,
+                frame_type: FrameType::P,
+                order,
+                reference: Some(reference),
+                forward: last,
+                backward: None,
+            };
+        }
+        let before = (self.references.iter())
+            .filter(|&&(_, o)| o < order)
+            .max_by_key(|&&(_, o)| o)
+            .map(|&(number, _)| number);
+        let after = (self.references.iter())
+            .filter(|&&(_, o)| o > order)
+            .min_by_key(|&&(_, o)| o)
+            .map(|&(number, _)| number);
+        match (self.bidirectional, before, after) {
+            (true, Some(before), Some(after)) => Planned {
+                frame,
+                frame_type: FrameType::B,
+                order,
+                reference: None,
+                forward: Some(before),
+                backward: Some(after),
+            },
+            _ => Planned {
+                frame,
+                frame_type: FrameType::P,
+                order,
+                reference: None,
+                forward: last,
+                backward: None,
+            },
+        }
+    }
+
+    /// A new reference's number.
+    fn take_reference(&mut self) -> u64 {
+        let number = self.next_reference;
+        // As GopPlanner::take_reference's.
+        self.next_reference = self.next_reference.wrapping_add(1);
+        number
     }
 }
 
@@ -366,6 +547,43 @@ mod tests {
     }
 
     #[test]
+    fn nothing_predicts_from_a_disposable_frame() {
+        let mut planner = GopPlanner::new(GopConfig::default());
+        let mut planned = Vec::new();
+        // Frames 1, 3, 4 and 6 are disposable, and so would the key frame at 6
+        // be; frame 7 is not.
+        for n in 0..8_u32 {
+            planner.set_disposable(matches!(n, 1 | 3 | 4 | 6));
+            planned.extend(planner.push(n, i64::from(n) * 3000, n == 6));
+        }
+        assert_eq!(types(&planned), "I0 P1 P2 P3 P4 P5 I6 P7");
+        let orders: Vec<u32> = planned.iter().map(|p| p.order).collect();
+        assert_eq!(orders, [0, 1, 2, 3, 4, 5, 0, 1]);
+        let references: Vec<bool> = planned.iter().map(|p| p.reference.is_some()).collect();
+        assert_eq!(
+            references,
+            [true, false, true, false, false, true, true, true]
+        );
+        // Each predicts from the last reference before it.
+        for (n, from) in [(1, 0), (2, 0), (3, 2), (4, 2), (5, 2), (7, 6)] {
+            assert_eq!(planned[n].forward, planned[from].reference, "frame {n}");
+        }
+        // A planner of B pictures takes no notice.
+        let config = GopConfig {
+            b_frames: 1,
+            ..GopConfig::default()
+        };
+        let mut planner = GopPlanner::new(config);
+        planner.set_disposable(true);
+        let mut planned = Vec::new();
+        for n in 0..3_u32 {
+            planned.extend(planner.push(n, i64::from(n) * 3000, false));
+        }
+        assert_eq!(types(&planned), "I0 P2 B1");
+        assert!(planned[1].reference.is_some());
+    }
+
+    #[test]
     fn forced_key_frames_and_durations_start_new_gops() {
         let config = GopConfig {
             key_frame_interval: None,
@@ -417,6 +635,80 @@ mod tests {
         assert_eq!(planned[2].backward, planned[1].reference);
         assert_eq!(planned[4].forward, planned[1].reference);
         assert_eq!(planned[6].forward, planned[5].reference);
+    }
+
+    /// Plans frames at `places`, sent in that order, under `planner`, a key
+    /// frame forced at the frames of `forced` (by their place in the list).
+    fn plan_coded(mut planner: CodingOrder, places: &[u32], forced: &[usize]) -> Vec<Planned<u32>> {
+        (places.iter().enumerate())
+            .map(|(n, &place)| {
+                let pts = i64::from(place) * 3000;
+                planner.push(place, u64::from(place), pts, forced.contains(&n))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn frames_in_coding_order_are_planned_at_their_places() {
+        let planned = plan_coded(CodingOrder::new(None, None, true), &[0, 2, 1, 4, 3, 5], &[]);
+        assert_eq!(types(&planned), "I0 P2 B1 P4 B3 P5");
+        let orders: Vec<u32> = planned.iter().map(|p| p.order).collect();
+        assert_eq!(orders, [0, 2, 1, 4, 3, 5]);
+        // B1 sits between I0 and P2, B3 between P2 and P4; P4 predicts
+        // from P2, and P5 from P4.
+        assert_eq!(planned[2].forward, planned[0].reference);
+        assert_eq!(planned[2].backward, planned[1].reference);
+        assert_eq!(planned[4].forward, planned[1].reference);
+        assert_eq!(planned[4].backward, planned[3].reference);
+        assert_eq!(planned[3].forward, planned[1].reference);
+        assert_eq!(planned[5].forward, planned[3].reference);
+        assert!(planned[2].reference.is_none() && planned[4].reference.is_none());
+    }
+
+    #[test]
+    fn frames_in_coding_order_without_b_pictures_or_past_their_references() {
+        // Without B pictures, a frame sent after a later one predicts from
+        // the last reference, as nothing predicts from it.
+        let planned = plan_coded(CodingOrder::new(None, None, false), &[0, 2, 1, 3], &[]);
+        assert_eq!(types(&planned), "I0 P2 P1 P3");
+        assert_eq!(planned[2].forward, planned[1].reference);
+        assert_eq!(planned[2].reference, None);
+        assert_eq!(planned[3].forward, planned[1].reference);
+        // Two frames sent ahead of their place: the oldest reference is let
+        // go, and the frame before both predicts from the last.
+        let planned = plan_coded(CodingOrder::new(None, None, true), &[0, 3, 4, 1, 2], &[]);
+        assert_eq!(types(&planned), "I0 P3 P4 P1 P2");
+        assert_eq!(planned[3].forward, planned[2].reference);
+        assert_eq!(planned[4].forward, planned[2].reference);
+        assert_eq!(planned[4].backward, None);
+    }
+
+    #[test]
+    fn frames_in_coding_order_start_again_at_key_frames() {
+        // A forced key frame, a place not past the key frame's or the last
+        // reference's, and the key-frame interval in places and in ticks.
+        let planned = plan_coded(
+            CodingOrder::new(Some(4), None, true),
+            &[0, 2, 1, 3, 4, 4, 3, 6, 5, 7],
+            &[3],
+        );
+        assert_eq!(types(&planned), "I0 P2 B1 I3 P4 I4 I3 P6 B5 I7");
+        let orders: Vec<u32> = planned.iter().map(|p| p.order).collect();
+        assert_eq!(orders, [0, 2, 1, 0, 1, 0, 0, 3, 2, 0]);
+        let mut planner = CodingOrder::new(None, Some(3 * 3000), true);
+        planner.set_interval(None, Some(2 * 3000));
+        let planned = plan_coded(planner, &[0, 1, 2, 3], &[]);
+        assert_eq!(types(&planned), "I0 P1 I2 P3");
+        // A place past MAX_ORDER from its key frame.
+        let far = MAX_ORDER + 1;
+        let planned = plan_coded(CodingOrder::new(None, None, true), &[0, far - 1, far], &[]);
+        assert_eq!(
+            types(&planned)
+                .split(' ')
+                .map(|t| &t[..1])
+                .collect::<String>(),
+            "IPI"
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::core::fourcc::FourCc;
 /// the formats an arm64 guest's own software decoder lands each chroma
 /// format and depth in (CoreVideo's descriptions name `tv20`, `tv22` and
 /// `tv44` 12 bits a component, video range, black at 0x1000; **measured**
-/// on an M3 Max, macOS 27.0.1, potluck jobs m3-max-77228, 77231 and 77237).
+/// on an M3 Max, macOS 27.0.1, potluck jobs 77228, 77231 and 77237).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
     /// 8-bit 4:2:0, Y then interleaved CbCr, video range: `420v`.
@@ -262,6 +262,13 @@ pub enum BackendError {
     /// after it decode.
     #[error("skipped: {0}")]
     SkippedLeadingPicture(String),
+    /// A picture that predicts from a reference picture the decoder does not hold: one of a
+    /// stream's first pictures where the decoder started at a picture that is no random access
+    /// point, or, in an HEVC stream, one after a picture that did not decode, before the next
+    /// IRAP picture. The output got nothing; the decoder goes on, and decodes again from the next
+    /// random access point.
+    #[error("reference missing: {0}")]
+    MissingReference(String),
 }
 
 #[cfg(test)]
@@ -286,7 +293,7 @@ mod tests {
     }
 
     /// Each chroma format and depth lands in the format an arm64 guest's own software decoder
-    /// lands it in, by its range (m3-max-77228, 77237): `tv20` for 4:2:0 at 12 bits, `x422` for
+    /// lands it in, by its range (jobs 77228, 77237): `tv20` for 4:2:0 at 12 bits, `x422` for
     /// 4:2:2 at 10, and so on; a depth past 12, or 4:2:0 at 9, in none.
     #[test]
     fn each_chroma_format_and_depth_lands_in_the_guest_decoders_own_format() {

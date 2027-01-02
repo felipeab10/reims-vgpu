@@ -4,15 +4,21 @@ use super::*;
 use crate::core::runtime::StdRuntime;
 use crate::core::runtime::virtual_time::VirtualRuntime;
 
-/// Work whose device is done once `done` is set, which counts its drops.
+/// Work whose device is done once `done` is set, which counts its drops, and which may write
+/// what its keeper lent where `lent`.
 struct Work {
     done: Arc<AtomicBool>,
     dropped: Arc<AtomicUsize>,
+    lent: bool,
 }
 
 impl Unfinished for Work {
     fn finished(&mut self) -> bool {
         self.done.load(Ordering::SeqCst)
+    }
+
+    fn writes_lent(&self) -> bool {
+        self.lent
     }
 }
 
@@ -23,12 +29,18 @@ impl Drop for Work {
 }
 
 fn work() -> (Box<Work>, Arc<AtomicBool>, Arc<AtomicUsize>) {
+    work_writing(true)
+}
+
+/// [`work`], which may write what its keeper lent where `lent`.
+fn work_writing(lent: bool) -> (Box<Work>, Arc<AtomicBool>, Arc<AtomicUsize>) {
     let done = Arc::new(AtomicBool::new(false));
     let dropped = Arc::new(AtomicUsize::new(0));
     (
         Box::new(Work {
             done: Arc::clone(&done),
             dropped: Arc::clone(&dropped),
+            lent,
         }),
         done,
         dropped,
@@ -74,9 +86,13 @@ fn work_that_never_finishes_is_given_up_at_its_deadline() {
         })
         .expect("a thread")
     };
-    assert!(eventually(|| asked.load(Ordering::SeqCst) >= 1));
-    clock.advance(DEVICE_WAIT - Duration::from_millis(1));
+    // It sleeps on the clock, its question asked and unanswered: an advance made before then
+    // would have it sleep from the advanced time straight to the deadline.
+    let waits = clock.wait_for_looks(1, Duration::from_secs(5), || polled.is_finished());
+    assert!(waits, "no sleep on the clock");
+    // Counted before the advance, which the woken poll's next question may follow at once.
     let before = asked.load(Ordering::SeqCst);
+    clock.advance(DEVICE_WAIT - Duration::from_millis(1));
     assert!(eventually(|| asked.load(Ordering::SeqCst) > before));
     assert!(!polled.is_finished(), "given up before its deadline");
     clock.advance(Duration::from_millis(1));
@@ -104,6 +120,29 @@ fn work_done_by_its_deadline_is_taken() {
     done.store(true, Ordering::SeqCst);
     clock.advance(DEVICE_WAIT * 2);
     assert_eq!(polled.join().unwrap_or(None), Some("done"));
+}
+
+/// A thread's polls are told as they went: each question, the longest its answer took and the
+/// longest pause before the next, once, since the thread last asked.
+#[test]
+fn a_thread_s_polls_are_told_as_they_went() {
+    let runtime = StdRuntime;
+    let slow = Duration::from_millis(20);
+    Polled::take();
+    let mut asked = 0;
+    let answered = poll_until(&runtime, deadline(&runtime), || {
+        asked += 1;
+        if asked == 2 {
+            std::thread::sleep(slow);
+        }
+        (asked == 3).then_some(())
+    });
+    assert_eq!(answered, Some(()));
+    let polled = Polled::take();
+    assert_eq!(polled.asked, 3);
+    assert!(polled.longest_answer >= slow, "{polled:?}");
+    assert!(polled.longest_pause >= QUICK_POLL, "{polled:?}");
+    assert_eq!(Polled::take(), Polled::default());
 }
 
 /// The pauses are short while a frame's work may be about to finish, and
@@ -150,6 +189,28 @@ fn kept_work_is_let_go_once_its_device_is_done() {
     assert_eq!(second_dropped.load(Ordering::SeqCst), 0, "kept work let go");
 }
 
+/// Work found done is no longer held at once, so that its keeper goes on, and is dropped only once
+/// no caller puts the drops off ([`Lingering::put_off`]): what the keeper still asks of the driver
+/// before it answers the guest never stands behind them. Without one, it is dropped a round after.
+#[test]
+fn a_kept_work_s_drop_waits_for_the_callers_that_put_it_off() {
+    let runtime = StdRuntime::shared();
+    let lingering = Lingering::new(&runtime);
+    let mark = KeptMark::here();
+    let (kept, done, dropped) = work();
+    lingering.keep("a stalled copy", kept);
+    let (first, second) = (lingering.put_off(), lingering.put_off());
+    done.store(true, Ordering::SeqCst);
+    assert!(eventually(|| !lingering.holds_since(mark)));
+    drop(first);
+    std::thread::sleep(3 * LINGER_POLL);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0, "dropped while put off");
+    assert_eq!(lingering.count(), 1, "still kept");
+    drop(second);
+    assert!(eventually(|| dropped.load(Ordering::SeqCst) == 1));
+    assert_eq!(lingering.count(), 0);
+}
+
 /// The thread ends once nothing is kept, and the next work kept starts
 /// another.
 #[test]
@@ -193,4 +254,51 @@ fn a_mark_asks_after_what_its_thread_kept_after_it() {
     before_done.store(true, Ordering::SeqCst);
     elsewhere_done.store(true, Ordering::SeqCst);
     assert!(eventually(|| lingering.count() == 0));
+}
+
+/// Work that writes nothing its keeper lent ([`Unfinished::writes_lent`]) is kept as any, and a
+/// mark does not hold it, up to [`UNHELD_MOST`] kept at once: one kept past them is held as any
+/// other, so that the caller's hold, and its bound, apply to it as before. Once one of them is
+/// let go, the next is kept unheld again. Work that may write what was lent is held whatever
+/// else is kept.
+#[test]
+fn work_that_writes_nothing_lent_is_kept_unheld_up_to_its_cap() {
+    let runtime = StdRuntime::shared();
+    let lingering = Lingering::new(&runtime);
+    let mark = KeptMark::here();
+    let mut unheld = Vec::new();
+    for _ in 0..UNHELD_MOST {
+        let (kept, done, dropped) = work_writing(false);
+        lingering.keep("a decode into the backend's own surface", kept);
+        assert!(!lingering.holds_since(mark), "it writes nothing lent");
+        unheld.push((done, dropped));
+    }
+    assert_eq!(lingering.count(), UNHELD_MOST, "kept all the same");
+    let (past, past_done, past_dropped) = work_writing(false);
+    lingering.keep("a decode past the cap", past);
+    assert!(lingering.holds_since(mark), "held past the cap");
+    past_done.store(true, Ordering::SeqCst);
+    assert!(eventually(|| past_dropped.load(Ordering::SeqCst) == 1));
+    assert!(!lingering.holds_since(mark));
+    let (first_done, first_dropped) = &unheld[0];
+    first_done.store(true, Ordering::SeqCst);
+    assert!(eventually(|| first_dropped.load(Ordering::SeqCst) == 1));
+    let mark = KeptMark::here();
+    let (again, again_done, _) = work_writing(false);
+    lingering.keep("a decode within the cap again", again);
+    assert!(
+        !lingering.holds_since(mark),
+        "a place let go is taken again"
+    );
+    let (lent, lent_done, _) = work();
+    lingering.keep("a write into lent memory", lent);
+    assert!(
+        lingering.holds_since(mark),
+        "work that may write what was lent"
+    );
+    for done in [&unheld[1].0, &again_done, &lent_done] {
+        done.store(true, Ordering::SeqCst);
+    }
+    assert!(eventually(|| lingering.count() == 0));
+    assert_eq!(lingering.shared.lock().unheld, 0, "every place let go");
 }

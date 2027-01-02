@@ -10,63 +10,75 @@
 //!   as `60` or `59.94`: each window's display offers every size at that one rate alone, at most
 //!   its screen's (reims-vgpu-graphics' `Screen::fixed_rate`), titled or borderless. Default: the
 //!   screen's rates.
-//! - `REIMS_VGPU_WINDOW_IMPL`: on macOS, `sdl`, in any case, opens SDL3's window (`sdl`) in
-//!   place of AppKit's, in a build with the `macos-sdl` feature, on by default (one without it
-//!   logs that, and opens AppKit's). Default: AppKit's. Linux has SDL3's alone, and reads no
-//!   value.
+//! - `REIMS_VGPU_WINDOW_HOST_DRAG_URL`: `http://127.0.0.1:<port>/<path>` and nothing else (the
+//!   literal loopback address, a port in 1..=65535): a window with a real OS drop target reports
+//!   live drag enter/over/leave/drop events there (`crate::host_drag`). Any other value leaves
+//!   host drag-in off, logged once without the value. Default: off.
+//! - `REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN`: the bearer token such drag events carry; empty is
+//!   none. Default: none.
+//! - `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`: the full path of a directory: on a Windows or Linux
+//!   host, files and folders a launcher stages there for a drag that leaves the guest go out as
+//!   the host's own drag (`crate::drag_out`; Windows' OLE drag, Linux X11's XDND source and
+//!   Linux Wayland's `wl_data_source`). A
+//!   path that is not absolute leaves it off, and so does a host other than Windows or Linux,
+//!   each logged once. Default: off.
 
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// The borderless switch's variable.
 pub const BORDERLESS_VAR: &str = "REIMS_VGPU_WINDOW_BORDERLESS";
 /// The screen list's variable.
 pub const SCREENS_VAR: &str = "REIMS_VGPU_WINDOW_SCREENS";
-/// The window implementation's variable (macOS).
-pub const IMPL_VAR: &str = "REIMS_VGPU_WINDOW_IMPL";
 /// The set refresh rate's variable.
 pub const REFRESH_RATE_VAR: &str = "REIMS_VGPU_WINDOW_REFRESH_RATE";
 /// The highest refresh rate the variable takes, in hertz.
 pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
+/// The live host-drag endpoint's variable.
+pub const HOST_DRAG_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_URL";
+/// The live host-drag post's bearer token's variable.
+pub const HOST_DRAG_TOKEN_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN";
+/// The variable of an endpoint that took dropped files, not read any more: one still set is logged,
+/// or its launcher would wait for files without a word.
+const OLD_HOST_DROP_URL_VAR: &str = "REIMS_VGPU_WINDOW_HOST_DROP_URL";
+/// The drag-out exchange's variable.
+pub const DRAG_OUT_DIR_VAR: &str = "REIMS_VGPU_WINDOW_DRAG_OUT_DIR";
+
 /// What the variables say.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
     /// Borderless windows that fill their screens.
     pub borderless: bool,
     /// The host screen of each display, by port; empty when unset.
     pub screens: Vec<usize>,
-    /// Which window a display opens on macOS.
-    pub window_impl: WindowImpl,
     /// The one refresh rate each display offers, in thousandths of a hertz; `None` when unset.
     pub refresh_mhz: Option<u32>,
+    /// Where live host-drag events go (`REIMS_VGPU_WINDOW_HOST_DRAG_URL`); `None` when unset or
+    /// not a loopback URL.
+    pub host_drag_url: Option<String>,
+    /// The bearer token live host-drag events carry (`REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN`).
+    pub host_drag_token: Option<HostDragToken>,
+    /// Where a launcher stages files dragged out of the guest, `REIMS_VGPU_WINDOW_DRAG_OUT_DIR`;
+    /// `None` when unset, empty or not absolute, and on a host other than Windows or Linux.
+    pub drag_out_dir: Option<PathBuf>,
 }
 
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
-            borderless: false,
-            screens: Vec::new(),
-            window_impl: WindowImpl::AppKit,
-            refresh_mhz: None,
-        }
+/// A live host-drag post's bearer token ([`HOST_DRAG_TOKEN_VAR`]). Its `Debug` writes nothing, so
+/// no `{:?}` of the settings ever shows the token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostDragToken(String);
+
+impl HostDragToken {
+    /// The token, as the post's `Authorization` header carries it.
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
-/// Which window a display opens on macOS (`REIMS_VGPU_WINDOW_IMPL`). Linux has SDL3's alone.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum WindowImpl {
-    /// AppKit's window, view and events (`shell`, `view`).
-    #[default]
-    AppKit,
-    /// SDL3's window, over Cocoa, with the macOS extensions (`sdl`).
-    Sdl,
-}
-
-/// The window implementation a value names: SDL3's for `sdl`, in any case and spaces aside, else
-/// AppKit's.
-pub fn parse_impl(value: Option<&str>) -> WindowImpl {
-    match value {
-        Some(value) if value.trim().eq_ignore_ascii_case("sdl") => WindowImpl::Sdl,
-        _ => WindowImpl::AppKit,
+impl std::fmt::Debug for HostDragToken {
+    /// Nothing: the token is never written by a `{:?}`.
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Ok(())
     }
 }
 
@@ -94,6 +106,35 @@ pub fn parse_refresh_rate(value: Option<&str>) -> Option<u32> {
     (mhz > 0).then_some(mhz)
 }
 
+/// The live host-drag endpoint a value names, spaces aside: the value itself where it is the
+/// loopback URL of [`HOST_DRAG_URL_VAR`] ([`crate::host_drag::parse_host_drag_url`]), else
+/// `None` - unset, empty, or any other value, which [`settings`] logs once without it.
+fn host_drag_url(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    crate::host_drag::parse_host_drag_url(value).map(|_| value.to_owned())
+}
+
+/// The bearer token a value gives, spaces aside: `None` where unset or empty, and where it
+/// holds whitespace or a control (no such token can ride in a header).
+fn host_drag_token(value: Option<&str>) -> Option<HostDragToken> {
+    let token = value?.trim();
+    if token.is_empty() || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        None
+    } else {
+        Some(HostDragToken(token.to_owned()))
+    }
+}
+
+/// The drag-out exchange's directory a value names: `None` where unset, empty or not an absolute
+/// path, and where the host's window has no drag of its own to give the files to (`supported`).
+fn drag_out_dir(value: Option<&str>, supported: bool) -> Option<PathBuf> {
+    let dir = PathBuf::from(value?);
+    (supported && dir.is_absolute()).then_some(dir)
+}
+
 /// Whether a switch's value turns it on.
 fn parse_switch(value: &str) -> bool {
     let value = value.trim();
@@ -117,9 +158,38 @@ pub fn settings() -> &'static Settings {
     SETTINGS.get_or_init(|| {
         let var = |name: &str| std::env::var(name).ok();
         let (borderless, screens) = (var(BORDERLESS_VAR), var(SCREENS_VAR));
+        let (drag_url, drag_token) = (var(HOST_DRAG_URL_VAR), var(HOST_DRAG_TOKEN_VAR));
+        let host_drag_endpoint = host_drag_url(drag_url.as_deref());
+        // Read once, here: an unusable endpoint is logged once, and neither value is logged.
+        if drag_url.as_deref().is_some_and(|v| !v.trim().is_empty()) && host_drag_endpoint.is_none()
+        {
+            log::warn!(
+                "{HOST_DRAG_URL_VAR} is not http://127.0.0.1:<port>/<path>: host drag-in stays off"
+            );
+        }
+        if var(OLD_HOST_DROP_URL_VAR).is_some_and(|value| !value.trim().is_empty()) {
+            log::warn!(
+                "{OLD_HOST_DROP_URL_VAR} is no longer read: files dropped on a window are not \
+                 posted there. {HOST_DRAG_URL_VAR} has taken its place on a Windows host \
+                 (docs/api.md)"
+            );
+        }
+        let drag_out = var(DRAG_OUT_DIR_VAR).filter(|value| !value.is_empty());
+        let drag_out_dir = drag_out_dir(
+            drag_out.as_deref(),
+            cfg!(any(target_os = "windows", target_os = "linux")),
+        );
+        if drag_out.is_some() && drag_out_dir.is_none() {
+            log::warn!(
+                "{DRAG_OUT_DIR_VAR} is not a full path or this host has no drag-out: no file is \
+                 dragged out of a window"
+            );
+        }
         Settings {
-            window_impl: parse_impl(var(IMPL_VAR).as_deref()),
+            drag_out_dir,
             refresh_mhz: parse_refresh_rate(var(REFRESH_RATE_VAR).as_deref()),
+            host_drag_token: host_drag_token(drag_token.as_deref()),
+            host_drag_url: host_drag_endpoint,
             ..parse(borderless.as_deref(), screens.as_deref())
         }
     })
@@ -179,16 +249,81 @@ mod tests {
         }
     }
 
-    /// The window is AppKit's unless the variable names SDL3's
+    /// The live drag endpoint is the literal loopback URL, spaces aside; unset or empty is off
     #[test]
-    fn the_window_is_appkits_unless_sdl_is_named() {
-        for sdl in ["sdl", "SDL", " Sdl "] {
-            assert_eq!(parse_impl(Some(sdl)), WindowImpl::Sdl, "{sdl:?}");
+    fn the_host_drag_url_is_the_loopback_url_or_off() {
+        assert_eq!(host_drag_url(None), None);
+        assert_eq!(host_drag_url(Some("")), None);
+        assert_eq!(host_drag_url(Some("  ")), None);
+        assert_eq!(
+            host_drag_url(Some(" http://127.0.0.1:7311/host-drag ")),
+            Some("http://127.0.0.1:7311/host-drag".to_owned())
+        );
+        assert_eq!(
+            host_drag_url(Some("https://127.0.0.1:7311/host-drag")),
+            None
+        );
+        assert_eq!(host_drag_url(Some("http://localhost:7311/host-drag")), None);
+    }
+
+    /// The bearer token is the trimmed value; unset, empty, or holding whitespace is none
+    #[test]
+    fn the_host_drag_token_is_the_trimmed_value_or_none() {
+        assert_eq!(host_drag_token(None), None);
+        assert_eq!(host_drag_token(Some("")), None);
+        assert_eq!(host_drag_token(Some("  ")), None);
+        assert_eq!(
+            host_drag_token(Some(" sekrit ")),
+            Some(HostDragToken("sekrit".to_owned()))
+        );
+        assert_eq!(host_drag_token(Some("sek rit")), None);
+        assert_eq!(host_drag_token(Some("sek\trit")), None);
+    }
+
+    /// The drag-out exchange is an absolute path, and off where the host has no drag for it
+    #[test]
+    fn the_drag_out_directory_is_a_full_path_or_off() {
+        let full = std::env::temp_dir();
+        let value = full.to_str();
+        assert_eq!(drag_out_dir(value, true), Some(full.clone()));
+        assert_eq!(drag_out_dir(value, false), None);
+        for off in [None, Some(""), Some("staged"), Some("../staged")] {
+            assert_eq!(drag_out_dir(off, true), None, "{off:?}");
         }
-        for other in ["", "appkit", "sdl3", "1", "cocoa"] {
-            assert_eq!(parse_impl(Some(other)), WindowImpl::AppKit, "{other:?}");
+    }
+
+    /// Every variable the window reads is named for the window: `REIMS_VGPU_WINDOW_*`
+    #[test]
+    fn every_variable_is_named_for_the_window() {
+        for name in [
+            BORDERLESS_VAR,
+            SCREENS_VAR,
+            REFRESH_RATE_VAR,
+            HOST_DRAG_URL_VAR,
+            HOST_DRAG_TOKEN_VAR,
+            DRAG_OUT_DIR_VAR,
+        ] {
+            assert!(name.starts_with("REIMS_VGPU_WINDOW_"), "{name}");
         }
-        assert_eq!(parse_impl(None), WindowImpl::AppKit);
+        assert_eq!(HOST_DRAG_URL_VAR, "REIMS_VGPU_WINDOW_HOST_DRAG_URL");
+        assert_eq!(HOST_DRAG_TOKEN_VAR, "REIMS_VGPU_WINDOW_HOST_DRAG_TOKEN");
+    }
+
+    /// The token never shows in a `{:?}` of the settings, nor of itself
+    #[test]
+    fn the_token_never_shows_in_debug() {
+        let settings = Settings {
+            host_drag_url: Some("http://127.0.0.1:7311/host-drag".to_owned()),
+            host_drag_token: host_drag_token(Some("drag-sekrit")),
+            ..Settings::default()
+        };
+        assert_eq!(
+            settings.host_drag_token.as_ref().map(HostDragToken::as_str),
+            Some("drag-sekrit")
+        );
+        let printed = format!("{settings:?} {:?}", settings.host_drag_token);
+        assert!(!printed.contains("drag-sekrit"), "{printed}");
+        assert!(printed.contains("host_drag_token"), "{printed}");
     }
 
     /// The settings are read once and kept

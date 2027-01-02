@@ -90,10 +90,15 @@ use std::collections::VecDeque;
 use std::panic::Location;
 use std::sync::Arc;
 
+#[cfg(any(windows, test))]
+use crate::core::device_wait::DEVICE_WAIT;
 use crate::core::runtime::{Bell, ExitStep, MonoTime, Runtime, park_for_good};
 use crate::core::sync::{Mutex, RwLock};
+#[cfg(any(windows, test))]
+use crate::driver_order::WAIT_MOST;
 
 use super::ffi::VADisplay;
+use super::wait;
 
 /// The name of a display's call thread (ours).
 const THREAD_NAME: &str = "reims-vgpu-video.va-calls";
@@ -137,6 +142,10 @@ struct Queue {
     /// Whether the thread is making an order.
     running: bool,
     thread: Thread,
+    /// The teardowns ordered whose turn at the driver is still to be had
+    /// ([`Calls::release_in_turn`]).
+    #[cfg(any(windows, test))]
+    turns: usize,
     /// Set as the [`Calls`] drops.
     ending: bool,
 }
@@ -268,6 +277,78 @@ impl Calls {
         }
         let make = Box::new(release);
         self.order(Order { make, site });
+    }
+
+    /// [`Calls::release`] for a teardown that needs a turn at the driver
+    /// (`crate::driver_order`): made now where `turn` is had too, and given
+    /// it, else ordered on the call thread, where `wait` waits for one.
+    #[cfg(any(windows, test))]
+    #[track_caller]
+    pub(super) fn release_in_turn<T>(
+        &self,
+        turn: Option<T>,
+        wait: impl FnOnce() -> Option<T> + Send + 'static,
+        release: impl FnOnce(VADisplay, Option<T>) + Send + 'static,
+    ) {
+        let site = Location::caller();
+        let shared = &*self.shared;
+        if turn.is_some()
+            && shared.queue.lock().idle()
+            && let Some(_gate) = shared.gate.try_read()
+        {
+            let _step = exit_step(shared, site);
+            release(shared.raw.0, turn);
+            return;
+        }
+        drop(turn);
+        shared.queue.lock().turns += 1;
+        // No reference that keeps the thread's `Shared`: the order may outlive the display.
+        let waits = Arc::downgrade(&self.shared);
+        let make = Box::new(move |raw| {
+            let turn = wait();
+            if let Some(shared) = waits.upgrade() {
+                shared.queue.lock().turns -= 1;
+                shared.bell.ring();
+            }
+            release(raw, turn);
+        });
+        self.order(Order { make, site });
+    }
+
+    /// The deadline of the frame in hand on this thread (`super::wait::current`), once each
+    /// teardown ordered on the call thread has its turn at the driver, or went on without it. Another
+    /// session of the process may have the turn for seconds on a busy host, an encoder being made
+    /// among them, and that is no time of the frame's. Each teardown is waited for as long as it may
+    /// wait and `DEVICE_WAIT` more.
+    pub(super) fn due(&self) -> MonoTime {
+        let runtime = &*self.shared.runtime;
+        #[cfg(any(windows, test))]
+        if self.shared.queue.lock().turns != 0 {
+            wait::leave_out(runtime, || self.wait_for_turns());
+        }
+        wait::current_on(runtime)
+    }
+
+    /// Waits until no teardown ordered on the call thread waits for its turn, as [`Self::due`] says.
+    #[cfg(any(windows, test))]
+    fn wait_for_turns(&self) {
+        let shared = &*self.shared;
+        let mut turns = usize::MAX;
+        while turns != 0 {
+            let most = (shared.runtime).deadline_in(WAIT_MOST.saturating_add(DEVICE_WAIT));
+            let fewer = shared.bell.wait_until(&*shared.runtime, most, || {
+                let now = shared.queue.lock().turns;
+                (now < turns).then_some(now)
+            });
+            let Some(now) = fewer else { return };
+            turns = now;
+        }
+    }
+
+    /// The runtime its waits are timed on.
+    #[cfg(any(windows, test))]
+    pub(super) fn runtime(&self) -> &Arc<dyn Runtime> {
+        &self.shared.runtime
     }
 
     /// Queues `order` on the call thread, starting it where none runs:
@@ -442,6 +523,7 @@ mod tests {
     use std::time::Duration;
 
     use super::super::gated::GatedRuntime;
+    use crate::core::runtime::virtual_time::VirtualRuntime;
     use crate::core::runtime::{Rings, StdRuntime, TimedOut};
     use crate::core::sync::{Condvar, MutexGuard};
 
@@ -462,11 +544,48 @@ mod tests {
     /// A call that waits until the test sends on the channel this gives,
     /// as a driver's call waits for the GPU.
     fn held<T: Send + 'static>(value: T) -> (mpsc::Sender<()>, impl FnOnce(VADisplay) -> T + Send) {
+        let (release, _, call) = held_saying(value);
+        (release, call)
+    }
+
+    /// [`held`]'s, and a channel the call says on as it begins, so that a
+    /// test knows the call thread is in it, where a real deadline only
+    /// hopes it is ([`past_the_deadline_in_the_call`]).
+    fn held_saying<T: Send + 'static>(
+        value: T,
+    ) -> (
+        mpsc::Sender<()>,
+        mpsc::Receiver<()>,
+        impl FnOnce(VADisplay) -> T + Send,
+    ) {
         let (release, released) = mpsc::channel::<()>();
-        (release, move |_| {
+        let (begun, inside) = mpsc::channel::<()>();
+        (release, inside, move |_| {
+            let _ = begun.send(());
             let _ = released.recv();
             value
         })
+    }
+
+    /// How long a test's caller waits for a call on virtual time
+    /// ([`past_the_deadline_in_the_call`]).
+    const SOON: Duration = Duration::from_millis(30);
+
+    /// A thread that moves `rt`'s clock [`SOON`] on once the call
+    /// [`held_saying`] made is in the driver, or after 5 s: a caller that
+    /// waits [`SOON`] for its answer then passes its deadline with the call
+    /// in hand, however late the call thread took it. Whether it began.
+    fn past_the_deadline_in_the_call(
+        rt: &Arc<VirtualRuntime>,
+        inside: mpsc::Receiver<()>,
+    ) -> std::thread::JoinHandle<bool> {
+        let rt = Arc::clone(rt);
+        StdRuntime::thread("test-deadline", move || {
+            let began = inside.recv_timeout(Duration::from_secs(5)).is_ok();
+            rt.advance(SOON);
+            began
+        })
+        .unwrap()
     }
 
     fn within_5_s(mut ready: impl FnMut() -> bool) -> bool {
@@ -500,6 +619,10 @@ mod tests {
             deadline: MonoTime,
         ) -> TimedOut {
             StdRuntime.wait_until(cv, rings, deadline)
+        }
+
+        fn sleep_until(&self, deadline: MonoTime) {
+            StdRuntime.sleep_until(deadline);
         }
 
         fn exit_step_at(&self, site: &'static Location<'static>) -> Option<ExitStep> {
@@ -600,13 +723,15 @@ mod tests {
 
     #[test]
     fn a_release_behind_a_call_in_hand_is_made_after_it_and_in_order() {
-        let calls = calls();
+        let rt = Arc::new(VirtualRuntime::default());
+        let calls = Calls::new(std::ptr::null_mut(), Arc::clone(&rt) as Arc<dyn Runtime>);
         let order = Arc::new(Mutex::new(Vec::new()));
-        let (release, call) = held(());
+        let (release, inside, call) = held_saying(());
         let first = Arc::clone(&order);
+        let in_hand = past_the_deadline_in_the_call(&rt, inside);
         assert_eq!(
             calls.wait_call(
-                soon(),
+                rt.deadline_in(SOON),
                 move |raw| {
                     call(raw);
                     first.lock().push("call");
@@ -615,16 +740,19 @@ mod tests {
             ),
             Err(Late::InFlight)
         );
+        assert!(in_hand.join().unwrap(), "the call never began");
         for name in ["destroy", "and then"] {
             let order = Arc::clone(&order);
             calls.release(move |_| order.lock().push(name));
         }
+        // Room for a release made beside the call to show.
         std::thread::sleep(Duration::from_millis(20));
         assert!(
             order.lock().is_empty(),
             "released while the call was in hand"
         );
         release.send(()).expect("the call waits");
+        let later = || rt.deadline_in(Duration::from_secs(5));
         assert_eq!(calls.call(later, |_| ()), Ok(()));
         assert_eq!(*order.lock(), ["call", "destroy", "and then"]);
         // Idle, a release is made at once.
@@ -675,14 +803,18 @@ mod tests {
 
     #[test]
     fn the_thread_ends_once_its_calls_drop_and_its_orders_are_made() {
-        let calls = calls();
+        let rt = Arc::new(VirtualRuntime::default());
+        let calls = Calls::new(std::ptr::null_mut(), Arc::clone(&rt) as Arc<dyn Runtime>);
         let shared = Arc::downgrade(&calls.shared);
-        let (release, call) = held(());
+        let (release, inside, call) = held_saying(());
+        let in_hand = past_the_deadline_in_the_call(&rt, inside);
         assert_eq!(
-            calls.wait_call(soon(), call, |_, ()| {}),
+            calls.wait_call(rt.deadline_in(SOON), call, |_, ()| {}),
             Err(Late::InFlight)
         );
+        assert!(in_hand.join().unwrap(), "the call never began");
         drop(calls);
+        // Room for the thread to end in its call to show.
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(shared.strong_count(), 1, "the thread ended in its call");
         release.send(()).expect("the call waits");

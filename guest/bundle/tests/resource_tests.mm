@@ -25,6 +25,7 @@
 #import "RgfxEvent.h"
 #import "RgfxHeap.h"
 #import "RgfxIOSurface.h"
+#import "RgfxInterop.h"
 #import "RgfxMetalPrivate.h"
 #import "RgfxResource.h"
 #import "RgfxSampler.h"
@@ -113,6 +114,17 @@ id bufferDescriptor(NSUInteger length, MTLResourceOptions options)
 	return d;
 }
 
+} // namespace
+
+// A buffer descriptor of macOS 12 to 14, which has no pointer tag, address ranges or sparse pages.
+@interface EarlierBufferDescriptor : NSObject
+@property NSUInteger length;
+@property uint64_t pinnedGPUAddress;
+@end
+@implementation EarlierBufferDescriptor
+@end
+
+namespace {
 // A heap answers its base address, its options with a Default hazard tracking mode resolved to
 // Untracked (unfiltered the same), and keeps the purgeable state it is told, as Metal's.
 void test_heap_answers()
@@ -238,6 +250,10 @@ void test_heap_buffer_descriptors()
 		id own = bufferDescriptor(100, 0);
 		((void (*)(id, SEL, uint64_t))objc_msgSend)(own, @selector(setPinnedGPUAddress:), 0x1000);
 		CHECK([internals(heap) newBufferWithDescriptor:own] == nil);
+		EarlierBufferDescriptor *earlier = [EarlierBufferDescriptor new];
+		CHECK(!rgfxPlacesBuffer((id)earlier));
+		earlier.pinnedGPUAddress = 0x1000;
+		CHECK(rgfxPlacesBuffer((id)earlier));
 		CHECK(RgfxUnsupportedWasLogged([RgfxHeap class], @selector(newBufferWithDescriptor:)));
 		CHECK(ringEmpty(fx.ring));
 
@@ -731,14 +747,16 @@ void test_texture_answers()
 		CHECK([internals(managed) uniqueIdentifier] == first + 3);
 		const uint64_t a0 = [internals(priv) allocationID], a1 = [internals(shared) allocationID];
 		CHECK(a0 != 0 && a1 != 0 && a0 != a1);
-		// Metal's texture SPI: the handle and the index are gpuResourceID's value; one face but for
+		// Metal's texture SPI: the handle is gpuResourceID's value and the index its low half, the
+		// index the host knows the texture by (RgfxTextureWord.hpp); one face but for
 		// a cube texture's six; no colour space conversion and no compression.
 		auto u64 = [](id object, NSString *name) {
 			return ((uint64_t (*)(id, SEL))objc_msgSend)(object, NSSelectorFromString(name));
 		};
 		for (id t in @[ priv, shared, managed ]) {
 			CHECK(u64(t, @"gpuHandle") == [(id<MTLTexture>)t gpuResourceID]._impl &&
-			      u64(t, @"resourceIndex") == [(id<MTLTexture>)t gpuResourceID]._impl);
+			      u64(t, @"resourceIndex") ==
+			          static_cast<uint32_t>([(id<MTLTexture>)t gpuResourceID]._impl));
 			CHECK(u64(t, @"numFaces") == 1 && u64(t, @"colorSpaceConversionMatrix") == 0 &&
 			      u64(t, @"compressionFeedback") == 0 && u64(t, @"compressionFootprint") == 0);
 		}
@@ -885,7 +903,7 @@ void test_texture_answers()
 		[internals(linearView) waitUntilComplete];
 
 		// Textures over one IOSurface plane, and a view of one, share an allocation and an address,
-		// with no CPU address, and alias nothing.
+		// none, as over a surface in place, with no CPU address, and alias nothing.
 		NSDictionary *props = @{
 			(id)kIOSurfaceWidth : @64,
 			(id)kIOSurfaceHeight : @64,
@@ -906,7 +924,7 @@ void test_texture_answers()
 		RgfxIOSurfaceTexture *sa = overSurface(ld);
 		ld.storageMode = MTLStorageModePrivate;
 		RgfxIOSurfaceTexture *sb = overSurface(ld);
-		CHECK(sa != nil && sb != nil && [internals(sa) gpuAddress] != 0);
+		CHECK(sa != nil && sb != nil && [internals(sa) gpuAddress] == 0);
 		CHECK([internals(sa) gpuAddress] == [internals(sb) gpuAddress]);
 		CHECK([internals(sa) allocationID] == [internals(sb) allocationID]);
 		CHECK([internals(sa) allocationID] != a0);
@@ -1655,13 +1673,14 @@ void test_held_destroys_change_nothing_seen()
 }
 
 // A texture over an IOSurface goes from the host at once, behind the destroys held before it: a
-// present of the surface waits for its destroy (RgfxResource's rgfxDestroysAtOnce).
+// present of the surface waits for its destroy (RgfxResource's rgfxDestroysAtOnce). A view of it,
+// by which no present finds the surface, is held as any other texture's destroy is.
 void test_surface_texture_destroys_go_at_once()
 {
 	KextFixture fx(true);
 	std::vector<uint8_t> mem(RGFX_ALLOCATIONS_OFFSET + 0x400000, 0);
 	RgfxRegion region(mem.data(), mem.size());
-	uint64_t held = 0, over = 0;
+	uint64_t held = 0, over = 0, view = 0;
 	@autoreleasepool {
 		NSDictionary *props = @{
 			(id)kIOSurfaceWidth : @16,
@@ -1690,6 +1709,9 @@ void test_surface_texture_destroys_go_at_once()
 			                                    serializer:&fx.ser];
 			CHECK(b != nil && ![(RgfxResource *)b rgfxDestroysAtOnce]);
 			held = [(RgfxResource *)b rgfxObjId];
+			id<MTLTexture> v = [t newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
+			CHECK(v != nil && ![(RgfxResource *)v rgfxDestroysAtOnce]);
+			view = [(RgfxResource *)v rgfxObjId];
 		}
 		drainRing(fx.ring);
 		t = nil;
@@ -1703,6 +1725,7 @@ void test_surface_texture_destroys_go_at_once()
 		return -1L;
 	};
 	CHECK(at(held) >= 0 && at(over) > at(held));
+	CHECK(at(view) >= 0 && at(over) > at(view));
 }
 
 // The device's count, which its currentAllocatedSize answers, as a Mac's (RgfxAllocationCount.hpp):

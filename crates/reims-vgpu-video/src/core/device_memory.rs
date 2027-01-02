@@ -280,8 +280,12 @@ pub struct TargetPlane {
 /// rows writes inside the surface's allocation and nowhere else: a 4:2:0,
 /// 4:2:2 or 4:4:4 format in two planes, luma then interleaved chroma, in ascending order
 /// without overlapping, each row at least as long as the plane's samples,
-/// and the last row of each ending inside the memory. A backend checks besides what
-/// its driver takes (pitches, alignments, sizes) and how far its device
+/// and each plane ending inside the memory. Where a driver writes the rows, a plane ends
+/// with its whole last row, padding included ([`GuestTarget::new`]); where the host's own
+/// code copies them (the NVDEC arm's copies), it ends with its last row's samples
+/// ([`GuestTarget::of_copies`]), so that a tile of the surface's bottom row right of its
+/// first column, whose whole last row runs past the surface, is still taken. A backend
+/// checks besides what its driver takes (pitches, alignments, sizes) and how far its device
 /// writes, and declines what it cannot hold to these bounds.
 pub struct GuestTarget<'a> {
     memory: &'a dyn DeviceMemory,
@@ -306,9 +310,35 @@ impl fmt::Debug for GuestTarget<'_> {
     }
 }
 
+/// How far a plane of a [`GuestTarget`] reaches into its memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// Its whole rows, padding included, as its layout gives them: a device may write any byte
+    /// of a row it writes.
+    WholeRows,
+    /// Its last row's samples: the host's copies write each row's samples alone.
+    Samples,
+}
+
 impl<'a> GuestTarget<'a> {
-    /// `layout` over `memory`, checked (type docs); `Err` says why not.
+    /// `layout` over `memory`, checked (type docs), for a device to write its planes' whole
+    /// rows; `Err` says why not.
     pub fn new(layout: &SurfaceLayout, memory: &'a dyn DeviceMemory) -> Result<Self, String> {
+        Self::reaching(layout, memory, Reach::WholeRows)
+    }
+
+    /// `layout` over `memory`, checked (type docs), for the host's own copies, which write each
+    /// row's samples alone: each plane ends with its last row's samples; `Err` says why not.
+    pub fn of_copies(layout: &SurfaceLayout, memory: &'a dyn DeviceMemory) -> Result<Self, String> {
+        Self::reaching(layout, memory, Reach::Samples)
+    }
+
+    /// `layout` over `memory`, checked (type docs), each plane reaching as `reach` says.
+    fn reaching(
+        layout: &SurfaceLayout,
+        memory: &'a dyn DeviceMemory,
+        reach: Reach,
+    ) -> Result<Self, String> {
         let format = PixelFormat::from_fourcc(layout.pixel_format).ok_or_else(|| {
             format!(
                 "the buffer is '{}', which no device writes",
@@ -368,12 +398,19 @@ impl<'a> GuestTarget<'a> {
                 rows,
                 row_bytes,
             };
-            // The plane's whole rows, padding included, as its layout gives
-            // them: a device may write any byte of a row it writes.
-            let end = (usize::try_from(height).ok())
-                .and_then(|height| bytes_per_row.checked_mul(height))
-                .and_then(|bytes| bytes.checked_add(offset))
-                .ok_or_else(|| format!("{name}: past the address space"))?;
+            let end = match reach {
+                Reach::WholeRows => (usize::try_from(height).ok())
+                    .and_then(|height| bytes_per_row.checked_mul(height))
+                    .and_then(|bytes| bytes.checked_add(offset)),
+                Reach::Samples => match rows.checked_sub(1) {
+                    None => Some(offset),
+                    Some(last) => (usize::try_from(last).ok())
+                        .and_then(|last| bytes_per_row.checked_mul(last))
+                        .and_then(|bytes| bytes.checked_add(offset))
+                        .and_then(|bytes| bytes.checked_add(row_bytes)),
+                },
+            };
+            let end = end.ok_or_else(|| format!("{name}: past the address space"))?;
             if end > length {
                 return Err(format!(
                     "{name}: ends at {end}, past the surface's {length} bytes"
@@ -395,8 +432,8 @@ impl<'a> GuestTarget<'a> {
     /// The same target, the bytes of each row past its samples, up to its pitch, the host's and
     /// read by no one, so that a device may write them, as a driver that writes rows out to whole
     /// alignments writes them (the VA crate's `ImportWrite::whole_rows`). A guest's buffer never
-    /// says so, its padding the guest's to read; a scratch of the host's that is read nowhere but
-    /// inside its samples' rows does.
+    /// says so, its padding the guest's to read; a scratch of the host's, or the memory of a
+    /// surface's images, read nowhere but inside its samples' rows, does.
     pub fn with_padding_unobserved(self) -> Self {
         Self {
             padding_unobserved: true,
@@ -570,6 +607,26 @@ impl<T: Send + Sync + 'static, V: ImportVariant> DeviceImports<T, V> {
         // Gone while it was made: its watch has run, or runs now, and drops
         // what was kept; this caller still writes under its hold.
         Ok(import)
+    }
+
+    /// Drops the imports kept that `goes` names, on this thread, for a backend
+    /// whose device they hold open: one a caller still holds goes as it lets
+    /// go of it, and the next ask makes one again.
+    pub fn drop_where(&self, goes: impl Fn(&T) -> bool) {
+        let gone: Vec<Arc<T>> = {
+            let mut state = self.shared.state.lock();
+            let keys: Vec<ImportKey<V>> = (state.entries.iter())
+                .filter(|(_, (import, _))| goes(import))
+                .map(|(key, _)| *key)
+                .collect();
+            let gone: Vec<Arc<T>> = (keys.iter())
+                .filter_map(|key| state.entries.remove(key).map(|(import, _)| import))
+                .collect();
+            state.dropped += gone.len().to_u64();
+            gone
+        };
+        // Outside the lock: an import's drop may call its driver.
+        drop(gone);
     }
 
     /// The reaper's sender, starting it if it has not started; `None` where

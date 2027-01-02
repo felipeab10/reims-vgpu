@@ -7,7 +7,6 @@
 #import "RgfxBuffer.h"
 #import "RgfxInterop.h"
 #import "RgfxMetalPrivate.h"
-#import "RgfxProtectionAsks.h"
 #import "RgfxTexture.h"
 #import "RgfxUnsupported.h"
 
@@ -71,7 +70,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	MTLHeapType _type;
 	void (^_deallocator)(void); // gives a Shared heap's region or pool block back
 	uint64_t _gpuAddress;       // the GPU address its create picked, given back after its destroy
-	BOOL _hostAddress;          // its address is the host's for its pool block: none to give back
+	BOOL _hostAddress;          // its address is the host's, not a pick: none to give back
 	uint8_t *_contents;         // a Shared heap's bytes, its region or pool block's; null for any other
 	// An Automatic heap's placements, under _rangesLock; null for a heap of another type.
 	std::unique_ptr<RgfxHeapRanges> _ranges;
@@ -80,10 +79,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 }
 
 // Its trace id (RgfxInterop.h), taken as it was made.
-- (uint64_t)globalTraceObjectID
-{
-	return _traceId;
-}
+RGFX_ANSWERS(uint64_t, globalTraceObjectID, _traceId)
 
 // The host drops the heap as the app lets it go, after any command buffer that names it (each
 // keeps it while it runs), and only then is a Shared heap's block given back. The resources placed in the heap keep it alive
@@ -116,15 +112,17 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	                           static_cast<uint32_t>(descriptor.resourceOptions),
 	                           static_cast<int32_t>(descriptor.type));
 	if (created.obj_id == 0) {
-		return nil; // no GPU address left for it
+		return nil; // no GPU address left for it, or the host has no memory for it
 	}
 	if (serializer->refused(created))
 		return nil; // the device never got it
 	RgfxHeap *heap = [[RgfxHeap alloc] initWithObjId:created.obj_id
 	                                          device:device
 	                                      serializer:serializer];
-	if (heap)
+	if (heap) {
 		heap->_traceId = RgfxNextTraceObjectId();
+		heap->_hostAddress = created.sharesAddress;
+	}
 	[heap rgfxTakeDescriptor:descriptor gpuAddress:created.gpu_address];
 	return heap;
 }
@@ -136,8 +134,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
                                      device:(id<MTLDevice>)device
                                  serializer:(RgfxSerializer *)serializer
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::heap, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	// The x86 Macs' heap descriptor validation ends the process at a Shared heap (oracle_bundle
 	// heapbuffers, AMD 5300M and Intel 630, macOS 26.7.1), sending nothing; an Apple GPU makes
 	// one (oracle_bundle Apple heap.shared, 11-13).
@@ -198,7 +195,7 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	if (size > RgfxPoolSlabSource::kTakeMax)
 		return nil;
 	RgfxSlabSource::Memory memory;
-	if (!pool->take((size + unit - 1) & ~(unit - 1), true, &memory))
+	if (!pool->take((size + unit - 1) & ~(unit - 1), &memory))
 		return nil;
 	const uint32_t options = static_cast<uint32_t>(descriptor.resourceOptions);
 	const int32_t type = static_cast<int32_t>(descriptor.type);
@@ -276,36 +273,20 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 
 // --- MTLHeap shape (from the stored descriptor) ------------------------------
 
-- (NSUInteger)size
-{
-	return static_cast<NSUInteger>(_size);
-}
-
-- (MTLHeapType)type
-{
-	return _type;
-}
+RGFX_ANSWERS(NSUInteger, size, static_cast<NSUInteger>(_size))
+RGFX_ANSWERS(MTLHeapType, type, _type)
 
 // The heap's options, its hazard tracking resolved as Metal's are: a Default mode is Untracked, as
 // Metal documents and answers (measured on the M3 Max under macOS 27: 0x120 for a Private heap of
 // either type, 0x100 for a Shared one, 0x200 for a Shared one made Tracked). Its unfiltered options
 // are the same.
-- (MTLResourceOptions)resourceOptions
-{
-	return RgfxResolveHazardTracking(_options, MTLResourceHazardTrackingModeUntracked);
-}
-
-- (MTLResourceOptions)unfilteredResourceOptions
-{
-	return self.resourceOptions;
-}
+RGFX_ANSWERS(MTLResourceOptions, resourceOptions,
+             RgfxResolveHazardTracking(_options, MTLResourceHazardTrackingModeUntracked))
+RGFX_ANSWERS(MTLResourceOptions, unfilteredResourceOptions, self.resourceOptions)
 
 // The heap's base: a resource placed at offset 0 lies there, as in Metal's (measured on the M3 Max
 // under macOS 27, a Placement and an Automatic heap alike).
-- (uint64_t)gpuAddress
-{
-	return _gpuAddress;
-}
+RGFX_ANSWERS(uint64_t, gpuAddress, _gpuAddress)
 
 - (MTLStorageMode)storageMode
 {
@@ -338,15 +319,8 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 	return static_cast<NSUInteger>(_ranges->used());
 }
 
-- (void *)rgfxContents
-{
-	return _contents;
-}
-
-- (NSUInteger)currentAllocatedSize
-{
-	return static_cast<NSUInteger>(_size);
-}
+RGFX_ANSWERS(void *, rgfxContents, _contents)
+RGFX_ANSWERS(NSUInteger, currentAllocatedSize, static_cast<NSUInteger>(_size))
 
 - (NSUInteger)maxAvailableSizeWithAlignment:(NSUInteger)alignment
 {
@@ -387,6 +361,13 @@ MTLSizeAndAlign rgfxHeapTextureSizeAndAlign(RgfxSerializer *serializer,
 // 64 KiB at its last 64 KiB made, of 128 KiB there and of 1 MiB + 64 KiB at 0 nil; a texture at
 // the last offset of its alignment that holds it made, one alignment on nil). The host refuses
 // such a placement, so the app would otherwise hold a resource its command buffers cannot use.
+// A Memoryless texture, which only an Apple GPU's rules let past the descriptor's validation,
+// takes none of the heap: it is made at any offset, past the heap's end too, and answers a
+// heapOffset of 0, as the M3 Max under macOS 27.0.1 answers (metal2vulkan's probe
+// memoryless_load_heap.m, heap-place); the host makes it at any offset.
+//
+// A buffer of no bytes is nil too, sending nothing, as an Automatic heap's and the device's are:
+// the host refuses it.
 
 // Whether `size` bytes at `offset` run past a heap of `heapSize` bytes, noted as a nil of
 // `creator`'s where they do.
@@ -408,6 +389,10 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
                               offset:(NSUInteger)offset
 {
 	if (_type != MTLHeapTypePlacement) {
+		return nil;
+	}
+	if (length == 0) {
+		rgfxNoteNil("MTLHeap newBufferWithLength:options:offset:", "no bytes", "0 bytes");
 		return nil;
 	}
 	if (rgfxPlacedPastHeap("MTLHeap newBufferWithLength:options:offset:", offset, length, _size))
@@ -462,8 +447,7 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
                                     offset:(NSUInteger)offset
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	if (_type != MTLHeapTypePlacement) {
 		return nil;
 	}
@@ -474,10 +458,12 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 		return nil;
 	// Its bytes, as heapTextureSizeAndAlignWithDescriptor: answers them: the host's answer, which
 	// the serialiser keeps per descriptor, so a texture placed at an offset the app worked out from
-	// that answer asks nothing more. With no answer the host's own refusal stands, as before.
+	// that answer asks nothing more. With no answer the host's own refusal stands, as before. A
+	// Memoryless one takes none of the heap, so none is asked.
+	const bool memoryless = descriptor.storageMode == MTLStorageModeMemoryless;
 	RgfxSerializer *ser = [self serializer];
 	uint64_t bytes = 0, align = 0;
-	if (ser != nullptr &&
+	if (!memoryless && ser != nullptr &&
 	    ser->heapTextureSizeAndAlign(rgfxTextureDescriptorFromMTL(descriptor), &bytes, &align) &&
 	    rgfxPlacedPastHeap("MTLHeap newTextureWithDescriptor:offset:", offset, bytes, _size))
 		return nil;
@@ -487,14 +473,17 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 	                                                   device:self.device
 	                                               serializer:[self serializer]];
 	[texture rgfxSetHeap:self]; // the texture keeps the heap alive
-	[texture rgfxSetHeapOffset:offset];
+	[texture rgfxSetHeapOffset:memoryless ? 0 : offset];
 	return texture;
 }
 
 // --- sub-allocation (Automatic: the heap picks the offset) --------------------
 // The heap places each at the lowest free offset at its alignment (RgfxHeapRanges.hpp), as
 // Metal's does, and nil where no free run holds it, or for a heap of another type. Its heapOffset
-// answers 0, as Metal's does for a resource of an Automatic heap (measured: M3 Max, macOS 27).
+// answers 0, as Metal's does for a resource of an Automatic heap (measured: M3 Max, macOS 27). A
+// Memoryless texture takes no range: it is made whatever the heap holds, and leaves usedSize as it
+// was (metal2vulkan's probe memoryless_load_heap.m, heap-auto and heap-auto-shared: M3 Max, macOS
+// 27.0.1); the host makes it at offset 0, of which it takes nothing either.
 
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
@@ -511,20 +500,11 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 // address, sparse pages) the device does not make: nil, logged.
 - (id<MTLBuffer>)newBufferWithDescriptor:(id)descriptor
 {
-	id<RgfxMetalBufferDescriptor> d = descriptor;
-	if (d == nil || _ranges == nullptr || ![d respondsToSelector:@selector(length)] ||
-	    d.length == 0) {
+	id<RgfxBufferDescriptorFields> d = descriptor;
+	if (d == nil || _ranges == nullptr || d.length == 0)
 		return nil;
-	}
-	const bool ownMemory =
-	    ([d respondsToSelector:@selector(contents)] && d.contents != nullptr) ||
-	    ([d respondsToSelector:@selector(iosurface)] && d.iosurface != nullptr) ||
-	    ([d respondsToSelector:@selector(noCopy)] && d.noCopy) ||
-	    ([d respondsToSelector:@selector(addressRanges)] && d.addressRanges != nil) ||
-	    ([d respondsToSelector:@selector(pinnedGPUAddress)] && d.pinnedGPUAddress != 0) ||
-	    ([d respondsToSelector:@selector(parentGPUAddress)] && d.parentGPUAddress != 0) ||
-	    ([d respondsToSelector:@selector(placementSparsePageSize)] &&
-	     d.placementSparsePageSize != 0);
+	const bool ownMemory = rgfxPlacesBuffer(d) || d.contents != nullptr ||
+	                       ([d respondsToSelector:@selector(noCopy)] && d.noCopy);
 	if (ownMemory) {
 		RGFX_UNSUPPORTED("buffers over memory of their own");
 		return nil;
@@ -560,8 +540,7 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
 {
-	// A diagnostic of an ask for protection options; the make answers as without them.
-	rgfxNoteProtectionAsk(RgfxProtectionMake::texture, descriptor);
+	rgfxNoteProtectionAsk(descriptor);
 	RgfxSerializer *ser = [self serializer];
 	if (ser == nullptr || descriptor == nil || _ranges == nullptr) {
 		return nil;
@@ -571,6 +550,15 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 	rgfxEndAtHeapStorageMismatch(descriptor, self.storageMode, self.device);
 	if (rgfxDeviceMakesNoTextureOf(descriptor, self.device))
 		return nil;
+	if (descriptor.storageMode == MTLStorageModeMemoryless) {
+		RgfxTexture *texture = [RgfxTexture textureWithDescriptor:descriptor
+		                                                     heap:[self rgfxObjId]
+		                                               heapOffset:0
+		                                                   device:self.device
+		                                               serializer:ser];
+		[texture rgfxSetHeap:self]; // the texture keeps the heap alive
+		return texture;
+	}
 	const MTLSizeAndAlign sa = rgfxHeapTextureSizeAndAlign(ser, descriptor, [self class], _cmd);
 	uint64_t offset = 0;
 	if (![self rgfxTakeRange:sa.size align:sa.align offset:&offset]) {
@@ -593,19 +581,13 @@ static bool rgfxPlacedPastHeap(const char *creator, uint64_t offset, uint64_t si
 // --- MTLAllocation -------------------------------------------------------------------
 
 // The bytes the heap takes: its size, all of it reserved at its create.
-- (NSUInteger)allocatedSize
-{
-	return static_cast<NSUInteger>(_size);
-}
+RGFX_ANSWERS(NSUInteger, allocatedSize, static_cast<NSUInteger>(_size))
 
 // --- MTLHeapSPI ----------------------------------------------------------------------
 
 // The heap's memory pool: 0, as Metal's base heap answers, which neither x86 Mac's heap overrides
 // (measured on the AMD 5300M and the Intel 630, %spi-answers).
-- (uint64_t)memoryPoolId
-{
-	return 0;
-}
+RGFX_ANSWERS(uint64_t, memoryPoolId, 0)
 
 // Metal's base heap raises an unrecognized selector here, sending itself
 // doesNotRecognizeSelector:, and neither x86 Mac's heap overrides it.

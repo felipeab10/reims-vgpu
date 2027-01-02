@@ -1,7 +1,7 @@
 // RgfxLegacySwapInfo: the frame info an arm64 WindowServer learns its swaps' presentation times
 // from, sent as Apple's paravirtual display (AppleParavirtDisplay) sends its swap-info
 // notifications on each arm64 release the arm64e kext runs on (14.6.1, 15.6.1,
-// 26.6.2, 27.0.1 and 27.2.1):
+// 26.6.2, 27.0.1, 27.2.1 and 27.3):
 // - IOMobileFramebufferLegacy's swap_complete_gated calls the display's notify_swap_done_gated with
 //   the completed swap's ID. The paravirtual display makes the swap's record (RgfxSwapInfoRecord)
 //   and hands it to the class's swap_info_notify_dispatch_gated, which calls the display's
@@ -75,6 +75,14 @@ constexpr uint32_t kRgfxNotifyRequestLast = 0x80;
 
 // The notification type set_notify_tag_mask_gated takes a mask for (IOMFB_NotificationType).
 constexpr uint32_t kRgfxSwapInfoNotification = 3;
+
+// Whether set_notify_tag_mask_gated writes its mask into a request: for that notification, and
+// only on a release whose swap queue is known (rgfxLegacySwapLayoutOf), as the request's fields
+// are known on those releases alone. On another no swap is begun, so no record would go either.
+inline bool rgfxNotifyTagMaskWrites(uint32_t type, bool knownRelease)
+{
+	return knownRelease && type == kRgfxSwapInfoNotification;
+}
 
 // The most words a record carries here, and the records the paravirtual display keeps while the
 // class holds them.

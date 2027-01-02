@@ -31,21 +31,23 @@
 //! part way is continued by the next, and an installer already there is checked against Apple's
 //! chunklists and kept. One reims-util at a time writes there ([`lock`]).
 
+use crate::ask::ask;
 use crate::opencore::Identity;
 use crate::paths;
-use crate::prebuilt::{self, Kext};
+use crate::prebuilt::{self, Kext, WifiDrivers};
 use crate::vm::Graphics;
+use crate::work::DownloadLine;
 use anyhow::{Context, Result, bail};
+pub(crate) use reims_restore::pipeline::size;
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
 
 pub const REPO: &str = "https://github.com/steelbrain/reims-util";
 /// The commit [`install`] installs.
-pub const REV: &str = "7867384c0ab703b4c6aae36cbbb1a35fcffc8321";
+pub const REV: &str = "03cc8f5d2b0cadef7194bbbd1834c44615fff115";
 
 /// The Mac models the companion reims-util (at [`REV`]) makes an OpenCore image for: its
 /// `src/opencore/smbios.rs`'s `MODELS` (iMac20,1 and iMacPro1,1). A VM presenting another
@@ -66,19 +68,12 @@ pub fn binary() -> Result<PathBuf> {
     if let Some(p) = std::env::var_os("REIMS_CTL_UTIL") {
         return Ok(paths::native(PathBuf::from(p)));
     }
-    let beside = beside();
-    let on_path: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| {
-            std::env::split_paths(&p)
-                .map(|d| d.join(UTIL_FILE))
-                .collect()
-        })
-        .unwrap_or_default();
-    beside
-        .into_iter()
-        .chain(on_path)
-        .find(|p| p.is_file())
-        .context("reims-util is not installed: run reims-ctl update, which installs it")
+    beside().or_else(|| which(UTIL_FILE)).with_context(|| {
+        format!(
+            "reims-util is not installed: {}, which installs it",
+            crate::install::run_install_again()
+        )
+    })
 }
 
 /// cargo's file name: `cargo`, and `cargo.exe` on Windows.
@@ -132,19 +127,33 @@ pub fn stale(bin: &Path) -> Option<String> {
     let commit = installed_commit(bin)?;
     (commit != REV).then(|| {
         format!(
-            "{} is reims-util's commit {}, not {}, the one this reims-ctl runs: reims-ctl update \
-             installs it (or {}, where reims-ctl was installed without it)",
+            "{} is reims-util's commit {}, not {}, the one this reims-ctl runs: {}, which \
+             installs it",
             bin.display(),
             &commit[..commit.len().min(7)],
             &REV[..7],
-            crate::install::INSTALL_SCRIPT
+            crate::install::run_install_again()
         )
     })
 }
 
-/// `reims-util --version`: "reims-util 0.1.0".
+/// [`stale`]'s note of the reims-util reims-ctl runs ([`binary`]), where it has one.
+pub fn stale_note() -> Option<String> {
+    binary().ok().and_then(|b| stale(&b))
+}
+
+/// What a warning of an OpenCore image's failed renewal says before its `reims-ctl
+/// update-opencore NAME`: where `stale`, [`stale`]'s note of the reims-util reims-ctl runs, says
+/// it is from another commit than [`REV`], that note and "then", since update-opencore runs the
+/// same reims-util and would fail as the renewal did; else nothing.
+pub fn before_update_opencore(stale: Option<&str>) -> String {
+    stale.map(|n| format!("{n}; then ")).unwrap_or_default()
+}
+
+/// `reims-util --version`: "reims-util 2026-12-25.03cc8f5", the version of the commit it was built
+/// from.
 pub fn version(bin: &Path) -> Option<String> {
-    let o = Command::new(bin).arg("--version").output().ok()?;
+    let o = ask(Command::new(bin).arg("--version")).ok()?;
     let v = String::from_utf8_lossy(&o.stdout).trim().to_string();
     (o.status.success() && !v.is_empty()).then_some(v)
 }
@@ -153,6 +162,7 @@ pub fn version(bin: &Path) -> Option<String> {
 /// reims-ctl into, building afresh in the cache directory from `repo`, the reims-vgpu checkout,
 /// whose rust-toolchain.toml picks the toolchain. One from another commit or source is replaced,
 /// and one at [`REV`] is left as it is (the module doc).
+#[expect(clippy::disallowed_methods, reason = "a build")]
 pub fn install(repo: &Path) -> Result<()> {
     let cargo = which(CARGO_FILE)
         .or_else(|| {
@@ -163,7 +173,11 @@ pub fn install(repo: &Path) -> Result<()> {
         })
         .context("cargo is not installed")?;
     // An earlier commit's build there would be installed as this one's (the module's doc).
-    let target = paths::cache_dir().join("util-target");
+    // The installer names a directory where the cache's path is one the build cannot read
+    // (scripts/install-ctl.sh, BUILDS).
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(paths::cache_dir, |d| repo.join(d))
+        .join("util-target");
     let _ = std::fs::remove_dir_all(&target);
     let status = Command::new(&cargo)
         .args([
@@ -203,18 +217,44 @@ impl Version {
         self.name.rsplit(' ').next().unwrap_or_default()
     }
 
-    /// Whether Apple has full installers for it, which an offline installer holds: macOS 11 and
-    /// later.
-    pub fn has_offline(&self) -> bool {
-        major(self.number()) >= 11
+    /// Its name without "macOS " and its number: "Big Sur".
+    pub fn short_name(&self) -> &str {
+        let n = self.name.strip_prefix("macOS ").unwrap_or(&self.name);
+        n.strip_suffix(self.number()).unwrap_or(n).trim()
     }
 }
 
-/// The versions there are installers for, newest first. reims-util knows them without the
-/// network.
-pub fn versions() -> Result<Vec<Version>> {
+/// The oldest macOS reims-ctl downloads, by its major number: macOS 11, Big Sur. reims-util
+/// lists older ones too (10.13 to 10.15), which reims-ctl neither offers nor downloads. An
+/// installer or disk of the user's own is used whatever macOS it holds.
+pub const OLDEST_DOWNLOAD: u32 = 11;
+
+/// Whether reims-ctl downloads macOS `version` ("26", "10.15", "10.15.7"): macOS 11 and later.
+pub fn downloads(version: &str) -> bool {
+    major(version) >= OLDEST_DOWNLOAD
+}
+
+/// What a create says as it refuses to download macOS `version`, one below 11.
+pub fn not_downloaded(version: &str) -> String {
+    format!("reims-ctl downloads macOS {OLDEST_DOWNLOAD} and later, not macOS {version}")
+}
+
+/// Every version reims-util has installers for, newest first, as `online-installer list` gives
+/// them, macOS below 11 among them. reims-util knows them without the network.
+pub fn listed() -> Result<Vec<Version>> {
     let r = run(&["online-installer".as_ref(), "list".as_ref()], &mut |_| {})?;
     serde_json::from_value(r).context("read reims-util's list of versions")
+}
+
+/// The versions reims-ctl downloads, newest first: those of reims-util's list it downloads
+/// ([`downloadable`]). The interface offers these, and its first is the newest.
+pub fn versions() -> Result<Vec<Version>> {
+    Ok(downloadable(listed()?))
+}
+
+/// Of `list`, the versions reims-ctl downloads ([`downloads`]), in their order.
+fn downloadable(list: Vec<Version>) -> Vec<Version> {
+    list.into_iter().filter(|v| downloads(v.number())).collect()
 }
 
 /// macOS to download for a new VM.
@@ -260,8 +300,8 @@ pub fn installer(d: &Download, progress: &mut dyn FnMut(&str)) -> Result<Install
     let v = d.version.trim();
     if v.is_empty() || v.eq_ignore_ascii_case("list") {
         bail!(
-            "give the macOS to download: a name (tahoe), a number (26) or latest; \
-             reims-util online-installer list lists them"
+            "give the macOS to download, macOS {OLDEST_DOWNLOAD} or later: a name (tahoe), a \
+             number (26) or latest"
         );
     }
     let dir = paths::installers_dir();
@@ -302,20 +342,24 @@ struct Smbios {
     serial: String,
 }
 
-/// The arguments that add kexts to the OpenCore image of a VM on `graphics`: on reims-vgpu's own
-/// device, each of the guest's kexts ([`prebuilt::guest_kexts`], written to the data directory
-/// first), in the set's order, which is the order OpenCore loads them in; none on another.
-pub fn kext_args(graphics: Graphics) -> Result<Vec<String>> {
+/// The arguments that add kexts to the OpenCore image of a VM on `graphics`, with `drivers` for its
+/// Wi-Fi card: on reims-vgpu's own device, each of the guest's kexts the VM is to have
+/// ([`Kext::is_for`]; [`prebuilt::guest_kexts`], written to the data directory first), in the set's
+/// order, which is the order OpenCore loads them in; none on another.
+pub fn kext_args(graphics: Graphics, drivers: WifiDrivers) -> Result<Vec<String>> {
     if graphics != Graphics::ReimsVgpu {
         return Ok(Vec::new());
     }
-    add_kexts(prebuilt::set()?, &prebuilt::guest_kexts()?)
+    let bundles = prebuilt::guest_kexts()?;
+    let all = prebuilt::set()?.iter().zip(bundles);
+    let (set, bundles): (Vec<_>, Vec<_>) = all.filter(|(k, _)| k.is_for(drivers)).unzip();
+    add_kexts(&set, &bundles)
 }
 
 /// `--add-kext PATH[,MIN[,MAX]]` for each of `set`, at `bundles`: its bundle's path, then the
 /// Darwin versions it loads on, as reims-util takes them. A bound only of the newest is given
 /// with the oldest, 0.0.0, before it.
-fn add_kexts(set: &[Kext], bundles: &[PathBuf]) -> Result<Vec<String>> {
+fn add_kexts(set: &[&Kext], bundles: &[PathBuf]) -> Result<Vec<String>> {
     let mut args = Vec::new();
     for (k, b) in set.iter().zip(bundles) {
         let mut v = b
@@ -342,66 +386,101 @@ fn add_kexts(set: &[Kext], bundles: &[PathBuf]) -> Result<Vec<String>> {
 /// Makes an OpenCore image at `image`, with `OVMF_CODE.fd` and `OVMF_VARS.fd` beside it, for a VM
 /// whose network card is `mac`, which becomes its ROM, as a Mac's ROM is its first network
 /// card's address, and which installs macOS `version` where it is known; `kexts` adds kexts
-/// ([`kext_args`]).
+/// ([`kext_args`]), and `prev_lang` sets the installer's language where it is not empty
+/// ([`lang_args`]).
 pub fn opencore(
     image: &Path,
     mac: &str,
     version: Option<&str>,
     kexts: &[String],
+    prev_lang: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut args = vec!["--rom", mac];
-    if let Some(m) = version.and_then(model_for) {
-        args.extend(["--model", m]);
-    }
-    args.extend(kexts.iter().map(String::as_str));
+    let args = opencore_args(mac, version, kexts, prev_lang);
     make_opencore(image, &args, progress)
+}
+
+/// The arguments that make a new Mac's image: [`opencore`]'s.
+fn opencore_args(
+    mac: &str,
+    version: Option<&str>,
+    kexts: &[String],
+    prev_lang: &str,
+) -> Vec<String> {
+    let mut args = vec!["--rom".to_string(), mac.to_string()];
+    if let Some(m) = version.and_then(model_for) {
+        args.extend(["--model".to_string(), m.to_string()]);
+    }
+    lang_args(&mut args, prev_lang);
+    args.extend(kexts.iter().cloned());
+    args
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, for a VM that has its OVMF: no
 /// OVMF is written. `show_picker` shows OpenCore's boot picker at each start, which reims-util
-/// hides by default; `kexts` adds kexts ([`kext_args`]).
+/// hides by default; `kexts` adds kexts ([`kext_args`]), and `prev_lang` sets the installer's
+/// language where it is not empty ([`lang_args`]).
 pub fn opencore_as(
     image: &Path,
     id: &Identity,
     show_picker: bool,
     kexts: &[String],
+    prev_lang: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut args = identity_args(id);
-    args.push("--no-ovmf");
+    let mut args = identity_args(id, prev_lang);
+    args.push("--no-ovmf".to_string());
     if show_picker {
-        args.push("--show-picker");
+        args.push("--show-picker".to_string());
     }
-    args.extend(kexts.iter().map(String::as_str));
+    args.extend(kexts.iter().cloned());
     make_opencore(image, &args, progress)
 }
 
 /// Makes an OpenCore image at `image` presenting the Mac `id`, with `OVMF_CODE.fd` and
 /// `OVMF_VARS.fd` beside it, for a new VM whose disk's macOS ran on that Mac; `kexts` adds kexts
-/// ([`kext_args`]).
+/// ([`kext_args`]), and `prev_lang` sets the installer's language where it is not empty
+/// ([`lang_args`]).
 pub fn opencore_presenting(
     image: &Path,
     id: &Identity,
     kexts: &[String],
+    prev_lang: &str,
     progress: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let mut args = identity_args(id);
-    args.extend(kexts.iter().map(String::as_str));
+    let mut args = identity_args(id, prev_lang);
+    args.extend(kexts.iter().cloned());
     make_opencore(image, &args, progress)
 }
 
-/// The arguments that make reims-util's image present the Mac `id`.
-fn identity_args(id: &Identity) -> Vec<&str> {
-    vec![
+/// The arguments that make reims-util's image present the Mac `id`, in the installer's language
+/// `prev_lang` where it is set ([`lang_args`]).
+fn identity_args(id: &Identity, prev_lang: &str) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--model", &id.model, "--serial", &id.serial, "--mlb", &id.mlb, "--uuid", &id.uuid,
         "--rom", &id.rom,
     ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    lang_args(&mut args, prev_lang);
+    args
 }
 
-fn make_opencore(image: &Path, args: &[&str], progress: &mut dyn FnMut(&str)) -> Result<()> {
+/// Adds reims-util's `--prev-lang` and its value to `args` where `prev_lang` holds one, as
+/// NVRAM's prev-lang:kbd holds it (`en-US:0`, `zh-Hans:252`): the installer starts in that
+/// language. Empty leaves it unset, so the installer asks which language to use.
+fn lang_args(args: &mut Vec<String>, prev_lang: &str) {
+    let lang = prev_lang.trim();
+    if !lang.is_empty() {
+        args.extend(["--prev-lang".to_string(), lang.to_string()]);
+    }
+}
+
+fn make_opencore(image: &Path, args: &[String], progress: &mut dyn FnMut(&str)) -> Result<()> {
     let mut all: Vec<&OsStr> = vec!["opencore".as_ref(), "-o".as_ref(), image.as_os_str()];
     all.extend(args.iter().map(OsStr::new));
+    reims_restore::sys::steps::step("reims-util opencore", image)?;
     let r = run(&all, progress)?;
     if let Ok(o) = serde_json::from_value::<OpencoreResult>(r) {
         progress(&format!(
@@ -449,23 +528,13 @@ pub fn model_memory_error_correction(model: &str) -> Option<u8> {
 }
 
 /// The memory slots of the Mac `model`, of those an OpenCore image reims-util makes presents
-/// ([`model_for`]), which System Information lists: the iMac20,1's four SO-DIMM slots (SMBIOS's
-/// Form Factor 13). None for another model, whose slots reims-ctl does not know.
-pub fn model_memory_slots(model: &str) -> Option<MemorySlots> {
+/// ([`model_for`]), which System Information lists: the iMac20,1's four, for SO-DIMMs. None for
+/// another model, whose slots reims-ctl does not know.
+pub fn model_memory_slots(model: &str) -> Option<u16> {
     match model {
-        "iMac20,1" => Some(MemorySlots {
-            count: 4,
-            form_factor: 0x0D,
-        }),
+        "iMac20,1" => Some(4),
         _ => None,
     }
-}
-
-/// A Mac's memory slots ([`model_memory_slots`]): how many there are, and their SMBIOS Form Factor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemorySlots {
-    pub count: u16,
-    pub form_factor: u8,
 }
 
 /// The Mac `model` as reims-ctl names it, where it says which Mac a VM's image presents: with the
@@ -503,9 +572,23 @@ enum Event {
 }
 
 /// Runs reims-util with `--json` and `args`, passing its steps and notes to `progress`, and its
-/// progress as a whole percent of its step, at most once a second but for the first and the
-/// last; returns its result.
+/// progress as [`DownloadLine`] tells it, at most once a second but for the first and the last;
+/// returns its result. Where the computer has no network at all ([`crate::os::no_network`]), its
+/// second try is its last ([`Offline`]).
 fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Value> {
+    run_on(args, progress, &crate::os::no_network)
+}
+
+/// [`run`], with `no_network` telling whether the computer has none.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a download, whose own requests have limits"
+)]
+fn run_on(
+    args: &[&OsStr],
+    progress: &mut dyn FnMut(&str),
+    no_network: &dyn Fn() -> bool,
+) -> Result<serde_json::Value> {
     let bin = binary()?;
     // A stale reims-util is said once a process, at the first run.
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -534,7 +617,8 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
         s
     });
     let mut step = String::new();
-    let mut shown: Option<(u64, Instant)> = None;
+    let mut shown = DownloadLine::default();
+    let mut offline = Offline::default();
     let mut result = None;
     let stdout = child.stdout.take().context("reims-util's output")?;
     for line in BufReader::new(stdout).lines() {
@@ -544,27 +628,23 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
         match event {
             Event::Step { message } => {
                 step = lower_first(&message);
-                shown = None;
+                shown = DownloadLine::default();
+                offline.step();
                 progress(&step);
             }
-            Event::Note { message } => progress(&message),
+            Event::Note { message } => {
+                if offline.gives_up(&message, no_network) {
+                    // What it has of the file stays, and the next run goes on from there.
+                    crate::ask::end_within(&mut child, std::time::Duration::ZERO);
+                    let what = if step.is_empty() { "reims-util" } else { &step };
+                    bail!("{what}: this computer has no network connection");
+                }
+                progress(&message)
+            }
             Event::Progress { done, total } => {
-                let (at, last, text) = match total {
-                    Some(t) if t > 0 => {
-                        let pct = done.min(t) * 100 / t;
-                        (pct, pct == 100, format!("{step}: {pct}% of {}", size(t)))
-                    }
-                    // Nothing yet of a size not known yet says nothing.
-                    _ if done == 0 => continue,
-                    _ => (done / 100_000_000, false, format!("{step}: {}", size(done))),
-                };
-                let due = match shown {
-                    None => true,
-                    Some((a, t)) => a != at && (last || t.elapsed() >= Duration::from_secs(1)),
-                };
-                if due {
-                    shown = Some((at, Instant::now()));
-                    progress(&text);
+                offline.progress(done);
+                if let Some(line) = shown.line(&step, done, total) {
+                    progress(&line);
                 }
             }
             Event::Done { result: r } => result = Some(Ok(r)),
@@ -580,6 +660,36 @@ fn run(args: &[&OsStr], progress: &mut dyn FnMut(&str)) -> Result<serde_json::Va
     }
 }
 
+/// Whether a run of reims-util goes on trying with no network. It tries a failed request ten times
+/// more, for three and a half minutes where each fails at once, which suits a server that is down
+/// or a connection that comes back; a start that only wanted a new OpenCore image would stand as
+/// long on a computer that is offline. So with no network at all, the second failure is the last,
+/// unless bytes have arrived in this run: a long download then waits for its network as before.
+#[derive(Default)]
+struct Offline {
+    failures: u32,
+    /// Where this step's download began, which is not 0 for one that goes on from an earlier run.
+    began: Option<u64>,
+    arrived: bool,
+}
+
+impl Offline {
+    fn step(&mut self) {
+        self.began = None;
+    }
+
+    fn progress(&mut self, done: u64) {
+        self.arrived |= done > *self.began.get_or_insert(done);
+    }
+
+    /// Whether `note` is the failure to stop at. reims-util notes each one it tries again after
+    /// as `<why>: trying again in 2 s`.
+    fn gives_up(&mut self, note: &str, no_network: &dyn Fn() -> bool) -> bool {
+        self.failures += u32::from(note.contains(": trying again in "));
+        self.failures >= 2 && !self.arrived && no_network()
+    }
+}
+
 /// "Downloading OpenCore 1.0.8" as reims-ctl's steps read: "downloading OpenCore 1.0.8". A step
 /// that starts with a name, "OVMF …", stays as it is.
 fn lower_first(s: &str) -> String {
@@ -592,19 +702,13 @@ fn lower_first(s: &str) -> String {
     }
 }
 
-/// "6 MB", "1.1 GB".
-pub(crate) fn size(bytes: u64) -> String {
-    if bytes < 1_000_000_000 {
-        format!("{} MB", bytes.div_ceil(1_000_000))
-    } else {
-        format!("{:.1} GB", bytes as f64 / 1e9)
-    }
-}
-
-/// On Linux, has reims-util end when the reims-ctl thread that started it does, which waits for
-/// it, so with reims-ctl: a download stops where it is when the interface quits, and the next
-/// one continues it.
-fn end_with_parent(cmd: &mut Command) {
+/// On Linux, has the child `cmd` starts end when the reims-ctl thread that started it does, which
+/// waits for it, so with reims-ctl, however reims-ctl ends: reims-util's download stops where it
+/// is when the interface quits, and the next one continues it; qemu-img's copy of a disk
+/// ([`crate::create::convert_told`]) stops when reims-ctl is killed, so no qemu-img left running
+/// holds the disk's lock. Elsewhere nothing: macOS has no parent-death signal, and on Windows
+/// a child outlives reims-ctl.
+pub(crate) fn end_with_parent(cmd: &mut Command) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
@@ -641,12 +745,14 @@ fn cache_where_reims_ctl_does(cmd: &mut Command) {
 }
 
 /// The installers directory's lock, held while it lives: two VMs made from the same macOS at
-/// once share one download, rather than both writing its file. The lock goes with reims-ctl,
-/// and reims-util, which does not inherit it, ends with reims-ctl ([`end_with_parent`]).
+/// once share one download, rather than both writing its file. The lock goes with reims-ctl, and
+/// reims-util does not inherit it; on Linux reims-util ends with reims-ctl ([`end_with_parent`]),
+/// and elsewhere one may still write the file after a reims-ctl that was killed.
 struct Lock {
     _file: std::fs::File,
 }
 
+#[expect(clippy::disallowed_methods, reason = "told, and a download takes long")]
 fn lock(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Lock> {
     let path = dir.join(".lock");
     let f = std::fs::OpenOptions::new()
@@ -667,6 +773,39 @@ fn lock(dir: &Path, progress: &mut dyn FnMut(&str)) -> Result<Lock> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On Linux a child started with [`end_with_parent`] ends when the thread that started it
+    /// does, as it does when reims-ctl is killed: a qemu-img copying a disk then stops rather
+    /// than hold the disk's lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_ends_with_the_thread_that_started_it() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::{Duration, Instant};
+        let mut child = std::thread::spawn(|| {
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            end_with_parent(&mut cmd);
+            cmd.spawn().unwrap()
+        })
+        .join()
+        .unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break Some(s);
+            }
+            if Instant::now() >= end {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if status.is_none() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        assert_eq!(status.and_then(|s| s.signal()), Some(libc::SIGTERM));
+    }
 
     /// On Windows reims-util caches where reims-ctl does, in the user's profile, whatever `HOME`
     /// a shell set or left unset; elsewhere its environment is the user's.
@@ -722,6 +861,20 @@ mod tests {
         assert_eq!(stale(&bin), None);
     }
 
+    /// A failed renewal's warning ends in `reims-ctl update-opencore NAME`; where the reims-util
+    /// reims-ctl runs is stale, it names first what installs the one reims-ctl pins, since
+    /// update-opencore runs the same reims-util.
+    #[test]
+    fn a_failed_renewal_names_a_stale_reims_util_s_fix_first() {
+        assert_eq!(before_update_opencore(None), "");
+        let note = "/u/bin/reims-util is reims-util's commit 7867384, not 0c13352, the one this \
+                    reims-ctl runs: run scripts/install-ctl.sh in your reims-vgpu checkout, which \
+                    installs it";
+        let first = before_update_opencore(Some(note));
+        assert!(first.starts_with(note), "{first}");
+        assert!(first.ends_with("; then "), "{first}");
+    }
+
     #[test]
     fn old_macos_gets_a_model_that_runs_it() {
         assert_eq!(model_for("10.13"), Some("iMacPro1,1"));
@@ -743,11 +896,7 @@ mod tests {
     /// The iMac20,1 has four SO-DIMM slots; another model's slots are unknown.
     #[test]
     fn a_macs_memory_has_the_slots_the_mac_has() {
-        let imac = MemorySlots {
-            count: 4,
-            form_factor: 13,
-        };
-        assert_eq!(model_memory_slots("iMac20,1"), Some(imac));
+        assert_eq!(model_memory_slots("iMac20,1"), Some(4));
         assert_eq!(model_memory_slots("iMacPro1,1"), None);
         assert_eq!(model_memory_slots("MacPro7,1"), None);
     }
@@ -774,14 +923,47 @@ mod tests {
     fn versions_read_reims_utils_list() {
         let list: Vec<Version> = serde_json::from_str(
             r#"[{"name":"macOS Tahoe 26","slug":"tahoe","board_id":"Mac-CFF7D910A743CAAF"},
-                {"name":"macOS Catalina 10.15","slug":"catalina","board_id":"Mac-00BE6ED71E35EB86"}]"#,
+                {"name":"macOS High Sierra 10.13","slug":"high-sierra","board_id":"Mac-7BA5B2D9E42DDD94"}]"#,
         )
         .unwrap();
         assert_eq!(list[0].slug, "tahoe");
         assert_eq!(list[0].number(), "26");
-        assert!(list[0].has_offline());
-        assert_eq!(list[1].number(), "10.15");
-        assert!(!list[1].has_offline());
+        assert_eq!(list[0].short_name(), "Tahoe");
+        assert_eq!(list[1].number(), "10.13");
+        assert_eq!(list[1].short_name(), "High Sierra");
+    }
+
+    /// reims-ctl downloads macOS 11 and later: of reims-util's list, which runs from 26 down to
+    /// 10.13, it keeps 11 and later, newest first, and refuses the rest by their number.
+    #[test]
+    fn only_macos_11_and_later_is_downloaded() {
+        let v = |name: &str, slug: &str| Version {
+            name: name.into(),
+            slug: slug.into(),
+        };
+        let list = vec![
+            v("macOS Tahoe 26", "tahoe"),
+            v("macOS Big Sur 11", "big-sur"),
+            v("macOS Catalina 10.15", "catalina"),
+            v("macOS High Sierra 10.13", "high-sierra"),
+        ];
+        let kept: Vec<_> = downloadable(list).into_iter().map(|v| v.slug).collect();
+        assert_eq!(kept, ["tahoe", "big-sur"]);
+        for (version, downloaded) in [
+            ("26", true),
+            ("26.6.2", true),
+            ("11", true),
+            ("11.7.11", true),
+            ("10.15", false),
+            ("10.15.7", false),
+            ("10.13", false),
+        ] {
+            assert_eq!(downloads(version), downloaded, "{version}");
+        }
+        assert_eq!(
+            not_downloaded("10.15"),
+            "reims-ctl downloads macOS 11 and later, not macOS 10.15"
+        );
     }
 
     /// Each kext of the set is added in its order, by its bundle's path and its bounds; a path
@@ -823,7 +1005,7 @@ mod tests {
             .map(|n| PathBuf::from(format!("/d/kexts-1/{n}.kext")))
             .collect();
         assert_eq!(
-            add_kexts(SET, &at).unwrap(),
+            add_kexts(&SET.iter().collect::<Vec<_>>(), &at).unwrap(),
             [
                 "--add-kext",
                 "/d/kexts-1/A.kext,25.4.0,25.99.99",
@@ -836,8 +1018,12 @@ mod tests {
             ]
         );
         let comma = vec![PathBuf::from("/d,e/A.kext")];
-        assert!(add_kexts(&SET[..1], &comma).is_err());
-        assert!(kext_args(Graphics::VmwareSvga).unwrap().is_empty());
+        assert!(add_kexts(&[&SET[0]], &comma).is_err());
+        assert!(
+            [WifiDrivers::None, WifiDrivers::WithAwdl]
+                .into_iter()
+                .all(|d| kext_args(Graphics::VmwareSvga, d).unwrap().is_empty())
+        );
     }
 
     #[test]
@@ -849,6 +1035,87 @@ mod tests {
         assert_eq!(lower_first("OVMF's code"), "OVMF's code");
         assert_eq!(size(6_200_000), "7 MB");
         assert_eq!(size(1_100_000_000), "1.1 GB");
+    }
+
+    /// The installer's language reaches reims-util as `--prev-lang` where one is set; where none
+    /// is, the argument is not passed, and the installer asks which language to use.
+    #[test]
+    fn the_installers_language_is_passed_where_set() {
+        let id = Identity {
+            model: "iMac20,1".into(),
+            serial: "C02D40VEPN5T".into(),
+            mlb: "C02029100GU0000JA".into(),
+            uuid: "4A2B8C1D-0E3F-4A5B-8C6D-7E8F9A0B1C2D".into(),
+            rom: "525400010203".into(),
+        };
+        assert_eq!(
+            identity_args(&id, "zh-Hans:252"),
+            [
+                "--model",
+                "iMac20,1",
+                "--serial",
+                "C02D40VEPN5T",
+                "--mlb",
+                "C02029100GU0000JA",
+                "--uuid",
+                "4A2B8C1D-0E3F-4A5B-8C6D-7E8F9A0B1C2D",
+                "--rom",
+                "525400010203",
+                "--prev-lang",
+                "zh-Hans:252",
+            ]
+        );
+        assert_eq!(identity_args(&id, "").len(), 10);
+        assert!(!identity_args(&id, " ").iter().any(|a| a == "--prev-lang"));
+        assert_eq!(
+            opencore_args("52:54:00:12:34:56", None, &[], "en-US:0"),
+            ["--rom", "52:54:00:12:34:56", "--prev-lang", "en-US:0"]
+        );
+        let none = opencore_args("52:54:00:12:34:56", Some("26"), &[], "");
+        assert!(!none.contains(&"--prev-lang".to_string()), "{none:?}");
+    }
+
+    /// A made image passes the language to reims-util where one is set, and passes none where
+    /// none is.
+    #[test]
+    fn a_made_image_passes_the_installers_language() {
+        let env = crate::testenv::Env::new("util-prev-lang");
+        let log = env.root.join("args");
+        let bin = crate::testenv::program(
+            &env.root.join("reims-util"),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\necho '{{\"event\":\"done\",\"result\":{{}}}}'\n",
+                crate::testenv::sh(&log)
+            ),
+        );
+        env.set("REIMS_CTL_UTIL", &bin);
+        let image = env.root.join("opencore.qcow2");
+        opencore(
+            &image,
+            "52:54:00:12:34:56",
+            None,
+            &[],
+            "en-US:0",
+            &mut |_| {},
+        )
+        .unwrap();
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [
+                "--json",
+                "opencore",
+                "-o",
+                image.to_str().unwrap(),
+                "--rom",
+                "52:54:00:12:34:56",
+                "--prev-lang",
+                "en-US:0",
+            ]
+        );
+        opencore(&image, "52:54:00:12:34:56", None, &[], "", &mut |_| {}).unwrap();
+        let said = std::fs::read_to_string(&log).unwrap();
+        assert!(!said.lines().any(|a| a == "--prev-lang"), "{said}");
     }
 
     /// A stand-in for reims-util that prints `lines` and exits with `code`.
@@ -908,5 +1175,47 @@ not json
         assert!(e.ends_with(": oops"), "{e}");
         drop(env);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// With no network, a run of reims-util ends at its second failure and says why, and
+    /// reims-util with it. With a network, or once bytes have arrived, it tries on.
+    #[test]
+    fn a_download_with_no_network_gives_up_at_its_second_failure() {
+        let env = crate::testenv::Env::new("util-offline");
+        let failed = "io: Network is unreachable (os error 101): trying again in";
+        let script = |events: &str, then: &str| {
+            crate::testenv::program(
+                &env.root.join("reims-util"),
+                &format!("#!/bin/sh\ncat <<'EOF'\n{events}\nEOF\n{then}\n"),
+            )
+        };
+        let step = r#"{"event":"step","message":"Downloading OpenCore 1.0.8"}"#;
+        let note = |s: u32| format!(r#"{{"event":"note","message":"{failed} {s} s"}}"#);
+        let at = |done: u64| format!(r#"{{"event":"progress","done":{done},"total":100}}"#);
+        let done = r#"{"event":"done","result":{}}"#;
+        let ran = |offline: bool| {
+            let mut seen = Vec::new();
+            let r = run_on(&[], &mut |s| seen.push(s.to_string()), &|| offline);
+            let r = r.map(|_| ()).map_err(|e| format!("{e:#}"));
+            (r, seen.iter().filter(|s| s.contains(failed)).count())
+        };
+
+        // One that goes on from an earlier run's 40 bytes: none arrived in this one.
+        let began = [step.to_string(), at(40), note(2), note(4)].join("\n");
+        let bin = script(&began, "exec sleep 120");
+        env.set("REIMS_CTL_UTIL", &bin);
+        let started = std::time::Instant::now();
+        let why = "downloading OpenCore 1.0.8: this computer has no network connection";
+        assert_eq!(ran(true), (Err(why.to_string()), 1));
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
+
+        script(&format!("{began}\n{done}"), "");
+        assert_eq!(ran(false), (Ok(()), 2));
+        let arrived = [step, &at(40), &at(60), &note(2), &note(4), done].join("\n");
+        script(&arrived, "");
+        assert_eq!(ran(true), (Ok(()), 2));
+        // One failure alone is tried again.
+        script(&[step, &note(2), done].join("\n"), "");
+        assert_eq!(ran(true), (Ok(()), 1));
     }
 }

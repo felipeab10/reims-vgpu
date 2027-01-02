@@ -25,12 +25,13 @@
 //! unmaps the memory. Each block is one import, one of the device's `maxMemoryAllocationCount`
 //! allocations; the pool's blocks are 16 MiB ([`super::BLOCK_LEN`]) but for longer takes.
 //!
-//! A block longer than one dma-buf holds (udmabuf's `size_limit_mb`, 64 MiB at its stock
-//! setting; a memfd is one run of file pages, so `list_limit` never binds) is imported as several
-//! dma-bufs bound behind one buffer where the device binds them so (rt's `dma_buf_granule`, which
-//! Mesa's Intel driver answers none of), as a no-copy buffer's pages are; elsewhere such a take is
-//! refused, so a take past one dma-buf's bytes needs that granule. The pool's own blocks, 16 MiB,
-//! fit one dma-buf; only a take of a single buffer longer than the limit asks for more.
+//! A block longer than one dma-buf holds (udmabuf's `size_limit_mb`: by default 64 MiB on Linux
+//! 7.2, the oldest Linux the device runs on, and `INT_MAX` MiB, no limit, from 7.3; a memfd is one
+//! run of file pages, so `list_limit` never binds) is imported as several dma-bufs bound behind
+//! one buffer where the device binds them so (rt's `dma_buf_granule`, which Mesa's Intel driver
+//! answers none of), as a no-copy buffer's pages are; elsewhere such a take is refused, so a take
+//! past one dma-buf's bytes needs that granule. The pool's own blocks, 16 MiB, fit one dma-buf;
+//! only a take of a single buffer longer than the limit asks for more.
 //!
 //! The device's start imports one block of 64 KiB and gives it back ([`HostMemoryBlocks::check`]),
 //! so a GPU that refuses host memory as a dma-buf (NVIDIA's driver, by rt's rule for dma-bufs, or a
@@ -130,11 +131,10 @@ impl BlockSource for HostMemoryBlocks {
             .checked_next_multiple_of(GRANULE)
             .ok_or(BlockError::Length)?;
         self.import(len).map_err(|why| {
-            reims_vgpu_vulkan::answer::count_kind(REFUSED_CODE);
-            log::warn!(
-                kind:% = why;
+            reims_vgpu_vulkan::counted_warn!(
+                REFUSED_CODE, kind: why,
                 "pool: a block of {len} bytes of host memory was not imported into the GPU: {why}; \
-                 the take is refused, counted ({REFUSED_CODE})"
+                 the take is refused"
             );
             BlockError::OutOfMemory
         })
@@ -148,6 +148,11 @@ impl BlockSource for HostMemoryBlocks {
         let handle = handle.ok_or(BlockError::NotHeld)?;
         self.known.forget(handle.id);
         (self.device.rt().release_block(handle)).map_err(|_| BlockError::NotHeld)
+    }
+
+    /// rt's `Device::free_given_back`.
+    fn free_given_back(&self) {
+        self.device.rt().free_given_back();
     }
 }
 
@@ -175,7 +180,7 @@ mod tests {
 
     /// A set of known blocks the test reads: each block's address and length, by its number.
     #[derive(Default, Clone)]
-    struct Known(Arc<Mutex<HashMap<u32, (u64, u64)>>>);
+    struct Known(Arc<Mutex<HashMap<u64, (u64, u64)>>>);
 
     impl Knowing for Known {
         fn know(&self, block: rt::Block) {
@@ -243,13 +248,13 @@ mod tests {
         assert_eq!(crate::platform::counted(REFUSED_CODE), refused);
     }
 
-    /// A take past udmabuf's stock limit of 64 MiB a dma-buf, 64 MiB and 64 KiB: where the host's
-    /// limit (`size_limit_mb`) holds it, it is one dma-buf, taken whatever the device binds;
-    /// where it does not, it is several dma-bufs where the device binds them behind one buffer
-    /// (rt's `dma_buf_granule`), and refused, counted, where the device binds none so (the
-    /// module's docs). A block taken is one mapping the host writes, its whole length known. The
-    /// test says which the host's limit made it, and says so where the device imports no host
-    /// memory at all.
+    /// A take past Linux 7.2's default limit of 64 MiB a dma-buf, 64 MiB and 64 KiB: where the
+    /// host's limit (`size_limit_mb`, `INT_MAX` MiB by default from 7.3) holds it, it is one
+    /// dma-buf, taken whatever the device binds; where it does not, it is several dma-bufs where
+    /// the device binds them behind one buffer (rt's `dma_buf_granule`), and refused, counted,
+    /// where the device binds none so (the module's docs). A block taken is one mapping the host
+    /// writes, its whole length known. The test says which the host's limit made it, and says so
+    /// where the device imports no host memory at all.
     #[test]
     fn on_vulkan_a_take_past_64_mib_is_one_dma_buf_or_several_where_the_device_binds_them() {
         let platform = crate::rt_test_end::platform();
@@ -261,7 +266,8 @@ mod tests {
             println!("no host memory imported here ({why}); unchecked");
             return;
         }
-        // udmabuf's limit as the platform reads it: its stock 64 MiB where the host shows none.
+        // udmabuf's limit as the platform reads it: Linux 7.2's default, 64 MiB, where the host
+        // shows none.
         let limit = std::fs::read_to_string("/sys/module/udmabuf/parameters/size_limit_mb");
         let limit = limit.ok().and_then(|l| l.trim().parse::<u64>().ok());
         let limit = limit.unwrap_or(64);

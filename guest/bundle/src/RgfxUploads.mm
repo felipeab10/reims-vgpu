@@ -7,9 +7,11 @@
 #import "RgfxBuffer.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
+#include "RgfxLog.hpp"
 #include "RgfxRegion.hpp"
 #include "RgfxSerializer.hpp"
 #include "RgfxSlabs.hpp"
@@ -34,9 +36,9 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 {
 	{
 		std::lock_guard<std::mutex> hold(m_lock);
-		for (size_t i = 0; i < m_free.size(); i++) {
+		for (size_t i = m_free.size(); i-- > 0;) {
 			if (m_free[i].size >= size) {
-				*chunk = m_free[i];
+				*chunk = std::move(m_free[i]);
 				m_free.erase(m_free.begin() + static_cast<std::ptrdiff_t>(i));
 				return true;
 			}
@@ -51,7 +53,7 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 	                         RgfxRegion::kDefaultBlockAlign);
 	const MTLResourceOptions options =
 	    m_managed ? MTLResourceStorageModeManaged : MTLResourceStorageModeShared;
-	// A buffer of the slabs, in the process's own pages where the device maps them.
+	// A buffer of the slabs.
 	if (m_slabs != nullptr) {
 		RgfxBuffer *buffer = [RgfxBuffer bufferForDeviceWithLength:static_cast<NSUInteger>(bytes)
 		                                                   options:options
@@ -66,13 +68,15 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 				m_made++;
 			}
 			chunk->buffer = buffer;
-			chunk->bytes = static_cast<uint8_t *>([buffer contents]);
+			// The chunk holds the buffer; read without a message, which would park it in the
+			// caller's autorelease pool (RgfxBufferContents).
+			chunk->bytes = static_cast<uint8_t *>(RgfxBufferContents(buffer));
 			chunk->size = bytes;
 			return true;
 		}
 	}
 	// Where the slabs are the Shared pool's, a chunk is the pool's or none: the region is behind
-	// none of the process's buffers (RgfxSlabs.hpp, THE SOURCES), and the command buffer fails as
+	// none of the process's buffers (RgfxSlabs.hpp, THE SOURCE), and the command buffer fails as
 	// Metal's does where its memory runs out.
 	if (m_region == nullptr || (m_slabs != nullptr && !m_slabs->inRegion())) {
 		return false;
@@ -83,13 +87,15 @@ bool RgfxUploadPool::take(uint64_t size, RgfxUploadChunk *chunk)
 	}
 	uint8_t *ptr = const_cast<uint8_t *>(block.ptr);
 	// A buffer over the block: the host reads a Shared one's bytes in place, and a Managed one's
-	// CPU copy is them.
+	// CPU copy is them. The block goes back once the buffer's destroy has gone.
+	RgfxRegion *region = m_region;
+	const uint64_t offset = block.offset;
 	RgfxBuffer *buffer =
 	    [RgfxBuffer bufferOverHostMemoryWithContents:ptr
 	                                    regionOffset:block.offset
 	                                          length:static_cast<NSUInteger>(bytes)
 	                                         options:options
-	                                     deallocator:nil
+	                                     deallocator:^{ region->release(offset); }
 	                                          device:m_device
 	                                      serializer:m_serializer];
 	if (buffer == nil) {
@@ -135,7 +141,7 @@ RgfxBodyPool::~RgfxBodyPool()
 	}
 }
 
-bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
+bool RgfxBodyPool::take(uint64_t size, bool writeBack, RgfxBodyBlock *block)
 {
 	uint64_t bytes = kGranule;
 	while (bytes < size && bytes <= (UINT64_MAX >> 1)) {
@@ -148,7 +154,7 @@ bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
 		std::lock_guard<std::mutex> hold(m_lock);
 		size_t best = m_free.size();
 		for (size_t i = 0; i < m_free.size(); i++) {
-			const bool fits = m_free[i].size >= bytes;
+			const bool fits = m_free[i].writeBack == writeBack && m_free[i].size >= bytes;
 			if (fits && (best == m_free.size() || m_free[i].size < m_free[best].size))
 				best = i;
 		}
@@ -161,8 +167,11 @@ bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
 	if (m_region == nullptr) {
 		return false;
 	}
-	// Written only, never read back here: write-combined where the kext maps parts so.
-	RgfxRegion::Block made = m_region->allocate(bytes, RgfxRegion::kDefaultBlockAlign, 0);
+	// One that is only written, never read back here, is write-combined where the kext maps parts
+	// so.
+	constexpr uint64_t align = RgfxRegion::kDefaultBlockAlign;
+	RgfxRegion::Block made =
+	    writeBack ? m_region->allocate(bytes, align) : m_region->allocate(bytes, align, 0);
 	if (!made.ok) {
 		return false;
 	}
@@ -170,7 +179,7 @@ bool RgfxBodyPool::take(uint64_t size, RgfxBodyBlock *block)
 		std::lock_guard<std::mutex> hold(m_lock);
 		m_made++;
 	}
-	*block = {made.offset, made.ptr, bytes};
+	*block = {made.offset, made.ptr, bytes, writeBack};
 	return true;
 }
 
@@ -226,7 +235,8 @@ bool RgfxUploadArena::refill(RgfxUploadCursor &cursor, const void *bytes, uint64
 		m_chunks.push_back(chunk);
 		cursor.buffer = chunk.buffer;
 		cursor.bytes = chunk.bytes;
-		cursor.size = chunk.size;
+		// A chunk is kUploadChunkSize at least.
+		cursor.size = chunk.size - kUploadSlack;
 		cursor.generation = generation;
 		cursor.chunk = m_chunks.size() - 1;
 		at = 0;
@@ -268,10 +278,11 @@ void RgfxUploadArena::noteWritten(const RgfxUploadCursor &cursor)
 	chunk.written = std::max(chunk.written, std::min(cursor.at, chunk.size));
 }
 
-void RgfxUploadArena::tellWritten(std::vector<RgfxUploadWritten> *stream)
+std::vector<RgfxUploadWritten> RgfxUploadArena::tellWritten()
 {
+	std::vector<RgfxUploadWritten> records;
 	if (m_pool == nullptr || !m_pool->managed())
-		return;
+		return records;
 	// Each chunk's extent is noted as its runs end (release, refill): its encoders have ended.
 	std::vector<std::pair<id<MTLBuffer>, uint64_t>> written;
 	os_unfair_lock_lock(&m_lock);
@@ -283,14 +294,15 @@ void RgfxUploadArena::tellWritten(std::vector<RgfxUploadWritten> *stream)
 	os_unfair_lock_unlock(&m_lock);
 	// The chunks are the arena's until giveBack, after the host completed the buffer.
 	for (const auto &[buffer, length] : written) {
-		const uint64_t objId = stream != nullptr && [buffer isKindOfClass:[RgfxBuffer class]]
+		const uint64_t objId = [buffer isKindOfClass:[RgfxBuffer class]]
 		                           ? [static_cast<RgfxBuffer *>(buffer) rgfxRangeObjId]
 		                           : 0;
 		if (objId != 0)
-			stream->push_back(RgfxUploadWritten{objId, length});
+			records.push_back(RgfxUploadWritten{objId, length});
 		else
 			[buffer didModifyRange:NSMakeRange(0, static_cast<NSUInteger>(length))];
 	}
+	return records;
 }
 
 void RgfxUploadArena::giveBack()
@@ -304,4 +316,99 @@ void RgfxUploadArena::giveBack()
 	if (m_pool != nullptr && !chunks.empty()) {
 		m_pool->giveBack(chunks);
 	}
+}
+
+RgfxCopyReserve::RgfxCopyReserve(RgfxRegion *region, RgfxSerializer *serializer,
+                                 id<MTLDevice> device, RgfxSlabs *slabs,
+                                 const RgfxPoolSlabSource *pool)
+    : m_region(region), m_serializer(serializer), m_slabs(slabs), m_pool(pool), m_device(device)
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	m_startRefused = make();
+	if (m_startRefused != nullptr)
+		rgfxLogLine(@"RGFX: the copy reserve was not made at the device's start: %s; a CPU copy whose "
+		            @"staging buffer the Shared pool refuses makes it once more, and the process ends "
+		            @"where that is refused too",
+		            m_startRefused);
+}
+
+RgfxCopyReserve::~RgfxCopyReserve()
+{
+	// The buffer's destroy goes first, then its block.
+	m_buffer = nil;
+	if (m_blockHeld && m_region != nullptr)
+		m_region->release(m_block.offset);
+}
+
+const char *RgfxCopyReserve::make()
+{
+	if (m_region == nullptr || m_serializer == nullptr)
+		return "the device has no region or no route to the host";
+	if (!m_blockHeld) {
+		const RgfxRegion::Block block = m_region->allocate(kSize);
+		if (!block.ok)
+			return "the device region had no block of 64 KiB";
+		m_block = block;
+		m_blockHeld = true;
+	}
+	uint8_t *bytes = const_cast<uint8_t *>(m_block.ptr);
+	RgfxBuffer *buffer = [RgfxBuffer bufferOverRegionAtHostAddress:bytes
+	                                                  regionOffset:m_block.offset
+	                                                        length:kSize
+	                                                       options:MTLResourceStorageModeShared
+	                                                   deallocator:nil
+	                                                        device:m_device
+	                                                    serializer:m_serializer];
+	if (buffer == nil)
+		return "the buffer's create went nowhere (the kext refused its post, or the ring had no "
+		       "room), or the host refused it";
+	// The host answers the buffer's address once it has carried the create out: none where it
+	// refused it, whose uses it would drop. Where the create itself waited for that, it made none
+	// then (RgfxSerializer::regionImported).
+	if (m_serializer->pagesLater() && m_serializer->pagesBufferAddress([buffer rgfxObjId]) == 0)
+		return "the host refused the buffer over its block";
+	m_buffer = buffer;
+	return nullptr;
+}
+
+bool RgfxCopyReserve::held()
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	return m_buffer != nil;
+}
+
+uint64_t RgfxCopyReserve::objId()
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	return m_buffer != nil ? [static_cast<RgfxBuffer *>(m_buffer) rgfxObjId] : 0;
+}
+
+void RgfxCopyReserve::use(
+    uint64_t staging,
+    const std::function<void(id<MTLBuffer> buffer, uint8_t *bytes, uint64_t size)> &body)
+{
+	std::lock_guard<std::mutex> hold(m_lock);
+	if (m_buffer == nil) {
+		// The make at need: the start's, once; where it is refused the process ends here.
+		if (const char *why = make())
+			end(staging, why);
+	}
+	body(m_buffer, const_cast<uint8_t *>(m_block.ptr), kSize);
+}
+
+void RgfxCopyReserve::end(uint64_t staging, const char *why)
+{
+	RgfxSlabs::Stats stats = {};
+	if (m_slabs != nullptr)
+		stats = m_slabs->stats();
+	const uint64_t refused = m_pool != nullptr ? m_pool->takes().refused : 0;
+	rgfxLogDeathLine(@"RGFX: a CPU copy has no memory for its bytes: the Shared pool refused its staging "
+	                 @"buffer of %llu bytes (this process holds %llu bytes of the pool's blocks; %llu "
+	                 @"of its takes refused), the copy reserve was refused at the device's start "
+	                 @"(%s) and again at need (%s); the process ends rather than drop the bytes",
+	                 static_cast<unsigned long long>(staging),
+	                 static_cast<unsigned long long>(stats.slabBytes),
+	                 static_cast<unsigned long long>(refused),
+	                 m_startRefused != nullptr ? m_startRefused : "made", why);
+	abort();
 }

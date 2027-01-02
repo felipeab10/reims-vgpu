@@ -14,8 +14,9 @@
 //! udmabuf's limits allow: the whole buffer where it fits in one dma-buf,
 //! else as many as the host's count of the pages' runs calls for against
 //! its `list_limit` and `size_limit_mb`. A guest's buffer lies nearly one
-//! run a page, so at the stock limits (1,024 runs, 64 MiB) a 1080p NV12
-//! buffer takes one strip and a 4K one three. Where the driver writes rows
+//! run a page, so at the default limits (1,024 runs, and 64 MiB on Linux
+//! 7.2, no byte limit from 7.3; `list_limit` binds first on both) a 1080p
+//! NV12 buffer takes one strip and a 4K one three. Where the driver writes rows
 //! of whole alignments alone, its luma plane at the dma-buf's first byte and
 //! its chroma plane whole rows after it ([`ImportWrite::whole_rows`]), each
 //! strip but the last is a multiple of the rows after which a luma row
@@ -34,10 +35,10 @@
 //! decoder cache's idle epoch, which keeps decoders' contexts, is Windows'
 //! alone, where no import is made (below). Four kept contexts, each run once,
 //! freed none of the process's GPU memory as they went by radeonsi's fdinfo
-//! (**measured** on the Radeon 780M, Mesa 26.2.6, 2026-12-03, m3-max-83634),
+//! (**measured** on the Radeon 780M, Mesa 26.2.6, 2026-12-03, job 83634),
 //! and 7,244 KiB of i915's `drm-total-system0`, 28 KiB of it resident, by
 //! iHD's: about 1.8 MiB a context (**measured** on the Iris Xe of a Core i9
-//! 13900H, intel-media-driver 26.3.5, 2026-12-03, m3-max-83635). A driver's
+//! 13900H, intel-media-driver 26.3.5, 2026-12-03, job 83635). A driver's
 //! first run on a context costs it a few milliseconds its later
 //! runs do not, and a guest's decoder makes a new pool of buffers for each
 //! stream: measured on the Radeon 780M (radeonsi, Mesa 26.2.6, 2026-11-19, the
@@ -50,7 +51,7 @@
 //! thumbnail ran on a new context, its run's `vaEndPicture` taking 4.83 to
 //! 6.14 ms of the 5.54 to 6.83 ms from the frame's take to its signal, 12
 //! sessions 80 ms to 5.3 s apart (**measured** on the Radeon 780M, Mesa
-//! 26.2.6, 2026-12-03, m3-max-83333). On Windows, which lends no dma-buf, no
+//! 26.2.6, 2026-12-03, job 83333). On Windows, which lends no dma-buf, no
 //! import is made, and so no context.
 //! Each frame is then one run a strip, from the decode surface's rows into
 //! it, and their syncs: the staged copy back's run, into the guest's pages
@@ -97,7 +98,8 @@
 //! (`super::wait`). Runs past it may still write the guest's pages: the
 //! frame fails as a malfunction, never declined to the CPU's copy, which
 //! would write the buffer too, and the import is kept until the GPU is done
-//! with each strip. The frame's pool is stalled with it
+//! with each strip. So are runs behind a decode past it, whatever their own
+//! wait answered ([`keep_runs_behind`]). The frame's pool is stalled with it
 //! (`super::surface`). For the same reason, a frame whose run into a strip
 //! fails to issue is declined only once the runs into the strips before it
 //! are done, or fails with them past the deadline.
@@ -117,6 +119,8 @@ use crate::video_delay::{self, Delay, Point};
 
 use super::caps::{Config, Context, Entrypoint, Profile};
 use super::display::{Display, Error, check};
+#[cfg(unix)]
+use super::dma_buf::Import;
 use super::ffi;
 use super::frame::Frame;
 use super::import_check::ImportWrite;
@@ -572,6 +576,24 @@ fn runs_behind_the_decode<T>(
     (decoded, ran)
 }
 
+/// Keeps a frame's runs into its import, by `keep`, once, where they may still write the buffer
+/// after the frame's write answers: where their own wait answered [`Error::Stalled`], and where
+/// the decode's did, whatever theirs answered. The decode's answer comes between the runs' issue
+/// and their wait ([`runs_behind_the_decode`]), and only once every run was issued
+/// ([`GuestImport::run`]), so a decode that answered stalled has runs behind it; they read what
+/// it writes, and the driver orders them after it. A run's wait made past the decode's deadline
+/// asks once (`super::wait`), and its answer, done or an error, says nothing of runs the driver
+/// may still start once the decode finishes: so they are kept as runs that stalled are, held
+/// until the driver answers each strip done. A pool an earlier frame stalled answers the decode's
+/// wait so at once (`Surface::sync_by`), keeping nothing for this frame's landing: its runs,
+/// issued behind a decode the driver may still be running, are kept here too.
+fn keep_runs_behind(decoded: &Result<(), Error>, ran: &Result<(), Error>, keep: impl FnOnce()) {
+    let stalled = |answer: &Result<(), Error>| matches!(answer, Err(Error::Stalled(_)));
+    if stalled(ran) || stalled(decoded) {
+        keep();
+    }
+}
+
 /// [`write()`] and [`write_packed`], once the buffer's format is the frame's.
 fn write_planes(
     frame: &Frame,
@@ -656,16 +678,18 @@ fn write_planes(
     let (decoded, ran) = runs_behind_the_decode(
         || frame.surface.sync_by(deadline),
         |issued: &mut dyn FnMut()| {
-            import.run(frame.surface.id(), x, y, w, (deadline, delay), issued)
+            // The deadline as it is once the decode is told done (`Frame::leave_out`).
+            let due = || wait::current(display);
+            import.run(frame.surface.id(), x, y, w, (&due, delay), issued)
         },
         decoded_now,
     );
-    if let Err(Error::Stalled(_)) = &ran {
+    keep_runs_behind(&decoded, &ran, || {
         let works = import.works();
         let held = Arc::clone(&import);
         let what = "a stalled write into a guest buffer";
         wait::keep_delayed(display, what, works, held, delay);
-    }
+    });
     // The decode: a failure here is the frame's, as a read back's would be,
     // whatever the runs behind it wrote.
     decoded?;
@@ -767,8 +791,10 @@ impl GuestImport {
 
     /// One run from `source`'s region of `width` columns and the frame's
     /// rows at (`x`, `y`) into each strip, `between` once they are all
-    /// issued, then a wait for their dma-bufs' fences and their syncs, until
-    /// `deadline`, the runs done no earlier than `delay` (a test's, [`Point::WriteWait`]): then
+    /// issued, then a wait for their dma-bufs' fences and their syncs, or for
+    /// `source`'s where that ends once it was read ([`Display::done_once_read`]), until
+    /// `due`'s deadline, asked for after `between`, the runs done no earlier than `delay` (a
+    /// test's, [`Point::WriteWait`]): then
     /// the frame is in the guest's pages. Where a run's issue
     /// fails, `between` is not called and the runs issued before it are
     /// waited for all the same, its error the answer once they are done, so
@@ -782,7 +808,7 @@ impl GuestImport {
         x: i16,
         y: i16,
         width: u16,
-        (deadline, delay): (MonoTime, Delay),
+        (due, delay): (&dyn Fn() -> MonoTime, Delay),
         between: impl FnOnce(),
     ) -> Result<(), Error> {
         let Some(shared) = &self.context else {
@@ -810,6 +836,23 @@ impl GuestImport {
         let issued = &self.strips[..issued];
         if failed.is_none() {
             between();
+        }
+        let deadline = due();
+        // On i915 the runs are done as the surface they read is, and that is what they are waited
+        // for by: the import's own memory may be a Vulkan device's too, whose every submission
+        // names all the memory it holds, used or not, so that it counts as busy while any of the
+        // process's GPU work is queued (`docs/video/bugs.md`, B107).
+        if self.display.done_once_read() && !issued.is_empty() {
+            let what = "a write into a guest buffer in time";
+            let read = Work::Surface(source);
+            let ran = wait::wait_for_delayed(&self.display, read, deadline, what, delay);
+            #[cfg(test)]
+            (issued.iter()).for_each(|_| tests::note("waited"));
+            return match (ran, failed) {
+                (Err(Error::Stalled(what)), _) => Err(Error::Stalled(what)),
+                (_, Some(failed)) => Err(failed),
+                (ran, None) => ran,
+            };
         }
         // The runs' fences, waited for with no lock of the driver's held,
         // so that the display's other calls go on meanwhile (`fence.rs`).
@@ -888,7 +931,7 @@ impl GuestImport {
             vpp::VAProcPipelineParameterBufferType,
             &params,
         )?;
-        super::buffer::render_picture(&self.display, context.id, strip.surface, &[&[&buffer]])
+        super::buffer::render_picture(&self.display, context, strip.surface, &[&[&buffer]])
     }
 }
 
@@ -917,8 +960,15 @@ pub(crate) fn trial(
     let Ok(columns) = u16::try_from(width) else {
         return Err("a trial too wide for a video-processing region".to_owned());
     };
-    let due = (wait::deadline(display), Delay::none());
-    match import.run(source.id(), 0, 0, columns, due, || {}) {
+    let deadline = wait::deadline(display);
+    match import.run(
+        source.id(),
+        0,
+        0,
+        columns,
+        (&|| deadline, Delay::none()),
+        || {},
+    ) {
         Ok(()) => Ok(()),
         Err(Error::Stalled(what)) => {
             let works = import.works();
@@ -1168,59 +1218,22 @@ impl Strip {
         };
         let pitch = |bytes: usize| u32::try_from(bytes).unwrap_or(u32::MAX);
         let chroma_pitch = chroma.map_or(0, |chroma| pitch(chroma.bytes_per_row));
-        let mut descriptor = ffi::VADRMPRIMESurfaceDescriptor {
-            fourcc: format.fourcc(),
-            width,
-            height: rows,
-            num_objects: 1,
-            num_layers: 1,
-            ..Default::default()
-        };
-        descriptor.objects[0] = ffi::VADRMPRIMESurfaceObject {
-            fd: dma_buf.fd.as_raw_fd(),
-            size: u32::try_from(dma_buf.size).map_err(|_| past())?,
-            drm_format_modifier: ffi::DRM_FORMAT_MOD_LINEAR,
-        };
-        descriptor.layers[0] = ffi::VADRMPRIMESurfaceLayer {
-            drm_format,
-            num_planes: u32::try_from(planes).unwrap_or(2),
-            object_index: [0, 0, 0, 0],
-            offset: [luma_at, chroma_at, 0, 0],
-            pitch: [pitch(luma.bytes_per_row), chroma_pitch, 0, 0],
-        };
-        let mut attributes = [
-            ffi::VASurfaceAttrib::zeroed(),
-            ffi::VASurfaceAttrib::zeroed(),
+        let laid = [
+            (luma_at, pitch(luma.bytes_per_row)),
+            (chroma_at, chroma_pitch),
         ];
-        attributes[0].type_ = ffi::VASurfaceAttribMemoryType;
-        attributes[0].flags = ffi::VA_SURFACE_ATTRIB_SETTABLE;
-        attributes[0].value.type_ = ffi::VAGenericValueTypeInteger;
-        attributes[0].value.value.i =
-            i32::from_ne_bytes(ffi::VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2.to_ne_bytes());
-        attributes[1].type_ = ffi::VASurfaceAttribExternalBufferDescriptor;
-        attributes[1].flags = ffi::VA_SURFACE_ATTRIB_SETTABLE;
-        attributes[1].value.type_ = ffi::VAGenericValueTypePointer;
-        attributes[1].value.value.p = (&raw mut descriptor).cast();
-        let mut surface = ffi::VA_INVALID_SURFACE;
-        let created = display
-            .call(|raw| {
-                // SAFETY: one surface out; the attributes and the
-                // descriptor they point at live for the call, and the
-                // dma-bufs for the surface's life (the driver holds what it
-                // imports).
-                unsafe {
-                    ffi::vaCreateSurfaces(
-                        raw,
-                        format.rt_format(),
-                        width,
-                        rows,
-                        &mut surface,
-                        1,
-                        attributes.as_mut_ptr(),
-                        2,
-                    )
-                }
-            })
+        let import = Import {
+            fourcc: format.fourcc(),
+            rt_format: format.rt_format(),
+            drm_format,
+            size: (width, rows),
+            fd: dma_buf.fd.as_raw_fd(),
+            bytes: u32::try_from(dma_buf.size).map_err(|_| past())?,
+            modifier: ffi::DRM_FORMAT_MOD_LINEAR,
+            planes: &laid[..planes],
+        };
+        let (created, surface) = import
+            .create(display)
             .map_err(|error| format!("no import of the buffer: {error}"))?;
         check("vaCreateSurfaces (a guest buffer)", created)
             .map_err(|error| format!("the driver refused the buffer: {error}"))?;
@@ -1236,8 +1249,11 @@ impl Strip {
 #[cfg(test)]
 mod tests {
     use std::cell::{Cell, RefCell};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+    use crate::core::device_wait::{KeptMark, Lingering, Unfinished, poll_until};
+    use crate::core::runtime::{Runtime as _, StdRuntime};
 
     thread_local! {
         /// Set by a test: the issue of a strip's run, counted from 0 on its
@@ -1568,6 +1584,137 @@ mod tests {
         assert_eq!(*calls.borrow(), ["no run issued"]);
     }
 
+    /// Work a test keeps in place of a frame's import ([`keep_runs_behind`]): done once its flag
+    /// is set, and, as the import's kept runs (`wait::keep_delayed`), work that may write what its
+    /// keeper was lent.
+    struct Runs(Arc<AtomicBool>);
+
+    impl Unfinished for Runs {
+        fn finished(&mut self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Waits up to 5 s of real time for `ready`.
+    fn eventually(mut ready: impl FnMut() -> bool) -> bool {
+        let real = StdRuntime;
+        let deadline = real.deadline_in(std::time::Duration::from_secs(5));
+        poll_until(&real, deadline, || ready().then_some(())).is_some()
+    }
+
+    /// The error of a run's wait the driver answered failed, not stalled.
+    fn failed_wait() -> Result<(), Error> {
+        Err(Error::Va {
+            call: "vaSyncSurface2",
+            // `VA_STATUS_ERROR_OPERATION_FAILED`.
+            status: 0x01,
+            message: "operation failed".into(),
+        })
+    }
+
+    /// What a frame's write keeps on `lingering` of its runs, every one issued, under a mark taken
+    /// before it, as a landing's: its decode's wait answering `decoded`, and its runs' `ran`.
+    /// Answers the mark, how many times the runs were kept, and the flag that finishes them.
+    fn written(
+        lingering: &Lingering,
+        decoded: Result<(), Error>,
+        ran: Result<(), Error>,
+    ) -> (KeptMark, usize, Arc<AtomicBool>) {
+        let mark = KeptMark::here();
+        let done = Arc::new(AtomicBool::new(false));
+        let mut kept = 0;
+        let (decoded, ran) = runs_behind_the_decode(
+            || decoded,
+            |issued: &mut dyn FnMut()| {
+                issued();
+                ran
+            },
+            &mut || {},
+        );
+        keep_runs_behind(&decoded, &ran, || {
+            kept += 1;
+            let runs = Box::new(Runs(Arc::clone(&done)));
+            lingering.keep("a stalled write into a guest buffer", runs);
+        });
+        (mark, kept, done)
+    }
+
+    /// A frame's runs, issued behind a decode whose wait answered stalled, are kept once whatever
+    /// their own wait answered: done, a plain error, or stalled too ([`keep_runs_behind`]); the
+    /// landing's mark holds them until they are let go. A decode that answered, done or failed,
+    /// with its runs done, keeps nothing.
+    #[test]
+    fn runs_issued_behind_a_stalled_decode_are_kept_whatever_their_wait_answers() {
+        let runtime = StdRuntime::shared();
+        let lingering = Lingering::new(&runtime);
+        let answers = [
+            ("done", Ok(())),
+            ("a plain error", failed_wait()),
+            (
+                "stalled too",
+                Err(Error::Stalled("a write into a guest buffer in time".into())),
+            ),
+        ];
+        for (answered, ran) in answers {
+            let decoded = Err(Error::Stalled("a decode in time".into()));
+            let (mark, kept, done) = written(&lingering, decoded, ran);
+            assert_eq!(kept, 1, "runs that answered {answered}: kept once");
+            assert!(
+                lingering.holds_since(mark),
+                "runs that answered {answered}: held"
+            );
+            done.store(true, Ordering::SeqCst);
+            assert!(
+                eventually(|| !lingering.holds_since(mark)),
+                "runs that answered {answered}: let go once done"
+            );
+        }
+        for (case, decoded) in [
+            ("a decode done", Ok(())),
+            ("a failed decode", failed_wait()),
+        ] {
+            let (mark, kept, _) = written(&lingering, decoded, Ok(()));
+            assert_eq!(kept, 0, "{case}, its runs done: nothing kept");
+            assert!(!lingering.holds_since(mark), "{case}: nothing held");
+        }
+        assert!(eventually(|| lingering.count() == 0));
+    }
+
+    /// The mistake this pins: a frame whose pool an earlier frame had stalled answered its
+    /// decode's wait at once (`Surface::sync_by`), and its runs, issued behind a decode the driver
+    /// was given before the stall, were kept only where their own wait answered stalled. The pool
+    /// was kept by the earlier frame, before this frame's landing took its mark, so the landing
+    /// found nothing kept for it, held or not, and failed at once while those runs could still
+    /// write the guest's buffer. They are kept now whatever their wait answered, and the
+    /// landing's mark holds them until they are let go.
+    #[test]
+    fn runs_behind_a_decode_whose_pool_an_earlier_frame_stalled_are_kept() {
+        let runtime = StdRuntime::shared();
+        let lingering = Lingering::new(&runtime);
+        // The earlier frame's stall keeps the pool, before the later frame's mark: held here,
+        // so that only what the later frame keeps can hold its mark.
+        let pool_done = Arc::new(AtomicBool::new(false));
+        let pool = Box::new(Runs(Arc::clone(&pool_done)));
+        lingering.keep("a stalled decoder's NV12 1920x1088 surfaces", pool);
+        let earlier = "a decode in time, of an earlier frame of the pool";
+        for (answered, ran) in [("done", Ok(())), ("a plain error", failed_wait())] {
+            let decoded = Err(Error::Stalled(earlier.into()));
+            let (mark, kept, done) = written(&lingering, decoded, ran);
+            assert_eq!(kept, 1, "runs that answered {answered}: kept");
+            assert!(
+                lingering.holds_since(mark),
+                "runs that answered {answered}: the later frame's landing is held"
+            );
+            done.store(true, Ordering::SeqCst);
+            assert!(
+                eventually(|| !lingering.holds_since(mark)),
+                "runs that answered {answered}: let go once done"
+            );
+        }
+        pool_done.store(true, Ordering::SeqCst);
+        assert!(eventually(|| lingering.count() == 0));
+    }
+
     /// A frame's runs, issued right behind its decode with no wait between them
     /// ([`write`]), write what the read back of the same frame copies once its
     /// decode is done: the driver orders a run that reads a surface after the
@@ -1781,9 +1928,16 @@ mod tests {
                 i16::try_from(frame.rect.y).expect("y"),
             );
             let columns = u16::try_from(layout.width).expect("columns");
-            let due = (wait::deadline(&display), Delay::none());
-            (import.run(frame.surface.id(), x, y, columns, due, || {}))
-                .unwrap_or_else(|error| panic!("{what}: the run: {error}"));
+            let deadline = wait::deadline(&display);
+            (import.run(
+                frame.surface.id(),
+                x,
+                y,
+                columns,
+                (&|| deadline, Delay::none()),
+                || {},
+            ))
+            .unwrap_or_else(|error| panic!("{what}: the run: {error}"));
             let (w, h) = (layout.width as usize, layout.height as usize);
             let chroma_at = pitch * h;
             let held = memory.memory.lock();

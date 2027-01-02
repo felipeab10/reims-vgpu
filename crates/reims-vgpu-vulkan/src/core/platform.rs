@@ -1,4 +1,4 @@
-//! The platform traits (architecture 4): `Platform`, `Handle`, `ObjId` and `nil_send!`.
+//! The platform traits (architecture 4): `Platform`, `Handle` and `ObjId`.
 //!
 //! Core is generic over one `P: Platform` (D3). Its associated types name every Metal object kind
 //! core touches, so a handle flows into another Metal call with its kind checked at compile time.
@@ -9,28 +9,28 @@ pub mod blit;
 pub mod caps;
 pub mod command;
 pub mod compute;
-pub mod descriptor;
+pub(crate) mod descriptor;
 pub mod device;
-pub mod encoded;
+pub(crate) mod encoded;
 pub mod event;
 pub mod function_table;
 pub mod host_range;
 pub mod icb;
+pub mod made_again;
 pub mod os;
 pub mod rate_map;
 pub mod render;
 pub mod resource;
 pub mod stage;
+pub mod texture_contents;
 pub mod types;
 pub mod values;
 
-use crate::core::raise::OnFault;
 pub use crate::core::raise::Raise;
 pub use crate::core::raise::RaiseResult;
 pub use encoded::Encoded;
 pub use event::EventRef;
 pub use host_range::HostRange;
-pub use types::NilDefault;
 
 use os::vm::HostVm;
 use os::{Clock, Threads};
@@ -45,6 +45,7 @@ pub struct ObjId(pub u64);
 /// explicit way to take another counted reference, and `Drop` is the release.
 pub trait Handle: Send + Sync + 'static {
     /// One more reference to the same object (`[x retain]`, `CFRetain`).
+    #[cfg_attr(debug_assertions, track_caller)]
     fn clone_ref(&self) -> Self
     where
         Self: Sized;
@@ -80,7 +81,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// `id<MTLSamplerState>`.
     type SamplerState: resource::SamplerState;
     /// `id<MTLDepthStencilState>`.
-    type DepthStencilState: resource::DepthStencilState;
+    type DepthStencilState: Handle;
     /// `id<MTLFence>`.
     type Fence: Handle;
     /// `id<MTLEvent>`.
@@ -90,8 +91,6 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// `MTLSharedEventListener *` (the graphics lane's notifications run on one,
     /// [`event::SharedEvent::notify_listener`]).
     type SharedEventListener: Handle;
-    /// `MTLSharedTextureHandle *`.
-    type SharedTextureHandle: Handle;
     /// `id<MTLLibrary>`.
     type Library: resource::Library<Self>;
     /// `id<MTLFunction>`.
@@ -124,8 +123,6 @@ pub trait Platform: Sized + Send + Sync + 'static {
     // The descriptors core keeps as objects (D5): the others are values (`values`).
     /// `MTLTextureDescriptor *`.
     type TextureDescriptor: descriptor::TextureDescriptor<Self>;
-    /// `MTLRenderPassDescriptor *`.
-    type RenderPassDescriptor: descriptor::RenderPassDescriptor<Self>;
     /// `MTLRasterizationRateMapDescriptor *`.
     type RateMapDescriptor: rate_map::RateMapDescriptor<Self>;
     /// `MTLRasterizationRateLayerDescriptor *`.
@@ -142,37 +139,16 @@ pub trait Platform: Sized + Send + Sync + 'static {
     type DispatchVariant: Copy + Eq + std::hash::Hash + std::fmt::Debug + Send + Sync + 'static;
 
     // Class methods, one per class core instantiates.
-    /// sel: new — (`[MTLRenderPassDescriptor new]`, +1).
-    fn new_render_pass_descriptor(&self) -> Self::RenderPassDescriptor;
     /// sel: new — (`MTLSharedEventListener`: the graphics lane's, which its notifications run
     /// on).
     fn new_shared_event_listener(&self) -> Self::SharedEventListener;
-    /// sel: renderPassDescriptor — (`+[MTLRenderPassDescriptor
-    /// renderPassDescriptor]`, autoreleased).
-    fn render_pass_descriptor(&self) -> Self::RenderPassDescriptor;
-    /// sel: texture2DDescriptorWithPixelFormat:width:height:mipmapped:
-    /// (autoreleased).
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn texture_2d_descriptor(
-        &self,
-        on: OnFault,
-        pixel_format: u64,
-        width: u64,
-        height: u64,
-        mipmapped: bool,
-    ) -> RaiseResult<Self::TextureDescriptor>;
     /// sel: initWithSampleCount:
     /// (`[[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:]`). The sample storage
     /// is filled in place afterwards, through the layer's own methods. Nil is Metal's answer for
     /// guest-controlled counts it refuses (measured on macOS 26.7: `{0,0,0}` and `{~0,~0,0}` give
     /// nil, `{100000,100000,0}` an object); core checks it at both sites (returns "Failed to create
     /// layer descriptor", throws).
-    /// Reached both under a handler and with none: `on` says which this call is.
-    fn new_rate_map_layer(
-        &self,
-        on: OnFault,
-        sample_count: MtlSize,
-    ) -> RaiseResult<Option<Self::RateMapLayerDescriptor>>;
+    fn new_rate_map_layer(&self, sample_count: MtlSize) -> Option<Self::RateMapLayerDescriptor>;
 
     // Made descriptors and devices, from values.
     /// A texture descriptor made from `desc`: a new descriptor with the value's setters sent in
@@ -193,6 +169,16 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Every OS thread core creates (D35).
     fn threads(&self) -> &dyn Threads;
 
+    // The platform's own memory.
+    /// No Metal counterpart: frees at once, on the calling thread, what the platform's GPU device
+    /// was given back and frees later, once no GPU work uses it: the imports of the host's memory
+    /// among it, each of whose deallocators ([`device::NoCopyDeallocator`]) then runs on this
+    /// thread. For a caller that waits for what a deallocator lets go of. A deallocator another
+    /// thread runs meanwhile may still run as this returns. Called with no lock held that a
+    /// deallocator takes, and never from one. Answers how many of the device's allocations it
+    /// freed: 0 where no device was made.
+    fn free_given_back(&self) -> usize;
+
     // The process's exit.
     /// No Metal counterpart: stops what the platform runs on its GPU devices, its threads and
     /// their GPU work, for a process about to exit, and answers whether it may then call `exit`.
@@ -203,92 +189,29 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// with `_exit`, running no exit handler, the driver's included (on NVIDIA's driver an exit
     /// with a device live can end in `SIGSEGV` in the driver's exit handler). The caller keeps
     /// the first answer, and makes no later call.
+    #[must_use]
     fn quiesce(&self, bound: std::time::Duration) -> bool;
-}
-
-/// A send to nil does nothing and returns zero (Objective-C). Used exactly where core sends to a
-/// receiver it has not checked: `nil_send!(recv, method(args…))` where `recv: Option<X>`. A nil
-/// receiver yields [`NilDefault::nil_default`]: zero, nil, or `Ok(zero)` for a method that returns
-/// `RaiseResult<T>` (a send to nil never raises). Objective-C evaluates the arguments even for nil;
-/// this macro does not, so pass values already computed, in order.
-#[macro_export]
-macro_rules! nil_send {
-    ($recv:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
-        match &$recv {
-            Some(r) => r.$method($($arg),*),
-            None => $crate::core::platform::NilDefault::nil_default(),
-        }
-    };
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
 
-    struct Obj {
-        id: u64,
-        calls: AtomicU32,
-    }
+    struct Obj(u64);
 
     impl Handle for Obj {
         fn clone_ref(&self) -> Self {
-            Obj {
-                id: self.id,
-                calls: AtomicU32::new(0),
-            }
+            Obj(self.0)
         }
         fn id(&self) -> ObjId {
-            ObjId(self.id)
+            ObjId(self.0)
         }
     }
 
-    impl Obj {
-        fn length(&self) -> u64 {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            7
-        }
-        fn fill(&self, v: u8) -> RaiseResult<u8> {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            Ok(v)
-        }
-        fn child(&self) -> Option<Obj> {
-            Some(Obj {
-                id: self.id.wrapping_add(1),
-                calls: AtomicU32::new(0),
-            })
-        }
-    }
-
-    /// A live receiver gets the send; nil gets zero, nil or Ok(zero) and no send
-    #[test]
-    fn nil_send_sends_or_returns_zero() {
-        let live = Some(Obj {
-            id: 1,
-            calls: AtomicU32::new(0),
-        });
-        assert_eq!(nil_send!(live, length()), 7);
-        assert_eq!(nil_send!(live, fill(3)), Ok(3));
-        assert_eq!(nil_send!(live, child()).map(|c| c.id()), Some(ObjId(2)));
-        assert_eq!(
-            live.as_ref().map(|o| o.calls.load(Ordering::Relaxed)),
-            Some(2)
-        );
-
-        let nil: Option<Obj> = None;
-        assert_eq!(nil_send!(nil, length()), 0);
-        assert_eq!(nil_send!(nil, fill(3)), Ok(0));
-        assert!(nil_send!(nil, child()).is_none());
-    }
-
-    /// clone_ref() and its old name retained() name the same object
+    /// A handle's clone names the same object
     #[test]
     fn handle_clone_ref_keeps_identity() {
-        let o = Obj {
-            id: 9,
-            calls: AtomicU32::new(0),
-        };
-        assert_eq!(o.clone_ref().id(), o.id());
+        let o = Obj(9);
         assert_eq!(o.clone_ref().id(), o.id());
         assert_eq!(ObjId::default(), ObjId(0));
     }

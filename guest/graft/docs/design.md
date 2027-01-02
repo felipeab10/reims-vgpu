@@ -204,7 +204,7 @@ serialized. Graft refuses the routes when:
 
 - the named policy is not one Graft shadows, or one call's routes do not all
   name the same policy;
-- an operation is not one of the three, is named twice, or is already routed on
+- an operation is not one of the four, is named twice, or is already routed on
   that policy by an earlier client, which the refusal names. One operation of a
   policy belongs to one client for the boot, so every callable original Graft
   hands back is the policy's own function;
@@ -262,7 +262,9 @@ they are. Each attempt runs these steps:
    its `OSMetaClass`, and its vtable's length and slots from the loaded
    library. Each must have exactly the size and vtable length the consumer was
    compiled against, and each method the consumer relies on must be in the
-   slot it expects, compared by name and address.
+   slot it expects, compared by name and address. A method the class leaves
+   pure has no name there, so Graft checks its slot in a concrete subclass, when
+   the consumer names one ([manifest.md](manifest.md#siblings)).
 5. **Plan every import site.** Each import's candidate names are tried in
    order in its provider. A miss falls back to the consumer's own fallback, if
    it declared one, and a weak import that nothing defines binds to the

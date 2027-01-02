@@ -8,8 +8,15 @@
 //! HPKE encapsulated key) and `wrapped-key` (the sealed archive key) that private key opens with
 //! HPKE's base mode: DHKEM(P-256, HKDF-SHA256), HKDF-SHA256 and AES-256-GCM, with empty info
 //! and associated data.
+//!
+//! `aea-tools` checks each segment it reads with SHA-256 from sha2 0.10, which builds its
+//! aarch64 backend, the CPU's SHA-256 instructions chosen at run time, only with its `asm`
+//! feature. Without it, an arm64 Mac's restore hashed the whole system image in software: in a
+//! release reims-ctl on the M3 (measured 2026-12-16), sha2 0.10's `compress256` held no SHA-256
+//! instruction where sha2 0.11's held them, and samples of the seal's read had sha2 0.10's
+//! software rounds as the largest share, ahead of LZVN's decoding. Cargo.toml turns the feature
+//! on for arm64 Macs, and `cpu_sha256`'s tests hold it there.
 
-use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,6 +27,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use hpke::Deserializable as _;
 
+use crate::ahead::{AHEAD, Ahead, Decode, Key};
 use crate::source::{Cursor, ReadAt};
 
 /// The host every archive key URL must be on.
@@ -153,12 +161,6 @@ fn check_key_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Something that answers a key URL with the private key's PEM.
-pub trait KeyService {
-    /// Fetches `url`.
-    fn fetch_pem(&self, url: &str) -> Result<String>;
-}
-
 /// Apple's key service over HTTPS.
 pub struct AppleKeyService {
     agent: ureq::Agent,
@@ -175,7 +177,8 @@ impl Default for AppleKeyService {
     }
 }
 
-impl KeyService for AppleKeyService {
+impl AppleKeyService {
+    /// The private key's PEM that `url` answers.
     fn fetch_pem(&self, url: &str) -> Result<String> {
         check_key_url(url)?;
         let mut last = None;
@@ -230,7 +233,7 @@ pub fn unwrap_key(req: &KeyRequest, pem: &str) -> Result<[u8; 32]> {
 }
 
 /// Fetches and unwraps the key of the archive `src` holds.
-pub fn archive_key(src: &dyn ReadAt, service: &dyn KeyService) -> Result<[u8; 32]> {
+pub fn archive_key(src: &dyn ReadAt, service: &AppleKeyService) -> Result<[u8; 32]> {
     let req = KeyRequest::from_prologue(&Prologue::read(src)?)?;
     let pem = service.fetch_pem(&req.url)?;
     unwrap_key(&req, &pem)
@@ -241,34 +244,43 @@ pub fn archive_key(src: &dyn ReadAt, service: &dyn KeyService) -> Result<[u8; 32
 /// `aea-tools` decrypts and checks each segment (its HMAC, its size and its SHA-256); the index
 /// of segments is kept here, built as reads reach further into the archive, with the clusters
 /// counted from the plaintext's size. (`aea-tools`' own stream counts them from the archive's
-/// compressed size, so it never indexes a compressed archive's tail.)
-pub struct Aea<S: ReadAt + Unpin> {
+/// compressed size, so it never indexes a compressed archive's tail.) While reads move forward,
+/// the segments after theirs are decrypted on other threads (`ahead.rs`), each of which
+/// reads the archive on its own.
+pub struct Aea<S: ReadAt + 'static> {
     state: Mutex<State<S>>,
+    ahead: Ahead,
     len: u64,
 }
 
-/// A decrypted segment, by its cluster and index in it.
-type Segment = ((u32, u32), Arc<Vec<u8>>);
+/// Reads the archive on one thread.
+struct Reader<S: ReadAt>(AeaReader<Cursor<Arc<S>>>);
 
-struct State<S: ReadAt + Unpin> {
-    reader: AeaReader<Cursor<S>>,
+impl<S: ReadAt> Decode for Reader<S> {
+    fn decode(&mut self, (cluster, index): Key) -> io::Result<Vec<u8>> {
+        self.0.get_segment(cluster, index).map_err(damaged)
+    }
+}
+
+struct State<S: ReadAt> {
+    reader: Reader<S>,
     /// Each segment's cluster, index in it, first plaintext byte and size, in order.
     segments: Vec<(u32, u32, u64, u64)>,
     /// The next cluster to index, and where its plaintext starts.
     next_cluster: u32,
     indexed: u64,
     clusters: u32,
-    cache: VecDeque<Segment>,
+    /// The segment read last, by its place in `segments`.
+    last: usize,
 }
 
-/// How many decrypted segments are kept.
-const CACHE_SEGMENTS: usize = 64;
-
-impl<S: ReadAt + Unpin> Aea<S> {
+impl<S: ReadAt + 'static> Aea<S> {
     /// Opens the archive `src` holds with its `key`; checks the key against the archive's root
     /// header.
     pub fn open(src: S, key: &[u8; 32]) -> Result<Self> {
-        let mut reader = AeaReader::new(key, Cursor::new(src)).context("read the archive")?;
+        let (src, key) = (Arc::new(src), *key);
+        let read = move || AeaReader::new(&key, Cursor::new(Arc::clone(&src)));
+        let mut reader = read().context("read the archive")?;
         let rh = reader
             .get_root_header()
             .context("decrypt the archive's root header: wrong key, or a damaged archive")?;
@@ -282,15 +294,16 @@ impl<S: ReadAt + Unpin> Aea<S> {
         let clusters =
             u32::try_from(len.div_ceil(seg * per)).context("the archive has too many clusters")?;
         let state = State {
-            reader,
+            reader: Reader(reader),
             segments: Vec::new(),
             next_cluster: 0,
             indexed: 0,
             clusters,
-            cache: VecDeque::new(),
+            last: 0,
         };
         Ok(Self {
             state: Mutex::new(state),
+            ahead: Ahead::new(Arc::new(move || Some(Box::new(Reader(read().ok()?))))),
             len,
         })
     }
@@ -303,7 +316,7 @@ fn damaged(e: impl std::fmt::Display) -> io::Error {
     )
 }
 
-impl<S: ReadAt + Unpin> State<S> {
+impl<S: ReadAt> State<S> {
     /// Indexes clusters until the segment holding `offset` is known.
     fn index_to(&mut self, offset: u64) -> io::Result<()> {
         while self.indexed <= offset {
@@ -314,7 +327,7 @@ impl<S: ReadAt + Unpin> State<S> {
                 )));
             }
             let c = self.next_cluster;
-            let h = self.reader.get_cluster_header(c).map_err(damaged)?;
+            let h = self.reader.0.get_cluster_header(c).map_err(damaged)?;
             for (i, info) in h.segment_info.iter().enumerate() {
                 let size = u64::from(info.decompressed_size);
                 if size > 0 {
@@ -327,32 +340,41 @@ impl<S: ReadAt + Unpin> State<S> {
         Ok(())
     }
 
-    fn segment(&mut self, c: u32, s: u32) -> io::Result<Arc<Vec<u8>>> {
-        if let Some((_, d)) = self.cache.iter().find(|(k, _)| *k == (c, s)) {
-            return Ok(d.clone());
+    /// The segments to decode ahead as segment `i` is read, where the reads move forward: the
+    /// [`AHEAD`] after it. Those past the archive's end, or in a damaged cluster, are left out: the
+    /// read that reaches them says so.
+    fn ahead_of(&mut self, i: usize) -> Option<impl Iterator<Item = Key>> {
+        let step = i.checked_sub(std::mem::replace(&mut self.last, i))?;
+        if step == 0 || step > AHEAD {
+            return None;
         }
-        let d = Arc::new(self.reader.get_segment(c, s).map_err(damaged)?);
-        if self.cache.len() >= CACHE_SEGMENTS {
-            self.cache.pop_front();
+        while self.segments.len() <= i + AHEAD && self.next_cluster < self.clusters {
+            if self.index_to(self.indexed).is_err() {
+                break;
+            }
         }
-        self.cache.push_back(((c, s), d.clone()));
-        Ok(d)
+        let after = self.segments.iter().skip(i + 1).take(AHEAD);
+        Some(after.map(|&(c, s, _, _)| (c, s)))
     }
 }
 
-impl<S: ReadAt + Unpin> ReadAt for Aea<S> {
+impl<S: ReadAt + 'static> ReadAt for Aea<S> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
         if offset >= self.len || buf.is_empty() {
             return Ok(0);
         }
         let mut st = self.state.lock().unwrap();
+        let st = &mut *st;
         st.index_to(offset)?;
         let i = st
             .segments
             .partition_point(|&(_, _, start, _)| start <= offset)
             - 1;
         let (c, s, start, size) = st.segments[i];
-        let seg = st.segment(c, s)?;
+        if let Some(keys) = st.ahead_of(i) {
+            self.ahead.want(keys);
+        }
+        let seg = self.ahead.get((c, s), &mut st.reader)?;
         let d: &[u8] = &seg;
         if d.len() as u64 != size {
             return Err(damaged("a segment's size disagrees with its header"));
@@ -380,6 +402,45 @@ mod tests {
             svc.agent.get(url).call().unwrap();
         });
         crate::sent_headers::assert_pinned(&h, &[]);
+    }
+
+    /// An archive macOS's own tool makes, of segments of 32 KiB in two clusters, the last segment a
+    /// short one, reads as what it was made of: front to back, back to front and at jumps.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_archive_reads_as_what_it_was_made_of_in_any_order() {
+        let dir = std::env::temp_dir().join(format!("reims-aea-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (plain, sealed) = (dir.join("plain"), dir.join("sealed"));
+        let mut want: Vec<u8> = (0..1_500_000u32)
+            .flat_map(|n| format!("{n} ").into_bytes())
+            .collect();
+        want.truncate(300 * (32 << 10) + 20_000);
+        std::fs::write(&plain, &want).unwrap();
+        let hex = "5a".repeat(32);
+        let made = std::process::Command::new("/usr/bin/aea")
+            .args(["encrypt", "-profile", "1", "-b", "32k", "-key-value"])
+            .arg(format!("hex:{hex}"))
+            .arg("-i")
+            .arg(&plain)
+            .arg("-o")
+            .arg(&sealed)
+            .status();
+        assert!(made.unwrap().success());
+        let archive = std::fs::read(&sealed).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let aea = Aea::open(archive, &[0x5a; 32]).unwrap();
+        assert_eq!(aea.len(), want.len() as u64);
+        let piece = 10_000;
+        let forward: Vec<usize> = (0..want.len()).step_by(piece).collect();
+        let back = forward.iter().rev().copied();
+        let jumps = (forward.iter().take(100)).map(|at| at.wrapping_mul(7919) % want.len());
+        for at in forward.iter().copied().chain(back).chain(jumps) {
+            let mut got = vec![0u8; piece.min(want.len() - at)];
+            aea.read_exact_at(at as u64, &mut got).unwrap();
+            assert!(got == want[at..at + got.len()], "at {at}");
+        }
     }
 
     fn ad(fields: &[(&str, &[u8])]) -> Vec<u8> {
@@ -509,5 +570,115 @@ mod tests {
         p[12] = 200;
         assert!(Prologue::read(&p).is_err());
         assert!(Prologue::read(&b"NOPE\0\0\0\0\0\0\0\0".to_vec()).is_err());
+    }
+}
+
+/// The SHA-256 the AEA reader runs, aea-tools' sha2 0.10, on an arm64 Mac: its answers, and the
+/// CPU's SHA-256 instructions under them.
+#[cfg(all(test, target_arch = "aarch64", target_os = "macos"))]
+mod cpu_sha256 {
+    use std::collections::{HashSet, VecDeque};
+    use std::process::Command;
+
+    use sha2_010::Digest as _;
+
+    unsafe extern "C" {
+        /// How far dyld moved image `image_index` from where it was linked (`mach-o/dyld.h`).
+        fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
+    }
+
+    fn sha256(data: &[u8]) -> String {
+        sha2_010::Sha256::digest(data)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    /// FIPS 180-2's examples: one block, two blocks, and a million bytes.
+    #[test]
+    fn the_aea_readers_sha256_gives_the_standards_answers() {
+        assert_eq!(
+            sha256(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    /// sha2 0.10's `compress256` as this test binary links it, or code it calls or jumps to (up
+    /// to three branches away, as a build without optimisation calls the instructions'
+    /// intrinsics), holds SHA256H or SHA256H2: the instruction count of the module's doc, read
+    /// from the code's bytes. A sha2 0.10 without its `asm` feature holds none.
+    #[test]
+    fn the_aea_readers_sha256_runs_on_the_cpus_sha256_instructions() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new("nm").arg("-n").arg("-U").arg(&exe).output();
+        let out = out.expect("run nm, the Xcode command line tools'");
+        assert!(out.status.success(), "nm {}: {:?}", exe.display(), out);
+        // Where each function starts, unslid, from the symbol table.
+        let mut starts: Vec<u64> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let at = u64::from_str_radix(f.next()?, 16).ok()?;
+                matches!(f.next()?, "T" | "t").then_some(at)
+            })
+            .collect();
+        starts.sort_unstable();
+        starts.dedup();
+        // Image 0 is the executable.
+        let slide = unsafe { _dyld_get_image_vmaddr_slide(0) } as u64;
+        let compress256: fn(&mut [u32; 8], &[_]) = sha2_010::compress256;
+        let compress = compress256 as usize as u64 - slide;
+        assert!(
+            starts.binary_search(&compress).is_ok(),
+            "sha2 0.10's compress256 is at {compress:#x} unslid, where no function starts"
+        );
+        // Breadth first, so each piece of code is read at its fewest branches from compress256.
+        let (mut found, mut seen) = (0, HashSet::new());
+        let mut todo = VecDeque::from([(compress, 0)]);
+        while let Some((at, depth)) = todo.pop_front() {
+            // The code from `at` to the next symbol's start, and where no symbol starts at `at`
+            // (a function the symbol table leaves out, or a jump inside one), to its first RET.
+            let (symbol, next) = match starts.binary_search(&at) {
+                Ok(i) => (true, i + 1),
+                Err(0) => continue,
+                Err(i) => (false, i),
+            };
+            let Some(&end) = starts.get(next) else {
+                continue;
+            };
+            if !seen.insert(at) || end - at > 1 << 16 {
+                continue;
+            }
+            // The code's bytes, mapped with the executable's text.
+            let words = (end - at) as usize / 4;
+            let code = unsafe { std::slice::from_raw_parts((at + slide) as *const u32, words) };
+            for (k, &w) in code.iter().enumerate() {
+                // SHA256H (0x5e004000) and SHA256H2 (0x5e005000), any registers.
+                if w & 0xffe0_ec00 == 0x5e00_4000 {
+                    found += 1;
+                }
+                // A call (BL) or a jump (B).
+                if depth < 3 && matches!(w >> 26, 0b100101 | 0b000101) {
+                    let imm = ((w << 6) as i32 >> 6) as i64 * 4;
+                    todo.push_back(((at + 4 * k as u64).wrapping_add_signed(imm), depth + 1));
+                }
+                if !symbol && w == 0xd65f_03c0 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            found > 0,
+            "sha2 0.10's compress256 and the functions it calls hold no SHA256H or SHA256H2: \
+             the AEA reader hashes in software (is sha2 0.10's asm feature off?)"
+        );
     }
 }

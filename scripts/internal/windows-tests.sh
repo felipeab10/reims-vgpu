@@ -10,8 +10,8 @@
 #   scripts/internal/windows-tests.sh [-p PACKAGE]... [-- NEXTEST-ARGS...]
 #
 #   -p PACKAGE     a crate whose tests run (default: the library's crates, reims-vgpu-graphics,
-#                  reims-vgpu-vulkan, reims-vgpu-window, reims-vgpu and reims-vgpu-c), with the
-#                  features of `cargo xtask check`'s tests that are that crate's
+#                  reims-vgpu-vulkan, reims-vgpu-window, reims-vgpu, reims-vgpu-c,
+#                  reims-vgpu-video and reims-vgpu-wireless)
 #   NEXTEST-ARGS   more arguments for the tests' `cargo nextest run`, as a filter (`-E EXPR`)
 #
 # Both jobs build for x86_64-pc-windows-gnullvm in MSYS2 CLANG64, whose clang the gnullvm target
@@ -28,7 +28,8 @@
 #
 # Environment: PRIORITY (the jobs' potluck priority, default 4), LANE (their `lane` label, default
 # windows-tests), BUILD_RAM and TEST_RAM (GiB each job reserves, its commit charge's limit on
-# Windows: default 12 and 26), OUT (where the jobs' logs go, default target/windows-tests),
+# Windows: default 12 for the build, and 26 for the tests, or 8 where NEXTEST-ARGS have a filter,
+# -E or --filterset), OUT (where the jobs' logs go, default target/windows-tests),
 # MINIBASE (0: the build does not start from the base), KEY (the jobs' potluck key, below). The
 # workspace stays held for an hour after the tests, for a run again with `potluck dispatch
 # --workspace`; the script prints it.
@@ -39,9 +40,19 @@
 # MINIBASE (KEY names another, for a run again of jobs that ended), and the tests' key adds the
 # build's job.
 #
-# TEST_RAM's default is 1.25 times the largest commit charge the tests' job was measured at: runs
-# peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job m3-max-56017), and a job that
-# reserved 20 was ended over memory at 20.1 GiB (m3-max-61085).
+# Without NEXTEST-ARGS the tests' job then runs the tests named for Vulkan once more. GPU drivers
+# keep the shaders they compiled on the disk and take another path where they find one there: Intel's
+# driver died in a pipeline's create that way, and the run that had compiled the same shaders passed.
+# The second run finds what the first compiled.
+#
+# The tests' job keeps the machine's screen on while it runs (scripts/internal/windows-screen.ps1).
+#
+# TEST_RAM's default for a run of every test is 1.25 times the largest commit charge the tests' job
+# was measured at: runs peaked at 14.7 to 18.1 GiB, then one at 20.7 GiB (potluck job 56017), and a
+# job that reserved 20 was ended over memory at 20.1 GiB (job 61085). Runs of a few tests by a filter
+# peaked at 0.4 GiB (job 167257) and, reims-vgpu-c's c_harness ten times over, at 4.4 GiB
+# (job 167044), so they reserve 8 and leave the machine's memory to other jobs. A filter that keeps
+# most of the tests needs TEST_RAM=26.
 #
 # In a job, on Windows, it runs as `windows-tests.sh --job build|test [-p PACKAGE]... [-- ARGS]`.
 set -u
@@ -49,9 +60,7 @@ set -u
 node=homelab-mac-mini-2018
 gpu=8086:3e9b
 target=x86_64-pc-windows-gnullvm
-# `cargo xtask check`'s TESTED_FEATURES (xtask/src/main.rs).
-tested_features="reims-vgpu-vulkan/testkit reims-vgpu/testkit reims-vgpu/vulkan reims-vgpu-c/vulkan"
-default_packages="reims-vgpu-graphics reims-vgpu-vulkan reims-vgpu-window reims-vgpu reims-vgpu-c"
+default_packages="reims-vgpu-graphics reims-vgpu-vulkan reims-vgpu-window reims-vgpu reims-vgpu-c reims-vgpu-video reims-vgpu-wireless"
 
 job=
 if [ "${1:-}" = --job ]; then
@@ -76,33 +85,47 @@ if [ -n "$job" ]; then
   echo "== windows-tests $job on $(hostname) at $(git rev-parse --short HEAD), workspace $(basename "$PWD"), gpus ${POTLUCK_GPUS:-none}"
   rev=$(grep -E '^metal2vulkan(-runtime)? *=' Cargo.toml | grep -oE 'rev = "[0-9a-f]{40}"' | head -1 | cut -d'"' -f2)
   if [ -n "${POTLUCK_MIRROR_metal2vulkan:-}" ]; then
-    for db in "$HOME"/.cargo/git/db/metal2vulkan-*; do
-      [ -d "$db" ] && { git -C "$db" fetch -q "$POTLUCK_MIRROR_metal2vulkan" "$rev:refs/windows-tests/m2v" || true; }
+    # Cargo's own directory: a job may have no HOME, and MSYS then makes one of its own.
+    cargo_dir=$(cygpath -u "${CARGO_HOME:-$USERPROFILE\\.cargo}")
+    for db in "$cargo_dir"/git/db/metal2vulkan-*; do
+      # The +: a commit need not descend from the last run's, and git -q refuses such a one unsaid.
+      [ -d "$db" ] && { git -C "$db" fetch -q "$POTLUCK_MIRROR_metal2vulkan" "+$rev:refs/windows-tests/m2v" || true; }
     done
   fi
   args=()
   for p in "${packages[@]}"; do args+=(-p "$p"); done
-  features=
-  for f in $tested_features; do
-    for p in "${packages[@]}"; do
-      [ "${f%%/*}" = "$p" ] && features=${features:+$features,}$f
-    done
-  done
-  [ -n "$features" ] && args+=(--features "$features")
   # The build's mark, which the tests' job needs: it holds the GPU, and builds nothing.
   built=target/windows-tests.built
   start=$(date +%s)
   case $job in
     build)
-      bash scripts/internal/mini-base.sh seed
       rm -f "$built"
-      cargo nextest run --target "$target" "${args[@]}" --no-run && git rev-parse HEAD > "$built"
+      bash scripts/internal/mini-base.sh seed || exit 1
+      cargo nextest run --target "$target" "${args[@]}" --no-run &&
+        bash scripts/internal/mini-base.sh built && git rev-parse HEAD > "$built"
       ;;
     test)
       [ -n "${POTLUCK_GPUS:-}" ] || { echo "windows-tests: the tests' job holds no GPU" >&2; exit 1; }
       [ "$(cat "$built" 2>/dev/null)" = "$(git rev-parse HEAD)" ] ||
         { echo "windows-tests: no build of this commit passed in this workspace" >&2; exit 1; }
+      # The window's tests present to the machine's screen, which sleeps after hours with no input: a
+      # window's frames then reach no capture and come at a third of their rate (docs/lessons.md).
+      mark=target/windows-screen.state
+      rm -f "$mark"
+      powershell -NoProfile -ExecutionPolicy Bypass -File scripts/internal/windows-screen.ps1 \
+        -Keep "$(cygpath -w "$PWD/$mark")" > /dev/null &
+      screen=$!
+      for _ in $(seq 1 60); do [ -s "$mark" ] && break; sleep 1; done
+      echo "== windows-tests: the screen is $(cat "$mark" 2>/dev/null || echo unknown)"
       cargo nextest run --target "$target" "${args[@]}" --no-fail-fast "$@"
+      rc=$?
+      if [ $# = 0 ]; then
+        echo "== windows-tests: the Vulkan tests again, on the shaders the driver kept"
+        cargo nextest run --target "$target" "${args[@]}" --no-fail-fast --no-tests=pass \
+          -E 'test(/vulkan/)' || rc=$?
+      fi
+      kill "$screen" 2>/dev/null
+      (exit "$rc")
       ;;
     *) echo "windows-tests: --job build|test" >&2; exit 2 ;;
   esac
@@ -139,6 +162,11 @@ fi
 job_args=()
 for p in "${packages[@]}"; do job_args+=(-p "$p"); done
 sum=$(printf '%s\n' "${packages[@]}" -- "$@" "MINIBASE=${MINIBASE:-}" | git hash-object --stdin | cut -c1-12)
+# A run that a filter narrows needs far less memory than one of every test (above).
+test_ram=26
+for a in "$@"; do
+  case $a in -E* | --filterset | --filterset=* | --filter-expr | --filter-expr=*) test_ram=8 ;; esac
+done
 key=${KEY:-windows-tests-$(git rev-parse --short=12 HEAD)-$sum}
 
 # dispatch NAME OPTIONS... -- JOB-ARGS...: queues a job and prints its id. potluck's dispatch
@@ -148,7 +176,7 @@ dispatch() {
   local opts=()
   while [ "$1" != -- ]; do opts+=("$1"); shift; done
   shift
-  potluck dispatch --json "${common[@]}" --label "leg=$name" "${opts[@]}" \
+  scripts/internal/dispatch.sh --json "${common[@]}" --label "leg=$name" "${opts[@]}" \
     -- bash scripts/internal/windows-tests.sh "$@" > "$out/$head-$name.dispatch" 2>&1 &
   local id=
   for _ in $(seq 1 120); do
@@ -196,7 +224,7 @@ while [ -z "$workspace" ]; do
   fi
   sleep 15
 done
-test=$(dispatch test --key "$key-test-$build" --workspace "$workspace" --gpu "$gpu" --ram "${TEST_RAM:-26}" \
+test=$(dispatch test --key "$key-test-$build" --workspace "$workspace" --gpu "$gpu" --ram "${TEST_RAM:-$test_ram}" \
   --timeout 20m --hold 1h -- --job test "${job_args[@]}" -- "$@") || exit 1
 echo "windows-tests: tests $test queued in $workspace, key $key-test-$build (log $out/$head-test.log)"
 if ! wait_job "$build" "$out/$head-build.log"; then
@@ -205,7 +233,7 @@ if ! wait_job "$build" "$out/$head-build.log"; then
 fi
 wait_job "$test" "$out/$head-test.log"
 rc=$?
-grep -aE '^ +(FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[|^ +Summary|^mini-base: this|^== windows-tests' "$out/$head-test.log" | tail -40
+grep -aE '^ +(FAIL|ABORT|SIGSEGV|SIGABRT|TIMEOUT) \[|^ +Summary|^mini-base: this|^== windows-tests' "$out/$head-test.log" | tail -40
 potluck why "$test" 2>&1 | grep -E 'peak memory'
 echo "windows-tests: exit $rc; workspace $workspace held for an hour (potluck release $workspace ends it)"
 exit "$rc"

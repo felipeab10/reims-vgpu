@@ -3,6 +3,7 @@
 //! mode, events, cursor, panel, presents and colour, and the reset.
 
 use super::*;
+use crate::display::scanout_room;
 
 /// 64 MiB, each display's room on a device of two.
 const ROOM_OF_TWO: u64 = 64 << 20;
@@ -166,9 +167,9 @@ fn multi_display_is_offered_only_by_a_device_of_two_displays_or_more() {
 #[test]
 fn a_device_has_one_to_four_displays() {
     let region = || Arc::new(Region::new(REGION_SIZE as usize).unwrap());
-    let screens = |n: usize| -> Vec<Box<dyn Screen>> {
+    let screens = |n: usize| -> Vec<Arc<dyn Screen>> {
         (0..n)
-            .map(|_| Box::new(crate::display::FixedScreen(MODE)) as Box<dyn Screen>)
+            .map(|_| Arc::new(crate::display::FixedScreen(MODE)) as Arc<dyn Screen>)
             .collect()
     };
     struct Quiet;
@@ -387,7 +388,7 @@ fn each_display_s_mode_count_is_the_records_that_follow_it() {
             let listed = listed(&rig.event().unwrap(), scaled);
             assert_eq!(listed.len(), count, "{count} displays");
             for (i, (id, scale, modes)) in listed.into_iter().enumerate() {
-                let offered = crate::display::offered_modes(screens[i], &[], count as u32);
+                let offered = crate::display::offered_modes(screens[i], &[], count as u32, scaled);
                 assert_eq!(id, i as u32);
                 assert_eq!(scale, if scaled { screens[i].scale_120ths } else { 0 });
                 let want: Vec<[u32; 3]> = (offered.iter())
@@ -581,6 +582,48 @@ fn presents_and_colours_name_their_display_to_the_host() {
     );
 }
 
+/// A present of display 0 that waits for the context whose texture lies over its surface holds up
+/// display 0's presents after it, and none of display 1's: display 1's present and the colour
+/// before it are carried out while the context is behind a slow message.
+#[test]
+fn a_present_that_waits_holds_up_no_other_display() {
+    const A: u32 = 6;
+    let seen = OrderSeen::new();
+    let mut rig = seen.rig_of_displays(2);
+    take_multi_display(&rig);
+    rig.start();
+    seen.hold(&mut rig, A);
+    rig.send(texture_from_iosurface(
+        (u64::from(A) << RGFX_CONTEXT_OBJ_ID_SHIFT) | 1,
+        7,
+        0,
+    ));
+    let waits = rig.send(present_surface(0, 7));
+    let behind = rig.send(present_surface(0, 0));
+    rig.send(display_color(1, 2, 1, 0, 1));
+    let other = rig.send(present_surface(1, 0));
+    assert_eq!(rig.complete(), (other, RGFX_STATUS_OK));
+    settle();
+    assert_eq!(
+        seen.types(),
+        [RGFX_CMD_BUFFER_CREATE, RGFX_CMD_PRESENT_SURFACE],
+        "display 0's presents overtook the texture"
+    );
+    seen.release();
+    assert_eq!(rig.complete(), (waits, RGFX_STATUS_OK));
+    assert_eq!(rig.complete(), (behind, RGFX_STATUS_OK));
+    assert_eq!(
+        seen.types(),
+        [
+            RGFX_CMD_BUFFER_CREATE,
+            RGFX_CMD_PRESENT_SURFACE,
+            RGFX_CMD_TEXTURE_FROM_IOSURFACE,
+            RGFX_CMD_PRESENT_SURFACE,
+            RGFX_CMD_PRESENT_SURFACE,
+        ]
+    );
+}
+
 /// A reset lets go of the take, so the next driver sees display 0 alone unless it takes the bit
 /// again, and leaves each display as display 0 is left: its scanout kept, its cursor image gone,
 /// its panel on, and no `VBLANK`
@@ -683,10 +726,46 @@ fn the_pointer_over_another_display_tells_the_guest_once() {
     );
 }
 
+/// A crossing that a refresh finds owed while the pointer's thread posts it is told once: the guest
+/// would put its cursor at the crossing's point again, wherever the pointer has gone since.
+///
+/// Named mistake (12-27): each thread read the owed event, then posted it, then cleared it, so a
+/// refresh in between posted it a second time.
+#[test]
+fn a_crossing_a_refresh_finds_owed_as_it_is_posted_is_told_once() {
+    let mut rig = Rig::of_displays(2);
+    take_pointer_over(&rig);
+    rig.start();
+    rig.send(get_displays());
+    rig.event().unwrap();
+    let (posting, in_post) = std::sync::mpsc::channel();
+    let (refreshed, refresh_ended) = std::sync::mpsc::channel();
+    // In the first post, which holds the ring: a refresh that posts the event too waits for the
+    // ring, as long as this waits for the refresh.
+    let mut first = true;
+    (rig.device.shared.completion.lock()).set_between(move |_, _| {
+        if std::mem::replace(&mut first, false) {
+            posting.send(()).unwrap();
+            let _ = refresh_ended.recv_timeout(Duration::from_secs(1));
+        }
+    });
+    let shared = &rig.device.shared;
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            in_post.recv().unwrap();
+            shared.post_pointer(shared.epoch.load(Ordering::Acquire), true);
+            let _ = refreshed.send(());
+        });
+        rig.device.pointer_link().pointer_at(1, 100, 200, 0);
+    });
+    assert_eq!(pointer_over(&mut rig), (1, 100, 200, 0));
+    assert!(rig.event_now().is_none(), "told once");
+}
+
 /// A crossing the guest did not carry out, its cursor left on display 0, is over once the host's
 /// pointer is over display 0 again: the pointer over display 1 next is told anew, and a crossing
 /// still owed then is not sent (on 15.6.1 under TCG a missed crossing kept left every later one
-/// onto its display untold, lane a64ptr, potluck job m3-max-36608)
+/// onto its display untold, lane a64ptr, potluck job 36608)
 #[test]
 fn a_missed_crossing_is_over_once_the_pointer_is_back_over_the_cursor() {
     let mut rig = Rig::of_displays(2);
@@ -727,10 +806,54 @@ fn a_missed_crossing_is_over_once_the_pointer_is_back_over_the_cursor() {
     assert!(rig.quiet_for(200), "the owed crossing was over: not sent");
 }
 
+/// A host that moves the guest's pointing device itself brings the guest's cursor onto a display:
+/// the guest is told a `POINTER_OVER` of the display's middle each time it is asked, as it may not
+/// have carried out the last, until its cursor shows there; then nothing is told. A display that
+/// shows nothing, or that the device lacks, is refused, and so is any before the driver starts
+#[test]
+fn the_host_brings_the_cursor_onto_a_display() {
+    let mut rig = Rig::of_displays(2);
+    take_pointer_over(&rig);
+    assert!(!rig.device.bring_cursor(0), "no driver yet");
+    rig.start();
+    assert!(!rig.device.bring_cursor(1), "display 1 shows nothing yet");
+    moved(&mut rig, move_on(0, 10, 20));
+    for display in 0..2 {
+        let at = RGFX_ALLOCATIONS_OFFSET + u64::from(display) * ROOM_OF_TWO;
+        let s = rig.send(scanout_on(display, 32, 16, 128, at));
+        assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    }
+    assert!(rig.device.bring_cursor(0), "the cursor is there");
+    assert!(rig.quiet_for(200), "nothing told");
+    for _ in 0..2 {
+        assert!(rig.device.bring_cursor(1));
+        assert_eq!(pointer_over(&mut rig), (1, 16, 8, 0));
+        assert_eq!(rig.device.cursor_display(), 0, "until the guest moves it");
+    }
+    moved(&mut rig, move_on(1, 16, 8));
+    assert_eq!(rig.device.cursor_display(), 1);
+    assert!(rig.device.bring_cursor(1), "it is there");
+    assert!(!rig.device.bring_cursor(2), "no such display");
+    assert!(rig.quiet_for(200), "nothing told");
+}
+
+/// A guest whose driver knows no `POINTER_OVER` can't be told to move its cursor
+#[test]
+fn no_cursor_is_brought_where_the_guest_takes_no_pointer_over() {
+    let mut rig = Rig::of_displays(2);
+    take_multi_display(&rig);
+    rig.start();
+    let at = RGFX_ALLOCATIONS_OFFSET + ROOM_OF_TWO;
+    let s = rig.send(scanout_on(1, 32, 16, 128, at));
+    assert_eq!(rig.complete(), (s, RGFX_STATUS_OK));
+    assert!(!rig.device.bring_cursor(1));
+    assert!(rig.quiet_for(200), "nothing told");
+}
+
 /// A cursor near the edge between two displays shows on both on an arm64 guest, each display
 /// given the part of its image on it, the one not holding the hot spot a part whose hot spot is
 /// held to the image's column at the display's edge (measured on arm64 macOS 27.0.1, potluck job
-/// m3-max-35746): that display's `MOVE_CURSOR` leaves the cursor on the display showing the hot
+/// 35746): that display's `MOVE_CURSOR` leaves the cursor on the display showing the hot
 /// spot, so the pointer over the other display is told the guest; where both show the image's
 /// edge (a hot spot exactly at it), a crossing's own display takes the cursor; and the part over
 /// the edge takes it once the display it was on hides it
@@ -919,31 +1042,32 @@ fn a_crossing_holds_the_pointer_until_the_guest_s_cursor_is_there() {
     rig.event().unwrap();
     let link = rig.device.pointer_link();
     assert!(link.pointer_at(0, 10, 20, 0), "the cursor is on display 0");
+    let crossing = now_ns();
     assert!(
         !link.pointer_at(1, 100, 200, 0),
         "the crossing's own position"
     );
     assert_eq!(pointer_over(&mut rig), (1, 100, 200, 0));
     assert!(
-        !link.pointer_at(1, 101, 201, 0),
+        held(crossing, link.pointer_at(1, 101, 201, 0)),
         "held while the cursor stays"
     );
     assert!(
         link.pointer_at(1, 101, 201, RGFX_POINTER_BUTTON_LEFT),
         "a button's change goes on"
     );
-    assert!(!link.pointer_at(1, 102, 202, RGFX_POINTER_BUTTON_LEFT));
+    let dragged = link.pointer_at(1, 102, 202, RGFX_POINTER_BUTTON_LEFT);
+    assert!(held(crossing, dragged), "held again");
     moved(&mut rig, move_on(1, 102, 202));
     assert!(link.pointer_at(1, 103, 203, RGFX_POINTER_BUTTON_LEFT));
     // Back to display 0, the guest never showing its cursor there: held a second at most, past
     // the 100 ms an arm64 guest under TCG may take to show it.
+    let crossing = now_ns();
     assert!(!link.pointer_at(0, 5, 5, RGFX_POINTER_BUTTON_LEFT));
     assert_eq!(pointer_over(&mut rig), (0, 5, 5, RGFX_POINTER_BUTTON_LEFT));
     std::thread::sleep(Duration::from_millis(110));
-    assert!(
-        !link.pointer_at(0, 6, 6, RGFX_POINTER_BUTTON_LEFT),
-        "held past 100 ms"
-    );
+    let dragged = link.pointer_at(0, 6, 6, RGFX_POINTER_BUTTON_LEFT);
+    assert!(held(crossing, dragged), "held past 100 ms");
     std::thread::sleep(Duration::from_millis(900));
     assert!(link.pointer_at(0, 6, 6, RGFX_POINTER_BUTTON_LEFT));
     assert!(rig.quiet_for(100), "told once");

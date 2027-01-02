@@ -9,6 +9,9 @@
 # The guest display kext's build.
 /guest/kext/build/
 
+# The guest Wi-Fi kext's build.
+/guest/wlan/build/
+
 # Python's bytecode caches.
 __pycache__/
 
@@ -16,22 +19,8 @@ __pycache__/
 .DS_Store
 
 # The Cargo workspace's build trees (target, and any target-* beside it), and
-# reims-ctl's, which is a workspace of its own.
+# those of reims-ctl's workspaces, each its own.
 /target*/
 /crates/reims-ctl/target/
-
-# Do fork: imagens de disco e firmwares gerados localmente.
-*.qcow2
-*.fd
-*.part
-*.dmg
-*.spv
-*.spv.h
-.idea/
-*.swp
-
-# Artefatos do release.sh: o pacote é grande (~100 MB) e o lugar dele é o
-# Release do GitHub, não o histórico do git.
-/reims-vgpu-linux-x86_64.tar.gz
-/reims-vgpu-linux-x86_64.tar.gz.sha256
+/crates/reims-ctl-gui/target/
 /crates/reims-restore/target/

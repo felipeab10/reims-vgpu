@@ -142,6 +142,8 @@ pub(crate) struct Recorder {
     pub(crate) configured: Vec<SequenceHeader>,
     pub(crate) frames: Vec<Recorded>,
     next: u32,
+    /// Whether its decoder's late work is done, and the decoder not renewed since.
+    late_work_done: bool,
 }
 
 impl Recorder {
@@ -151,6 +153,7 @@ impl Recorder {
             configured: Vec::new(),
             frames: Vec::new(),
             next: 0,
+            late_work_done: false,
         }
     }
 }
@@ -203,6 +206,10 @@ impl Accelerator for Recorder {
     fn configure(&mut self, sequence: &SequenceHeader) -> Result<(), Error> {
         self.configured.push(sequence.clone());
         Ok(())
+    }
+
+    fn renew(&mut self) -> bool {
+        std::mem::take(&mut self.late_work_done)
     }
 
     fn new_picture(&mut self, _header: &FrameHeader) -> Result<u32, Error> {
@@ -451,6 +458,115 @@ fn decoding_started_after_a_key_frame_resumes_at_the_next_key_frame() {
             assert_eq!(outputs.len(), 1);
             assert_eq!(outputs[0].frame_type, FrameType::Key);
         }
+    }
+}
+
+/// A decoder whose late work is done is made again at the next key frame, not before.
+#[test]
+fn a_decoder_whose_late_work_is_done_is_made_again_at_the_next_key_frame() {
+    let samples = samples(stream("svt-main8").ivf);
+    let mut decoder = Decoder::new(Recorder::new(LIMITS), LIMITS);
+    assert!(decoder.decode(samples[0], 0).is_ok());
+    decoder.accelerator_mut().late_work_done = true;
+    for (n, sample) in samples.iter().enumerate().skip(1) {
+        assert!(decoder.decode(sample, n as u64).is_ok(), "sample {n}");
+        let made = if n < 16 { 1 } else { 2 };
+        assert_eq!(
+            decoder.accelerator().configured.len(),
+            made,
+            "after sample {n}"
+        );
+    }
+}
+
+/// A decoder handed what a stream kept, written and read as a save and a load do, decodes what
+/// comes after as the first does, at every sample: across a key frame, whose samples alone are
+/// kept from then on, and past a sequence header that came in a sample let go of, the later key
+/// frame's sample bringing none.
+#[test]
+fn a_kept_stream_makes_the_decoders_state_again_at_every_sample() {
+    use crate::codec::kept::{KeptCodec, KeptStream, KeptUnit};
+
+    /// What each sample came to: its frame's header, whose fields hold what it takes from the
+    /// frames before it.
+    fn each(d: &mut Decoder<Recorder>, samples: &[Vec<u8>]) -> Vec<FrameHeader> {
+        let frame = |sample: &Vec<u8>| {
+            assert_eq!(d.decode(sample, 0).map(|shown| shown.len()), Ok(1));
+            d.accelerator().frames.last().unwrap().header.clone()
+        };
+        samples.iter().map(frame).collect()
+    }
+
+    let mut samples: Vec<_> = (samples(stream("svt-main8").ivf).into_iter())
+        .map(without_temporal_delimiters)
+        .collect();
+    // The second key frame's sample starts with the sequence header again: an OBU of a size below
+    // 128, its header two bytes.
+    assert_eq!(samples[16][0], (obu::SEQUENCE_HEADER << 3) | 2);
+    let header = 2 + usize::from(samples[16][1]);
+    samples[16].drain(..header);
+
+    let whole = each(&mut Decoder::new(Recorder::new(LIMITS), LIMITS), &samples);
+    let mut kept = KeptStream::new(KeptCodec::Av1, 1 << 20);
+    let mut pictures = Vec::new();
+    for (at, sample) in samples.iter().enumerate() {
+        assert_eq!(kept.starts_alone(sample), at % 16 == 0, "{at}");
+        kept.took(sample);
+        let bytes = kept.write().expect("nothing was let go of for its size");
+        let read = KeptStream::read(KeptCodec::Av1, 1 << 20, &bytes).expect("what was written");
+        assert_eq!(read.write(), Some(bytes));
+        let mut again = Decoder::new(Recorder::new(LIMITS), LIMITS);
+        assert_eq!(
+            again.decode(&read.sets(), 0).map(|shown| shown.len()),
+            Ok(0)
+        );
+        assert_eq!(read.sets().is_empty(), at < 16);
+        pictures.push(read.units().count());
+        for unit in read.units() {
+            let (KeptUnit::Sets(unit) | KeptUnit::Picture(unit)) = unit;
+            again.decode(unit, 0).unwrap();
+        }
+        assert_eq!(
+            each(&mut again, &samples[at + 1..]),
+            whole[at + 1..],
+            "{at}"
+        );
+    }
+    let expected: Vec<_> = (0..samples.len()).map(|at| at % 16 + 1).collect();
+    assert_eq!(pictures, expected);
+}
+
+/// A sample starts the stream over where its first frame is a key frame shown at once alone: not
+/// a key frame a later sample shows, that later sample, nor another frame.
+#[test]
+fn a_kept_stream_starts_over_at_a_key_frame_shown_at_once_alone() {
+    use crate::codec::kept::{KeptCodec, KeptStream};
+
+    let kept = KeptStream::new(KeptCodec::Av1, 1 << 20);
+    // A frame OBU, or a frame header's, whose payload starts with `show_existing_frame`, two bits
+    // of `frame_type` and `show_frame`.
+    let sample = |obu_type: u8, bits: u8| [0x12, 0, (obu_type << 3) | 2, 1, bits << 4];
+    for obu_type in [obu::FRAME, obu::FRAME_HEADER] {
+        for bits in 0..16 {
+            let alone = kept.starts_alone(&sample(obu_type, bits));
+            assert_eq!(alone, bits == 0b0001, "{bits:04b}");
+        }
+    }
+    let shown = sample(obu::FRAME, 0b0001);
+    let after_another = [&sample(obu::FRAME, 0b0011)[..], &shown].concat();
+    assert!(!kept.starts_alone(&after_another));
+    assert!(!kept.starts_alone(&shown[..2]), "no frame");
+    assert!(!kept.starts_alone(&[]));
+}
+
+/// A decoder of these tests', as an arm drives one: each decode a temporal unit, or the record's
+/// `configOBUs`, its answer how many frames it put out.
+pub(crate) fn session_decoder() -> impl FnMut(&[u8]) -> Result<usize, Error> + Send {
+    let mut decoder = Decoder::new(Recorder::new(LIMITS), LIMITS);
+    let mut id = 0;
+    move |bytes| {
+        id += 1;
+        decoder.decode(bytes, id).map(|out| out.len())
     }
 }
 

@@ -5,6 +5,7 @@
 #include "RgfxPointerDevice.hpp"
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOWorkLoop.h>
 #include <IOKit/hid/IOHIDKeys.h>
 #include <IOKit/hid/IOHIDUsageTables.h>
 
@@ -17,40 +18,71 @@ RgfxPointerDevice *RgfxPointerDevice::withProvider(IOService *provider)
 #endif
 {
 	RgfxPointerDevice *device = OSTypeAlloc(RgfxPointerDevice);
-	if (!device)
+	if (!device) {
+		IOLog("RgfxPointerDevice: no memory for a pointer device\n");
 		return nullptr;
+	}
+	device->reportLoop = nullptr;
 	device->reportBuffer = nullptr;
 #if !RGFX_GUEST_ARM64
 	device->buttons = 0;
 	device->scroller = scroller;
 	device->rest[0] = device->rest[1] = 0;
+	device->published = nullptr;
+	device->service = nullptr;
+	device->glideUp = {};
+	device->glideRight = {};
+	device->paceUp = {};
+	device->paceRight = {};
+	device->told = {};
+	device->momentumTold = false;
+	device->coasting = {};
 #endif
 	if (!device->init(nullptr)) {
+		IOLog("RgfxPointerDevice: the class's init refused\n");
+		device->release();
+		return nullptr;
+	}
+	device->reportLoop = IOWorkLoop::workLoop();
+	if (!device->reportLoop) {
+		IOLog("RgfxPointerDevice: no memory for its work loop\n");
 		device->release();
 		return nullptr;
 	}
 #if !RGFX_GUEST_ARM64
-	// The scroller's acceleration off, so each count scrolls 10 points at any speed
-	// (RgfxPointerMotion.hpp): IOHIDInterface copies HIDSupportsScrollAcceleration from its device
-	// (IOHIDInterface.cpp:961), the event service from its interface (IOHIDEventService.cpp:2876),
-	// and the scroll filter accelerates no event of a service where it reads false
-	// (IOHIDPointerScrollFilter.cpp:917-922, IOHIDFamily-2238.100.59). Copied on 26.7.2 and
-	// 11.7.11 alike (measured, potluck jobs m3-max-75987 and m3-max-75994).
+	// Told of its event service before macOS's event system is, which reads the curve once
+	// (setCurve).
 	if (scroller)
-		device->setProperty("HIDSupportsScrollAcceleration", false);
+		if (OSDictionary *services = serviceMatching("IOHIDEventService"))
+			device->published =
+			    addMatchingNotification(gIOPublishNotification, services, setCurve, device);
 #endif
 	device->reportBuffer =
 	    IOBufferMemoryDescriptor::withCapacity(kRgfxMouseReportBytes, kIODirectionOutIn);
 	if (!device->reportBuffer || !device->attach(provider)) {
+		IOLog("RgfxPointerDevice: %s\n",
+		      device->reportBuffer ? "not attached to the display" : "no memory for its reports");
+#if !RGFX_GUEST_ARM64
+		device->dropEventService();
+#endif
 		device->release();
 		return nullptr;
 	}
 	if (!device->start(provider)) {
+		IOLog("RgfxPointerDevice: IOHIDDevice's start refused\n");
+#if !RGFX_GUEST_ARM64
+		device->dropEventService();
+#endif
 		device->detach(provider);
 		device->release();
 		return nullptr;
 	}
 	return device;
+}
+
+IOWorkLoop *RgfxPointerDevice::getWorkLoop() const
+{
+	return reportLoop;
 }
 
 void RgfxPointerDevice::post(const RgfxMotion &motion)
@@ -70,6 +102,8 @@ void RgfxPointerDevice::post(const RgfxMotion &motion)
 #if !RGFX_GUEST_ARM64
 void RgfxPointerDevice::scroll(const RgfxScrolled &scrolled)
 {
+	glideUp.turned(scrolled.notchesUp);
+	glideRight.turned(scrolled.notchesRight);
 	RgfxMotion motion = {};
 	motion.wheel = scrolled.notchesUp;
 	motion.pan = scrolled.notchesRight;
@@ -79,6 +113,10 @@ void RgfxPointerDevice::scroll(const RgfxScrolled &scrolled)
 
 void RgfxPointerDevice::scrollFine(const RgfxScrolled &scrolled)
 {
+	if (eventService()) {
+		gesture(scrolled);
+		return;
+	}
 	RgfxMotion motion = {};
 	motion.wheel = rgfxScrollerCounts(&rest[0], scrolled.fineUp);
 	motion.pan = rgfxScrollerCounts(&rest[1], scrolled.fineRight);
@@ -185,5 +223,9 @@ void RgfxPointerDevice::free()
 		reportBuffer->release();
 		reportBuffer = nullptr;
 	}
+	// The class lets its own hold on the loop go in its free, and the loop's end comes after it.
+	IOWorkLoop *loop = reportLoop;
 	IOHIDDevice::free();
+	if (loop)
+		loop->release();
 }

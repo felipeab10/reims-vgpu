@@ -1,0 +1,5 @@
+# An upgrade writes [reimsos], the repository of Reims OS's packages, into /etc/pacman.conf as this
+# version has it (reimsos-channel). The installer does it as its last step for a new system.
+post_upgrade() {
+    /usr/lib/reimsos/reimsos-channel refresh
+}

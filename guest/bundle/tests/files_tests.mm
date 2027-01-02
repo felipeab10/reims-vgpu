@@ -18,6 +18,12 @@
  * run as if unlisted, so tests/bundle_files_check.sh bans the bundle's imports of the library
  * calls that make them. The controls show that the sandbox kills: setattrlist, which sets a file's
  * times, and open_dprotected_np, which Foundation's atomic write makes on macOS 11.
+ *
+ * The clocks a command queue reads at each buffer (RgfxQueueWaits::now, src/RgfxPieces.cpp) run
+ * under the same sandbox, which also kills at thread_selfusage, the system call of
+ * CLOCK_THREAD_CPUTIME_ID, that 11's list and those from 13 on leave out: its control. Of the
+ * other system calls the bundle's imports make, macOS 11's and 12's lists leave out none (read:
+ * WebKit's published profiles of 11 to 26).
  */
 #include <dirent.h>
 #include <fcntl.h>
@@ -28,6 +34,7 @@
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <crt_externs.h>
@@ -41,7 +48,9 @@
 
 #include "RgfxFiles.hpp"
 #include "RgfxGLStore.hpp"
+#include "RgfxPieces.hpp"
 #include "rgfx_test_ring.hpp" // CHECK, g_checks
+#import "rgfx_test_sdk_compat.hpp" // the macOS 27 SDK's names on an older SDK
 
 void rgfxFilesTests(const char *self);
 int rgfxFilesSandboxedCase(const char *directory, const char *name);
@@ -76,6 +85,10 @@ const int kLeftOut[] = {
 	SYS_preadv_nocancel, SYS_pwritev_nocancel, SYS_freadlink, SYS_mkfifoat, SYS_mknodat,
 	SYS_aio_read, SYS_aio_write, SYS_aio_fsync, SYS_aio_readv, SYS_aio_writev, SYS_lio_listio,
 };
+
+// The other system calls some WebContent profile leaves out that a library call the bundle has a
+// use for makes: the thread's CPU time, by CLOCK_THREAD_CPUTIME_ID and by thread_selfcounts.
+const int kLeftOutClocks[] = {SYS_thread_selfusage, SYS_thread_selfcounts};
 
 // A directory of the test's own, removed with what it holds when the test ends.
 struct Scratch {
@@ -309,6 +322,13 @@ int runSandboxed(const std::string &dir, const char *name)
 bool exitedZero(int status) { return WIFEXITED(status) && WEXITSTATUS(status) == 0; }
 bool killed(int status) { return WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL; }
 
+std::string keyOf(uint8_t n)
+{
+	const uint8_t ir[4] = {1, 2, 3, n};
+	const uint8_t plugin[3] = {9, 8, n};
+	return RgfxGLVariantKey("files 1\n", ir, sizeof ir, plugin, sizeof plugin, 2, 1);
+}
+
 // Each function, and the GL store over them, makes only calls every WebContent list read takes:
 // under a sandbox that kills at the calls some list leaves out (all but the 30 the kernel lets
 // through, above), they run to their end. The controls are killed.
@@ -323,11 +343,20 @@ void test_calls_every_webcontent_list_takes()
 	CHECK(RgfxMakeDirectories(s.path + "/gl") == 0);
 	CHECK(RgfxWriteFileWhole(s.path + "/gl/.rgfx-0000000000000000.tmp", "x", 1) == 0);
 	setOld(s.path + "/gl/.rgfx-0000000000000000.tmp", 7200);
+	{
+		RgfxGLStore kept(s.path + "/kept", 1 << 20);
+		CHECK(kept.put(keyOf(7), bytesOf(1000, 7)));
+		setOld(kept.pathOf(keyOf(7)), 7200);
+	}
 	const int store = runSandboxed(s.path, "store");
 	if (!exitedZero(store))
 		std::fprintf(stderr, "--files-sandboxed store ended with status %d\n", store);
 	CHECK(exitedZero(store));
-	for (const char *control : {"setattrlist", "open_dprotected_np"}) {
+	const int waits = runSandboxed(s.path, "waits");
+	if (!exitedZero(waits))
+		std::fprintf(stderr, "--files-sandboxed waits ended with status %d\n", waits);
+	CHECK(exitedZero(waits));
+	for (const char *control : {"setattrlist", "open_dprotected_np", "thread_selfusage"}) {
 		const int status = runSandboxed(s.path, control);
 		if (!killed(status))
 			std::fprintf(stderr, "--files-sandboxed %s ended with status %d\n", control, status);
@@ -340,14 +369,9 @@ std::string sandboxProfile()
 	std::string p = "(version 1)(allow default)(deny syscall-unix (with send-signal SIGKILL) (syscall-number";
 	for (int n : kLeftOut)
 		p += " " + std::to_string(n);
+	for (int n : kLeftOutClocks)
+		p += " " + std::to_string(n);
 	return p + "))";
-}
-
-std::string keyOf(uint8_t n)
-{
-	const uint8_t ir[4] = {1, 2, 3, n};
-	const uint8_t plugin[3] = {9, 8, n};
-	return RgfxGLVariantKey("files 1\n", ir, sizeof ir, plugin, sizeof plugin, 2, 1);
 }
 
 void sandboxedFiles(const std::string &dir)
@@ -386,14 +410,22 @@ void sandboxedStore(const std::string &dir)
 	CHECK(RgfxListFiles(gl, files) == 0 && files.size() == 1);
 	CHECK(store.put(keyOf(2), value));
 	CHECK(store.put(keyOf(3), value));
-	CHECK(store.get(keyOf(1), got) && got == value); // the newest now
-	// Past the cap: 2 and 3 go, as three quarters of the cap hold two.
+	CHECK(store.get(keyOf(1), got) && got == value);
+	// Past the cap: 1 and 2 go, as three quarters of the cap hold two.
 	CHECK(store.put(keyOf(4), value));
-	CHECK(!store.get(keyOf(2), got) && !store.get(keyOf(3), got));
-	CHECK(store.get(keyOf(1), got) && store.get(keyOf(4), got));
-	// A bad entry is removed.
+	CHECK(!store.get(keyOf(1), got) && !store.get(keyOf(2), got));
+	CHECK(store.get(keyOf(3), got) && store.get(keyOf(4), got));
+	// An entry last used hours ago (test_calls_every_webcontent_list_takes') is marked used.
+	RgfxGLStore kept(dir + "/kept", 1 << 20);
+	CHECK(RgfxFileClockNow() - mtimeOf(kept.pathOf(keyOf(7))) > 7000);
+	CHECK(kept.get(keyOf(7), got));
+	kept.drain();
+	CHECK(RgfxFileClockNow() - mtimeOf(kept.pathOf(keyOf(7))) < 60);
+	// An entry gone bad is removed.
+	CHECK(store.put(keyOf(5), value));
 	CHECK(RgfxWriteFileWhole(store.pathOf(keyOf(5)), "not an entry", 12) == 0);
 	CHECK(!store.get(keyOf(5), got));
+	store.drain();
 	std::string why;
 	CHECK(store.takeFirstFailure(why) && why.find("removed") != std::string::npos);
 	CHECK(RgfxReadFile(store.pathOf(keyOf(5)), got) == ENOENT);
@@ -403,13 +435,27 @@ void sandboxedStore(const std::string &dir)
 	CHECK(store.get(keyOf(6), got) && got == value);
 }
 
+// A queue's clocks: the time a thread runs is its CPU time, and the time it sleeps is not.
+void sandboxedWaits()
+{
+	const RgfxQueueWaits::Now start = RgfxQueueWaits::now();
+	while (RgfxQueueWaits::now().ran - start.ran < 5000000)
+		CHECK(RgfxQueueWaits::wall() - start.wall < 60000000000);
+	const RgfxQueueWaits::Now ran = RgfxQueueWaits::now();
+	CHECK(ran.wall - start.wall >= 4990000);
+	usleep(20000);
+	const RgfxQueueWaits::Now slept = RgfxQueueWaits::now();
+	CHECK(slept.wall - ran.wall >= 20000000 && slept.ran - ran.ran < 10000000);
+}
+
 } // namespace
 
 int rgfxFilesSandboxedCase(const char *directory, const char *name)
 {
 	const std::string dir = directory;
 	const std::string control = dir + "/control";
-	if (std::strcmp(name, "files") != 0 && std::strcmp(name, "store") != 0)
+	if (std::strcmp(name, "files") != 0 && std::strcmp(name, "store") != 0 &&
+	    std::strcmp(name, "waits") != 0)
 		CHECK(RgfxWriteFileWhole(control, "x", 1) == 0);
 	char *error = nullptr;
 	if (sandbox_init(sandboxProfile().c_str(), 0, &error) != 0) {
@@ -420,6 +466,10 @@ int rgfxFilesSandboxedCase(const char *directory, const char *name)
 		sandboxedFiles(dir);
 	else if (std::strcmp(name, "store") == 0)
 		sandboxedStore(dir);
+	else if (std::strcmp(name, "waits") == 0)
+		sandboxedWaits();
+	else if (std::strcmp(name, "thread_selfusage") == 0)
+		clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
 	else if (std::strcmp(name, "setattrlist") == 0) {
 		struct attrlist list = {};
 		list.bitmapcount = ATTR_BIT_MAP_COUNT;

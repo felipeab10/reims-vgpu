@@ -18,7 +18,9 @@
 //! fails at once, and the pool, with its surfaces, its staged copy back's
 //! memory and the decoder's context once the decoder lets it go
 //! ([`end_context`]), is kept until the GPU is done with every one of its
-//! surfaces.
+//! surfaces. Once it is, the decoder makes another context and pool at the
+//! stream's next picture that may start afresh
+//! ([`SurfacePool::late_work_done`]).
 //!
 //! On Windows a pool's surfaces are Direct3D 12 textures of ours that the
 //! driver takes as their resources (`shared_surfaces`, `super::d3d12`), so
@@ -26,6 +28,7 @@
 //! device makes no such texture or the driver takes none, they are the
 //! driver's own, as on Linux.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -37,25 +40,40 @@ use super::caps::{Config, Context, Entrypoint, Profile};
 #[cfg(windows)]
 use super::d3d12::{CopyError, SharedTexture};
 use super::display::{Display, Error, Teardown, check};
-use super::export::{self, SurfaceExport};
 use super::ffi;
 use super::image::{self, Image};
-use super::readback::{self, Mappings, ReadbackTimes, ReadbackWay, Staging, copy_rect, copy_row};
+use super::readback::{self, ReadbackTimes, Staging, copy_rect};
 use super::target::{Target, TargetFormat, TargetShape};
 use super::vpp_ffi as vpp;
 use super::wait::{self, Unfinished, Work};
+use crate::video_delay::{self, Delay, Point};
 
 #[cfg(test)]
 mod lazy;
 #[cfg(test)]
 #[cfg(windows)]
 mod shared;
+#[cfg(test)]
+mod stall;
 
 /// The most surfaces a pool makes. A DPB holds 16 frames at most (A.3.1),
 /// so the rest are the current picture and frames the caller holds; past
 /// this many, a caller that never drops its frames gets an error rather
 /// than exhausting video memory.
-const MAX_SURFACES: usize = 48;
+const MAX_SURFACES: usize = 114;
+
+/// A caller that holds the frames a decoder spares it never runs its pool out: 16 references, the
+/// picture being decoded and those. iHD's decoder keeps a table of 127 surfaces it decoded into,
+/// past which it forgets one (**read** in intel-media-driver 26.3.5, `media_ddi_base.cpp`,
+/// `RegisterRTSurfaces`).
+const _: () = assert!(16 + 1 + super::session::SPARE_FRAMES <= MAX_SURFACES && MAX_SURFACES < 127);
+
+/// The free surfaces a pool keeps. Past them it lets one go at each picture it lends a surface
+/// for, so that what a caller held behind a busy GPU goes back to the system while the stream
+/// plays on. 16 stay free, the most references a picture has: a key frame frees them all, and the
+/// pictures after it take them up again, so a steady stream makes and destroys no surface.
+#[cfg(unix)]
+const KEPT_FREE: usize = 16;
 
 /// What a pool's surfaces hold: 4:2:0 in two planes, luma then
 /// interleaved Cb/Cr, or 4:2:2 or 4:4:4 packed in one (va_fourcc.h's layouts).
@@ -220,9 +238,8 @@ struct PoolInner {
     /// The work the GPU did not finish by its deadline, once it has not
     /// (module docs).
     stalled: OnceLock<String>,
-    /// Each surface's export as dma-bufs, made at its first frame asked
-    /// so ([`Surface::export`]) and kept while the pool lives.
-    exports: Mutex<Vec<(ffi::VASurfaceID, Arc<SurfaceExport>)>>,
+    /// Set once the GPU was found done with the stalled pool's work.
+    late_work_done: AtomicBool,
     /// On Windows, the shared texture each surface is, where the pool made
     /// it of one ([`shared_surfaces`]), kept while the pool lives and let
     /// go behind its surfaces' destruction.
@@ -239,7 +256,7 @@ struct PoolState {
 
 impl PoolState {
     /// A surface to lend: the one freed last, where one is free; else one `make` makes, given
-    /// how many the pool made before it, where that is fewer than [`MAX_SURFACES`]; else
+    /// how many the pool holds, where that is fewer than [`MAX_SURFACES`]; else
     /// [`Error::OutOfSurfaces`]. A surface made is the pool's from then on; a make that fails
     /// leaves the pool as it was.
     fn take_or_make(
@@ -256,6 +273,17 @@ impl PoolState {
         self.all.push(id);
         Ok(id)
     }
+
+    /// The surface free the longest, no longer the pool's, where more than [`KEPT_FREE`] are.
+    #[cfg(unix)]
+    fn take_surplus(&mut self) -> Option<ffi::VASurfaceID> {
+        if self.free.len() <= KEPT_FREE {
+            return None;
+        }
+        let id = self.free.remove(0);
+        self.all.retain(|&other| other != id);
+        Some(id)
+    }
 }
 
 /// How frames are read back (`super::readback`): staged through host
@@ -267,7 +295,6 @@ enum Readback {
     Staged(Staging),
     GetImage(Image),
     Derive,
-    Mapped(Mappings),
 }
 
 impl Drop for PoolInner {
@@ -330,7 +357,7 @@ impl SurfacePool {
             copy_image: Mutex::new(None),
             processing: Mutex::new(None),
             stalled: OnceLock::new(),
-            exports: Mutex::new(Vec::new()),
+            late_work_done: AtomicBool::new(false),
             #[cfg(windows)]
             textures: Mutex::new(Vec::new()),
         });
@@ -358,7 +385,8 @@ impl SurfacePool {
     }
 
     /// A free surface, making one more when none is free (`PoolState::take_or_make`); none from
-    /// a stalled pool.
+    /// a stalled pool. On Linux a surface past those the pool keeps free is destroyed
+    /// (`KEPT_FREE`): the one free the longest, so that no work of the GPU's still reads it.
     pub(crate) fn get(&self) -> Result<Surface, Error> {
         self.inner.stalled()?;
         let inner = &self.inner;
@@ -377,6 +405,16 @@ impl SurfacePool {
             };
             Ok(made[0])
         })?;
+        #[cfg(unix)]
+        let surplus = inner.state.lock().take_surplus();
+        #[cfg(unix)]
+        if let Some(mut surplus) = surplus {
+            // SAFETY: vaCreateSurfaces made it on this display; it was free, so nothing holds it,
+            // and out of the pool, so nothing else destroys it.
+            (inner.display).release_teardown(Teardown::Surfaces, move |raw| unsafe {
+                ffi::vaDestroySurfaces(raw, &raw mut surplus, 1);
+            });
+        }
         Ok(Surface {
             id,
             pool: self.inner.clone(),
@@ -409,6 +447,12 @@ impl SurfacePool {
         })
     }
 
+    /// Whether the pool stalled and the GPU was since found done with what it held: no picture
+    /// comes from it again, but its decoder may make another.
+    pub(crate) fn late_work_done(&self) -> bool {
+        self.inner.late_work_done.load(Ordering::Acquire)
+    }
+
     /// Whether the pool is stalled (module docs).
     #[cfg(windows)]
     pub(crate) fn is_stalled(&self) -> bool {
@@ -431,40 +475,27 @@ impl SurfacePool {
     }
 }
 
-/// Destroys `context`, which the surfaces of `pools` are decoded on, as its
-/// decoder lets it go: now, or where one of the pools is stalled, once the
-/// GPU is done with each of their surfaces (module docs).
-pub(crate) fn end_context<'a>(
-    context: Option<Context>,
-    pools: impl IntoIterator<Item = &'a SurfacePool>,
-) {
+/// Destroys `context`, which the surfaces of `pool` are decoded on, as its
+/// decoder lets it go: now, or where the pool is stalled, once the GPU is
+/// done with each of its surfaces (module docs).
+pub(crate) fn end_context(context: Option<Context>, pool: &SurfacePool) {
     let Some(context) = context else {
         return;
     };
-    let pools: Vec<Arc<PoolInner>> = pools.into_iter().map(|p| Arc::clone(&p.inner)).collect();
-    let Some(stalled) = pools.iter().find(|pool| pool.stalled.get().is_some()) else {
+    let pool = &pool.inner;
+    if pool.stalled.get().is_none() {
         return drop(context);
-    };
-    let display = stalled.display.clone_ref();
+    }
     let kept = Kept {
         _context: Some(context),
-        pools,
+        pools: vec![Arc::clone(pool)],
+        delay: Delay::none(),
     };
-    wait::keep_work(&display, "a stalled decoder's context", Box::new(kept));
+    wait::keep_work(&pool.display, "a stalled decoder's context", Box::new(kept));
 }
-
-/// What makes a surface the probe's way, for tests: one surface of a format and size.
-#[cfg(test)]
-pub(crate) type MakeSurface =
-    Box<dyn FnMut(&Display, SurfaceFormat, u32, u32) -> Result<ffi::VASurfaceID, Error>>;
 
 #[cfg(test)]
 thread_local! {
-    /// What makes each surface a pool makes on this thread, for tests: where set, a surface over
-    /// memory of the test's own (`super::target_probe`), in place of one the driver allocates.
-    pub(crate) static MAKE_SURFACE: std::cell::RefCell<Option<MakeSurface>> =
-        const { std::cell::RefCell::new(None) };
-
     /// The surfaces a decoder's pool made on this thread makes with its context, which are the
     /// context's render targets, for tests that compare such a pool with one that makes each
     /// surface as a picture needs one: none where unset, as for every decoder's pool
@@ -492,19 +523,6 @@ fn create_surfaces(
     height: u32,
     count: usize,
 ) -> Result<Vec<ffi::VASurfaceID>, Error> {
-    #[cfg(test)]
-    {
-        let made = MAKE_SURFACE.with(|make| {
-            (make.borrow_mut().as_mut()).map(|make| {
-                (0..count)
-                    .map(|_| make(display, surface_format, width, height))
-                    .collect::<Result<Vec<_>, Error>>()
-            })
-        });
-        if let Some(made) = made {
-            return made;
-        }
-    }
     let mut ids = vec![ffi::VA_INVALID_SURFACE; count];
     let mut format = ffi::VASurfaceAttrib::zeroed();
     format.type_ = ffi::VASurfaceAttribPixelFormat;
@@ -712,7 +730,6 @@ struct Read {
     len: usize,
     planes: [(usize, usize); 2],
     bounds: (u32, u32),
-    copy: fn(&mut [u8], &[u8]),
     release: Release,
 }
 
@@ -724,9 +741,6 @@ enum Release {
     /// A derived image, its buffer mapped, to unmap; it is destroyed as
     /// it drops.
     Derived(Image),
-    /// A read of a decode surface's own dma-buf, to end.
-    #[cfg(unix)]
-    EndRead(std::os::fd::RawFd),
 }
 
 /// Why a read back goes another way, from now on, or fails.
@@ -778,7 +792,6 @@ impl SurfaceReadBack<'_> {
             pool.format,
             rect,
             destinations,
-            self.read.copy,
         )?;
         self.count_copy(started);
         Ok(())
@@ -787,8 +800,7 @@ impl SurfaceReadBack<'_> {
     /// Copies `rect` of a packed surface into two planes, as CoreVideo's two-plane formats of
     /// its chroma format and depth lay them out (`readback::split_packed`): `y` with `y_stride`
     /// bytes a row, and `cbcr`, each pair's Cb then Cr, with `cbcr_stride`; `rect.height` rows
-    /// each. The CPU's copy alone: each row is read whole with the way back's row copy, then
-    /// split.
+    /// each. The CPU's copy alone.
     pub(crate) fn copy_packed_to(
         &self,
         rect: Rect,
@@ -822,7 +834,6 @@ impl SurfaceReadBack<'_> {
             self.read.planes[0],
             rect,
             [(y, y_stride), (cbcr, cbcr_stride)],
-            self.read.copy,
         )?;
         self.count_copy(started);
         Ok(())
@@ -891,8 +902,6 @@ impl Drop for SurfaceReadBack<'_> {
             // Mapped by the read back, unmapped once, before the image is
             // destroyed as the field drops after this.
             Release::Derived(image) => image::unmap_buffer(display, image.raw().buf),
-            #[cfg(unix)]
-            Release::EndRead(fd) => readback::end_read(*fd),
         }
     }
 }
@@ -928,19 +937,6 @@ impl Surface {
         &self.pool.display
     }
 
-    /// The surface as dma-bufs, for another device to read its planes (`super::export`):
-    /// exported at its first ask and kept with its pool; none from a stalled pool.
-    pub(crate) fn export(&self) -> Result<Arc<SurfaceExport>, Error> {
-        self.pool.stalled()?;
-        let mut exports = self.pool.exports.lock();
-        if let Some((_, kept)) = exports.iter().find(|(id, _)| *id == self.id) {
-            return Ok(Arc::clone(kept));
-        }
-        let made = Arc::new(export::export(self.display(), self.id, self.size())?);
-        exports.push((self.id, Arc::clone(&made)));
-        Ok(made)
-    }
-
     /// Waits for the surface's decode to finish, until the deadline of the
     /// frame in hand (module docs).
     pub(crate) fn sync(&self) -> Result<(), Error> {
@@ -948,16 +944,34 @@ impl Surface {
     }
 
     /// Waits for the surface's decode to finish, until `deadline`: past it
-    /// the pool is stalled, and a stalled pool's surfaces fail at once.
+    /// the pool is stalled, and a stalled pool's surfaces fail at once. A
+    /// target's decode that may still be running is kept then
+    /// ([`keep_stalled_target`]).
     pub(crate) fn sync_by(&self, deadline: MonoTime) -> Result<(), Error> {
-        self.pool.stalled()?;
-        let synced = wait::wait_for(
-            self.display(),
-            Work::Surface(self.id),
-            deadline,
-            "a decode in time",
-        );
-        self.stalled_if(synced)
+        let (synced, decoding) = match self.pool.stalled() {
+            Err(error) => (Err(error), Delay::none()),
+            Ok(()) => {
+                // A test's slow decode ([`Point::DecodeWait`]): none in any other build.
+                let decoding = video_delay::at(Point::DecodeWait);
+                let synced = wait::wait_for_delayed(
+                    self.display(),
+                    Work::Surface(self.id),
+                    deadline,
+                    "a decode in time",
+                    decoding,
+                );
+                if let Err(Error::Stalled(what)) = &synced {
+                    PoolInner::stall_delayed(&self.pool, what, decoding);
+                }
+                (synced, decoding)
+            }
+        };
+        keep_stalled_target(self.target.as_ref(), &synced, |target| {
+            let works = vec![Work::Surface(self.id)];
+            let what = "a stalled decode into a target";
+            wait::keep_delayed(self.display(), what, works, target, decoding);
+        });
+        synced
     }
 
     /// `result`, the surface's pool stalled first where it is
@@ -1006,7 +1020,6 @@ impl Surface {
                         len: bytes.len(),
                         planes,
                         bounds: (pool.width, pool.height),
-                        copy: copy_row,
                         release: Release::Nothing,
                     })
                 }
@@ -1015,20 +1028,6 @@ impl Surface {
                 Err(Error::Stalled(what)) => Err(Fallback::Stalled(what)),
                 Err(error) => Err(Fallback::Staged(error)),
             },
-            Readback::Mapped(mappings) => {
-                let mapped = mappings.begin_read(&pool.display, self.id)?;
-                Ok(Read {
-                    bytes: mapped.bytes.as_ptr(),
-                    len: mapped.bytes.len(),
-                    planes: mapped.planes,
-                    bounds: (pool.width, pool.height),
-                    copy: readback::copy_row_streaming,
-                    #[cfg(unix)]
-                    release: Release::EndRead(mapped.fd),
-                    #[cfg(windows)]
-                    release: Release::Nothing,
-                })
-            }
             // The region is the whole surface, which the image matches.
             Readback::GetImage(image) => match image.get_from(self.id, pool.width, pool.height) {
                 Ok(()) => {
@@ -1039,7 +1038,6 @@ impl Surface {
                         len: mapped.len,
                         planes: mapped.planes,
                         bounds: (u32::from(raw.width), u32::from(raw.height)),
-                        copy: copy_row,
                         release: Release::Unmap(raw.buf),
                     })
                 }
@@ -1061,7 +1059,6 @@ impl Surface {
                     len: mapped.len,
                     planes: mapped.planes,
                     bounds: (u32::from(raw.width), u32::from(raw.height)),
-                    copy: copy_row,
                     release: Release::Derived(image),
                 })
             }
@@ -1109,11 +1106,61 @@ impl Surface {
 struct Kept {
     _context: Option<Context>,
     pools: Vec<Arc<PoolInner>>,
+    /// Before which the work is not done: a test's slow decode ([`Point::DecodeWait`]).
+    delay: Delay,
 }
 
 impl Unfinished for Kept {
     fn finished(&mut self) -> bool {
-        (self.pools.iter()).all(|pool| wait::all_done(&pool.display, &pool.works()))
+        if self.delay.holds() {
+            return false;
+        }
+        let done = (self.pools.iter()).all(|pool| wait::all_done(&pool.display, &pool.works()));
+        if done {
+            for pool in &self.pools {
+                pool.late_work_done.store(true, Ordering::Release);
+            }
+        }
+        done
+    }
+
+    /// `false`: what the pools' work can still write is the pools' own surfaces
+    /// ([`PoolInner::works`]): those each pool made (`PoolState::all`, by `vaCreateSurfaces`, of
+    /// the driver's memory on Linux and of Direct3D 12 textures of ours on Windows,
+    /// `shared_surfaces`) and its staged copy back's surface, which the work keeps with the
+    /// pools, a stalled pool lending none again. Another device reads a surface only once its
+    /// decode's sync returned (`Frame::texture`), which a stall's did not. What
+    /// may write memory a caller lent is kept apart by the thread whose wait answered the stall,
+    /// answering `true`: a decode into a target over the caller's memory
+    /// ([`keep_stalled_target`]), and the video-processing runs into a guest buffer's or a device
+    /// cache's import issued behind the decode (`super::zero_copy`'s `keep_runs_behind`).
+    fn writes_lent(&self) -> bool {
+        false
+    }
+}
+
+/// Keeps the decode into a surface, by `keep`, where the surface is a target (`target`) over a
+/// caller's memory, a device cache, and its sync answered [`Error::Stalled`]: past its own
+/// deadline, or at once where an earlier frame stalled its pool, behind a decode the driver may
+/// still be running. The decode may write the target once its picture failed, and the stalled
+/// pool's own work, which writes only its surfaces, holds nothing for it (`Kept::writes_lent`).
+/// The target is kept as it drops too (`Surface`'s drop), but its last holder may be the
+/// decoder's DPB, which stores every HEVC picture as a reference (H.265 C.5.2.3) until a later
+/// picture's reference picture set lets it go, so the drop can come on another thread, after
+/// the landing that waits for it failed. So the sync's own thread keeps the decode, `keep`
+/// handed a clone of the target to hold with it: the target's surface is destroyed only as the
+/// target's last holder goes (`Imported`'s drop in `super::target`), and the kept decode asks
+/// after that surface until the driver answers it done, a surface each ask's caller holds
+/// (`wait::Work`). Kept holding nothing, the decode's next ask could name a destroyed surface
+/// where the drop's keep was let go first: an error, which keeps the decode until the process
+/// ends.
+fn keep_stalled_target<T: Clone>(
+    target: Option<&T>,
+    synced: &Result<(), Error>,
+    keep: impl FnOnce(Option<T>),
+) {
+    if target.is_some() && matches!(synced, Err(Error::Stalled(_))) {
+        keep(target.cloned());
     }
 }
 
@@ -1132,6 +1179,12 @@ impl PoolInner {
     /// and keeps it until the GPU is done with each of its surfaces; a pool
     /// already stalled is kept already.
     fn stall(pool: &Arc<PoolInner>, what: &str) {
+        Self::stall_delayed(pool, what, Delay::none());
+    }
+
+    /// [`Self::stall`], its work not done before `delay` has passed: a test's slow decode
+    /// ([`Point::DecodeWait`]); none in any other build.
+    fn stall_delayed(pool: &Arc<PoolInner>, what: &str, delay: Delay) {
         if pool.stalled.set(what.to_owned()).is_err() {
             return;
         }
@@ -1144,6 +1197,7 @@ impl PoolInner {
         let work = Kept {
             _context: None,
             pools: vec![Arc::clone(pool)],
+            delay,
         };
         wait::keep_work(&pool.display, kept, Box::new(work));
     }
@@ -1163,47 +1217,32 @@ impl PoolInner {
         works
     }
 
-    /// The way the pool's frames come back, at its first readback: the one
-    /// a check asked for (`readback::read_back_by`), or else staged through
-    /// host memory, the fastest on the RX 7900 XTX and the Radeon 780M, or
-    /// where that cannot be set up an image `vaGetImage` fills.
+    /// The way the pool's frames come back, at its first readback: staged through host memory,
+    /// the fastest on the RX 7900 XTX and the Radeon 780M, or where that cannot be set up an image
+    /// `vaGetImage` fills.
     fn first_readback(&self) -> Readback {
-        match readback::asked() {
-            Some(ReadbackWay::Mapped) => Readback::Mapped(Mappings::default()),
-            Some(ReadbackWay::Derive) => Readback::Derive,
-            Some(ReadbackWay::GetImage) => self.image_readback(),
-            // The staged surface's planes are whole rows from its first byte at rows of 256
-            // bytes, which a driver that writes rows of whole alignments alone takes too.
-            // Each surface's first read-back says why it is not staged, at info once per
-            // process (`kind`).
-            None if let Err(why) = self.display.writes_imports(self.format) => {
-                log::info!(
-                    kind:% = why;
-                    "no staged copy back for {} {}x{} frames, so they come back through \
-                     vaGetImage: {why}",
-                    self.format.name(),
-                    self.width,
-                    self.height
-                );
-                self.image_readback()
-            }
-            Some(ReadbackWay::Staged) | None => {
-                match Staging::new(&self.display, self.format, self.width, self.height) {
-                    Ok(staging) => Readback::Staged(staging),
-                    Err(error) => {
-                        log::info!(
-                            kind:% = error;
-                            "no staged copy back for {} {}x{} frames, so they come back \
-                             through vaGetImage: {error}",
-                            self.format.name(),
-                            self.width,
-                            self.height
-                        );
-                        self.image_readback()
-                    }
-                }
-            }
+        #[cfg(test)]
+        if readback::BY_IMAGE.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.image_readback();
         }
+        // The staged surface's planes are whole rows from its first byte at rows of 256 bytes,
+        // which a driver that writes rows of whole alignments alone takes too.
+        let why = match self.display.writes_imports(self.format) {
+            Ok(_) => match Staging::new(&self.display, self.format, self.width, self.height) {
+                Ok(staging) => return Readback::Staged(staging),
+                Err(error) => error.to_string(),
+            },
+            Err(why) => why,
+        };
+        // Each surface's first read-back says why, at info once per process (`kind`).
+        log::info!(
+            kind:% = why;
+            "no staged copy back for {} {}x{} frames, so they come back through vaGetImage: {why}",
+            self.format.name(),
+            self.width,
+            self.height
+        );
+        self.image_readback()
     }
 
     /// An image of the pool's format and size for `vaGetImage`, or a
@@ -1288,7 +1327,7 @@ impl Surface {
             vpp::VAProcPipelineParameterBufferType,
             &params,
         )?;
-        super::buffer::render_picture(&pool.display, context.id, to.id, &[&[&buffer]])?;
+        super::buffer::render_picture(&pool.display, context, to.id, &[&[&buffer]])?;
         drop(processing);
         to.sync()?;
         Ok(true)
@@ -1416,6 +1455,6 @@ struct MappedImage {
     planes: [(usize, usize); 2],
 }
 
-fn to_usize(value: u32) -> usize {
+pub(super) fn to_usize(value: u32) -> usize {
     usize::try_from(value).unwrap_or(usize::MAX)
 }

@@ -8,7 +8,16 @@
 //! - otherwise nowhere, unless `REIMS_VGPU_LOG` is set or the host gave a hook ([`set_hook`]).
 //!   Then [`init`] or [`set_hook`] installs this module's logger, once per process, and each line
 //!   goes to the hook if there is one, and to stderr otherwise, as
-//!   `reims-vgpu <LEVEL> <target>: <message>`.
+//!   `<time> reims-vgpu <LEVEL> <target>: <message>`.
+//!
+//! **Every line the library writes on stderr starts with its time** ([`write_stderr`]), this
+//! logger's and the library's own lines alike (`<time> reims-vgpu: fatal: …`): the wall clock in
+//! UTC to the microsecond and a space, `2026-12-14T20:32:06.123456Z ` ([`LineTime`]), as QEMU's
+//! `-msg timestamp=on` puts its own lines' time before them, so the two interleave in one log and
+//! set beside the host's own records of the same moments. A host's hook gets a line's level,
+//! target and message, with no time: it is called on the thread that writes the line, as the line
+//! is written, so the host reads its own clock, and stamps as it stamps its own lines. The time is
+//! a diagnostic: nothing reads it back.
 //!
 //! `REIMS_VGPU_LOG` is a level (`off`, `error`, `warn`, `info`, `debug` or `trace`), optionally
 //! followed by `,target=level` pairs: `warn,reims_vgpu::graphics=debug` ([`Filter::parse`]).
@@ -20,6 +29,11 @@
 //! evaluates its arguments only when a logger takes it, so no argument has an effect. A value a
 //! line shows that has one (a read of guest memory, a question to Metal) is read before the line,
 //! whether or not it is written.
+//!
+//! **No thread waits for the file stderr is.** A line for stderr is given to the log's writer, a
+//! thread of its own, with its time ([`writer`]): a disk that stands holds up no thread that works
+//! for the guest, and none that holds a lock. What the process's end does for the lines still
+//! waiting, and what can be lost, is there.
 //!
 //! **A warn or error line is written once per kind.** Such a line says a fallback, a refusal or a
 //! failure, whose cause may come again at every event that meets it (a guest's message, a frame,
@@ -36,14 +50,17 @@
 //! and trace lines, are written as they come: a line at info is never on a path every event takes
 //! (docs/conventions.md).
 
+mod writer;
+
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
-use crate::core::sync::Mutex;
+use crate::core::sync::{Mutex, lock_unless_orphaned};
+use writer::{Room, Writer};
 
 /// The environment variable that turns the stderr logger on, and holds its filter.
 pub const ENV_VAR: &str = "REIMS_VGPU_LOG";
@@ -136,6 +153,12 @@ pub fn names(target: &str, level: Level) -> bool {
         .is_some_and(|filter| filter.names(target, level))
 }
 
+/// Whether a diagnostic of `target` is asked for: `REIMS_VGPU_LOG` names it at debug ([`names`])
+/// and its lines are written.
+pub fn asked(target: &str) -> bool {
+    names(target, Level::Debug) && log::log_enabled!(target: target, Level::Debug)
+}
+
 /// Whether the filter's `prefix` covers `target`: it is `target`, or `target`'s path above a `::`.
 fn covers(prefix: &str, target: &str) -> bool {
     target
@@ -143,9 +166,158 @@ fn covers(prefix: &str, target: &str) -> bool {
         .is_some_and(|below| below.is_empty() || below.starts_with("::"))
 }
 
-/// A line as stderr shows it, with its newline.
+/// A line as stderr shows it after its time ([`write_stderr`]), with its newline.
 pub fn stderr_line(level: Level, target: &str, message: &str) -> String {
     format!("reims-vgpu {level} {target}: {message}\n")
+}
+
+/// The time a line of the library's on stderr starts with ([`write_stderr`]): a time of the wall
+/// clock, as the time since 1970-01-01 00:00:00 UTC, which it shows in UTC to the microsecond,
+/// `2026-12-14T20:32:06.123456Z`. QEMU's `-msg timestamp=on` shows its own lines' time so
+/// (`real_time_iso8601`, GLib's ISO 8601 of a UTC time), but for the fraction, which GLib leaves
+/// out at a whole second and this always shows: the time has one width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineTime(pub Duration);
+
+impl LineTime {
+    /// The wall clock now: the host's own (`CLOCK_REALTIME`, `GetSystemTimePreciseAsFileTime`),
+    /// which QEMU's lines and the host's records read too; 1970's first instant where it reads
+    /// earlier.
+    pub fn now() -> LineTime {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a line's time is the host's wall clock, which QEMU's lines read, never a \
+                      test's virtual clock; a diagnostic nothing decides on"
+        )]
+        let now = std::time::SystemTime::now();
+        let since = now.duration_since(UNIX_EPOCH);
+        LineTime(since.unwrap_or_default())
+    }
+}
+
+impl std::fmt::Display for LineTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let secs = self.0.as_secs();
+        let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        let (year, month, day) = civil_from_days(days);
+        let hour = of_day.div_euclid(3_600);
+        let minute = of_day.div_euclid(60).rem_euclid(60);
+        let second = of_day.rem_euclid(60);
+        let micros = self.0.subsec_micros();
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{micros:06}Z"
+        )
+    }
+}
+
+/// The date, (year, month, day), of the day `days` after 1970-01-01 in the proleptic Gregorian
+/// calendar (Howard Hinnant's `civil_from_days`, for the days from 1970 on).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let shed = doe - doe.div_euclid(1_460) + doe.div_euclid(36_524) - doe.div_euclid(146_096);
+    let yoe = shed.div_euclid(365);
+    let doy = doe - (365 * yoe + yoe.div_euclid(4) - yoe.div_euclid(100));
+    let mp = (5 * doy + 2).div_euclid(153);
+    let day = doy - (153 * mp + 2).div_euclid(5) + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + u64::from(month <= 2), month, day)
+}
+
+/// The process's writer of stderr.
+static STDERR: Writer = Writer::new(crate::os::write_stderr, crate::os::threads_ended);
+
+/// Has `lines`, whole lines with their newlines, one or several, written on stderr, each after
+/// their time ([`LineTime::now`]) and a space ([`timed`]), in one write, so they never interleave
+/// with another thread's: how each line of the library's reaches stderr (the module docs). It
+/// waits for no write ([`writer`]).
+pub fn write_stderr(lines: &str) {
+    give(Room::Kept, lines);
+}
+
+/// [`write_stderr`] for the line the process ends with: it is written, and every line before it,
+/// before this returns, unless the file takes nothing for [`writer::FINISH_BOUND`].
+pub fn write_last(lines: &str) {
+    give(Room::Last, lines);
+    finish();
+}
+
+/// Waits until every line given so far is on stderr, [`writer::FINISH_BOUND`] at most and once a
+/// process at that: for the process's end ([`writer`]), and for a test's child that writes on stderr
+/// itself and has its lines read in order with the library's.
+pub fn finish() {
+    STDERR.finish();
+}
+
+/// Waits for a tenth of a second at most until every line given so far is on stderr, for a fault's
+/// handler: it takes no lock and allocates nothing. `pause` sleeps a millisecond.
+pub fn settle_in_a_fault(pause: impl Fn()) {
+    for _ in 0..100 {
+        if STDERR.unwritten() == 0 {
+            return;
+        }
+        pause();
+    }
+}
+
+/// Waits until every line given so far is on stderr, [`writer::FINISH_BOUND`] at most, in a process
+/// that goes on: after a lost device's report, which no end of the process may lose, a crash of the
+/// driver's right behind it among them.
+pub fn settle() {
+    STDERR.settle();
+}
+
+/// The process's end began: no line waits longer than [`writer::FINISH_BOUND`] for another thread
+/// from here on ([`writer`]).
+pub fn end() {
+    STDERR.end();
+}
+
+/// Has a thread take the queue's lock, give `lines` under it and keep it for good, for a test's
+/// child: what an ended thread leaves, or one that stands.
+#[cfg(test)]
+pub(crate) fn keep_the_lock(lines: &str) {
+    STDERR.keep_the_lock(timed(LineTime::now(), lines));
+}
+
+fn give(room: Room, lines: &str) {
+    if STDERR.give(room, timed(LineTime::now(), lines)) {
+        // The exit waits for what is not written yet, in a process that never arms the exit gate
+        // too.
+        crate::exit_gate::arm_the_log();
+    }
+}
+
+/// `lines`, each after `time` and a space: a block of several lines, which one write puts on
+/// stderr, gets the time on each, so every line starts with it.
+fn timed(time: LineTime, lines: &str) -> String {
+    let time = time.to_string();
+    let mut out = String::with_capacity(lines.len().saturating_add(time.len()));
+    for line in lines.split_inclusive('\n') {
+        out.push_str(&time);
+        out.push(' ');
+        out.push_str(line);
+    }
+    out
+}
+
+/// The shape of a line's time and the space after it ([`write_stderr`]), `0` for a digit.
+const TIMED: &[u8] = b"0000-00-00T00:00:00.000000Z ";
+
+/// `line`, one of stderr's, past its time and the space after it where it starts with one
+/// ([`write_stderr`]), else all of it: what a reader of the library's lines matches.
+pub fn untimed(line: &str) -> &str {
+    let mut bytes = line.bytes();
+    let timed = TIMED.iter().all(|&shape| match bytes.next() {
+        Some(b) if shape == b'0' => b.is_ascii_digit(),
+        b => b == Some(shape),
+    });
+    match line.get(TIMED.len()..) {
+        Some(rest) if timed => rest,
+        _ => line,
+    }
 }
 
 /// The key-value a warn or error line names its cause by, where its call site reports more than
@@ -307,8 +479,7 @@ struct Logger {
     hook: Mutex<Option<HookEntry>>,
     /// The hook's level ([`hook_code`]), written under `hook`'s lock as the hook is set or
     /// cleared ([`Self::keep`]): what [`Log::enabled`] and `log`'s filter read, so neither takes
-    /// the lock for a line that is not written. Every encoder call of the Vulkan platform asks
-    /// whether its debug line is on, from as many walk threads as run at once.
+    /// the lock for a line that is not written, from as many threads as log at once.
     hook_level: AtomicUsize,
     /// The kinds of warn and error lines taken (the module docs).
     kinds: Mutex<Kinds>,
@@ -388,7 +559,7 @@ impl Log for Logger {
             return;
         }
         // The hook is called without the lock: it may write lines of its own, or be replaced.
-        let hook = self.hook.lock().clone();
+        let hook = self.hook();
         let up_to = self.level(record.target(), hook.as_ref().map(|(level, _)| *level));
         if record.level() > up_to {
             return;
@@ -396,7 +567,9 @@ impl Log for Logger {
         // A warn or error line after its kind's first is a debug line, counted (the module
         // docs).
         let site = Site::of(record);
-        let first = (site.as_ref()).is_none_or(|site| self.kinds.lock().note(site));
+        let first = (site.as_ref()).is_none_or(|site| {
+            lock_unless_orphaned(&self.kinds).is_none_or(|mut kinds| kinds.note(site))
+        });
         let level = if first { record.level() } else { Level::Debug };
         if level > up_to {
             return;
@@ -404,13 +577,18 @@ impl Log for Logger {
         let mut message = String::new();
         // A `Display` impl that fails leaves what it wrote.
         let _ = write!(message, "{}", record.args());
-        if let (true, Some(site)) = (first, &site) {
-            self.kinds.lock().describe(site, record.target(), &message);
+        if let (true, Some(site)) = (first, &site)
+            && let Some(mut kinds) = lock_unless_orphaned(&self.kinds)
+        {
+            kinds.describe(site, record.target(), &message);
         }
         write_to(hook, level, record.target(), &message);
     }
 
-    fn flush(&self) {}
+    /// Waits for the lines given to stderr's writer ([`finish`]).
+    fn flush(&self) {
+        finish();
+    }
 }
 
 /// Writes `message`, a line of `level` and `target` the filter passed, to `hook`, or to stderr
@@ -419,23 +597,33 @@ fn write_to(hook: Option<HookEntry>, level: Level, target: &str, message: &str) 
     match hook {
         Some((_, hook)) => hook(level, target, message),
         None => {
-            let line = stderr_line(level, target, message);
-            // One write per line, so lines from different threads do not interleave.
-            let _ = std::io::stderr().write_all(line.as_bytes());
+            let room = if level >= Level::Debug {
+                Room::Detail
+            } else {
+                Room::Kept
+            };
+            give(room, &stderr_line(level, target, message));
         }
     }
 }
 
 impl Logger {
+    /// The hook, if there is one, and none where an ended thread held its lock
+    /// ([`lock_unless_orphaned`]).
+    fn hook(&self) -> Option<HookEntry> {
+        lock_unless_orphaned(&self.hook).and_then(|hook| hook.clone())
+    }
+
     /// Writes the line counting the lines that came after their kind's first since the last
     /// such line, where any did ([`Kinds::repeats`]): a summary, at info, under
     /// [`REPEATS_TARGET`], where the filter takes it.
     fn write_repeats(&self) {
-        let hook = self.hook.lock().clone();
+        let hook = self.hook();
         if Level::Info > self.level(REPEATS_TARGET, hook.as_ref().map(|(level, _)| *level)) {
             return;
         }
-        let Some(line) = self.kinds.lock().repeats() else {
+        let kinds = lock_unless_orphaned(&self.kinds);
+        let Some(line) = kinds.and_then(|mut kinds| kinds.repeats()) else {
             return;
         };
         write_to(hook, Level::Info, REPEATS_TARGET, &line);
@@ -954,8 +1142,7 @@ mod tests {
 
     /// A line not written takes no lock: `enabled`, and `log` of a line the filter drops, return
     /// while another thread holds the hook's lock, under the hook's level and under the
-    /// variable's filter alike. Every encoder call of the Vulkan platform asks `enabled` for its
-    /// debug line, from every walk thread at once.
+    /// variable's filter alike.
     #[test]
     fn a_line_not_written_takes_no_lock() {
         for env in [None, Some("info,reims_vgpu_graphics=trace")] {
@@ -1035,18 +1222,20 @@ mod tests {
             );
             return;
         }
+        let before = LineTime::now().to_string();
         let out = child(
             "core::logging::tests::the_process_logger_writes_stderr_until_a_hook_takes_over",
             Some("info,reims_vgpu::graphics=debug"),
         );
+        let after = LineTime::now().to_string();
         assert!(out.status.success(), "{out:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         let lines: Vec<&str> = err
             .lines()
-            .filter(|l| l.starts_with("reims-vgpu "))
+            .filter(|l| untimed(l).starts_with("reims-vgpu "))
             .collect();
         assert_eq!(
-            lines,
+            lines.iter().copied().map(untimed).collect::<Vec<_>>(),
             [
                 "reims-vgpu DEBUG reims_vgpu::graphics: to stderr 1",
                 "reims-vgpu INFO reims_vgpu::device: to stderr 2",
@@ -1054,6 +1243,46 @@ mod tests {
             ],
             "{err}"
         );
+        for line in lines {
+            let time = &line[..before.len()];
+            assert!(before.as_str() <= time && time <= after.as_str(), "{line}");
+        }
+    }
+
+    /// A line's time is UTC to the microsecond, as QEMU's `-msg timestamp=on` shows its own
+    /// lines', with the fraction always shown, and a block of lines written at once has it on
+    /// each line; a reader finds a line's text past it, and reads a line with no time, or a time
+    /// of another form, whole
+    #[test]
+    fn a_lines_time_is_utc_to_the_microsecond() {
+        let at = |secs: u64, us: u32| LineTime(Duration::new(secs, us * 1_000)).to_string();
+        assert_eq!(at(0, 0), "1970-01-01T00:00:00.000000Z");
+        assert_eq!(at(1_797_060_694, 26_882), "2026-12-12T07:31:34.026882Z");
+        assert_eq!(at(951_782_399, 999_999), "2000-02-28T23:59:59.999999Z");
+        assert_eq!(at(951_782_400, 0), "2000-02-29T00:00:00.000000Z");
+        assert_eq!(at(4_107_542_400, 1), "2100-03-01T00:00:00.000001Z");
+        let now = LineTime::now().to_string();
+        assert_eq!(now.len(), 27, "{now}");
+        let line = format!("{now} reims-vgpu: fatal: a death\n");
+        assert_eq!(untimed(&line), "reims-vgpu: fatal: a death\n");
+        let when = LineTime(Duration::new(1_797_060_694, 26_882_000));
+        let stamp = "2026-12-12T07:31:34.026882Z";
+        assert_eq!(
+            timed(when, "reims-vgpu: a\nreims-vgpu: b\n"),
+            format!("{stamp} reims-vgpu: a\n{stamp} reims-vgpu: b\n"),
+            "a block's every line"
+        );
+        assert_eq!(timed(when, "x"), format!("{stamp} x"));
+        assert_eq!(timed(when, ""), "");
+        for whole in [
+            "reims-vgpu: fatal: a death",
+            "2026-12-12T07:31:34Z qemu: a line of QEMU's at a whole second",
+            "2026-12-12T07:31:34.026882Zreims-vgpu: no space after the time",
+            "1797060694.026 reims-vgpu INFO x: a harness's own time",
+            "",
+        ] {
+            assert_eq!(untimed(whole), whole);
+        }
     }
 
     /// Without the variable, init installs nothing and the process stays silent; a hook still

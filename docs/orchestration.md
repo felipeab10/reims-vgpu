@@ -1,0 +1,104 @@
+# Orchestration
+
+How whoever runs several agents lands their work: the agents, the merge
+pipeline and the queues of shared machines. The rules every agent follows,
+the Windows host's exception for merges among them, are
+[AGENTS.md](../AGENTS.md)'s.
+
+## Agents and lanes
+
+- **Keep agents few**: as many as the critical path needs and at most 15 live
+  at once, each stopped when its work is done.
+- Lanes split by feature, never by vendor, and a check fans out one leg per
+  GPU kind at once.
+
+## The merge pipeline
+
+A landing is one run of `scripts/internal/land.py BRANCH...`, whose header
+says what it does and takes. `--dry-run` prints its checks and their jobs and
+starts none.
+
+- When no landing runs and any finished lane waits, start one with every
+  finished lane at once; lanes still running form the next. That one need not
+  wait for the end of the first: `--after TIP` stacks it on the first's frozen
+  tip and starts its checks, and it pushes once the first has landed. Stop it
+  where the first ends red.
+- **One frozen tip.** The script rebases the lanes on origin's `development`
+  and freezes that tip: no lane and no fix joins it afterwards.
+- **Cheap checks first.** The lints and rustdoc run before anything long
+  starts. One red there, or the first red after them, ends the landing.
+- **Green lands by itself.** With `--push` the script moves origin's
+  `development` and `master` to the tip as the last check passes, and the main
+  checkout's `development` after them. No person's word stands between.
+- When a landing fails, take the failing lane out and land the rest; the lane
+  rejoins once fixed.
+- Where origin moves meanwhile, the script rebases the tip and runs again
+  only the checks that both sides' changes ask for.
+- **Checked ahead, pushed later.** A tip that a call without `--push` found
+  green is pushed with `--checked TIP`, never with a `--skip` that says so: the
+  script compares TIP's tree with the one it pushes, after the last rebase, and
+  runs the cheap checks again where they differ.
+- **After the push, GitHub's CI** runs what the landing left to it
+  ([development.md](development.md), "CI"). Read its run when it ends. A red one
+  is mended forward at once, before the next landing: `--push` refuses while
+  master's newest ended run is red, but with `--fixes-ci`, for the mend. Once
+  the mend has landed, that run stops no push, and nothing waits for the mend's
+  own run: the newest tip's run covers both.
+- **The Windows host's tests run behind the push**, and nothing waits for them, so
+  a red one is easily missed. The landing keeps a record that it owes them until
+  they end green. The next push is refused while such a run ended red, or never
+  ended, and nobody said why: read it, then name it with `--behind TIP=WHY`, what
+  it found and who mends it. The mend need not be in yet, so it holds nothing up.
+  Each later landing prints the reason, until such a run ends green.
+- **Whoever lands renews the Windows host's base build** after each green run of
+  those tests, so that the next build compiles only what changed. In a job in that
+  run's workspace, `scripts/internal/mini-base.sh publish` names it as the base;
+  then the workspace is held for 24 hours (`potluck hold`) and the one before it
+  released. A base nobody holds is gone after a day, and nothing fails: the build's
+  log says `no base is published`, and it takes 15 to 45 minutes.
+- **The disk is tidied after each push.** `land.py` runs
+  `scripts/internal/tidy_disk.py`, which removes what is ours and over: cargo's
+  checkouts of metal2vulkan that nothing names, our potluck workspaces whose
+  hold is over, and the worktrees of ended landings. Its last line says how
+  much is left. One that starts with `DISK` is acted on at once: find what grew
+  and remove its cause. `--dry-run` lists what it would remove, and
+  `git config land.scratch DIRECTORY` names the lanes' scratch directory for it
+  to measure.
+- **Push in batches.** On master a run ends before the next starts, and one that
+  still waits is dropped for a newer. So what finishes while a landing runs
+  goes out together in the next, not in a push for each lane.
+- Log each lane's finish and landing times in the checklist file. If a
+  finished lane waits more than one landing for its own to start, fix the
+  pipeline before starting more lanes.
+- Report progress as landed commit hashes and each finished lane's wait. A
+  plan is not progress.
+
+## Queues and polls
+
+- potluck alone decides what runs when. A job says what it needs (a GPU, its
+  RAM, the whole machine) and how urgent it is (`--priority`: a landing's
+  legs 5, a lane's jobs 3), and nobody writes permits, tokens or bookings for
+  it. Where two jobs must not meet, the dispatch says so.
+- A job that asks for no `--gpu` finds no Vulkan driver and no CUDA card, as
+  `dispatch.sh` starts it, so a test in it that needs a card fails at once. A
+  card that no job may touch is one value of git's `land.never-gpu`: a job with
+  another card of that machine runs where the barred one cannot be opened
+  (`scripts/internal/without-card.sh`).
+- Never let an agent block on a command that returns only when a queued job
+  starts: submit and poll, or time out near the expected wait. Every 15
+  minutes, check each agent and remote job, and act on any with no new
+  output.
+- Keep a branch's builds on one node, in one workspace. Dispatch its first
+  job with `--hold`; the next tip's goes there with `--workspace ID
+  --advance`, which checks the new commit out over the kept `target/`, so
+  cargo compiles only what changed, and a job at the same tip (the tests
+  after their build) with `--workspace ID` alone. `--advance` takes only a
+  commit that descends from the workspace's: after a rebase, start a new one,
+  which kache fills from the node's store. Release a workspace when its
+  branch lands. Tests that several GPUs run are built once for all of them,
+  with `scripts/internal/test-archive.sh` ([development.md](development.md),
+  "One build for several GPUs").
+- A job that takes a whole machine (`--exclusive --hold-line`) holds back
+  every job behind it there: 15 minutes at most.
+- Run a harness on its shortest case before a long run, and stop a series at
+  a harness fault until it is fixed.

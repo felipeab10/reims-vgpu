@@ -2,9 +2,9 @@
 // host's answer, and a client's list of its pool blocks growing to its most, each block taken off
 // by its offset or at the close, and none listed twice.
 #include "RgfxPoolBlocks.hpp"
+#include "check.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 // The wire's numbers as the kext reads them (design.md; wire.rs asserts the same).
@@ -23,17 +23,6 @@ static_assert(kRgfxKextFeaturePool == (1 << 15), "the kext's pool bit");
 static_assert(kRgfxKextFeaturePoolAddresses == (1 << 16), "the kext's pool addresses bit");
 
 namespace {
-int checks = 0;
-
-void check(bool ok, const char *what)
-{
-	checks++;
-	if (!ok) {
-		std::fprintf(stderr, "pool_blocks_test: FAILED: %s\n", what);
-		std::exit(1);
-	}
-}
-
 constexpr uint64_t kAlign = RGFX_POOL_BLOCK_ALIGN;
 
 // Grows the list as the kext does where it is full: false where it holds its most.
@@ -86,6 +75,13 @@ int main()
 	      "past a Private block takes two");
 	check(rgfxPrivateTakeLength(RGFX_PRIVATE_TAKE_MAX) == RGFX_PRIVATE_TAKE_MAX, "1 TiB at most");
 	check(rgfxPrivateTakeLength(RGFX_PRIVATE_TAKE_MAX + 1) == 0, "past 1 TiB takes nothing");
+	// What its block is to hold: the call's second scalar, and anything for a bundle that passes
+	// none.
+	const uint64_t buffers[] = {1, RGFX_PRIVATE_HOLDS_BUFFERS};
+	check(rgfxPrivateTakeHolds(buffers, 2) == RGFX_PRIVATE_HOLDS_BUFFERS, "a take for buffers");
+	check(rgfxPrivateTakeHolds(buffers, 1) == RGFX_PRIVATE_HOLDS_ANYTHING, "the length alone");
+	const uint64_t past[] = {1, (1ull << 32) | RGFX_PRIVATE_HOLDS_BUFFERS};
+	check(rgfxPrivateTakeHolds(past, 2) == RGFX_PRIVATE_HOLDS_ANYTHING, "no 32-bit word");
 	// The host's answer: at least the rounded length, a multiple of 64 KiB, at an address that
 	// is not 0 and does not wrap.
 	const uint64_t at = 1ull << 44;

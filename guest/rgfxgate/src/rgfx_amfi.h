@@ -15,7 +15,11 @@
 // 26.6.2, 27.0.1); Ambrosia's AMFI survey measured the discriminators and Graft
 // carries the same values in its own route probe (2026-11-08). 27.2.1's AMFI
 // signs the three operations' slots with the same discriminators, key IA and no
-// address diversity.
+// address diversity, and so does 27.3's (build 26C62), whose Sandbox signs its
+// file_check_mmap and policy_syscall slots with the discriminators below, key
+// IA and no address diversity too (read from its kernel collection,
+// 2026-12-15). So do those of 14.0, 14.3, 15.0, 15.2, 26.0 and 26.1 (read
+// 2026-12-23).
 #pragma once
 #include <stdint.h>
 

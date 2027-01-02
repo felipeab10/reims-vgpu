@@ -3,11 +3,14 @@
 //! platform's virtual clock. A delay of seconds is a step of the clock, not a sleep, so every
 //! point's seeded test runs in the default suite on every host.
 //!
-//! The fake arm's device ([`FakeArm`]) waits for its write as the hardware arms wait for theirs:
-//! [`DEVICE_WAIT`] on the runtime's clock, the write done once [`Point::WriteWait`]'s delay has
-//! passed. Past the wait the decode fails as a malfunction, as VA-API's and NVDEC's do, the write
-//! kept on `Lingering` until the delay has passed, when it lands in the surface; and the decoder
-//! fails each later decode at once. Its pictures are its own ([`picture`]), not a decode of the
+//! The fake arm's device ([`FakeArm`]) waits for its decode, then its write, as the hardware arms
+//! wait for theirs: [`DEVICE_WAIT`] on the runtime's clock each, the decode done once
+//! [`Point::DecodeWait`]'s delay has passed and the write once [`Point::WriteWait`]'s has. Past
+//! the wait the decode fails as a malfunction, as VA-API's and NVDEC's do, and the decoder fails
+//! each later decode at once. A write past its wait is kept on `Lingering` until the delay has
+//! passed, when it lands in the surface. A decode past its wait, into the device's own memory
+//! before any write into the surface began, is kept so too, writing nothing the guest lent
+//! ([`LateDecode`]). Its pictures are its own ([`picture`]), not a decode of the
 //! stream's samples, and the stream's MD5s are theirs; they are smaller than the stream's
 //! ([`SIZE`]), so that a run reads and writes little of the fake platform's RAM, whose every
 //! read brings each of its aliases up to date (`FakeVm::sync`) byte by byte.
@@ -40,7 +43,7 @@ use super::super::decode::{
 use super::super::vt::VtBackend;
 use super::{
     GuestBytes, Picture, QuietClock, RAM_BYTES, Rig, Stream, Verdict,
-    failed_decodes_said_once_a_kind, host_of, run, seeds,
+    failed_decodes_said_once_a_kind, host_of, run, run_suspended, seeds,
 };
 
 #[cfg(target_os = "linux")]
@@ -76,6 +79,9 @@ pub(super) fn picture(n: u64, (width, height): (u32, u32)) -> Picture {
 /// The fake arm's video: one VP9 decoder whose pictures land in the surfaces the guest lends.
 struct FakeVideo {
     runtime: Arc<dyn Runtime>,
+    /// How many of each decoder's first decodes predict from a reference it does not hold, as a
+    /// session's that starts past its stream's key frame do: each answered a missing reference.
+    missing_first: u64,
     /// The device's GPU, where the arm lands its pictures in its copied mode.
     #[cfg(target_os = "linux")]
     copied: Option<Arc<copied::Gpu>>,
@@ -99,6 +105,7 @@ impl GraphicsVideo<FakePlatform> for FakeVideo {
             Box::new(FakeArm {
                 runtime: Arc::clone(&self.runtime),
                 decodes: 0,
+                missing: self.missing_first,
                 stalled: false,
                 #[cfg(target_os = "linux")]
                 copied: (self.copied.as_ref()).map(|gpu| copied::Arm::new(gpu, &self.runtime)),
@@ -116,7 +123,11 @@ struct FakeArm {
     runtime: Arc<dyn Runtime>,
     /// Its decodes so far: the next picture's number.
     decodes: u64,
-    /// Whether a write of its ran past its wait, after which it fails each decode at once.
+    /// Its next decodes that predict from a reference it does not hold
+    /// ([`FakeVideo::missing_first`]): none puts out a picture.
+    missing: u64,
+    /// Whether a decode or a write of its ran past its wait, after which it fails each decode at
+    /// once.
     stalled: bool,
     /// Its copied mode's copies, where it lands its pictures so.
     #[cfg(target_os = "linux")]
@@ -173,20 +184,65 @@ impl Unfinished for LateWrite {
     }
 }
 
+/// A decode past its wait, kept on `Lingering` until its delay has passed: the fake device's
+/// decode into its own memory, before any write into the surface the guest lent began.
+struct LateDecode {
+    delay: Delay,
+}
+
+impl Unfinished for LateDecode {
+    fn finished(&mut self) -> bool {
+        !self.delay.holds()
+    }
+
+    /// `false`: the decode writes the fake device's own memory alone, as NVDEC's decode its
+    /// decode surface before the frame's copies are made; the write into the surface the guest
+    /// lent was not begun (`FakeArm`'s `decode`).
+    fn writes_lent(&self) -> bool {
+        false
+    }
+}
+
 impl GuestDecoder<FakePlatform> for FakeArm {
+    fn forget_pictures(&mut self) {}
+
     fn decode(
         &mut self,
         _parameter_sets: &[u8],
         _au: &[u8],
         output: &GuestOutput<'_, FakePlatform>,
+        _region: Option<[u32; 4]>,
     ) -> Result<Decoded, VideoError> {
         if self.stalled {
             return Err(VideoError::Malfunction(
                 "a decoder whose device's write ran past its wait".to_owned(),
             ));
         }
+        if self.missing > 0 {
+            self.missing -= 1;
+            return Err(VideoError::MissingReference(
+                "a fake picture that predicts from one its decoder never had".to_owned(),
+            ));
+        }
         let n = self.decodes;
         self.decodes += 1;
+        // The device's decode into its own memory, waited for before its write begins.
+        let decoding = video_delay::at(Point::DecodeWait);
+        let deadline = self.runtime.deadline_in(DEVICE_WAIT);
+        if poll_until(&*self.runtime, deadline, || {
+            (!decoding.holds()).then_some(())
+        })
+        .is_none()
+        {
+            self.stalled = true;
+            Lingering::process(&self.runtime).keep(
+                "a fake device's decode into its own memory".to_owned(),
+                Box::new(LateDecode { delay: decoding }),
+            );
+            return Err(VideoError::Malfunction(
+                "a fake device's decode ran past its wait".to_owned(),
+            ));
+        }
         let delay = video_delay::at(Point::WriteWait);
         // In its copied mode, a picture whose copy the copier declines is written in place.
         #[cfg(target_os = "linux")]
@@ -255,8 +311,15 @@ impl GuestBytes for FakeBytes {
 
 /// A rig on the fake platform and the fake arm (module doc), and what it keeps alive.
 fn rig() -> (Rig, Box<dyn Any>) {
+    rig_missing_first(0)
+}
+
+/// [`rig`], each of whose decoders answers its first `missing_first` decodes a missing reference
+/// ([`FakeVideo::missing_first`]).
+fn rig_missing_first(missing_first: u64) -> (Rig, Box<dyn Any>) {
     rig_of(|_, runtime| FakeVideo {
         runtime,
+        missing_first,
         #[cfg(target_os = "linux")]
         copied: None,
     })
@@ -291,9 +354,10 @@ fn rig_of(
     let host = host_of(Codec::Vp9, Arc::new(backend), Arc::clone(&runtime));
     let clock = Arc::clone(&p);
     let seen = std::cell::Cell::new(0);
+    let stepped = Arc::clone(&quiet);
     let step = move |horizon| {
         let mut moves = seen.get();
-        let step = quiet.step(&mut moves, horizon);
+        let step = stepped.step(&mut moves, horizon);
         seen.set(moves);
         if let Some(step) = step {
             clock.virtual_clock().advance(step);
@@ -303,6 +367,7 @@ fn rig_of(
         host,
         runtime,
         idle: Box::new(step),
+        quiet: Some(quiet),
         bytes: Box::new(FakeBytes(ram, Arc::clone(&p))),
         ram: RAM,
         page,
@@ -352,6 +417,15 @@ fn each_seed_keeps_the_rules(point: Point, menu: &[Duration]) {
     }
 }
 
+/// A session whose VM is suspended in the middle of a frame, three times over, goes on with every
+/// picture the stream's, its new decoder handed every sample since the key frame, and every rule
+/// is kept.
+#[test]
+fn a_suspended_session_goes_on_with_every_picture_the_streams() {
+    let (rig, _keep) = rig();
+    run_suspended(&rig, &stream(), &[1, 9, 17]);
+}
+
 /// With no delay, each of the stream's pictures lands in the surface the guest lent as the
 /// stream has it, each frame's write waited for once, and every rule is kept.
 #[test]
@@ -376,6 +450,64 @@ fn every_picture_lands_as_the_stream_has_it() {
 fn seeded_slow_writes_inside_the_device_wait_keep_the_rules() {
     let menu = [0, 0, 0, 1, 40, 300, 2_000, 4_500].map(Duration::from_millis);
     each_seed_keeps_the_rules(Point::WriteWait, &menu);
+}
+
+/// The hardware's decodes slowed by up to 4.5 s each, short of the device's 5 s wait: each
+/// picture still lands, as the stream has it, and every rule is kept.
+#[test]
+fn seeded_slow_decodes_inside_the_device_wait_keep_the_rules() {
+    let menu = [0, 0, 0, 1, 40, 300, 2_000, 4_500].map(Duration::from_millis);
+    each_seed_keeps_the_rules(Point::DecodeWait, &menu);
+}
+
+/// Named mistake (a boot's NVDEC decode on an RTX 2080, 12-05): the hardware's decode of a
+/// picture ran past the device's wait before any write of it into memory the guest reads, and
+/// its landing waited for that work as for a write into the guest's memory, until the process
+/// died 10 s on. Here the decode runs 60 s, past the device's 5 s wait and the 10 s hold after
+/// it (`video_host::STALL_HOLD`): the decode fails once the wait is over, held for nothing and
+/// counted as no held stall, its surface goes back with its answer while the decode still runs,
+/// nothing writes the surface after, the later decodes are answered at once, and the process
+/// lives. How soon after the wait it is answered is not asked: a loaded host that leaves the
+/// session's thread no processor moves the virtual clock meanwhile, for the other threads'
+/// polls.
+#[test]
+fn a_decode_stalled_before_its_write_fails_at_its_wait_and_the_run_lives() {
+    use super::super::vt::VT_DECODE_STALL_HELD;
+
+    let held = crate::platform::counted(VT_DECODE_STALL_HELD);
+    let schedule = Schedule::new().with(Point::DecodeWait, 0, Duration::from_secs(60));
+    let played = played(Some(3), schedule);
+    played.assert_kept();
+    assert_eq!(played.frames.len(), 3, "{}", played.report());
+    for frame in &played.frames {
+        assert!(
+            frame.emitted.is_some_and(|status| status != 0),
+            "the stalled decode's picture fails, and each after it: {}",
+            played.report()
+        );
+    }
+    let first = &played.frames[0];
+    let ((_, lent), rels) = (first.lent.unwrap(), first.rels.unwrap());
+    let took = rels.saturating_duration_since(lent);
+    assert!(
+        took >= DEVICE_WAIT,
+        "answered past the device's wait: {took:?}, {}",
+        played.report()
+    );
+    let decode = (played.hits.iter())
+        .find(|hit| hit.point == Point::DecodeWait)
+        .expect("the stalled decode");
+    assert!(
+        rels < decode.until(),
+        "answered while the decode still ran: {}",
+        played.report()
+    );
+    assert_eq!(
+        crate::platform::counted(VT_DECODE_STALL_HELD),
+        held,
+        "no held stall"
+    );
+    assert_eq!(played.reached(Point::WriteWait), 0, "no write began");
 }
 
 /// A session slowed by up to 6 s before each answer it emits: every rule is kept.
@@ -448,8 +580,6 @@ fn a_stalled_writes_surface_goes_back_only_once_the_write_is_done() {
 /// Audit 3406: each decode answered only once its stalled write is done is counted
 /// (`vt-decode-stall-held`), and said at WARN once for each kind of its error, the rest at debug:
 /// two sessions' stalled writes, whose decodes fail alike, make one WARN line and one at debug.
-/// The fake's stalled writes fail of one kind alone, so the kinds apart are `super::vt`'s test
-/// (`each_held_stall_is_counted_and_logged_once_a_kind`).
 #[test]
 fn each_held_stall_is_counted_and_said_once_a_kind() {
     use reims_vgpu_vulkan::core::logging;
@@ -553,4 +683,16 @@ fn the_session_s_end_line_counts_what_the_guest_was_told() {
         "{tallied}\n{lines:#?}\n{}",
         played.report()
     );
+}
+
+/// A session that starts past its stream's key frame, as a guest's second session of a stream
+/// may: each of the fake arm's decodes before the key frame answers a missing reference, which
+/// the guest is told as `kVTVideoDecoderReferenceMissingErr`, flagged dropped, with no picture,
+/// and which is counted (`vt-decode-reference-missing`), no decode failed; from the key frame on,
+/// each picture lands as the stream has it, and every rule is kept.
+#[test]
+fn a_session_started_past_its_key_frame_drops_each_picture_until_it() {
+    let (rig, _keep) = rig_missing_first(2);
+    let stream = stream().started_past_its_key_frame(2);
+    super::dropped_until_the_key_frame(|| run(&rig, &stream, None, Schedule::new()), 2);
 }

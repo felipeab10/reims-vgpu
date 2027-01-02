@@ -30,11 +30,16 @@ constexpr uint32_t kRgfxVtUuidBytes = 16;
 constexpr uint32_t kRgfxVtHeaderBytes = 48;
 // The capacity of a client's host-message queue, an IOSharedDataQueue: Apple's kext's.
 constexpr uint32_t kRgfxVtQueueBytes = 0x8014;
-// The (UUID, client) pairs the service routes at once, the host messages a client keeps while
-// its queue is full, and the surfaces the service holds lent: ours, past anything a process's
-// sessions hold (a decoder holds a frame's buffer, lent, until the host emits it).
+// The host messages a client keeps while its queue is full. An encoded frame comes as fragments
+// of RGFX_VT_HOST_MESSAGE_MAX bytes, all sent before the host waits, so this holds the longest
+// frame the host sends in one, 64 MiB (ENCODED_FRAME_MAX, crates/reims-vgpu-video's
+// paravirt/encoder.rs, whose test reads this number), and 200 messages beside it. Each is only
+// allocated while it waits.
+constexpr uint32_t kRgfxVtPendingMax = 4352;
+// The (UUID, client) pairs the service routes at once, and the surfaces the service holds lent:
+// ours, past anything a process's sessions hold (a decoder holds a frame's buffer, lent, until
+// the host emits it).
 constexpr uint32_t kRgfxVtRoutesMax = 256;
-constexpr uint32_t kRgfxVtPendingMax = 256;
 constexpr uint32_t kRgfxVtLendsMax = 64;
 
 // Where a `vtpv` header keeps its message type and its UUID.
@@ -192,10 +197,12 @@ struct RgfxVtRoutes {
 	uint32_t count;
 
 	// Registers `uuid` for `client`, again where it holds it already, as Apple's kext does; false
-	// where the table is full.
-	bool add(const uint8_t uuid[kRgfxVtUuidBytes], const void *client)
+	// where the table is full, or where the client let go of its routes (`gone`, closeClient's):
+	// a registration made on one thread as another closes the connection, or over a right to a
+	// connection closed already, would leave a route no close takes out, to a client freed since.
+	bool add(const uint8_t uuid[kRgfxVtUuidBytes], const void *client, const bool &gone)
 	{
-		if (count == kRgfxVtRoutesMax)
+		if (gone || count == kRgfxVtRoutesMax)
 			return false;
 		memcpy(routes[count].uuid, uuid, kRgfxVtUuidBytes);
 		routes[count].client = client;
@@ -238,6 +245,16 @@ struct RgfxVtRoutes {
 		}
 		count = kept;
 		return written;
+	}
+
+	// `client` lets go of its routes for good: `gone`, its own word, set, which refuses each `add`
+	// after it, and its routes taken out as removeClient does. Called and read under the lock the
+	// table is under, so no registration comes between the two.
+	uint32_t closeClient(const void *client, bool &gone, uint8_t (*out)[kRgfxVtUuidBytes],
+	                     uint32_t max)
+	{
+		gone = true;
+		return removeClient(client, out, max);
 	}
 
 	// The clients that registered `uuid`, each once, into `out`, at most `max`: how many.
@@ -291,14 +308,21 @@ static inline bool rgfxVtServesDecoders(const RgfxVideoCaps &caps)
 	return false;
 }
 
-// Whether the service serves the guest whose kernel's major version is `kernelMajor`: macOS 14
-// (Darwin 23) and later. That is every arm64 release the arm64e kext loads on, whose VideoToolbox
-// the host's decoder and encoder sessions are checked against; the x86-64 kext, which loads from
-// macOS 11, publishes none on 11 to 13 (docs/video/devices.md says which x86-64 releases'
-// VideoToolbox opens it).
-static inline bool rgfxVtServesRelease(int kernelMajor)
+// Whether the service serves the guest whose kernel's major version is `kernelMajor`, an x86-64
+// guest's where `x86_64`. An arm64 guest: macOS 14 (Darwin 23) and later, every release the arm64e
+// kext loads on, whose VideoToolbox the host's decoder and encoder sessions are checked against.
+//
+// An x86-64 guest, whose service has the host's AV1 decoder alone: macOS 14 alone. Its
+// VideoToolbox keeps AppleGVA's decoders and encoders beside a paravirtual one, and waits 1 s for
+// the host's answer. macOS 26's drops AppleGVA's H.264 decoder and encoder in each program that
+// opens the service, whatever the host lists, and can't use the host's in their place: it makes a
+// 10 s wait a 32-bit count of nanoseconds, which ends at once, so every encode and every
+// synchronous decode fails -19092. macOS 15's has the same wait. Both show only once a program has
+// opened the service, so the release decides (docs/video/devices.md, "VideoToolbox's paravirtual
+// path on x86-64 guests").
+static inline bool rgfxVtServesRelease(int kernelMajor, bool x86_64)
 {
-	return kernelMajor >= 23;
+	return x86_64 ? kernelMajor == 23 : kernelMajor >= 23;
 }
 
 #endif // RGFX_VT_ROUTES_HPP_

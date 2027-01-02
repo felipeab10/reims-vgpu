@@ -7,7 +7,12 @@
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/task.h>
+#include <kern/task_ref.h>
 
+#if defined(__arm64e__)
+#include "ReimsGraphics.hpp"
+#endif
 #include "RgfxIOGPUReplies.hpp"
 #include "RgfxTrace.hpp"
 
@@ -44,10 +49,15 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 {
 	if (!super::initWithTask(owningTask, securityID, type, properties))
 		return false;
+	task_reference(owningTask);
 	task = owningTask;
 	windowServer = rgfxIsWindowServer(owningTask);
-	if (windowServer)
+	if (windowServer) {
 		IOLog("RgfxAccelerator: WindowServer's client, whose blocks may take the reserve\n");
+#if defined(__arm64e__)
+		ReimsGraphics::windowServerOpened(proc_selfpid());
+#endif
+	}
 	owner = nullptr;
 	ucType = type;
 	asks = {};
@@ -67,12 +77,15 @@ bool RgfxAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID
 	completionSpin = IOSimpleLockAlloc();
 	completionCount = 0;
 	completionsClosed = false;
+	gpuChargedNs = 0;
+	gpuChargedUntilNs = 0;
+	gpuLastPublishNs = 0;
 	windowLock = IOLockAlloc();
 	windowMemory = nullptr;
 	windowMap = nullptr;
 	windowBase = 0;
 	windowSize = 0;
-	grants = grantNs = revokes = revokeNs = 0;
+	grants = grantNs = grantMaxNs = revokes = revokeNs = revokeMaxNs = 0;
 	return queueLock != nullptr && listLock != nullptr && completionSpin != nullptr &&
 	       windowLock != nullptr;
 }
@@ -85,17 +98,28 @@ bool RgfxAcceleratorUserClient::start(IOService *provider)
 	return super::start(provider);
 }
 
+bool RgfxAcceleratorUserClient::willTerminate(IOService *provider, IOOptionBits options)
+{
+	closeCompletions();
+	return super::willTerminate(provider, options);
+}
+
 void RgfxAcceleratorUserClient::stop(IOService *provider)
 {
-	releaseContext();
+	// Stopped with the accelerator terminated is the device gone; stopped after the client's own
+	// close (clientClose's terminate) leaves the accelerator active.
+	releaseContext(provider != nullptr && provider->isInactive());
 	owner = nullptr;
 	super::stop(provider);
 }
 
 void RgfxAcceleratorUserClient::free()
 {
-	// Every pool block went with the release (releaseContext); any left goes out of the process.
+	// Every pool block went with the release (releaseContext), out of the process or to it where
+	// the device went (leaveMappings); any left goes out of the process, as does the doorbell
+	// page.
 	closePoolBlocks();
+	closeDoorbellPage();
 	// No call of the client's is in flight from here: its number may go to another process once
 	// its close is answered too.
 	if (numberHeld)
@@ -117,6 +141,9 @@ void RgfxAcceleratorUserClient::free()
 	if (poolBlocks.blocks)
 		IOFree(poolBlocks.blocks, poolBlocks.capacity * sizeof(RgfxHeldPoolBlock));
 	poolBlocks = {nullptr, 0, 0};
+	if (task)
+		task_deallocate(task);
+	task = nullptr;
 	super::free();
 }
 
@@ -217,28 +244,6 @@ IOReturn RgfxAcceleratorUserClient::externalMethod(uint32_t selector,
 		{ &RgfxAcceleratorUserClient::doorbellMethod, 1, 0, 0, 0 },
 	};
 
-#if RGFX_FB_TRACE
-	// A trace build logs the first calls of each (user-client type, selector): their shape,
-	// their first scalars and their caller.
-	{
-		static char site;
-		if (arguments && rgfxFirstCalls(&site, (static_cast<UInt64>(ucType) << 32) | selector, 6)) {
-			RgfxCaller caller;
-			UInt64 in[5] = {};
-			for (UInt32 i = 0; i < arguments->scalarInputCount && i < 5; i++)
-				in[i] = arguments->scalarInput[i];
-			IOLog("RGFX uc type %u sel 0x%x from %s[%d]: scalars %u/%u struct %u/%u%s%s, in "
-			      "0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n",
-			      ucType, selector, caller.name, caller.pid, arguments->scalarInputCount,
-			      arguments->scalarOutputCount, arguments->structureInputSize,
-			      arguments->structureOutputSize,
-			      arguments->structureInputDescriptor ? " inDesc" : "",
-			      arguments->structureOutputDescriptor ? " outDesc" : "", in[0], in[1], in[2],
-			      in[3], in[4]);
-		}
-	}
-#endif
-
 	// Our own protocol: the process's context (its ids, blocks and queues), and the features it
 	// works by, on our own user client alone.
 	if (ucType == kRgfxAccelUserClientType && arguments && rgfxAccelContextSelector(selector))
@@ -277,25 +282,4 @@ IOReturn RgfxAcceleratorUserClient::externalMethod(uint32_t selector,
 		      arguments ? arguments->structureOutputSize : 0);
 	}
 	return kIOReturnUnsupported;
-}
-
-// RGFX DIAG (Wall-2 trace; remove before merge): the legacy external-method and trap
-// dispatch paths. If the IOGPUMetalDevice base uses the old ABI instead of
-// externalMethod, these fire and name the index it wants; super returns none.
-IOExternalMethod *RgfxAcceleratorUserClient::getTargetAndMethodForIndex(IOService **targetP,
-                                                                        UInt32 index)
-{
-	static char site; // once a boot per index
-	if (rgfxFirstCalls(&site, index, 1))
-		IOLog("RGFX: getTargetAndMethodForIndex index=%u\n", index);
-	return super::getTargetAndMethodForIndex(targetP, index);
-}
-
-IOExternalTrap *RgfxAcceleratorUserClient::getTargetAndTrapForIndex(IOService **targetP,
-                                                                    UInt32 index)
-{
-	static char site; // once a boot per index
-	if (rgfxFirstCalls(&site, index, 1))
-		IOLog("RGFX: getTargetAndTrapForIndex index=%u\n", index);
-	return super::getTargetAndTrapForIndex(targetP, index);
 }

@@ -1,15 +1,25 @@
-//! NVENC's declarations (`nvEncodeAPI.h`), the subset this crate uses, at
-//! NVENC API 13.1: the function list, sessions on a CUDA context, the codec,
-//! profile and preset GUIDs, caps, the configuration and initialisation,
-//! input and bitstream buffers, CUDA memory registered and mapped as input,
-//! pictures, and the sequence parameters.
+//! NVENC's declarations (`nvEncodeAPI.h`), the subset this crate uses, asked
+//! at NVENC API 13.0: the function list, sessions on a CUDA context, the
+//! codec, profile and preset GUIDs, caps, the configuration and
+//! initialisation, input and bitstream buffers, CUDA memory registered and
+//! mapped as input, pictures, and the sequence parameters.
 //!
 //! Field names are the header's, so that `crate::nvidia::layout`'s test can check
-//! each size and offset against ffnvcodec's `nvEncodeAPI.h` (13.1.15.0).
-//! Each versioned struct's version constant is checked there too, and the
-//! driver refuses a wrong one with `NV_ENC_ERR_INVALID_VERSION`. A C
+//! each size and offset against ffnvcodec's `nvEncodeAPI.h` (13.1.15.0,
+//! [`CHECKED_HEADER_NVENCAPI_MINOR_VERSION`]). Each versioned struct's
+//! version constant is checked there too, at the API version sessions ask,
+//! and the driver refuses a wrong one with `NV_ENC_ERR_INVALID_VERSION`. A C
 //! bit-field word is one Rust `u32`, named `flags`, with its fields'
 //! positions in [`bits`]; those names are ours, each marked so.
+//!
+//! Sessions ask API 13.0, which drivers from 570 take (ffnvcodec-headers
+//! 13.0.19.0's README: "Linux: 570.0 or newer, Windows: 570.0 or newer";
+//! 13.1.15.0's names 610.0). Every struct declared here has the same size,
+//! offsets and version number in 13.0.19.0's header as in 13.1.15.0's; 13.1
+//! names two places 13.0 reserves, which this crate leaves zero:
+//! `NV_ENC_PIC_PARAMS::diffPicNumHint`, 13.0's `reserved4`, and
+//! `NV_ENC_CONFIG_HEVC`'s `enableRefPicListModification` bit, in the word
+//! [`bits::hevc`] sets other bits of.
 //!
 //! The members this crate never sets are kept as their bytes: the AV1
 //! configuration, the codecs' picture parameters, motion estimation hints.
@@ -28,29 +38,35 @@ pub(crate) use crate::nvidia::dl::Zeroed;
 
 /// `NVENCSTATUS`: 0 is success.
 pub(crate) type NVENCSTATUS = c_int;
-/// `NV_ENC_CAPS`.
 pub(crate) type NV_ENC_CAPS = c_int;
-/// `NV_ENC_BUFFER_FORMAT`.
 pub(crate) type NV_ENC_BUFFER_FORMAT = c_int;
-/// `NV_ENC_TUNING_INFO`.
 pub(crate) type NV_ENC_TUNING_INFO = c_int;
-/// `NV_ENC_PARAMS_RC_MODE`.
 pub(crate) type NV_ENC_PARAMS_RC_MODE = c_int;
-/// `NV_ENC_PIC_TYPE`.
 pub(crate) type NV_ENC_PIC_TYPE = c_int;
-/// `NV_ENC_PIC_STRUCT`.
 pub(crate) type NV_ENC_PIC_STRUCT = c_int;
 /// The `NV_ENC_*` enums this crate passes through without naming their
 /// values: one alias, since each is a C enum the size of an `int`. Name is
 /// ours.
 pub(crate) type NvEncEnum = c_int;
 
-/// `NVENCAPI_MAJOR_VERSION`.
 pub(crate) const NVENCAPI_MAJOR_VERSION: u32 = 13;
-/// `NVENCAPI_MINOR_VERSION`.
-pub(crate) const NVENCAPI_MINOR_VERSION: u32 = 1;
+/// `NVENCAPI_MINOR_VERSION`: the minor version sessions ask, 13.0, which a
+/// driver whose NVENC answers 13.0 takes as well as a later one.
+pub(crate) const NVENCAPI_MINOR_VERSION: u32 = 0;
 /// `NVENCAPI_VERSION`: the API version a session opens with.
 pub(crate) const NVENCAPI_VERSION: u32 = NVENCAPI_MAJOR_VERSION | (NVENCAPI_MINOR_VERSION << 24);
+/// The `NVENCAPI_MINOR_VERSION` of the header this binding's layouts are
+/// checked against, ffnvcodec-headers 13.1.15.0 (`crate::nvidia::layout`'s
+/// test compares the header's own value with it). Name is ours. A newer
+/// header moves it in the commit that checks the binding against that header.
+pub(crate) const CHECKED_HEADER_NVENCAPI_MINOR_VERSION: u32 = 1;
+// Sessions ask no version newer than the header the layouts are checked against: the
+// asked minor version is at most the checked one.
+const _: () = assert!(
+    CHECKED_HEADER_NVENCAPI_MINOR_VERSION
+        .checked_sub(NVENCAPI_MINOR_VERSION)
+        .is_some()
+);
 
 /// `NVENCAPI_STRUCT_VERSION(ver)`.
 const fn struct_version(version: u32) -> u32 {
@@ -75,11 +91,9 @@ pub(crate) const NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER: u32 = struct_version(
 pub(crate) const NV_ENCODE_API_FUNCTION_LIST_VER: u32 = struct_version(2);
 pub(crate) const NV_ENC_RESTORE_ENCODER_STATE_PARAMS_VER: u32 = struct_version(2);
 
-/// `NVENC_INFINITE_GOPLENGTH`.
 pub(crate) const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
 
 pub(crate) const NV_ENC_SUCCESS: NVENCSTATUS = 0;
-pub(crate) const NV_ENC_ERR_NEED_MORE_INPUT: NVENCSTATUS = 17;
 
 /// `NVENCSTATUS`'s names, by value.
 pub(crate) const NVENCSTATUS_NAMES: [&str; 27] = [
@@ -112,7 +126,6 @@ pub(crate) const NVENCSTATUS_NAMES: [&str; 27] = [
     "NV_ENC_ERR_NEED_MORE_OUTPUT",
 ];
 
-/// `NV_ENC_DEVICE_TYPE_CUDA`.
 pub(crate) const NV_ENC_DEVICE_TYPE_CUDA: NvEncEnum = 1;
 
 pub(crate) const NV_ENC_BUFFER_FORMAT_NV12: NV_ENC_BUFFER_FORMAT = 0x1;
@@ -142,10 +155,8 @@ pub(crate) const NV_ENC_PIC_TYPE_NONREF_P: NV_ENC_PIC_TYPE = 0x7;
 
 pub(crate) const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
 pub(crate) const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
-pub(crate) const NV_ENC_PIC_FLAG_EOS: u32 = 0x8;
 pub(crate) const NV_ENC_PIC_FLAG_DISABLE_ENC_STATE_ADVANCE: u32 = 0x10;
 
-/// `NV_ENC_STATE_RESTORE_TYPE`.
 pub(crate) type NV_ENC_STATE_RESTORE_TYPE = c_int;
 pub(crate) const NV_ENC_STATE_RESTORE_FULL: NV_ENC_STATE_RESTORE_TYPE = 0x01;
 
@@ -257,7 +268,6 @@ pub(crate) const BUFFER_FORMAT_NAMES: [(NV_ENC_BUFFER_FORMAT, &str); 14] = [
     (0x4000_0002, "P210"),
 ];
 
-/// `GUID`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct GUID {
@@ -403,7 +413,6 @@ pub(crate) const NV_ENC_PRESET_P7_GUID: GUID = guid(
     [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74],
 );
 
-/// `NV_ENC_CAPS_PARAM`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_CAPS_PARAM {
@@ -412,7 +421,6 @@ pub(crate) struct NV_ENC_CAPS_PARAM {
     pub(crate) reserved: [u32; 62],
 }
 
-/// `NV_ENC_CREATE_INPUT_BUFFER`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_CREATE_INPUT_BUFFER {
@@ -428,7 +436,6 @@ pub(crate) struct NV_ENC_CREATE_INPUT_BUFFER {
     pub(crate) reserved2: [*mut c_void; 63],
 }
 
-/// `NV_ENC_CREATE_BITSTREAM_BUFFER`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_CREATE_BITSTREAM_BUFFER {
@@ -442,7 +449,6 @@ pub(crate) struct NV_ENC_CREATE_BITSTREAM_BUFFER {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_QP`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct NV_ENC_QP {
@@ -451,7 +457,6 @@ pub(crate) struct NV_ENC_QP {
     pub(crate) qpIntra: u32,
 }
 
-/// `NV_ENC_RC_PARAMS`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_RC_PARAMS {
@@ -511,10 +516,8 @@ pub(crate) struct NV_ENC_CONFIG_H264_VUI_PARAMETERS {
     pub(crate) reserved: [u32; 12],
 }
 
-/// `NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED`.
 pub(crate) const NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED: NvEncEnum = 5;
 
-/// `NV_ENC_CONFIG_H264`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_CONFIG_H264 {
@@ -553,7 +556,6 @@ pub(crate) struct NV_ENC_CONFIG_H264 {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_CONFIG_HEVC`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_CONFIG_HEVC {
@@ -599,7 +601,6 @@ pub(crate) union NV_ENC_CODEC_CONFIG {
     pub(crate) reserved: [u64; 224],
 }
 
-/// `NV_ENC_CONFIG`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct NV_ENC_CONFIG {
@@ -624,7 +625,6 @@ pub(crate) struct NVENC_EXTERNAL_ME_HINT_COUNTS_PER_BLOCKTYPE {
     pub(crate) reserved1: [u32; 3],
 }
 
-/// `NV_ENC_INITIALIZE_PARAMS`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_INITIALIZE_PARAMS {
@@ -657,7 +657,6 @@ pub(crate) struct NV_ENC_INITIALIZE_PARAMS {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_RECONFIGURE_PARAMS`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_RECONFIGURE_PARAMS {
@@ -670,7 +669,6 @@ pub(crate) struct NV_ENC_RECONFIGURE_PARAMS {
     pub(crate) reserved2: u32,
 }
 
-/// `NV_ENC_PRESET_CONFIG`.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct NV_ENC_PRESET_CONFIG {
@@ -681,15 +679,46 @@ pub(crate) struct NV_ENC_PRESET_CONFIG {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_CODEC_PIC_PARAMS`: the codecs' per-picture parameters, which a
-/// session with picture type decision leaves zero.
+/// `NV_ENC_CODEC_PIC_PARAMS`: the codecs' per-picture parameters, a union of
+/// `NV_ENC_PIC_PARAMS_H264` and `NV_ENC_PIC_PARAMS_HEVC` among others, which
+/// a session with picture type decision leaves zero, and one without sets
+/// the display order count and reference flag of ([`Self::set_order`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_CODEC_PIC_PARAMS {
     pub(crate) reserved: [u64; 193],
 }
 
-/// `NV_ENC_PIC_PARAMS`.
+/// Byte offsets in `NV_ENC_PIC_PARAMS_H264`, as `crate::nvidia::layout`'s
+/// test checks against the header: `displayPOCSyntax` and `refPicFlag`.
+pub(crate) const H264_DISPLAY_POC_SYNTAX: usize = 0;
+pub(crate) const H264_REF_PIC_FLAG: usize = 8;
+/// The same of `NV_ENC_PIC_PARAMS_HEVC`.
+pub(crate) const HEVC_DISPLAY_POC_SYNTAX: usize = 0;
+pub(crate) const HEVC_REF_PIC_FLAG: usize = 4;
+
+impl NV_ENC_CODEC_PIC_PARAMS {
+    /// Sets the codec's member's `displayPOCSyntax` to `display_poc` and its
+    /// `refPicFlag` to `reference`: HEVC's where `hevc`, else H.264's.
+    pub(crate) fn set_order(&mut self, hevc: bool, display_poc: u32, reference: bool) {
+        let (poc, flag) = if hevc {
+            (HEVC_DISPLAY_POC_SYNTAX, HEVC_REF_PIC_FLAG)
+        } else {
+            (H264_DISPLAY_POC_SYNTAX, H264_REF_PIC_FLAG)
+        };
+        self.put(poc, display_poc);
+        self.put(flag, u32::from(reference));
+    }
+
+    /// Writes `value` as the 32-bit word at byte `offset`, a multiple of 4.
+    fn put(&mut self, offset: usize, value: u32) {
+        let shift = (offset % 8) * 8;
+        if let Some(word) = self.reserved.get_mut(offset / 8) {
+            *word = (*word & !(0xffff_ffff_u64 << shift)) | (u64::from(value) << shift);
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_PIC_PARAMS {
@@ -716,6 +745,7 @@ pub(crate) struct NV_ENC_PIC_PARAMS {
     pub(crate) qpDeltaMapSize: u32,
     pub(crate) reservedBitFields: u32,
     pub(crate) meHintRefPicDist: [u16; 2],
+    /// API 13.0's `reserved4`, which must be zero there: never set here.
     pub(crate) diffPicNumHint: i32,
     pub(crate) alphaBuffer: *mut c_void,
     pub(crate) meExternalSbHints: *mut c_void,
@@ -726,7 +756,6 @@ pub(crate) struct NV_ENC_PIC_PARAMS {
     pub(crate) reserved6: [*mut c_void; 57],
 }
 
-/// `NV_ENC_RESTORE_ENCODER_STATE_PARAMS`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_RESTORE_ENCODER_STATE_PARAMS {
@@ -740,7 +769,6 @@ pub(crate) struct NV_ENC_RESTORE_ENCODER_STATE_PARAMS {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_LOCK_BITSTREAM`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_LOCK_BITSTREAM {
@@ -778,7 +806,6 @@ pub(crate) struct NV_ENC_LOCK_BITSTREAM {
     pub(crate) reservedInternal: [u32; 8],
 }
 
-/// `NV_ENC_LOCK_INPUT_BUFFER`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_LOCK_INPUT_BUFFER {
@@ -792,7 +819,6 @@ pub(crate) struct NV_ENC_LOCK_INPUT_BUFFER {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_REGISTER_RESOURCE`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_REGISTER_RESOURCE {
@@ -813,7 +839,6 @@ pub(crate) struct NV_ENC_REGISTER_RESOURCE {
     pub(crate) reserved2: [*mut c_void; 61],
 }
 
-/// `NV_ENC_MAP_INPUT_RESOURCE`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_MAP_INPUT_RESOURCE {
@@ -827,7 +852,6 @@ pub(crate) struct NV_ENC_MAP_INPUT_RESOURCE {
     pub(crate) reserved2: [*mut c_void; 63],
 }
 
-/// `NV_ENC_SEQUENCE_PARAM_PAYLOAD`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_SEQUENCE_PARAM_PAYLOAD {
@@ -841,7 +865,6 @@ pub(crate) struct NV_ENC_SEQUENCE_PARAM_PAYLOAD {
     pub(crate) reserved2: [*mut c_void; 64],
 }
 
-/// `NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
@@ -915,7 +938,7 @@ macro_rules! function_list {
             pub(crate) reserved2: [*mut c_void; $count],
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, target_os = "linux"))]
         impl $name {
             /// Each entry's C signature as declared here, for the check
             /// against the header.
@@ -1048,9 +1071,8 @@ unsafe impl Zeroed for NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {}
 unsafe impl Zeroed for NV_ENCODE_API_FUNCTION_LIST {}
 
 // The sizes ffnvcodec 13.1.15.0's header gives on x86-64 Linux
-// (2026-10-24); `crate::nvidia::layout`'s test checks every offset and bit-field
-// too.
-#[cfg(target_pointer_width = "64")]
+// (2026-10-24), as 13.0.19.0's does; `crate::nvidia::layout`'s test checks every
+// offset and bit-field too.
 const _: () = {
     assert!(size_of::<NV_ENC_CAPS_PARAM>() == 256);
     assert!(size_of::<NV_ENC_CREATE_INPUT_BUFFER>() == 776);

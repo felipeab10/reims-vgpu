@@ -1,8 +1,6 @@
 //! A guest display's own window: on macOS an AppKit window per display, whose `CAMetalLayer`
 //! the display's current frame is drawn into in one GPU pass, and whose keyboard, pointer and
-//! scroll input goes to the host through [`WindowCallbacks`] (or, built with the `macos-sdl`
-//! feature and run with `REIMS_VGPU_WINDOW_IMPL=sdl`, SDL3's window over Cocoa, drawn and taking
-//! input the same way);
+//! scroll input goes to the host through [`WindowCallbacks`];
 //! on Linux and Windows an SDL3 window per display, on Wayland or X11, or Win32, whose Vulkan
 //! swapchain the frame is drawn into the same way, on the runtime's own device. On macOS's Vulkan platform the frame goes
 //! into a Vulkan swapchain over the window's `CAMetalLayer` likewise, through the same presenter
@@ -30,6 +28,9 @@
 //!   (when the window asks, its words, and what an answer does), with each OS's question in its
 //!   `native` side: on Linux one the library draws in the window (`native/sdl_thread/question`);
 //! - the host's screens ([`screens`]), as the OS lists them;
+//! - on Linux, a plane the compositor shows a presented surface's own buffer on over the window,
+//!   with no draw of the window's own (`direct`), the sink deciding at each frame;
+//! - reims-vgpu's icon, which the Dock or the task bar shows for the windows (`icon`);
 //! - what the host is told on stderr of whether a window shows (`told`);
 //! - the window itself: [`handle`] (the [`Window`] the display holds), and its OS side
 //!   (`native`, one directory per OS behind one file). On macOS (`native/macos/`) that is the
@@ -44,39 +45,81 @@
 //!   draws through a presenter the display's sink makes over the window's swapchain (`present`,
 //!   which macOS's render thread draws through too on the Vulkan platform), with the window's
 //!   shell and cursor SDL's shared ones (`sdl`), and what each OS adds in its own file
-//!   (`native/linux.rs`, `native/windows.rs`). SDL's window on macOS shares `sdl`'s shell and
-//!   cursor, and AppKit's application, render thread and input, with its own side in
-//!   `native/macos/sdl.rs`.
+//!   (`native/linux.rs`, `native/windows.rs`).
 
+// Tests start threads of their own (`clippy.toml`).
+#![cfg_attr(test, allow(clippy::disallowed_types))]
+
+pub mod awake;
 pub mod beyond;
 mod close;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod direct;
 pub mod env;
 pub mod game;
 pub mod geometry;
 pub mod grab;
 pub mod handle;
+// Live host-drag events: a window with its own OS drop target (Windows' OLE target, Linux's
+// X11 XDND target) reports enter/over/leave/drop through this client.
+#[cfg_attr(
+    not(any(target_os = "windows", target_os = "linux")),
+    allow(
+        dead_code,
+        reason = "only Windows and Linux (X11 or Wayland) have a live drop target of their own"
+    )
+)]
+pub(crate) mod host_drag;
+// The host's own drag of files dragged out of the guest: Windows runs OLE's, Linux X11 runs
+// XDND's and Linux Wayland a wl_data_source (`native/windows/drag.rs`,
+// `native/linux/x11_dnd/source.rs`, `native/linux/wayland_dnd/source.rs`). Its decisions are
+// tested on every host.
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
+pub(crate) mod drag_out;
+// The files of the drags of an X server and a Wayland compositor, tested on every host.
+#[cfg(any(target_os = "linux", test))]
+mod drag_uri;
+mod icon;
+mod input;
 pub mod keymap;
 pub mod keys;
 mod native;
+mod pace;
 mod present;
 pub mod screens;
 pub mod scroll;
+mod shake;
+mod surface;
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "SDL's windows alone tell most of these lines")
+)]
 mod told;
 pub mod winsys;
 
-// The SDL3 window: Linux's and Windows's (`native/sdl_thread.rs`), and macOS's with the
-// `macos-sdl` feature, behind `REIMS_VGPU_WINDOW_IMPL`.
-#[cfg(any(target_os = "linux", target_os = "windows", feature = "macos-sdl"))]
+// The SDL3 window, Linux's and Windows's (`native/sdl_thread.rs`).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 mod sdl;
 
+/// Checks of a window that keeps a shape that need the process's main thread, which AppKit runs
+/// on: the `shape_checks` test, a harness of its own, runs them (`tests/shape_checks.rs`). Not
+/// part of the API.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod shape_checks {
+    pub use crate::native::shape_checks::*;
+}
+
+pub use close::{title_note, vm_disk_full, vm_disk_waits, vm_failed, vm_resetting, vm_saving};
 pub use config::{
-    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn, Landed,
-    MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ScrollEvent, ScrollFn, ScrollPhase,
-    WheelFn, WindowCallbacks, WindowConfig,
+    BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, GuestScroll,
+    KeyFn, Landed, MomentumPhase, PointerBeyond, PointerFn, PointerMotion, ResumeFn, ScrollEvent,
+    ScrollFn, ScrollPhase, WindowCallbacks, WindowConfig,
 };
-pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, PixelRect, Window};
-pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+pub use handle::{DrawnCursor, DrawnOverlay, FrameSink, Glyph, ImagePlace, PixelRect, Window};
+pub use keys::{guest_resumed, guest_started};
+pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
 pub use screens::HostScreen;
 
 #[cfg(test)]

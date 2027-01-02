@@ -11,6 +11,7 @@ use std::time::Duration;
 use reims_vgpu_video_conformance::marks::{Ended, Marks};
 
 use crate::core::runtime::{MonoTime, Runtime as _, StdRuntime, virtual_time::VirtualRuntime};
+use crate::driver_order::{Owner, PROCESS};
 
 use super::super::d3d12::{
     Com, Device, Guid, Hresult, SharedTexture, check, default_adapter_device_references,
@@ -20,10 +21,12 @@ use super::super::display::{Display, Error};
 use super::super::frame::{Frame, PlaneRows};
 use super::super::h264::H264Decoder;
 use super::super::hevc::HevcDecoder;
-use super::super::readback::{ReadbackWay, read_back_by};
+use super::super::readback::BY_IMAGE;
 use super::super::surface::SurfaceFormat;
 use super::super::teardown::Stream;
 use super::{Call, PlaneDraw, PlaneTargets, covers};
+
+mod crash_dump;
 
 /// The streams of the directories `RVG_VA_STREAMS` lists (as `PATH` lists them): each H.264
 /// (`.264`) and HEVC (`.265`) file, in name order.
@@ -108,13 +111,15 @@ fn times(draws: &[Duration]) -> String {
 /// refusal fails, as does a named stream that decodes whole ([`Marks::judge`]), and a run with
 /// no picture drawn. The range extensions' streams are left out, named and counted: the
 /// decoders land Main and Main 10 pictures alone. A leading picture the HEVC decoder skips is no
-/// refusal. Run holding the GPU, on vaon12 on the default adapter.
+/// refusal. Run holding the GPU, on vaon12 on the default adapter. Where `RVG_CRASH_DUMP_DIR`
+/// names a directory, a crash of its process leaves a minidump there ([`crash_dump`]).
 #[test]
 #[ignore = "needs vaon12 and test streams: run on the Windows host"]
 fn each_picture_drawn_into_its_targets_is_what_get_image_reads_back() {
+    crash_dump::arm("each_picture_drawn_into_its_targets_is_what_get_image_reads_back");
     // The tests' clock: std's, which the library does not read.
     let clock = StdRuntime;
-    read_back_by(Some(ReadbackWay::GetImage));
+    BY_IMAGE.store(true, Ordering::Relaxed);
     let display = Display::open_adapter(None, StdRuntime::shared()).expect("a VA display");
     let made = clock.now();
     let draw = PlaneDraw::new(None, StdRuntime::shared(), HOLD).expect("the plane draws");
@@ -1160,7 +1165,7 @@ fn targets_let_go_give_back_their_memory() {
 /// after a wait for the GPU alike, of the 466,493,440 that its textures held in a shared heap with
 /// an open of each, and of the 265,150,464 that they hold in no shared heap, wrapped; and
 /// 64,036,864 bytes charged (**measured** 2026-11-26, driver 31.0.101.2145, potluck jobs
-/// m3-max-75548, m3-max-75554 and m3-max-75658); the test prints both. Run holding the GPU, on the
+/// 75548, 75554 and 75658); the test prints both. Run holding the GPU, on the
 /// default adapter.
 #[test]
 #[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
@@ -1316,10 +1321,37 @@ fn a_plane_draw_let_go_leaves_no_reference_on_the_adapters_device() {
     }
     drop(draw);
     assert_eq!(
-        default_adapter_device_references(),
+        default_adapter_device_references_once_let_go(),
         0,
         "the adapter's Direct3D 12 device, made once the plane draws are let go of, has no \
          reference but ours"
+    );
+}
+
+/// The plane draws' devices are released apart from the thread that lets go of the draws, in the
+/// process's turn at the driver: while another has the turn, the drop returns with the devices
+/// still there, and they go once the turn is given back. A graphics device's end so waits for
+/// none of them ([`Objects`](super::Objects)). Run holding the GPU, on the default adapter.
+#[test]
+#[ignore = "needs Direct3D 11 on the default adapter: run on the Windows host"]
+fn the_draws_devices_end_apart_from_who_lets_go_of_them() {
+    let runtime = StdRuntime::shared();
+    let draw = PlaneDraw::new(None, Arc::clone(&runtime), HOLD).expect("the plane draws");
+    let to = draw.targets((64, 48), false).expect("the targets");
+    let turn = PROCESS
+        .turn(&*runtime, Owner::display(), "a test's hold")
+        .expect("the turn");
+    drop(draw);
+    drop(to);
+    assert!(
+        default_adapter_device_references() > 0,
+        "the draws' devices went on the thread that let go of them"
+    );
+    drop(turn);
+    assert_eq!(
+        default_adapter_device_references_once_let_go(),
+        0,
+        "the draws' devices outlived their end's turn"
     );
 }
 
@@ -1335,12 +1367,13 @@ const VIDEO_PICTURES: usize = 16;
 /// display's drop (its `vaTerminate` may be made on its call thread). Run holding the GPU, on
 /// vaon12 on the default adapter.
 ///
-/// **Measured** to fail on vaon12 of Mesa 26.2.7 over an Intel UHD Graphics 630, 2026-11-20: one
-/// reference beside ours, as the driver leaves one of every decode session, where
+/// **Measured** to fail on vaon12 over an Intel UHD Graphics 630, of Mesa 26.2.7 on 2026-11-20 and
+/// of Mesa 26.3.2 on 2026-12-24: one reference beside ours, as the driver leaves one of every
+/// decode session, where
 /// [`a_plane_draw_let_go_leaves_no_reference_on_the_adapters_device`] passes (docs/video/bugs.md,
 /// U31).
 #[test]
-#[ignore = "vaon12 of Mesa 26.2.7 fails it (docs/video/bugs.md, U31); needs RVG_VA_H264: run on \
+#[ignore = "vaon12 of Mesa 26.3.2 fails it (docs/video/bugs.md, U31); needs RVG_VA_H264: run on \
             the Windows host"]
 fn a_video_let_go_leaves_no_reference_on_the_adapters_device() {
     assert_eq!(
